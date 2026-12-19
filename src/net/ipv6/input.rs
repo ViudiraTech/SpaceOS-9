@@ -125,6 +125,12 @@ pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
     }
     skb.trim(total);
     skb.mark_network_header();
+    if super::super::nat::hook_ipv6(super::super::nat::Hook::PreRouting, Some(dev), None, &skb)
+        == super::super::nat::Verdict::Drop
+    {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let Some((protocol, header_len, _)) = scan_extensions(skb.data(), header.next_header) else {
         IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
         return;
@@ -137,6 +143,12 @@ pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
         fib::lookup(IpAddr::V6(header.destination)).is_some_and(|route| route.kind == RTN_LOCAL)
     };
     if !local {
+        forward(dev, skb, &header);
+        return;
+    }
+    if super::super::nat::hook_ipv6(super::super::nat::Hook::LocalIn, Some(dev), None, &skb)
+        == super::super::nat::Verdict::Drop
+    {
         IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -152,6 +164,14 @@ pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
     IN_DELIVERED.fetch_add(1, Ordering::Relaxed);
     raw::deliver(dev, &meta, &skb);
     if protocol == NEXTHDR_NONE {
+        return;
+    }
+    if protocol == super::super::ip::IPPROTO_TCP {
+        if skb.pull(meta.header_len).is_none() {
+            IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        super::super::tcp::input_v6(dev, skb, meta.source, meta.destination);
         return;
     }
     let Some(handler) = handler_for(protocol) else {
@@ -172,4 +192,108 @@ pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
         return;
     }
     handler(dev, &meta, skb);
+}
+
+/// `ip6_forward`: forward non-local IPv6 packets when IPv6 forwarding is enabled.
+fn forward(dev: &Arc<NetDevice>, mut skb: SkBuff, header: &Ipv6Header) {
+    if !super::super::nat::ipv6_forwarding()
+        || header.destination.is_multicast()
+        || header.source.is_unspecified()
+        || addr::is_link_local(header.source)
+        || addr::is_link_local(header.destination)
+    {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if header.hop_limit <= 1 {
+        icmpv6::send_error(
+            dev,
+            skb.network_slice().unwrap_or_default(),
+            icmpv6::ICMPV6_TIME_EXCEED,
+            0,
+            0,
+        );
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let Some(route) = fib::lookup(IpAddr::V6(header.destination)) else {
+        icmpv6::send_error(
+            dev,
+            skb.network_slice().unwrap_or_default(),
+            icmpv6::ICMPV6_DEST_UNREACH,
+            icmpv6::ICMPV6_NOROUTE,
+            0,
+        );
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if matches!(
+        route.kind,
+        RTN_LOCAL
+            | fib::RTN_BROADCAST
+            | fib::RTN_BLACKHOLE
+            | fib::RTN_PROHIBIT
+            | fib::RTN_UNREACHABLE
+    ) {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let Some(out_dev) = super::super::dev::by_index(route.ifindex) else {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if !out_dev.is_up() {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if skb.len() > out_dev.mtu() as usize {
+        icmpv6::send_error(
+            dev,
+            skb.network_slice().unwrap_or_default(),
+            icmpv6::ICMPV6_PKT_TOOBIG,
+            0,
+            out_dev.mtu(),
+        );
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if super::super::nat::hook_ipv6(
+        super::super::nat::Hook::Forward,
+        Some(dev),
+        Some(&out_dev),
+        &skb,
+    ) == super::super::nat::Verdict::Drop
+    {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if super::super::nat::hook_ipv6(
+        super::super::nat::Hook::PostRouting,
+        Some(dev),
+        Some(&out_dev),
+        &skb,
+    ) == super::super::nat::Verdict::Drop
+    {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if let Some(hop) = skb.data_mut().get_mut(7) {
+        *hop = hop.saturating_sub(1);
+    }
+    let next_hop = match route.gateway {
+        Some(IpAddr::V6(gw)) => gw,
+        _ => header.destination,
+    };
+    skb.protocol = super::super::ether::ETH_P_IPV6;
+    if super::super::neigh::output(
+        &out_dev,
+        skb,
+        super::super::neigh::AF_INET6,
+        IpAddr::V6(header.destination),
+        IpAddr::V6(next_hop),
+    )
+    .is_err()
+    {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+    }
 }

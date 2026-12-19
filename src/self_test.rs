@@ -18,9 +18,16 @@ pub fn run_early() {
     }
     crate::net::self_test::run();
     run();
+    crate::mm::page_cache::self_test();
+    crate::block::zram::self_test();
+    crate::hardware::acpi::power::self_test();
+    crate::sched::cap::self_test();
     crate::user::self_test::run();
     crate::block::run_self_test();
     crate::vfs::run_self_test();
+    crate::vfs::ext4::test_htree_and_xattr();
+    crate::vfs::overlay::self_test();
+    crate::vfs::cgroup::self_test();
     crate::vfs::pseudo_test::devices();
     crate::seccomp::self_test();
     // SAFETY: trusted static/stack test buffers, before scheduler/AP release.
@@ -63,6 +70,9 @@ pub fn spawn_late() {
             #[cfg(target_arch = "x86_64")]
             crate::user::p3_syscall_self_test()
                 .expect("P3 mount/chroot/seccomp self-test failed");
+            #[cfg(not(target_arch = "x86_64"))]
+            crate::user::clone_signal_self_test()
+                .expect("clone/COW/signal/TLS self-test failed");
             #[cfg(feature = "modules")]
             crate::module::self_test::network_late();
             #[cfg(feature = "modules")]
@@ -71,6 +81,13 @@ pub fn spawn_late() {
             crate::vfs::dcache::self_test();
             crate::user::self_test::syscalls();
             crate::user::self_test::ipc_advanced();
+            crate::sched::ns::self_test();
+            crate::ipc::io_uring::self_test();
+            crate::vfs::fuse::self_test();
+            crate::net::tun::self_test();
+            crate::net::veth::self_test();
+            crate::net::nat::self_test();
+            crate::net::wireless::self_test();
             let gpu_status = crate::drm::virtio::self_test::run();
             let drm_status = crate::drm::self_test::run();
             #[cfg(all(feature = "sound", feature = "sound-dummy"))]
@@ -213,6 +230,31 @@ pub fn run() {
         assert_eq!(crate::irq::count(42), Some(1));
         crate::irq::unregister(42).expect("IRQ unregister failed");
     }
+
+    // Shared IRQ dispatch self-test (IRQF_SHARED semantics used by PCI INTx).
+    static SHARED_A: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static SHARED_B: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    fn shared_a(_irq: u32) {
+        SHARED_A.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    fn shared_b(_irq: u32) {
+        SHARED_B.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    assert_eq!(crate::irq::register_shared(43, shared_a, 1), Ok(true));
+    assert_eq!(crate::irq::register_shared(43, shared_b, 2), Ok(false));
+    assert_eq!(
+        crate::irq::register_shared(43, shared_a, 1),
+        Err(crate::irq::IrqError::InUse)
+    );
+    assert_eq!(
+        crate::irq::register(43, shared_a),
+        Err(crate::irq::IrqError::InUse)
+    );
+    crate::irq::dispatch(43);
+    assert_eq!(SHARED_A.load(core::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(SHARED_B.load(core::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(crate::irq::unregister_shared(43, 1), Ok(false));
+    assert_eq!(crate::irq::unregister_shared(43, 2), Ok(true));
 
     test_fdt();
     crate::pci::self_test();

@@ -1,0 +1,31 @@
+// Original XJ380 integer pixel kernel; no upstream shader is copied.
+// Mode: copy_opaque. See tools/gen_intel_shaders.py for the dispatch contract.
+// Expand the legal packed-word ramp into separate DWord pixel indices.
+mov (8|M0) r9.0<1>:uw 0x76543210:v
+mov (8|M0) r2.0<1>:ud r9.0<8;8,1>:uw
+shl (1|M0) r3.0<1>:ud r0.1<0;1,0>:ud 3:ud
+add (8|M0) r2.0<1>:ud r2.0<8;8,1>:ud r3.0<0;1,0>:ud
+cmp (8|M0) (lt)f1.0 null<1>:ud r2.0<8;8,1>:ud r1.4<0;1,0>:ud
+mul (1|M0) r8.0<1>:ud r0.6<0;1,0>:ud r1.0<0;1,0>:ud
+add (1|M0) r8.0<1>:ud r8.0<0;1,0>:ud r1.1<0;1,0>:ud
+shl (8|M0) r2.0<1>:ud r2.0<8;8,1>:ud 2:ud
+add (8|M0) r3.0<1>:ud r2.0<8;8,1>:ud r8.0<0;1,0>:ud
+(f1.0) send (8|M0) r4 r3 0xc 0x02106e00
+mul (1|M0) r8.1<1>:ud r0.6<0;1,0>:ud r1.2<0;1,0>:ud
+add (1|M0) r8.1<1>:ud r8.1<0;1,0>:ud r1.3<0;1,0>:ud
+add (8|M0) r6.0<1>:ud r2.0<8;8,1>:ud r8.1<0;1,0>:ud
+// Convert source byte order to the destination byte order once.
+and (8|M0) r10.0<1>:ud r4.0<8;8,1>:ud 0xff:ud
+shl (8|M0) r10.0<1>:ud r10.0<8;8,1>:ud 16:ud
+shr (8|M0) r11.0<1>:ud r4.0<8;8,1>:ud 16:ud
+and (8|M0) r11.0<1>:ud r11.0<8;8,1>:ud 0xff:ud
+or (8|M0) r10.0<1>:ud r10.0<8;8,1>:ud r11.0<8;8,1>:ud
+and (8|M0) r11.0<1>:ud r4.0<8;8,1>:ud 0xff00ff00:ud
+or (8|M0) r10.0<1>:ud r10.0<8;8,1>:ud r11.0<8;8,1>:ud
+cmp (8|M0) (ne)f0.0 null<1>:ud r1.6<0;1,0>:ud 0:ud
+(f0.0) mov (8|M0) r4.0<1>:ud r10.0<8;8,1>:ud
+or (8|M0) r7.0<1>:ud r4.0<8;8,1>:ud 0xff000000:ud
+// Address/data payload is the contiguous pair R6/R7; R1 width masks tails.
+(f1.0) send (8|M0) null r6 0xc 0x04026e02
+mov (8|M0) r127.0<1>:ud r0.0<8;8,1>:ud
+send (8|M0) null r127 0x7 0x02000010 {EOT}

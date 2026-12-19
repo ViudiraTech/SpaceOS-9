@@ -17,6 +17,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 const SYSTEM: &[&str] = &[
     "cpuinfo",
     "meminfo",
+    "swaps",
     "uptime",
     "version",
     "mounts",
@@ -35,7 +36,18 @@ const SYSTEM: &[&str] = &[
 ];
 const PROCESS: &[&str] = &[
     "status", "stat", "statm", "syscall", "comm", "cmdline", "environ", "maps", "auxv", "cwd",
-    "exe", "root", "fd", "fdinfo", "task", "mounts",
+    "exe", "root", "fd", "fdinfo", "task", "mounts", "cgroup", "ns", "uid_map", "gid_map",
+    "setgroups",
+];
+const NS_ENTRIES: &[&str] = &[
+    "mnt",
+    "uts",
+    "ipc",
+    "net",
+    "pid",
+    "pid_for_children",
+    "user",
+    "cgroup",
 ];
 const SYS_FS: &[&str] = &["dentry-state", "inode-nr", "inode-state"];
 enum View {
@@ -43,7 +55,10 @@ enum View {
     Sys,
     SysFs,
     SysFsFile(String),
+    SysNet(u8),
+    SysNetForward(bool),
     Process(TaskWeak),
+    NsDir(TaskWeak),
     Tasks(TaskWeak),
     Fds(TaskWeak, bool),
     File(Option<TaskWeak>, String),
@@ -194,6 +209,10 @@ impl Node {
                         out
                     }
                     "mounts" => mounts(),
+                    "cgroup" => super::cgroup::format_proc_cgroup(&task.cgroup()),
+                    "uid_map" => task.ns_proxy().user.format_uid_map(),
+                    "gid_map" => task.ns_proxy().user.format_gid_map(),
+                    "setgroups" => format!("{}\n", task.ns_proxy().user.format_setgroups()),
                     _ if name.starts_with("fdinfo/") => {
                         let fd = name[7..].parse::<usize>().map_err(|_| VfsError::NotFound)?;
                         let entry = files.lock().get(fd).ok_or(VfsError::NotFound)?;
@@ -215,6 +234,14 @@ impl Node {
             }
             View::File(None, name) => Ok(system(name)?.into_bytes()),
             View::SysFsFile(name) => Ok(sys_fs(name)?.into_bytes()),
+            View::SysNetForward(is_v6) => {
+                let on = if *is_v6 {
+                    crate::net::nat::ipv6_forwarding()
+                } else {
+                    crate::net::nat::ipv4_forwarding()
+                };
+                Ok(alloc::vec![if on { b'1' } else { b'0' }, b'\n'])
+            }
             _ => Err(VfsError::IsADirectory),
         }
     }
@@ -235,15 +262,26 @@ fn system(name: &str) -> Result<String, VfsError> {
         "cmdline" => format!("{}\n", boot::cmdline()),
         "mounts" => mounts(),
         "filesystems" => String::from(
-            "nodev\tramfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\n\tvfat\n",
+            "nodev\tramfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tcgroup2\nnodev\toverlay\nnodev\tfuse\n\text4\n\tvfat\n",
         ),
+        "swaps" => block::zram::proc_swaps(),
         "meminfo" => {
             let s = mm::pmm::stats();
+            let pc = mm::page_cache::stats();
+            let (swap_total, swap_free) = block::zram::swap_stats();
+            let avail_kb =
+                (s.free as u64 * 4).saturating_add(pc.cached_kb().saturating_sub(pc.dirty_kb()));
             format!(
-                "MemTotal: {} kB\nMemFree: {} kB\nMemAvailable: {} kB\n",
+                "MemTotal: {} kB\nMemFree: {} kB\nMemAvailable: {} kB\nBuffers: 0 kB\nCached: {} kB\nActive: {} kB\nInactive: {} kB\nDirty: {} kB\nSwapTotal: {} kB\nSwapFree: {} kB\n",
                 s.frames * 4,
                 s.free * 4,
-                s.free * 4
+                avail_kb,
+                pc.cached_kb(),
+                pc.active_kb(),
+                pc.inactive_kb(),
+                pc.dirty_kb(),
+                swap_total,
+                swap_free,
             )
         }
         "uptime" => {
@@ -394,8 +432,8 @@ fn sys_fs(name: &str) -> Result<String, VfsError> {
 impl Inode for Node {
     fn metadata(&self) -> Result<Stat, VfsError> {
         let kind = match &self.view {
-            View::Root(_) | View::Sys | View::SysFs => InodeKind::Directory,
-            View::Process(w) | View::Tasks(w) | View::Fds(w, _) => {
+            View::Root(_) | View::Sys | View::SysFs | View::SysNet(_) => InodeKind::Directory,
+            View::Process(w) | View::NsDir(w) | View::Tasks(w) | View::Fds(w, _) => {
                 Self::task(w)?;
                 InodeKind::Directory
             }
@@ -411,7 +449,7 @@ impl Inode for Node {
                 }
                 InodeKind::Regular
             }
-            View::SysFsFile(_) => InodeKind::Regular,
+            View::SysFsFile(_) | View::SysNetForward(_) => InodeKind::Regular,
         };
         Ok(Stat::simple(
             self.id,
@@ -435,6 +473,26 @@ impl Inode for Node {
     }
     fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize, VfsError> {
         Ok(tree::read_slice(&self.bytes()?, o, b))
+    }
+    fn write_at(&self, _o: u64, b: &[u8]) -> Result<usize, VfsError> {
+        if let View::SysNetForward(is_v6) = &self.view {
+            let text = core::str::from_utf8(b)
+                .map_err(|_| VfsError::InvalidArgument)?
+                .trim();
+            let enabled = match text {
+                "0" => false,
+                "1" => true,
+                _ => return Err(VfsError::InvalidArgument),
+            };
+            if *is_v6 {
+                crate::net::nat::set_ipv6_forwarding(enabled);
+            } else {
+                crate::net::nat::set_ipv4_forwarding(enabled);
+            }
+            Ok(b.len())
+        } else {
+            Err(VfsError::InvalidArgument)
+        }
     }
     fn readlink(&self) -> Result<String, VfsError> {
         match &self.view {
@@ -516,13 +574,20 @@ impl Inode for Node {
                     0x10000 + pid * 64,
                 ))
             }
-            View::Sys => {
-                if name == "fs" {
-                    Ok(Self::make(View::SysFs, 31))
-                } else {
-                    Err(VfsError::NotFound)
-                }
-            }
+            View::Sys => match name {
+                "fs" => Ok(Self::make(View::SysFs, 31)),
+                "net" => Ok(Self::make(View::SysNet(0), 32)),
+                _ => Err(VfsError::NotFound),
+            },
+            View::SysNet(depth) => match (*depth, name) {
+                (0, "ipv4") => Ok(Self::make(View::SysNet(1), 33)),
+                (0, "ipv6") => Ok(Self::make(View::SysNet(2), 34)),
+                (1, "ip_forward") => Ok(Self::make(View::SysNetForward(false), 35)),
+                (2, "conf") => Ok(Self::make(View::SysNet(3), 36)),
+                (3, "all") => Ok(Self::make(View::SysNet(4), 37)),
+                (4, "forwarding") => Ok(Self::make(View::SysNetForward(true), 38)),
+                _ => Err(VfsError::NotFound),
+            },
             View::SysFs => {
                 let index = SYS_FS
                     .iter()
@@ -534,19 +599,32 @@ impl Inode for Node {
                 ))
             }
             View::Process(w) => {
-                Self::task(w)?;
+                let task = Self::task(w)?;
                 let index = PROCESS
                     .iter()
                     .position(|n| *n == name)
                     .ok_or(VfsError::NotFound)?;
+                match name {
+                    "uid_map" => return Ok(sched::ns::uid_map_inode(task.ns_proxy().user.clone())),
+                    "gid_map" => return Ok(sched::ns::gid_map_inode(task.ns_proxy().user.clone())),
+                    "setgroups" => {
+                        return Ok(sched::ns::setgroups_inode(task.ns_proxy().user.clone()));
+                    }
+                    _ => {}
+                }
                 let view = match name {
                     "cwd" | "exe" | "root" => View::Link(Some(w.clone()), String::from(name)),
                     "fd" => View::Fds(w.clone(), false),
                     "fdinfo" => View::Fds(w.clone(), true),
                     "task" => View::Tasks(w.clone()),
+                    "ns" => View::NsDir(w.clone()),
                     _ => View::File(Some(w.clone()), String::from(name)),
                 };
                 Ok(Self::make(view, 0x10000 + w.tid() * 64 + index as u64 + 1))
+            }
+            View::NsDir(w) => {
+                let task = Self::task(w)?;
+                Ok(sched::ns::NsFileInode::for_task(&task, name)?)
             }
             View::Tasks(w) => {
                 let task = Self::task(w)?;
@@ -604,7 +682,16 @@ impl Inode for Node {
                     .chain(process_ids.into_iter().map(|pid| format!("{}", pid)))
                     .collect()
             }
-            View::Sys => alloc::vec![String::from("fs")],
+            View::Sys => alloc::vec![String::from("fs"), String::from("net")],
+            View::SysNet(0) => alloc::vec![String::from("ipv4"), String::from("ipv6")],
+            View::SysNet(1) => alloc::vec![String::from("ip_forward")],
+            View::SysNet(2) => alloc::vec![String::from("conf")],
+            View::SysNet(3) => alloc::vec![String::from("all")],
+            View::SysNet(4) => alloc::vec![String::from("forwarding")],
+            View::NsDir(w) => {
+                Self::task(w)?;
+                NS_ENTRIES.iter().map(|n| String::from(*n)).collect()
+            }
             View::SysFs => SYS_FS.iter().map(|name| String::from(*name)).collect(),
             View::Process(w) => {
                 Self::task(w)?;

@@ -122,6 +122,23 @@ pub const IP_PMTUDISC_PROBE: u8 = 3;
 pub const IP_PMTUDISC_INTERFACE: u8 = 4;
 pub const IP_PMTUDISC_OMIT: u8 = 5;
 
+// SOL_IPV6 socket options (include/uapi/linux/in6.h).
+pub const IPV6_UNICAST_HOPS: u64 = 16;
+pub const IPV6_V6ONLY: u64 = 26;
+pub const IPV6_TCLASS: u64 = 67;
+
+// SOL_TCP socket options (include/uapi/linux/tcp.h).
+pub const TCP_NODELAY: u64 = 1;
+pub const TCP_MAXSEG: u64 = 2;
+pub const TCP_CORK: u64 = 3;
+pub const TCP_KEEPIDLE: u64 = 4;
+pub const TCP_KEEPINTVL: u64 = 5;
+pub const TCP_KEEPCNT: u64 = 6;
+pub const TCP_INFO: u64 = 11;
+pub const TCP_QUICKACK: u64 = 12;
+pub const TCP_CONGESTION: u64 = 13;
+pub const TCP_USER_TIMEOUT: u64 = 18;
+
 /// Family constructor: `(type without flags, protocol, nonblock)`.
 pub type FamilyCreate = fn(u32, u32, bool) -> Result<Arc<OpenFile>, VfsError>;
 
@@ -963,6 +980,7 @@ impl InetSocket {
 
     pub fn domain(&self) -> u64 {
         match self {
+            InetSocket::Tcp(socket) => socket.domain(),
             InetSocket::Raw6(_) => AF_INET6,
             _ => AF_INET,
         }
@@ -997,7 +1015,7 @@ impl InetSocket {
         match self {
             InetSocket::Tcp(socket) => {
                 let child = socket.accept(nonblock)?;
-                let peer = child.peer_address().map(|raw| raw.to_vec());
+                let peer = child.peer_address();
                 Ok((child, peer))
             }
             _ => Err(VfsError::MessageNotSupported),
@@ -1033,7 +1051,7 @@ impl InetSocket {
                 let (data, eof) = socket.receive(max, flags)?;
                 Ok(InetReceived {
                     data,
-                    source: socket.peer_address().map(|raw| raw.to_vec()),
+                    source: socket.peer_address(),
                     cmsgs: Vec::new(),
                     control_truncated: false,
                     truncated: false,
@@ -1049,7 +1067,7 @@ impl InetSocket {
 
     pub fn local_address(&self) -> Vec<u8> {
         match self {
-            InetSocket::Tcp(socket) => socket.local_address().to_vec(),
+            InetSocket::Tcp(socket) => socket.local_address(),
             InetSocket::Udp(socket) => socket.local_address().to_vec(),
             InetSocket::Raw(socket) => socket.local_address().to_vec(),
             InetSocket::Raw6(socket) => socket.local_address().to_vec(),
@@ -1058,7 +1076,7 @@ impl InetSocket {
 
     pub fn peer_address(&self) -> Option<Vec<u8>> {
         match self {
-            InetSocket::Tcp(socket) => socket.peer_address().map(|raw| raw.to_vec()),
+            InetSocket::Tcp(socket) => socket.peer_address(),
             InetSocket::Udp(socket) => socket.peer_address().map(|raw| raw.to_vec()),
             InetSocket::Raw(socket) => socket.peer_address().map(|raw| raw.to_vec()),
             InetSocket::Raw6(socket) => socket.peer_address().map(|raw| raw.to_vec()),

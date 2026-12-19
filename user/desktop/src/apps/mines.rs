@@ -1661,8 +1661,8 @@ impl MinesLayout {
         let bw = theme.window_border_width();
         let th = theme.titlebar_height();
         let win_w = (board_w + 46 + bw * 2).max(480) as u16;
-        let win_h = (th + bw + 28 + 30 + custom_h + 18 + 46 + 12 + board_h + 20 + 26)
-            .max(360) as u16;
+        let win_h =
+            (th + bw + 28 + 30 + custom_h + 18 + 46 + 12 + board_h + 20 + 26).max(360) as u16;
         (win_w, win_h)
     }
 
@@ -1906,12 +1906,7 @@ pub fn run() -> Result<()> {
             app.needs_redraw = true;
         }
 
-        let layout = MinesLayout::compute(
-            app.content(),
-            board.cols,
-            board.rows,
-            show_custom,
-        );
+        let layout = MinesLayout::compute(app.content(), board.cols, board.rows, show_custom);
 
         if app.needs_redraw {
             let pressed_cells =
@@ -2394,11 +2389,7 @@ fn draw_mines(
     // Recessed status bar at bottom
     canvas.fill(
         layout.status_bar,
-        if is_vortex {
-            theme.panel
-        } else {
-            XP_STATUS_BG
-        },
+        if is_vortex { theme.panel } else { XP_STATUS_BG },
     );
     canvas.fill(
         Rect::new(
@@ -2601,7 +2592,15 @@ fn draw_custom_bar(
     canvas.fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), strip_sep);
     let y_base = bar.y as f32 + 21.0;
 
-    text.draw(canvas, "宽", (bar.x + 10) as f32, y_base, 11.5, fg, Face::Ui);
+    text.draw(
+        canvas,
+        "宽",
+        (bar.x + 10) as f32,
+        y_base,
+        11.5,
+        fg,
+        Face::Ui,
+    );
     draw_xp_tab(
         canvas,
         text,
@@ -2820,12 +2819,20 @@ fn draw_cell(
     let is_vortex = theme.is_vortexglass();
     let dark = theme.is_dark();
     let revealed_face = if is_vortex {
-        if dark { 0x1a2636 } else { 0xeef4fb }
+        if dark {
+            0x1a2636
+        } else {
+            0xeef4fb
+        }
     } else {
         XP_FACE
     };
     let revealed_edge = if is_vortex {
-        if dark { 0x304258 } else { 0xc3d3e5 }
+        if dark {
+            0x304258
+        } else {
+            0xc3d3e5
+        }
     } else {
         XP_SHADOW
     };

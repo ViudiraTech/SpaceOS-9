@@ -660,6 +660,14 @@ fn publish_legacy(name: &str, kind: InodeKind, backend: Arc<dyn Inode>) {
                 .into_bytes())
             }),
         ));
+        if name == "zram0" {
+            attrs.push((
+                "mm_stat",
+                Attribute::new(0o444, || {
+                    Ok(crate::block::zram::mm_stat_string().into_bytes())
+                }),
+            ));
+        }
         if let Some(parent_disk) = name
             .strip_suffix("p1")
             .or_else(|| name.strip_suffix('1').filter(|p| !p.ends_with('m')))
@@ -824,6 +832,75 @@ pub fn init() {
                 );
             }
         }
+    }
+    publish_acpi_sysfs();
+}
+
+fn publish_acpi_sysfs() {
+    let sys = sys_root();
+    if let Ok(class_dir) = sys.lookup("class") {
+        let ps_dir = Directory::new(0o555, false);
+        for ps in crate::hardware::acpi::power::power_supply_entries() {
+            let entry = Directory::new(0o555, false);
+            let _ = entry.insert("type", Attribute::text(format!("{}\n", ps.kind)));
+            let _ = entry.insert("present", Attribute::text(format!("{}\n", u8::from(ps.present))));
+            if let Some(online) = ps.online {
+                let _ = entry.insert("online", Attribute::text(format!("{}\n", u8::from(online))));
+            }
+            if let Some(cap) = ps.capacity {
+                let _ = entry.insert("capacity", Attribute::text(format!("{cap}\n")));
+            }
+            let _ = entry.insert("status", Attribute::text(format!("{}\n", ps.status)));
+            if let Some(volt) = ps.voltage_uv {
+                let _ = entry.insert("voltage_now", Attribute::text(format!("{volt}\n")));
+            }
+            let _ = ps_dir.insert(&ps.name, entry);
+        }
+        let _ = class_dir.insert_node("power_supply", ps_dir);
+
+        let bl_dir = Directory::new(0o555, false);
+        for bl in crate::hardware::acpi::power::backlight_entries() {
+            let entry = Directory::new(0o555, false);
+            let _ = entry.insert(
+                "actual_brightness",
+                Attribute::text(format!("{}\n", bl.actual_brightness)),
+            );
+            let _ = entry.insert("brightness", Attribute::text(format!("{}\n", bl.brightness)));
+            let _ = entry.insert(
+                "max_brightness",
+                Attribute::text(format!("{}\n", bl.max_brightness)),
+            );
+            let _ = bl_dir.insert(&bl.name, entry);
+        }
+        let _ = class_dir.insert_node("backlight", bl_dir);
+    }
+
+    let cf = crate::hardware::acpi::power::cpufreq_sysfs();
+    let cpu_root = Directory::new(0o555, false);
+    let system_dir = Directory::new(0o555, false);
+    let cpufreq_dir = Directory::new(0o555, false);
+    let _ = cpufreq_dir.insert(
+        "scaling_cur_freq",
+        Attribute::text(format!("{}\n", cf.scaling_cur_freq)),
+    );
+    let _ = cpufreq_dir.insert(
+        "cpuinfo_min_freq",
+        Attribute::text(format!("{}\n", cf.cpuinfo_min_freq)),
+    );
+    let _ = cpufreq_dir.insert(
+        "cpuinfo_max_freq",
+        Attribute::text(format!("{}\n", cf.cpuinfo_max_freq)),
+    );
+    let _ = cpufreq_dir.insert("scaling_governor", Attribute::text(cf.scaling_governor));
+    let _ = cpufreq_dir.insert(
+        "scaling_available_governors",
+        Attribute::text(cf.scaling_available_governors),
+    );
+    let _ = cpu_root.insert("cpufreq", cpufreq_dir);
+    let _ = system_dir.insert("cpu", cpu_root);
+    let devices_dir = sys.lookup("devices").ok();
+    if let Some(d) = devices_dir {
+        let _ = d.insert_node("system", system_dir);
     }
 }
 

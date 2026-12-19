@@ -28,6 +28,9 @@ pub mod pseudo_test;
 pub mod ramfs;
 pub mod rootfs;
 pub mod sysfs;
+pub mod cgroup;
+pub mod fuse;
+pub mod overlay;
 pub mod tree;
 
 pub use fd::{
@@ -279,6 +282,9 @@ pub fn mount_by_type_flags(
         "ramfs" | "tmpfs" => Arc::new(ramfs::RamFs::new()),
         "devfs" | "devtmpfs" => Arc::new(devtmpfs::DevTmpFs),
         "sysfs" => Arc::new(sysfs::SysFs),
+        "cgroup2" | "cgroup" => cgroup::new_fs(),
+        "overlay" => overlay::OverlayFs::parse_options_and_mount(data)?,
+        "fuse" => fuse::mount_from_options(data)?,
         "devpts" => Arc::new(crate::tty::pty::DevPts),
         "proc" | "procfs" => {
             let hidepid = data

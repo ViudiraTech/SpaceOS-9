@@ -217,6 +217,16 @@ pub struct UserContext {
     pub r9: u64,
 }
 
+impl UserContext {
+    pub fn set_stack(&mut self, stack: u64) {
+        self.rsp = stack;
+    }
+
+    pub fn set_tls(&mut self, tls: u64) {
+        self.fs_base = tls;
+    }
+}
+
 fn read_msr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
     // SAFETY: reading a model-specific register is side-effect free here.

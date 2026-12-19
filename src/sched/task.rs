@@ -268,6 +268,12 @@ impl TaskRef {
     pub fn address_space(&self) -> Option<Arc<Mutex<crate::user::UserAddressSpace>>> {
         self.lock().address_space.clone()
     }
+    pub fn set_syscall_frame(&self, frame: usize) {
+        self.lock().syscall_frame = frame;
+    }
+    pub fn syscall_frame(&self) -> usize {
+        self.lock().syscall_frame
+    }
     pub fn files(&self) -> Arc<SpinLock<crate::vfs::FileDescriptorTable>> {
         self.lock().fd_table.clone()
     }
@@ -319,6 +325,24 @@ impl TaskRef {
     }
     pub fn set_no_new_privs(&self, enabled: bool) {
         self.lock().no_new_privs = enabled;
+    }
+    pub fn caps(&self) -> super::cap::CapSet {
+        self.lock().caps
+    }
+    pub fn set_caps(&self, caps: super::cap::CapSet) {
+        self.lock().caps = caps;
+    }
+    pub fn ns_proxy(&self) -> Arc<super::ns::NsProxy> {
+        self.lock().ns_proxy.clone()
+    }
+    pub fn set_ns_proxy(&self, proxy: Arc<super::ns::NsProxy>) {
+        self.lock().ns_proxy = proxy;
+    }
+    pub fn cgroup(&self) -> Arc<crate::vfs::cgroup::CgroupNode> {
+        self.lock().cgroup.clone()
+    }
+    pub fn set_cgroup(&self, cgroup: Arc<crate::vfs::cgroup::CgroupNode>) {
+        self.lock().cgroup = cgroup;
     }
     pub fn child_subreaper(&self) -> bool {
         self.lock().child_subreaper
@@ -555,6 +579,9 @@ pub(crate) struct Task {
     pub pdeathsig: u32,
     pub dumpable: bool,
     pub no_new_privs: bool,
+    pub caps: super::cap::CapSet,
+    pub ns_proxy: Arc<super::ns::NsProxy>,
+    pub cgroup: Arc<crate::vfs::cgroup::CgroupNode>,
     pub child_subreaper: bool,
     /// Key of this task's entity in the scheduler's park tree while parked
     /// (`i128::MAX` for an untimed park). Guarded by the park-tree lock.
@@ -563,6 +590,9 @@ pub(crate) struct Task {
     pub wake_token: bool,
     /// Linux `vfork_done`: completed when this vfork child execs or exits.
     pub vfork_done: Option<Arc<super::Completion>>,
+    /// Active user syscall trap frame pointer on this task's kernel stack,
+    /// tracked per-task so cross-CPU migration mid-syscall stays sound.
+    pub(crate) syscall_frame: usize,
     pub(crate) context: UnsafeCell<arch::Context>,
     pub(crate) fpu_state: UnsafeCell<Option<fpu::State>>,
     pub(crate) entry: Option<Entry>,
@@ -702,10 +732,14 @@ impl Task {
             pdeathsig: 0,
             dumpable: true,
             no_new_privs: false,
+            caps: super::cap::CapSet::root(),
+            ns_proxy: super::ns::init_ns_proxy(),
+            cgroup: crate::vfs::cgroup::root_cgroup(),
             child_subreaper: false,
             park_key: None,
             wake_token: false,
             vfork_done: None,
+            syscall_frame: 0,
             context: UnsafeCell::new(context),
             fpu_state: UnsafeCell::new(fpu_state),
             entry,
@@ -787,10 +821,14 @@ impl Task {
             pdeathsig: 0,
             dumpable: true,
             no_new_privs: spec.no_new_privs,
+            caps: spec.caps,
+            ns_proxy: spec.ns_proxy,
+            cgroup: spec.cgroup,
             child_subreaper: false,
             park_key: None,
             wake_token: false,
             vfork_done: spec.vfork_done,
+            syscall_frame: 0,
             context: UnsafeCell::new(context),
             fpu_state: UnsafeCell::new(fpu_state),
             entry: Some(entry),
@@ -823,6 +861,9 @@ pub(crate) struct UserTaskSpec {
     pub groups: Vec<u32>,
     pub comm: [u8; 16],
     pub no_new_privs: bool,
+    pub caps: super::cap::CapSet,
+    pub ns_proxy: Arc<super::ns::NsProxy>,
+    pub cgroup: Arc<crate::vfs::cgroup::CgroupNode>,
     pub fd_table: Arc<SpinLock<crate::vfs::FileDescriptorTable>>,
     pub files_shared: bool,
     pub fs: Arc<SpinLock<FsContext>>,

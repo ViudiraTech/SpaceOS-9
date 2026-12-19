@@ -311,6 +311,13 @@ pub const SETTING_ITEMS: &[SettingSearchItem] = &[
     SettingSearchItem {
         page: Page::Display,
         category: "显示",
+        title: "3D 硬件加速与图形渲染器",
+        subtitle: "查看 VirtIO-GPU VirGL 3D 加速、OpenGL 版本与满血版 Aero 状态",
+        keywords: "3d gpu virgl opengl accel aero graphics 加速 显卡 渲染 毛玻璃",
+    },
+    SettingSearchItem {
+        page: Page::Display,
+        category: "显示",
         title: "屏幕分辨率",
         subtitle: "通过 RandR 调整显示分辨率 (1024x768 - 1920x1080)",
         keywords: "display resolution xrandr 分辨率 显示器 屏幕",
@@ -1317,7 +1324,11 @@ fn paginate_theme_gallery(
 }
 
 fn gallery_cols_for_card_w(card_w: i32) -> i32 {
-    if card_w >= 620 { 3 } else { 2 }
+    if card_w >= 620 {
+        3
+    } else {
+        2
+    }
 }
 
 /// Reusable System Settings UI state shared between `spui settings` and Start Screen `设置中心`.
@@ -1330,6 +1341,7 @@ pub struct SettingsState {
     hits: Vec<HitBox>,
     status: String,
     screen_size: (u16, u16),
+    gpu_info: crate::gpu3d::Gpu3dInfo,
     sound_card: String,
     last_clock_preview: String,
     external_themes: Vec<crate::theme::InstalledThemeInfo>,
@@ -1374,6 +1386,7 @@ impl SettingsState {
             hits: Vec::with_capacity(64),
             status: String::new(),
             screen_size: host.root_resolution(),
+            gpu_info: crate::gpu3d::probe_status(),
             sound_card: crate::sound::detected_card_name(),
             last_clock_preview: String::new(),
             external_themes,
@@ -1417,7 +1430,11 @@ impl SettingsState {
                     self.thumbnails_loaded = true;
                 }
             }
-            Page::Display => self.screen_size = host.root_resolution(),
+            Page::Display => {
+                self.screen_size = host.root_resolution();
+                self.gpu_info = crate::gpu3d::probe_status();
+            }
+            Page::Windows => self.gpu_info = crate::gpu3d::probe_status(),
             Page::Network => self.net_state.refresh(),
             Page::Sound => self.sound_card = crate::sound::detected_card_name(),
             _ => {}
@@ -1470,6 +1487,7 @@ impl SettingsState {
         let cfg = host.config();
         apply_local_timezone(&cfg.timezone);
         self.screen_size = host.root_resolution();
+        self.gpu_info = crate::gpu3d::probe_status();
         self.sound_card = crate::sound::detected_card_name();
         self.external_themes = crate::theme::discover_installed_themes();
         self.last_themes_fp = crate::theme::installed_themes_fingerprint();
@@ -1922,18 +1940,10 @@ impl SettingsState {
                         ),
                     );
                     if let Some(sz) = pack.panel_size {
-                        host.set_config_property(
-                            "panel",
-                            "/size",
-                            Value::Int(sz as i64),
-                        );
+                        host.set_config_property("panel", "/size", Value::Int(sz as i64));
                     }
                     if let Some(fs) = pack.start_fullscreen {
-                        host.set_config_property(
-                            "panel",
-                            "/start-fullscreen",
-                            Value::Bool(fs),
-                        );
+                        host.set_config_property("panel", "/start-fullscreen", Value::Bool(fs));
                     }
                     host.set_config_property(
                         "wm",
@@ -1969,7 +1979,10 @@ impl SettingsState {
             HitTarget::FontRole(role) => {
                 let (property, current) = match role {
                     0 => ("/ui-family", host.config().font_ui_family.clone()),
-                    1 => ("/document-family", host.config().font_document_family.clone()),
+                    1 => (
+                        "/document-family",
+                        host.config().font_document_family.clone(),
+                    ),
                     _ => ("/monospace-family", host.config().font_mono_family.clone()),
                 };
                 let next = next_font_family(&current);
@@ -2339,11 +2352,7 @@ impl SettingsState {
             }
             HitTarget::ImeLayout(i) => {
                 let layout = if i == 1 { "vertical" } else { "horizontal" };
-                host.set_config_property(
-                    "input",
-                    "/ime/layout",
-                    Value::String(layout.to_string()),
-                );
+                host.set_config_property("input", "/ime/layout", Value::String(layout.to_string()));
             }
             HitTarget::ImePageSize(i) => {
                 if let Some(&(ps, _)) = IME_PAGE_SIZES.get(i) {
@@ -2352,11 +2361,7 @@ impl SettingsState {
             }
             HitTarget::ImeToggleKey(i) => {
                 let tk = if i == 1 { "ctrl-space" } else { "shift" };
-                host.set_config_property(
-                    "input",
-                    "/ime/toggle-key",
-                    Value::String(tk.to_string()),
-                );
+                host.set_config_property("input", "/ime/toggle-key", Value::String(tk.to_string()));
             }
             HitTarget::ImeFuzzyPinyin => {
                 let next = !host.config().ime_fuzzy_pinyin;
@@ -2762,10 +2767,7 @@ fn draw_theme_mini_preview(
                     Rect::new(win_m.x + 3, win_m.y + 9, win_m.w - 6, (win_m.h - 12).max(4)),
                     0xf4f8fc,
                 );
-                canvas.fill(
-                    Rect::new(win_m.right() - 12, win_m.y + 2, 9, 4),
-                    0xd94336,
-                );
+                canvas.fill(Rect::new(win_m.right() - 12, win_m.y + 2, 9, 4), 0xd94336);
                 canvas.fill_gradient_v(
                     Rect::new(mini.x + 1, mini.bottom() - 9, mini.w - 2, 8),
                     0x2d6699,
@@ -2810,10 +2812,7 @@ fn draw_theme_mini_preview(
                     Rect::new(mini.x + 1, mini.bottom() - 9, mini.w - 2, 8),
                     0xc0c0c0,
                 );
-                canvas.fill(
-                    Rect::new(mini.x + 3, mini.bottom() - 7, 16, 5),
-                    0xdfdfdf,
-                );
+                canvas.fill(Rect::new(mini.x + 3, mini.bottom() - 7, 16, 5), 0xdfdfdf);
                 canvas.bevel_1px(mini, 0x808080, 0xffffff);
             }
         },
@@ -2843,7 +2842,10 @@ fn draw_theme_mini_preview(
                 0.55,
             );
             if left_btns {
-                for (di, col) in [pv.close_btn, pv.min_btn, pv.max_btn].into_iter().enumerate() {
+                for (di, col) in [pv.close_btn, pv.min_btn, pv.max_btn]
+                    .into_iter()
+                    .enumerate()
+                {
                     canvas.rounded_rect(
                         Rect::new(win_m.x + 4 + di as i32 * 6, win_m.y + 3, 4, 4),
                         2,
@@ -2860,7 +2862,11 @@ fn draw_theme_mini_preview(
                 );
             }
 
-            let tb_y = if top_panel { mini.y + 1 } else { mini.bottom() - 9 };
+            let tb_y = if top_panel {
+                mini.y + 1
+            } else {
+                mini.bottom() - 9
+            };
             let tb_m = Rect::new(mini.x + 1, tb_y, mini.w - 2, 8);
             canvas.vertical_gradient(tb_m, pv.taskbar_top, pv.taskbar_bottom);
             canvas.fill_alpha(
@@ -2870,19 +2876,24 @@ fn draw_theme_mini_preview(
                     tb_m.w,
                     1,
                 ),
-                if top_panel { pv.window_border } else { 0xffffff },
+                if top_panel {
+                    pv.window_border
+                } else {
+                    0xffffff
+                },
                 0.40,
             );
             canvas.rounded_rect_corners(
                 Rect::new(tb_m.x, tb_m.y, 20, tb_m.h),
-                if top_panel { [0, 0, 0, 0] } else { [0, 4, 4, 0] },
+                if top_panel {
+                    [0, 0, 0, 0]
+                } else {
+                    [0, 4, 4, 0]
+                },
                 pv.start_btn,
                 1.0,
             );
-            canvas.fill(
-                Rect::new(tb_m.right() - 16, tb_m.y, 16, tb_m.h),
-                pv.tray_bg,
-            );
+            canvas.fill(Rect::new(tb_m.right() - 16, tb_m.y, 16, tb_m.h), pv.tray_bg);
             canvas.rounded_border(mini, 4, theme.panel_border, 1.0, 1);
         }
     }
@@ -2908,7 +2919,11 @@ impl SettingsState {
 
         let ctrl_r = theme.radius_control();
         canvas.fill(bounds, theme.window);
-        ui::sidebar_surface(canvas, theme, Rect::new(bounds.x, bounds.y, sidebar_w, bounds.h));
+        ui::sidebar_surface(
+            canvas,
+            theme,
+            Rect::new(bounds.x, bounds.y, sidebar_w, bounds.h),
+        );
         let nav_title = match style {
             SettingsRenderStyle::Classic => "系统设置",
             SettingsRenderStyle::Xj380 => "控制分类 / SETTINGS",
@@ -3067,6 +3082,7 @@ impl SettingsState {
         let wallpapers = &self.wallpapers;
         let thumbnails = &self.thumbnails;
         let screen_size = self.screen_size;
+        let gpu_info = &self.gpu_info;
         let sound_card = self.sound_card.as_str();
         let sys_info = &self.sys_info;
         let log_state = &self.log_state;
@@ -4416,6 +4432,11 @@ impl SettingsState {
                         CompositorQuality::Balanced => 1,
                         CompositorQuality::Fast => 2,
                     };
+                    let qual_sub = if gpu_info.active {
+                        "已启用 3D 硬件加速：当前自动锁定满血版 Aero（仅在软件渲染时生效）"
+                    } else {
+                        "高画质：全实时毛玻璃；均衡：拖拽期轻采样；极速：QEMU/低配流畅优先"
+                    };
                     draw_segmented_row(
                         canvas,
                         text,
@@ -4426,7 +4447,7 @@ impl SettingsState {
                         card_w,
                         y,
                         "窗口合成性能模式",
-                        "高画质：全实时毛玻璃；均衡：拖拽期轻采样；极速：QEMU/低配流畅优先",
+                        qual_sub,
                         240,
                         &["高画质", "均衡", "极速"],
                         qual_idx,
@@ -4492,6 +4513,73 @@ impl SettingsState {
                         Face::Ui,
                     );
                     y = c1.bottom() + 16;
+
+                    y = draw_section_heading(canvas, text, theme, content_x, y, "图形与 3D 加速");
+                    let cg = Rect::new(content_x, y, card_w, ROW_H * 2);
+                    ui::card(canvas, theme, cg);
+                    let accel_sub = if gpu_info.hw_capable {
+                        format!("{} · {}", gpu_info.backend, gpu_info.gl_version)
+                    } else {
+                        gpu_info.backend.clone()
+                    };
+                    draw_row_labels(
+                        canvas,
+                        text,
+                        theme,
+                        content_x,
+                        y,
+                        (card_w - 190).max(160),
+                        "3D 硬件加速",
+                        &accel_sub,
+                    );
+                    let accel_badge = if gpu_info.active {
+                        "已启用 · 满血 Aero"
+                    } else if gpu_info.hw_capable {
+                        "硬件就绪 · 回退 CPU"
+                    } else {
+                        "未启用 · 软件渲染"
+                    };
+                    text.draw_right(
+                        canvas,
+                        accel_badge,
+                        (content_x + card_w - 16) as f32,
+                        (y + 33) as f32,
+                        11.5,
+                        if gpu_info.active {
+                            theme.accent
+                        } else {
+                            theme.text_dim
+                        },
+                        Face::Bold,
+                    );
+                    draw_row_divider(canvas, theme, content_x, card_w, y + ROW_H);
+
+                    let ren_sub = format!("{} · {}", gpu_info.renderer, gpu_info.features);
+                    draw_row_labels(
+                        canvas,
+                        text,
+                        theme,
+                        content_x,
+                        y + ROW_H,
+                        (card_w - 190).max(160),
+                        "图形渲染器",
+                        &ren_sub,
+                    );
+                    let ren_right = if gpu_info.max_tex_size > 0 {
+                        format!("{} · 纹理 {}", gpu_info.driver, gpu_info.max_tex_size)
+                    } else {
+                        gpu_info.driver.clone()
+                    };
+                    text.draw_right(
+                        canvas,
+                        &ren_right,
+                        (content_x + card_w - 16) as f32,
+                        (y + ROW_H + 33) as f32,
+                        11.0,
+                        theme.text_dim,
+                        Face::Ui,
+                    );
+                    y += cg.h + 16;
 
                     y = draw_section_heading(canvas, text, theme, content_x, y, "分辨率");
                     let c2 = Rect::new(content_x, y, card_w, 118);

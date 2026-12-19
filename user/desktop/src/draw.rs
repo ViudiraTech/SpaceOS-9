@@ -974,7 +974,12 @@ impl Canvas {
     }
 
     /// Anti-alias top (`top_radius`) and bottom (`bottom_radius`) window corners independently.
-    pub fn mask_top_bottom_corners_rect(&mut self, top_radius: i32, bottom_radius: i32, area: Rect) {
+    pub fn mask_top_bottom_corners_rect(
+        &mut self,
+        top_radius: i32,
+        bottom_radius: i32,
+        area: Rect,
+    ) {
         if (top_radius <= 0 && bottom_radius <= 0) || self.width < 2 || self.height < 2 {
             return;
         }
@@ -1670,12 +1675,7 @@ impl Canvas {
         1.0
     }
 
-    fn rounded_row_spans(
-        rect: Rect,
-        clip: Rect,
-        radii: [i32; 4],
-        y: i32,
-    ) -> RoundedRowSpans {
+    fn rounded_row_spans(rect: Rect, clip: Rect, radii: [i32; 4], y: i32) -> RoundedRowSpans {
         if rect.w == rect.h && radii.iter().all(|&r| r * 2 >= rect.w) && rect.w >= 4 {
             let cx = rect.x as f32 + rect.w as f32 * 0.5;
             let cy = rect.y as f32 + rect.h as f32 * 0.5;
@@ -1777,18 +1777,10 @@ impl Canvas {
                 }
                 for corner in [left, right].into_iter().flatten() {
                     for x in corner.x_start..corner.x_end {
-                        let cov = Self::corner_coverage(
-                            x as f32 + 0.5 - corner.cx,
-                            corner.dy,
-                            corner.rf,
-                        );
+                        let cov =
+                            Self::corner_coverage(x as f32 + 0.5 - corner.cx, corner.dy, corner.rf);
                         if cov > 0.0 {
-                            self.blend_pixel_u8(
-                                x,
-                                y,
-                                row_color,
-                                ((a_u8 as f32) * cov + 0.5) as u8,
-                            );
+                            self.blend_pixel_u8(x, y, row_color, ((a_u8 as f32) * cov + 0.5) as u8);
                         }
                     }
                 }
@@ -1797,13 +1789,7 @@ impl Canvas {
     }
 
     /// Fill `rect` with per-corner border radii `[tl, tr, br, bl]`.
-    pub fn rounded_rect_corners(
-        &mut self,
-        rect: Rect,
-        radii: [i32; 4],
-        color: u32,
-        alpha: f32,
-    ) {
+    pub fn rounded_rect_corners(&mut self, rect: Rect, radii: [i32; 4], color: u32, alpha: f32) {
         if radii[0] == radii[1] && radii[1] == radii[2] && radii[2] == radii[3] {
             self.rounded_rect(rect, radii[0], color, alpha);
             return;
@@ -2010,8 +1996,8 @@ impl Canvas {
                         let cov = Self::corner_coverage(x as f32 + 0.5 - cx, cdy, rf);
                         let eff_a = ((a_u8 as f32) * cov + 0.5) as u8;
                         if eff_a != 0 {
-                            let idx = (((x - rect.x + dy) * 255 + span / 2) / span)
-                                .clamp(0, 255) as usize;
+                            let idx = (((x - rect.x + dy) * 255 + span / 2) / span).clamp(0, 255)
+                                as usize;
                             let p = row_off + x as usize;
                             pixels[p] = if argb {
                                 src_over_u8(pixels[p], lut[idx], eff_a)
@@ -2033,19 +2019,22 @@ impl Canvas {
                         if a_u8 == 255 {
                             for (i, slot) in dst.iter_mut().enumerate() {
                                 let idx = (((base_num + i as i32) * 255 + span / 2) / span)
-                                    .clamp(0, 255) as usize;
+                                    .clamp(0, 255)
+                                    as usize;
                                 *slot = lut[idx] | opaque_mask;
                             }
                         } else if argb {
                             for (i, slot) in dst.iter_mut().enumerate() {
                                 let idx = (((base_num + i as i32) * 255 + span / 2) / span)
-                                    .clamp(0, 255) as usize;
+                                    .clamp(0, 255)
+                                    as usize;
                                 *slot = src_over_u8(*slot, lut[idx], a_u8);
                             }
                         } else {
                             for (i, slot) in dst.iter_mut().enumerate() {
                                 let idx = (((base_num + i as i32) * 255 + span / 2) / span)
-                                    .clamp(0, 255) as usize;
+                                    .clamp(0, 255)
+                                    as usize;
                                 *slot = blend_u8(*slot, lut[idx], a_u8);
                             }
                         }
@@ -2060,7 +2049,8 @@ impl Canvas {
                             let eff_a = ((a_u8 as f32) * cov + 0.5) as u8;
                             if eff_a != 0 {
                                 let idx = (((x - rect.x + dy) * 255 + span / 2) / span)
-                                    .clamp(0, 255) as usize;
+                                    .clamp(0, 255)
+                                    as usize;
                                 let p = row_off + x as usize;
                                 pixels[p] = if argb {
                                     src_over_u8(pixels[p], lut[idx], eff_a)
@@ -2111,8 +2101,12 @@ impl Canvas {
         self.mark_dirty(clip);
         let cx = rect.x as f32 + rect.w as f32 * cx_pct;
         let cy = rect.y as f32 + rect.h as f32 * cy_pct;
-        let max_dx = (cx - rect.x as f32).abs().max((rect.right() as f32 - cx).abs());
-        let max_dy = (cy - rect.y as f32).abs().max((rect.bottom() as f32 - cy).abs());
+        let max_dx = (cx - rect.x as f32)
+            .abs()
+            .max((rect.right() as f32 - cx).abs());
+        let max_dy = (cy - rect.y as f32)
+            .abs()
+            .max((rect.bottom() as f32 - cy).abs());
         let max_dist = (max_dx * max_dx + max_dy * max_dy).sqrt().max(1.0);
         let inv_scale = 255.0 / max_dist;
         let dw = self.width;
@@ -2124,7 +2118,11 @@ impl Canvas {
             let dy = y as f32 + 0.5 - cy;
             let dy_sq = dy * dy;
             match Self::rounded_row_spans(rect, clip, radii, y) {
-                RoundedRowSpans::Circle { cx: ccx, dy: cdy, rf } => {
+                RoundedRowSpans::Circle {
+                    cx: ccx,
+                    dy: cdy,
+                    rf,
+                } => {
                     for x in clip.x..clip.right() {
                         let cov = Self::corner_coverage(x as f32 + 0.5 - ccx, cdy, rf);
                         let eff_a = ((a_u8 as f32) * cov + 0.5) as u8;
@@ -2154,21 +2152,24 @@ impl Canvas {
                             for (i, slot) in dst.iter_mut().enumerate() {
                                 let dx = base_dx + i as f32;
                                 let idx = (((dx * dx + dy_sq).sqrt() * inv_scale) + 0.5)
-                                    .clamp(0.0, 255.0) as usize;
+                                    .clamp(0.0, 255.0)
+                                    as usize;
                                 *slot = lut[idx] | opaque_mask;
                             }
                         } else if argb {
                             for (i, slot) in dst.iter_mut().enumerate() {
                                 let dx = base_dx + i as f32;
                                 let idx = (((dx * dx + dy_sq).sqrt() * inv_scale) + 0.5)
-                                    .clamp(0.0, 255.0) as usize;
+                                    .clamp(0.0, 255.0)
+                                    as usize;
                                 *slot = src_over_u8(*slot, lut[idx], a_u8);
                             }
                         } else {
                             for (i, slot) in dst.iter_mut().enumerate() {
                                 let dx = base_dx + i as f32;
                                 let idx = (((dx * dx + dy_sq).sqrt() * inv_scale) + 0.5)
-                                    .clamp(0.0, 255.0) as usize;
+                                    .clamp(0.0, 255.0)
+                                    as usize;
                                 *slot = blend_u8(*slot, lut[idx], a_u8);
                             }
                         }
@@ -2184,7 +2185,8 @@ impl Canvas {
                             if eff_a != 0 {
                                 let dx = x as f32 + 0.5 - cx;
                                 let idx = (((dx * dx + dy_sq).sqrt() * inv_scale) + 0.5)
-                                    .clamp(0.0, 255.0) as usize;
+                                    .clamp(0.0, 255.0)
+                                    as usize;
                                 let p = row_off + x as usize;
                                 pixels[p] = if argb {
                                     src_over_u8(pixels[p], lut[idx], eff_a)
@@ -2274,7 +2276,13 @@ impl Canvas {
             );
         }
         let corners = [
-            (rect.x, rect.y, tl, rect.x as f32 + tl as f32, rect.y as f32 + tl as f32),
+            (
+                rect.x,
+                rect.y,
+                tl,
+                rect.x as f32 + tl as f32,
+                rect.y as f32 + tl as f32,
+            ),
             (
                 rect.right() - tr,
                 rect.y,
@@ -2531,7 +2539,8 @@ impl Canvas {
         for py in clip.y..clip.bottom() {
             let sy = (oy + py) as usize;
             let src_row = &sprite.pixels[sy * sw + sx_start..sy * sw + sx_start + cnt];
-            let dst_row = &mut pixels[py as usize * dw + dx_start..py as usize * dw + dx_start + cnt];
+            let dst_row =
+                &mut pixels[py as usize * dw + dx_start..py as usize * dw + dx_start + cnt];
             if opacity == 255 {
                 let opaque_mask = if argb { 0xff00_0000 } else { 0 };
                 for (slot, &spx) in dst_row.iter_mut().zip(src_row.iter()) {
@@ -2602,8 +2611,8 @@ impl Canvas {
                 if ((p0 | p1) >> 24) == 0 {
                     continue;
                 }
-                let ag = ((((p0 >> 8) & 0x00ff_00ff) * w1 + ((p1 >> 8) & 0x00ff_00ff) * w2))
-                    & 0xff00_ff00;
+                let ag =
+                    (((p0 >> 8) & 0x00ff_00ff) * w1 + ((p1 >> 8) & 0x00ff_00ff) * w2) & 0xff00_ff00;
                 let rb = (((p0 & 0x00ff_00ff) * w1 + (p1 & 0x00ff_00ff) * w2) >> 8) & 0x00ff_00ff;
                 let spx = ag | rb;
                 if (spx >> 24) != 0 {
@@ -2865,14 +2874,7 @@ impl Canvas {
     }
 
     /// Paint a smooth circular radial glow centered at `(cx, cy)` inside current `clip`.
-    pub fn radial_glow(
-        &mut self,
-        cx: f32,
-        cy: f32,
-        radius: f32,
-        color: u32,
-        max_alpha: f32,
-    ) {
+    pub fn radial_glow(&mut self, cx: f32, cy: f32, radius: f32, color: u32, max_alpha: f32) {
         if radius <= 1.0 || max_alpha <= 0.002 {
             return;
         }
@@ -3228,16 +3230,16 @@ fn upsample_bilinear_to_region(
             let p01 = row1[sx0];
             let p11 = row1[sx1];
 
-            let top_rb = (((p00 & 0x00ff_00ff) * inv_fx + (p10 & 0x00ff_00ff) * fx) >> 8)
-                & 0x00ff_00ff;
-            let bot_rb = (((p01 & 0x00ff_00ff) * inv_fx + (p11 & 0x00ff_00ff) * fx) >> 8)
-                & 0x00ff_00ff;
+            let top_rb =
+                (((p00 & 0x00ff_00ff) * inv_fx + (p10 & 0x00ff_00ff) * fx) >> 8) & 0x00ff_00ff;
+            let bot_rb =
+                (((p01 & 0x00ff_00ff) * inv_fx + (p11 & 0x00ff_00ff) * fx) >> 8) & 0x00ff_00ff;
             let out_rb = ((top_rb * inv_fy + bot_rb * fy) >> 8) & 0x00ff_00ff;
 
-            let top_g = (((p00 & 0x0000_ff00) * inv_fx + (p10 & 0x0000_ff00) * fx) >> 8)
-                & 0x0000_ff00;
-            let bot_g = (((p01 & 0x0000_ff00) * inv_fx + (p11 & 0x0000_ff00) * fx) >> 8)
-                & 0x0000_ff00;
+            let top_g =
+                (((p00 & 0x0000_ff00) * inv_fx + (p10 & 0x0000_ff00) * fx) >> 8) & 0x0000_ff00;
+            let bot_g =
+                (((p01 & 0x0000_ff00) * inv_fx + (p11 & 0x0000_ff00) * fx) >> 8) & 0x0000_ff00;
             let out_g = ((top_g * inv_fy + bot_g * fy) >> 8) & 0x0000_ff00;
 
             *dst_px = out_rb | out_g;
@@ -3270,7 +3272,8 @@ pub fn blur_rect_fast(
     if radius >= 4 && rw >= 8 && rh >= 8 {
         let (w1, h1) = downsample_2x_region(buf, width, rx, ry, rw, rh, &mut scratch.down_a);
         if radius >= 8 && rw >= 16 && rh >= 16 && w1 >= 8 && h1 >= 8 {
-            let (w2, h2) = downsample_2x_region(&scratch.down_a, w1, 0, 0, w1, h1, &mut scratch.down_b);
+            let (w2, h2) =
+                downsample_2x_region(&scratch.down_a, w1, 0, 0, w1, h1, &mut scratch.down_b);
             let r_scaled = ((radius + 2) / 4).max(1) as usize;
             scratch.down_c.resize(w2 * h2, 0);
             box_blur_h(&scratch.down_b, &mut scratch.down_c, w2, h2, r_scaled);
@@ -3284,7 +3287,13 @@ pub fn blur_rect_fast(
                 &mut scratch.col_g,
                 &mut scratch.col_b,
             );
-            box_blur_h(&scratch.down_b, &mut scratch.down_c, w2, h2, r_scaled.max(1));
+            box_blur_h(
+                &scratch.down_b,
+                &mut scratch.down_c,
+                w2,
+                h2,
+                r_scaled.max(1),
+            );
             box_blur_v(
                 &scratch.down_c,
                 &mut scratch.down_b,
@@ -3450,14 +3459,21 @@ mod tests {
         canvas.blur_rect(Rect::new(0, 0, 65, 63), 10, &mut scratch);
         let edge = canvas.pixels()[16 * 65 + 14];
         let edge_r = (edge >> 16) & 0xff;
-        assert!(edge_r > 0 && edge_r < 255, "expected blurred edge, got {edge_r}");
+        assert!(
+            edge_r > 0 && edge_r < 255,
+            "expected blurred edge, got {edge_r}"
+        );
     }
 
     #[test]
     fn rect_region_subtraction_and_union_remain_disjoint() {
         let mut reg = RectRegion::from_rect(Rect::new(0, 0, 100, 100));
         reg.subtract_rect(Rect::new(20, 20, 40, 50));
-        let total_area: i64 = reg.rects.iter().map(|r| i64::from(r.w) * i64::from(r.h)).sum();
+        let total_area: i64 = reg
+            .rects
+            .iter()
+            .map(|r| i64::from(r.w) * i64::from(r.h))
+            .sum();
         assert_eq!(total_area, 100 * 100 - 40 * 50);
 
         for i in 0..reg.rects.len() {
@@ -3467,7 +3483,11 @@ mod tests {
         }
 
         reg.add_rect(Rect::new(10, 10, 30, 30));
-        let new_area: i64 = reg.rects.iter().map(|r| i64::from(r.w) * i64::from(r.h)).sum();
+        let new_area: i64 = reg
+            .rects
+            .iter()
+            .map(|r| i64::from(r.w) * i64::from(r.h))
+            .sum();
         assert_eq!(new_area, 8000 + 20 * 20); // overlaps (20,20)-(40,40) which was missing, i.e. 400 px restored
         for i in 0..reg.rects.len() {
             for j in (i + 1)..reg.rects.len() {

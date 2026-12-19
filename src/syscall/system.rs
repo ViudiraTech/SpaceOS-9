@@ -11,10 +11,10 @@
 //! `uname(2)`, `sethostname(2)` and `setdomainname(2)`, backed by the kernel
 //! identity module so user-visible UTS data has a single source of truth.
 
-use crate::{spk, user::uaccess, vfs::abi};
+use crate::{sched, spk, user::uaccess, vfs::abi};
 
 pub fn uname(pointer: u64) -> i64 {
-    let bytes = spk::utsname().to_bytes();
+    let bytes = sched::ns::current_ns_proxy().uts.utsname().to_bytes();
     match uaccess::write(pointer, &bytes) {
         Ok(()) => 0,
         Err(error) => error.to_errno(),
@@ -22,7 +22,7 @@ pub fn uname(pointer: u64) -> i64 {
 }
 
 fn privileged() -> bool {
-    crate::sched::current().is_some_and(|task| task.credentials().euid == 0)
+    sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN)
 }
 
 pub fn sethostname(pointer: u64, length: u64) -> i64 {
@@ -36,7 +36,11 @@ pub fn sethostname(pointer: u64, length: u64) -> i64 {
         Ok(bytes) => bytes,
         Err(error) => return error.to_errno(),
     };
-    match spk::set_hostname(&bytes) {
+    let proxy = sched::ns::current_ns_proxy();
+    if proxy.uts.id == sched::ns::init_uts_ns().id {
+        let _ = spk::set_hostname(&bytes);
+    }
+    match proxy.uts.set_nodename(&bytes) {
         Ok(()) => 0,
         Err(_) => -abi::EINVAL,
     }
@@ -53,7 +57,11 @@ pub fn setdomainname(pointer: u64, length: u64) -> i64 {
         Ok(bytes) => bytes,
         Err(error) => return error.to_errno(),
     };
-    match spk::set_domainname(&bytes) {
+    let proxy = sched::ns::current_ns_proxy();
+    if proxy.uts.id == sched::ns::init_uts_ns().id {
+        let _ = spk::set_domainname(&bytes);
+    }
+    match proxy.uts.set_domainname(&bytes) {
         Ok(()) => 0,
         Err(_) => -abi::EINVAL,
     }

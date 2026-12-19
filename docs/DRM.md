@@ -31,8 +31,8 @@
 - **KMS**：每个管线是 connector → encoder → CRTC，带主平面和可选光标平面；属性名、标志、对象类型与 Linux 一致（用户态按名字查找）。所有传统入口（SETCRTC、SETPLANE、PAGE_FLIP、DIRTYFB、DPMS、CURSOR）都转换成一次 atomic 提交，驱动只实现一条更新路径。支持 `TEST_ONLY`、`NONBLOCK`、`ALLOW_MODESET`、`PAGE_FLIP_EVENT`、`FB_DAMAGE_CLIPS`、`IN_FORMATS`、`IN_FENCE_FD`、`OUT_FENCE_PTR`。
 - **GEM**：对象持有 `GemBacking`；核心自带 shmem 后端（逐页分配 + 连续内核映射）。句柄按文件；对象在最后一个句柄、帧缓冲、dma-buf 和用户映射消失后释放。mmap 偏移只对持有该对象句柄的文件有效。
 - **PRIME**：导出为 dma-buf fd（可 mmap、poll），只允许导入同一设备的对象。
-- **同步**：`Fence` 由手动完成或驱动的 `FenceSource` 驱动；sync_file、binary/timeline syncobj、`SYNCOBJ_WAIT/TIMELINE_WAIT`（ALL/FOR_SUBMIT/AVAILABLE）。等待者睡在统一的 fence 事件等待队列上。
-- **vblank**：无硬件 vblank 中断的设备按模式刷新率模拟（Linux `drm_crtc_vblank_start_timer`），驱动翻页事件、`WAIT_VBLANK`、`CRTC_QUEUE_SEQUENCE`。时间戳来自 `CLOCK_MONOTONIC`，不是硬件扫描时间。
+- **同步**：`Fence` 由手动完成或驱动的 `FenceSource` 驱动；sync_file、binary/timeline syncobj、`SYNCOBJ_WAIT/TIMELINE_WAIT`（`ALL`/`FOR_SUBMIT`/`AVAILABLE`/`DEADLINE`，对齐 Linux `drivers/gpu/drm/drm_syncobj.c`：`AVAILABLE` 允许等待尚未提交的时间线点，且在 binary wait 上返回 `EINVAL`）。等待者睡在统一的 fence 事件等待队列上。
+- **vblank**：无硬件 vblank 中断的设备按模式刷新率模拟（Linux `drm_crtc_vblank_start_timer`），驱动翻页事件、`OUT_FENCE_PTR` 同步信号、`WAIT_VBLANK`、`CRTC_QUEUE_SEQUENCE`；同步提交的 `wait_sequence` 对齐 Linux `drm_atomic_helper_wait_for_flip_done` 采用不可中断等待（带 5s 安全超时）。时间戳来自 `CLOCK_MONOTONIC`，不是硬件扫描时间。
 - **事件**：变长 `struct drm_event`，每文件最多 256 个；读支持阻塞/非阻塞，poll 与等待队列唤醒。
 - **控制台交接**：`takes_over_console` 的设备在有活动 CRTC 时让文本控制台停止绘制，lastclose 时归还并重绘。
 - **固件帧缓冲**：注册了 `claims_firmware_fb` 的原生驱动之后，`spk_sysfb_get` 返回 `-EBUSY`，simpledrm 不再绑定（对应 Linux aperture 移除 sysfb 设备）。
@@ -83,19 +83,19 @@ pub trait DriverFile { fn ioctl(&self, &File, &mut Ioctl); fn poll(&self, &File)
 
 `make test-drm-abi` 用宿主 Linux UAPI 头文件生成编号/尺寸/方向（`tools/drm_abi_probe.c`），由 `tools/check_drm_abi.py` 与 `src/drm/ioctl.rs` 和 `src/drm/virtio/mod.rs` 的表逐条比对：方向必须相同，内核结构尺寸不得小于头文件（较短的用户结构按 Linux `drm_ioctl` 规则补零，多出的尾部必须为 0）。当前 56 个核心 + 11 个 virtio-gpu ioctl 通过；SYNCOBJ_HANDLE_TO_FD/FD_TO_HANDLE 与 VIRTGPU_RESOURCE_CREATE_BLOB 的内核结构比宿主头文件长。
 
-## 验证状态（2026-11-15）
+## 验证状态（2026-12-14）
 
 | 范围 | 状态 |
 | --- | --- |
-| 三目标编译 | `cargo check --all-features` x86_64/aarch64/riscv64 无错误无告警；`cargo fmt --check` 通过 |
-| ABI 表 | `make test-drm-abi` 通过 |
-| simpledrm | x86_64 `selftest=drm` + `qemu_test.py --simplefb` 通过（提交 9b99014）：模式设置、DIRTYFB 只呈现剪裁区、RGB565→XRGB8888、PAGE_FLIP + 事件、atomic TEST_ONLY 与 FB_DAMAGE_CLIPS、WAIT_VBLANK、lastclose 归还控制台、模块卸载，均有扫描输出像素回读。转换函数另在宿主机对全部目标格式与参考实现比对。**此后核心为 virtio 迁移扩展了 PRIME/syncobj/render/显式 fence，未复跑。** aarch64/riscv64（ramfb）未跑 |
-| virtio-gpu | **迁移到核心后尚未在 QEMU 中运行。** 2026-10-25 的 2D/KMS、VirGL、Venus 内核 ABI 通过记录属于已删除的 `src/gpu` 实现，只能作为功能基线，不能作为现实现的证据。自测（`src/drm/virtio/self_test.rs`）已改为按名字查找对象和属性，能编译，未执行 |
+| 三目标编译 | `cargo check --all-features` x86_64/aarch64/riscv64 无错误无告警；三架构 `tools/check_no_simd.py` 通过 |
+| ABI 表 | `make test-drm-abi` 通过（56 核心 + 11 virtio-gpu ioctl 与宿主 Linux UAPI 头文件逐条一致） |
+| simpledrm | x86_64 / aarch64（ramfb）/ riscv64（ramfb）三架构 `qemu_test.py --simplefb` 均通过（`DRM_SIMPLEFB_OK`、`drm=simpledrm`、`SELFTEST_OK`、`BOOT_OK`） |
+| virtio-gpu | 迁移到 `src/drm/virtio` 并对齐 Linux 语义后已在 QEMU 11.1.4 实测通过：x86_64 `--gpu 2d`（`kms+reclaim`）、`--gpu virgl`（`kms+virgl+reclaim`）、`--gpu venus`（`kms+virgl+venus-abi+blob+reclaim`，含 `WAIT_AVAILABLE`/`WAIT_DEADLINE`/error-fence `POLLERR`/`ATOMIC_NONBLOCK\|PAGE_FLIP_EVENT`+`OUT_FENCE_PTR` vblank 同步）；aarch64 与 riscv64 `--gpu 2d`（`kms+reclaim`）通过（均走设备树 `of_irq_parse_pci` + 共享中断） |
 | 真机、Mesa/Vulkan 应用 | 未验收 |
 
 ## 已知限制
 
 - 无 gamma LUT（GETGAMMA/SETGAMMA 返回 EINVAL）、无 overlay 平面、无 writeback、无异步翻页。
-- vblank 为模拟；`OUT_FENCE_PTR` 在硬件编程完成时发信号，不等到扫描输出。
-- virtio-gpu：blob 扫描输出的 damage 更新不发 RESOURCE_FLUSH（沿用原实现）；非阻塞提交在 ioctl 上下文同步编程硬件，只把完成事件推迟到 vblank。
+- vblank 为定时器模拟（时间戳来自 `CLOCK_MONOTONIC`）；`OUT_FENCE_PTR` 随 `FLIP_COMPLETE` 在同一模拟 vblank 节拍完成，并非硬件扫描线同步。
+- virtio-gpu：blob 扫描输出按 Linux `virtio_gpu_primary_plane_update` 语义对 host-only blob 跳过 `TRANSFER_TO_HOST_2D` 并在更新后发出 `RESOURCE_FLUSH`；非阻塞提交仍在 ioctl 上下文同步编程硬件，只把完成事件与 `OUT_FENCE_PTR` 推迟到模拟 vblank。
 - GETFB 只向帧缓冲所有者或 master 返回句柄。

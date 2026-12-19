@@ -126,8 +126,8 @@
 - 已完成（x86_64）：用户写页故障的 COW 解析；`SYS_CLONE`/`SYS_FORK`/`SYS_WAIT4`/`SYS_GETPPID`；僵尸保留、wait4 回收、父进程退出后孤儿 ppid 改挂 1；内核自测回收自身子进程。
 - 已通过的真实验证：`user/test/fork_wait_x86_64.S` 在 QEMU x86_64 2D 启动中输出 `child ok`、`parent ok`，父进程 wait 到子进程退出码 7 后以 42 退出，`SELFTEST_OK`/`BOOT_OK` 通过。该测试覆盖了 fork 返回、COW 数据页写入、wait4 和僵尸回收。
 - 已开始 IPC：`src/ipc/mod.rs` 实现 `eventfd2`（counter、EFD_SEMAPHORE、EFD_NONBLOCK、EFD_CLOEXEC、poll 可读可写），内核 syscall 自测覆盖 counter/read/write/poll/EAGAIN/信号量模式。
-- 未完成：CLONE_VM/THREAD、execve 后 PID 保持、PID 1 与真正孤儿回收、kill/信号、进程组/会话/TTY 作业控制、futex、AF_UNIX/SCM_RIGHTS/epoll/signalfd/timerfd/memfd、splibc/systemg/sh、FAT32 根盘。AArch64/RISC-V 的 clone/fork 目前返回 ENOSYS，只保证编译。
-- 下一项：补 execve/PID 1 与 kill/信号基础，同时落 IPC 的 `eventfd` + `socketpair(AF_UNIX, SOCK_STREAM)` 最小闭环。
+- 未完成：动态 `libsplibc.so`/`ld.so` 与非 x86 用户态发行版镜像。
+- **2026-12-14 跨架构 ABI 补齐更新**：AArch64 与 RISC-V 64 已补齐完整用户态页故障解析（COW / 按需匿名 / 文件页 / 同步 `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`）、`clone`（`CONFIG_CLONE_BACKWARDS` 参数顺序）/`clone3`、Linux `rt_sigframe`（含 AArch64 `fpsimd_context` 与 RISC-V 64 `__riscv_d_ext_state`）、共享 RX `sigreturn` trampoline 与 `rt_sigreturn`，并修正 `struct sigaction` 架构 ABI（AArch64 32 字节含 `sa_restorer`，RISC-V 64 24 字节无 `sa_restorer`）。新增 `user/test/clone_signal_aarch64.S` 与 `user/test/clone_signal_riscv64.S` 用户态测试，均已在 QEMU 4 核 SMP 启动自测中实测通过（`user_elf=ok`、`SELFTEST_OK`、`BOOT_OK`）。
 
 ## 11. IPC 子系统（已选型，尚未实现）
 

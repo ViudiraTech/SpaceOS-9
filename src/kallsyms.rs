@@ -21,7 +21,7 @@ use alloc::{string::String, vec::Vec};
 const MAGIC: u32 = 0x534b_5053; // "SPKS"
 const VERSION: u32 = 1;
 const HEADER_SIZE: usize = 32;
-pub const CAPACITY: usize = 4 * 1024 * 1024;
+pub const CAPACITY: usize = 8 * 1024 * 1024;
 
 #[repr(align(16))]
 struct Blob([u8; CAPACITY]);

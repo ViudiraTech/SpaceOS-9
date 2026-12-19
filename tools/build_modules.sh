@@ -82,6 +82,7 @@ fi
 
 for source in modules/*/*.c; do
     [ -f "$source" ] || continue
+    [ -x "$(dirname "$source")/build_ko.sh" ] && continue
     name=$(basename "$source" .c)
     enabled "$name" || continue
     "$CC" $C_TARGET $COMMON_FLAGS -DSPK_VERMAGIC="\"$VERMAGIC\"" \
@@ -107,4 +108,12 @@ for source in modules/*/src/lib.rs; do
         -o "$OUT/$name.ko" \
         "$source"
     printf 'module: %s -> %s\n' "$source" "$OUT/$name.ko"
+done
+
+for script in modules/*/build_ko.sh; do
+    [ -x "$script" ] || continue
+    name=$(basename "$(dirname "$script")")
+    enabled "$name" || continue
+    "$script" "$ARCH" "$OUT/$name.ko"
+    printf 'module: %s -> %s\n' "$script" "$OUT/$name.ko"
 done

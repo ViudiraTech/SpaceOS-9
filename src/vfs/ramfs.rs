@@ -20,6 +20,21 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_RAM_INO: AtomicU64 = AtomicU64::new(100);
 
+const XATTR_CREATE: u32 = 1;
+const XATTR_REPLACE: u32 = 2;
+const XATTR_NAME_MAX: usize = 255;
+const XATTR_SIZE_MAX: usize = 64 * 1024;
+
+fn validate_xattr_name(name: &str) -> Result<(), VfsError> {
+    if name.is_empty() || name.as_bytes().contains(&0) {
+        return Err(VfsError::InvalidArgument);
+    }
+    if name.len() > XATTR_NAME_MAX {
+        return Err(VfsError::Range);
+    }
+    Ok(())
+}
+
 fn alloc_ino() -> u64 {
     NEXT_RAM_INO.fetch_add(1, Ordering::Relaxed)
 }
@@ -36,6 +51,7 @@ pub struct RamInode {
     mode: SpinLock<u32>,
     owner: SpinLock<(u32, u32)>,
     data: SpinLock<RamNodeData>,
+    xattrs: SpinLock<BTreeMap<String, Vec<u8>>>,
 }
 
 impl RamInode {
@@ -46,6 +62,7 @@ impl RamInode {
             owner: SpinLock::new((0, 0)),
             mode: SpinLock::new(mode),
             data: SpinLock::new(RamNodeData::Directory(BTreeMap::new())),
+            xattrs: SpinLock::new(BTreeMap::new()),
         })
     }
 
@@ -56,6 +73,7 @@ impl RamInode {
             owner: SpinLock::new((0, 0)),
             mode: SpinLock::new(mode),
             data: SpinLock::new(RamNodeData::Regular(Vec::new())),
+            xattrs: SpinLock::new(BTreeMap::new()),
         })
     }
 
@@ -66,6 +84,7 @@ impl RamInode {
             owner: SpinLock::new((0, 0)),
             mode: SpinLock::new(mode),
             data: SpinLock::new(RamNodeData::Regular(Vec::new())),
+            xattrs: SpinLock::new(BTreeMap::new()),
         })
     }
 
@@ -76,6 +95,7 @@ impl RamInode {
             owner: SpinLock::new((0, 0)),
             mode: SpinLock::new(0o777),
             data: SpinLock::new(RamNodeData::Symlink(String::from(target))),
+            xattrs: SpinLock::new(BTreeMap::new()),
         })
     }
 }
@@ -374,6 +394,50 @@ impl Inode for RamInode {
             }
             _ => Err(VfsError::NotADirectory),
         }
+    }
+
+    fn getxattr(&self, name: &str) -> Result<Vec<u8>, VfsError> {
+        validate_xattr_name(name)?;
+        self.xattrs
+            .lock()
+            .get(name)
+            .cloned()
+            .ok_or(VfsError::NoData)
+    }
+
+    fn setxattr(&self, name: &str, value: &[u8], flags: u32) -> Result<(), VfsError> {
+        validate_xattr_name(name)?;
+        if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0
+            || (flags & XATTR_CREATE != 0 && flags & XATTR_REPLACE != 0)
+        {
+            return Err(VfsError::InvalidArgument);
+        }
+        if value.len() > XATTR_SIZE_MAX {
+            return Err(VfsError::NoSpace);
+        }
+        let mut xattrs = self.xattrs.lock();
+        let exists = xattrs.contains_key(name);
+        if flags & XATTR_CREATE != 0 && exists {
+            return Err(VfsError::AlreadyExists);
+        }
+        if flags & XATTR_REPLACE != 0 && !exists {
+            return Err(VfsError::NoData);
+        }
+        xattrs.insert(String::from(name), value.to_vec());
+        Ok(())
+    }
+
+    fn listxattr(&self) -> Result<Vec<String>, VfsError> {
+        Ok(self.xattrs.lock().keys().cloned().collect())
+    }
+
+    fn removexattr(&self, name: &str) -> Result<(), VfsError> {
+        validate_xattr_name(name)?;
+        self.xattrs
+            .lock()
+            .remove(name)
+            .map(|_| ())
+            .ok_or(VfsError::NoData)
     }
 }
 

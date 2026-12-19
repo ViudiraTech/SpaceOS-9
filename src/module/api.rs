@@ -82,6 +82,7 @@ pub static EXPORTS: &[Export] = &[
         "spk_eth_type_trans",
         crate::net::module_api::spk_eth_type_trans
     ),
+    export!("spk_firmware_read", crate::module::hw::spk_firmware_read),
     export!("spk_free_irq", crate::module::hw::spk_free_irq),
     export!("spk_get_cpu", spk_get_cpu),
     export!("spk_getpid", spk_getpid),
@@ -186,6 +187,7 @@ pub static EXPORTS: &[Export] = &[
         "spk_pci_enable_msix",
         crate::module::hw::spk_pci_enable_msix
     ),
+    export!("spk_pci_bdf", crate::module::hw::spk_pci_bdf),
     export!("spk_pci_irq_line", crate::module::hw::spk_pci_irq_line),
     export!(
         "spk_pci_read_config_byte",

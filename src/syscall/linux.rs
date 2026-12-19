@@ -896,48 +896,11 @@ pub fn close_range(first: u32, last: u32, flags: u32) -> i64 {
 }
 
 pub fn capget(header: u64, data: u64) -> i64 {
-    const VERSION_3: u32 = 0x2008_0522;
-    const VERSION_2: u32 = 0x2007_1026;
-    const VERSION_1: u32 = 0x1998_0330;
-    let head: [u32; 2] = match uaccess::read_value(header) {
-        Ok(head) => head,
-        Err(error) => return error.to_errno(),
-    };
-    let words = match head[0] {
-        VERSION_1 => 1,
-        VERSION_2 | VERSION_3 => 2,
-        _ => {
-            let _ = uaccess::write_value(header, &[VERSION_3, head[1]]);
-            return if data == 0 { 0 } else { -abi::EINVAL };
-        }
-    };
-    if data == 0 {
-        return 0;
-    }
-    // Capabilities follow effective root; no finer model exists yet.
-    let full = sched::current().is_some_and(|task| task.credentials().euid == 0);
-    let value = if full { 0xFFFF_FFFFu32 } else { 0 };
-    for word in 0..words {
-        let triple = [value, value, 0u32];
-        if let Err(error) = uaccess::write_value(data + word * 12, &triple) {
-            return error.to_errno();
-        }
-    }
-    0
+    crate::sched::cap::sys_capget(header, data)
 }
 
-/// Dropping capabilities is not modeled, so only no-op requests succeed.
-pub fn capset(header: u64, _data: u64) -> i64 {
-    match uaccess::read_value::<[u32; 2]>(header) {
-        Ok(_) => {
-            if sched::current().is_some_and(|task| task.credentials().euid == 0) {
-                0
-            } else {
-                -abi::EPERM
-            }
-        }
-        Err(error) => error.to_errno(),
-    }
+pub fn capset(header: u64, data: u64) -> i64 {
+    crate::sched::cap::sys_capset(header, data)
 }
 
 pub fn personality(persona: u64) -> i64 {
@@ -974,17 +937,150 @@ pub fn membarrier(command: u32, _flags: u32) -> i64 {
 
 // ------------------------------------------------------------------- xattrs
 
-/// No filesystem here stores extended attributes, which callers must handle.
-pub fn xattr_unsupported() -> i64 {
-    -abi::EOPNOTSUPP
+fn lookup_xattr_inode(path_ptr: u64, follow: bool) -> Result<alloc::sync::Arc<dyn vfs::Inode>, VfsError> {
+    let path = uaccess::string(path_ptr, 4096)?;
+    let full = vfs::resolve_at_path(&vfs::current_fd_table().lock(), abi::AT_FDCWD, &path)?;
+    Ok(vfs::lookup_abs(&full, follow)?.0)
 }
 
-pub fn xattr_list_empty() -> i64 {
-    0
+fn setxattr_on_inode(
+    inode: &alloc::sync::Arc<dyn vfs::Inode>,
+    name_ptr: u64,
+    value_ptr: u64,
+    size: u64,
+    flags: u32,
+) -> Result<(), VfsError> {
+    let name = uaccess::string(name_ptr, 256)?;
+    if name.is_empty() || size > 65536 {
+        return Err(VfsError::InvalidArgument);
+    }
+    let value = if size == 0 {
+        alloc::vec::Vec::new()
+    } else {
+        uaccess::read_vec(value_ptr, size as usize, 65536)?
+    };
+    inode.setxattr(&name, &value, flags)
 }
 
-pub fn xattr_get_missing() -> i64 {
-    -abi::ENODATA
+fn getxattr_on_inode(
+    inode: &alloc::sync::Arc<dyn vfs::Inode>,
+    name_ptr: u64,
+    value_ptr: u64,
+    size: u64,
+) -> Result<usize, VfsError> {
+    let name = uaccess::string(name_ptr, 256)?;
+    if name.is_empty() {
+        return Err(VfsError::InvalidArgument);
+    }
+    let value = inode.getxattr(&name)?;
+    if size == 0 {
+        return Ok(value.len());
+    }
+    if (size as usize) < value.len() {
+        return Err(VfsError::Range);
+    }
+    uaccess::write(value_ptr, &value)?;
+    Ok(value.len())
+}
+
+fn listxattr_on_inode(
+    inode: &alloc::sync::Arc<dyn vfs::Inode>,
+    list_ptr: u64,
+    size: u64,
+) -> Result<usize, VfsError> {
+    let names = inode.listxattr()?;
+    let mut flat = alloc::vec::Vec::new();
+    for name in names {
+        flat.extend_from_slice(name.as_bytes());
+        flat.push(0);
+    }
+    if size == 0 {
+        return Ok(flat.len());
+    }
+    if (size as usize) < flat.len() {
+        return Err(VfsError::Range);
+    }
+    uaccess::write(list_ptr, &flat)?;
+    Ok(flat.len())
+}
+
+fn removexattr_on_inode(
+    inode: &alloc::sync::Arc<dyn vfs::Inode>,
+    name_ptr: u64,
+) -> Result<(), VfsError> {
+    let name = uaccess::string(name_ptr, 256)?;
+    if name.is_empty() {
+        return Err(VfsError::InvalidArgument);
+    }
+    inode.removexattr(&name)
+}
+
+pub fn setxattr(path: u64, name: u64, value: u64, size: u64, flags: u32, follow: bool) -> i64 {
+    status((|| {
+        let inode = lookup_xattr_inode(path, follow)?;
+        setxattr_on_inode(&inode, name, value, size, flags)
+    })())
+}
+
+pub fn fsetxattr(fd: i32, name: u64, value: u64, size: u64, flags: u32) -> i64 {
+    status((|| {
+        let file = super::get_open_file(fd)?;
+        setxattr_on_inode(&file.file.inode, name, value, size, flags)
+    })())
+}
+
+pub fn getxattr(path: u64, name: u64, value: u64, size: u64, follow: bool) -> i64 {
+    match (|| {
+        let inode = lookup_xattr_inode(path, follow)?;
+        getxattr_on_inode(&inode, name, value, size)
+    })() {
+        Ok(n) => n as i64,
+        Err(e) => e.to_errno(),
+    }
+}
+
+pub fn fgetxattr(fd: i32, name: u64, value: u64, size: u64) -> i64 {
+    match (|| {
+        let file = super::get_open_file(fd)?;
+        getxattr_on_inode(&file.file.inode, name, value, size)
+    })() {
+        Ok(n) => n as i64,
+        Err(e) => e.to_errno(),
+    }
+}
+
+pub fn listxattr(path: u64, list: u64, size: u64, follow: bool) -> i64 {
+    match (|| {
+        let inode = lookup_xattr_inode(path, follow)?;
+        listxattr_on_inode(&inode, list, size)
+    })() {
+        Ok(n) => n as i64,
+        Err(e) => e.to_errno(),
+    }
+}
+
+pub fn flistxattr(fd: i32, list: u64, size: u64) -> i64 {
+    match (|| {
+        let file = super::get_open_file(fd)?;
+        listxattr_on_inode(&file.file.inode, list, size)
+    })() {
+        Ok(n) => n as i64,
+        Err(e) => e.to_errno(),
+    }
+}
+
+pub fn removexattr(path: u64, name: u64, follow: bool) -> i64 {
+    status((|| {
+        let inode = lookup_xattr_inode(path, follow)?;
+        removexattr_on_inode(&inode, name)
+    })())
+}
+
+pub fn fremovexattr(fd: i32, name: u64) -> i64 {
+    status((|| {
+        let file = super::get_open_file(fd)?;
+        removexattr_on_inode(&file.file.inode, name)
+    })())
 }
 
 // ------------------------------------------------------------------ select

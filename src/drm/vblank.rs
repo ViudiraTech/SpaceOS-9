@@ -20,6 +20,7 @@ use super::{
     Device, Mode,
     ioctl::Ioctl,
     kms::{KIND_CRTC_PUBLIC, object_id},
+    syncobj::Fence,
 };
 use crate::{
     sched::{WaitQueue, WaitQueueHead},
@@ -27,7 +28,7 @@ use crate::{
     vfs::VfsError,
 };
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const EVENT_VBLANK: u32 = 0x01;
 const EVENT_FLIP_COMPLETE: u32 = 0x02;
@@ -45,6 +46,8 @@ struct Pending {
     kind: Kind,
     file: u64,
     user_data: u64,
+    deliver_event: bool,
+    fence: Option<Arc<Fence>>,
 }
 
 struct Inner {
@@ -73,6 +76,7 @@ pub(crate) struct Crtc {
     inner: SpinLock<Inner>,
     wait: WaitQueue,
     flip_pending: AtomicBool,
+    in_flight: AtomicUsize,
 }
 
 impl Crtc {
@@ -87,6 +91,7 @@ impl Crtc {
             }),
             wait: WaitQueue::new(),
             flip_pending: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
         }
     }
 
@@ -186,7 +191,13 @@ fn deliver_due(device: &Arc<Device>, pipe: usize, now: u64) {
                 index += 1;
             }
         }
-        let flips_left = inner.pending.iter().any(|p| p.kind == Kind::Flip);
+        let flips_left = inner
+            .pending
+            .iter()
+            .any(|p| p.kind == Kind::Flip && p.deliver_event);
+        if !due.is_empty() {
+            crtc.in_flight.fetch_add(1, Ordering::AcqRel);
+        }
         (due, count, flips_left)
     };
     if !flips_left {
@@ -197,13 +208,19 @@ fn deliver_due(device: &Arc<Device>, pipe: usize, now: u64) {
     }
     let crtc_id = object_id(pipe, KIND_CRTC_PUBLIC);
     for (event, time) in due {
-        let sequence = event.target.min(count);
-        super::file::deliver(
-            device,
-            event.file,
-            &event_bytes(event.kind, event.user_data, sequence, time, crtc_id),
-        );
+        if event.deliver_event {
+            let sequence = event.target.min(count);
+            super::file::deliver(
+                device,
+                event.file,
+                &event_bytes(event.kind, event.user_data, sequence, time, crtc_id),
+            );
+        }
+        if let Some(fence) = event.fence {
+            fence.complete(1);
+        }
     }
+    crtc.in_flight.fetch_sub(1, Ordering::Release);
     crtc.wait.wake_all();
 }
 
@@ -234,55 +251,81 @@ pub(crate) fn cancel_device(device: &Arc<Device>) {
 }
 
 /// A commit on an active CRTC completes at its next vblank. Returns that
-/// vblank number; queues a FLIP_COMPLETE event for `(file, user_data)`.
-pub(crate) fn queue_flip(device: &Arc<Device>, pipe: usize, event: Option<(u64, u64)>) -> u64 {
+/// vblank number; queues a FLIP_COMPLETE event for `(file, user_data)` and/or
+/// an OUT_FENCE_PTR fence to signal together at vblank (Linux `drm_crtc_send_vblank_event`).
+pub(crate) fn queue_flip(
+    device: &Arc<Device>,
+    pipe: usize,
+    event: Option<(u64, u64)>,
+    out_fence: Option<Arc<Fence>>,
+) -> u64 {
     let crtc = &device.vblank[pipe];
+    let need_pending = event.is_some() || out_fence.is_some();
     let target = {
         let mut inner = crtc.inner.lock();
         let target = inner.count(crate::time::uptime_nanos()) + 1;
-        if let Some((file, user_data)) = event {
+        if need_pending {
+            let (file, user_data, deliver_event) = match event {
+                Some((file, user_data)) => (file, user_data, true),
+                None => (0, 0, false),
+            };
             inner.pending.push(Pending {
                 target,
                 kind: Kind::Flip,
                 file,
                 user_data,
+                deliver_event,
+                fence: out_fence,
             });
-            crtc.flip_pending.store(true, Ordering::Release);
+            if deliver_event {
+                crtc.flip_pending.store(true, Ordering::Release);
+            }
         }
         target
     };
-    if event.is_some() {
+    if need_pending {
         kick();
     }
     target
 }
 
-/// Sleep until vblank `target` has passed or the CRTC is turned off.
+/// Sleep until vblank `target` has passed or the CRTC is turned off
+/// (Linux `drm_atomic_helper_wait_for_flip_done`: uninterruptible once the
+/// hardware commit has been issued, with a safety timeout).
 pub(crate) fn wait_sequence(device: &Arc<Device>, pipe: usize, target: u64) {
     let crtc = &device.vblank[pipe];
+    let limit = crate::time::uptime_micros().saturating_add(5_000_000);
     loop {
         let (done, deadline) = {
             let inner = crtc.inner.lock();
             let now = crate::time::uptime_nanos();
             (
                 !inner.active || inner.count(now) >= target,
-                inner.time_of(target).div_ceil(1000),
+                inner.time_of(target).div_ceil(1000).min(limit),
             )
         };
-        if done {
+        if done || crate::time::uptime_micros() >= limit {
+            // Deliver due flip events and out-fences synchronously before
+            // returning from a blocking commit, avoiding a wakeup race with the
+            // vblank helper thread.
+            deliver_due(device, pipe, crate::time::uptime_nanos());
+            while crtc.in_flight.load(Ordering::Acquire) != 0 {
+                if crate::sched::current().is_some() && crate::arch::irqs_enabled() {
+                    crate::sched::yield_now();
+                } else {
+                    core::hint::spin_loop();
+                }
+            }
             return;
         }
-        let result = crtc.wait.wait_event(
+        let _ = crtc.wait.wait_event(
             || {
                 let inner = crtc.inner.lock();
                 !inner.active || inner.count(crate::time::uptime_nanos()) >= target
             },
-            true,
+            false,
             Some(deadline),
         );
-        if result == crate::sched::WaitResult::Interrupted {
-            return;
-        }
     }
 }
 
@@ -298,6 +341,8 @@ fn queue(device: &Arc<Device>, pipe: usize, target: u64, kind: Kind, file: u64, 
         kind,
         file,
         user_data,
+        deliver_event: true,
+        fence: None,
     });
     kick();
 }

@@ -178,6 +178,14 @@ x86_64 先验收现代 PCI 传输；AArch64/RISC-V 按其 QEMU 机器配置分�
 
 下面先列 2026-11-15 一轮的变更与验证；其后的三张表是 2026-10-25 的记录，凡被本轮重构替换的实现已逐条标注。以下状态以当时工作区的实际代码和实际执行的命令为准。未执行过的项目不写成已验证；`make test` 的每一行由 `tools/test_matrix.py` 从子进程真实退出码和 `qemu_test.py --result` 生成的 JSON 汇总，不再使用硬编码 PASS。测试宿主为 QEMU 11.1.2、libvirglrenderer 1.3.0；x86_64 使用 OVMF，AArch64 使用 AAVMF，RISC-V 使用 RISCV_VIRT。QEMU 只提供虚拟 GPU，不能代替真机验收。
 
+### 2026-12-14 更新（步骤 1：DRM 收尾与 AArch64 / RISC-V 64 Linux ABI 对齐）
+
+| 范围 | 变更 | 验证 |
+| --- | --- | --- |
+| DRM 核心与 virtio-gpu 语义对齐 | 对齐 Linux `drm_syncobj.c`（`WAIT_AVAILABLE` 容忍未提交时间线点、binary wait 拒接 `WAIT_AVAILABLE`、支持 `WAIT_DEADLINE`）；`OUT_FENCE_PTR` 与 `FLIP_COMPLETE` 在模拟 vblank 同步完成，`vblank::wait_sequence` 改为不可中断等待（5s 安全超时，对齐 `drm_atomic_helper_wait_for_flip_done`）；`virtio-gpu` 按 `virtio_gpu_primary_plane_update` 拆分 `transfer_clips`/`resource_flush`，host-only blob 跳过 `TRANSFER_TO_HOST_2D` 且传统/blob 扫描输出均发 `RESOURCE_FLUSH` | QEMU 11.1.4 实测全部通过：x86_64 `--gpu venus` / `virgl` / `2d` / `--simplefb`；aarch64 `--gpu 2d` / `--simplefb`（ramfb）；riscv64 `--gpu 2d` / `--simplefb`（ramfb）；`make test-drm-abi` 56 核心 + 11 virtio-gpu 通过 |
+| 共享 IRQ、标准 DT PCI 路由与非 x86 模块 HAL | `src/irq/mod.rs` 支持每线最多 8 路共享处理函数（`IRQF_SHARED` 语义）；新增 `src/pci/irq.rs` 实现 Linux `of_irq_parse_pci` 与 PCI-to-PCI 桥引脚旋转；GIC 与 PLIC 新增共享中断引用计数开关；`src/drm/virtio/transport.rs` 与 `src/module/hw.rs` 在 AArch64/RISC-V 64 统一走 `pci::resolve_irq` + 共享 INTx | 三架构 QEMU 同时挂载 `virtio-gpu` + `qemu-xhci`（`usb.ko`）+ `e1000e.ko` 共享中断实测全部通过：`NET_PING_OK`（含卸载重载）、`USB_MSC_OK`、`USB_HID_OK`（键鼠）、`USB_MSC_FS_OK`、`USB_UNLOAD_OK` |
+| AArch64 / RISC-V 64 用户态 Linux ABI 补齐 | AArch64（`ESR_EL1`/`FAR_EL1`）与 RISC-V 64（`scause`/`stval`）接入可恢复用户页故障（COW/按需零页/文件页/同步 `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`）；打通 `clone`（`CONFIG_CLONE_BACKWARDS` 参数序：`tls` 与 `child_tid` 互换）/`clone3`、每任务 `syscall_frame`、`sp_el0` 跨陷阱保持与 EL1 栈重置；实现 Linux `rt_sigframe`（AArch64 4688B 含 `fpsimd_context`、RISC-V 64 1088B 含 `__riscv_d_ext_state`）、共享 RX `sigreturn` trampoline 页与 `rt_sigreturn`，修正 `struct sigaction` 架构差异（AArch64 32B 含 `sa_restorer`，RISC-V 64 24B 无 `sa_restorer`）；顺带修复 RISC-V 64 `tlb_shootdown` SBI `RFNC` 广播参数反转及缺失 `remote_fence_i` 导致的 SMP 模块重载陈旧 TLB 缺陷 | 新增并实跑用户态测试 `user/test/clone_signal_aarch64.elf` 与 `user/test/clone_signal_riscv64.elf`（覆盖 `clone`+COW、`CLONE_SETTLS`、`rt_sigaction`/`rt_sigprocmask`、`SA_SIGINFO` `SIGSEGV` 捕获与恢复、FP/SIMD 上下文保存恢复、`wait4`），三架构 `make test-host` + `check_no_simd.py` + QEMU 4/4 CPU `SELFTEST_OK`/`BOOT_OK` 均通过 |
+
 ### 2026-11-15 更新
 
 | 范围 | 变更 | 验证 |

@@ -15,10 +15,12 @@
 //! extra_isize, the jbd2 journal and the orphan list. Unknown INCOMPAT features
 //! refuse the mount, unknown RO_COMPAT features force read-only.
 //!
-//! Directories created with `dir_index` are readable because htree blocks are
-//! also valid linear directories. Modifying one is refused with `ReadOnlyFs`
-//! since this driver would leave the hash index stale; images for SpaceOS are
-//! built without the feature.
+//! Directories created with `dir_index` (htree) support hash-indexed lookup
+//! (`DX_HASH_HALF_MD4`, `DX_HASH_TEA`, `DX_HASH_LEGACY`) and cleanly convert
+//! to e2fsck-clean linear directories on the first write mutation (including
+//! multi-level `dx_node` trees and `metadata_csum` tail checksums). Extended
+//! attributes (`xattr`) are stored both in-inode (ibody) and in external xattr
+//! blocks (`i_file_acl`), with full `crc32c` checksums and journaling.
 //!
 //! Locking: one `Mutex` serializes all filesystem state. Journal commit runs
 //! under it, in `data=ordered` mode. A filesystem operation may not fail after
@@ -1555,7 +1557,206 @@ impl State {
         Ok(())
     }
 
+    fn dir_lookup_block(
+        &mut self,
+        physical: u64,
+        name: &[u8],
+    ) -> Result<Option<(u32, u8)>, VfsError> {
+        let raw = self.read_block(physical)?;
+        let mut offset = 0usize;
+        while offset + 8 <= raw.len() {
+            let inode = le32(raw, offset);
+            let rec_len = usize::from(le16(raw, offset + 4));
+            if rec_len < 8 || rec_len % 4 != 0 || offset + rec_len > raw.len() {
+                return Err(VfsError::IoError);
+            }
+            let name_len = usize::from(raw[offset + 6]);
+            let ftype = raw[offset + 7];
+            if inode != 0
+                && ftype != FT_DIR_CSUM
+                && offset + 8 + name_len <= raw.len()
+                && &raw[offset + 8..offset + 8 + name_len] == name
+            {
+                return Ok(Some((inode, ftype)));
+            }
+            offset += rec_len;
+        }
+        Ok(None)
+    }
+
+    /// Hash-indexed lookup on an htree (`FL_INDEX`) directory.
+    ///
+    /// Returns `Ok(Some(result))` when the htree index resolved the query, or
+    /// `Ok(None)` if the htree header is unsupported/malformed so the caller
+    /// may safely fall back to a linear scan.
+    fn dx_lookup(&mut self, ino: u32, name: &str) -> Result<Option<Option<(u32, u8)>>, VfsError> {
+        let block_size = self.geometry.block_size;
+        let size = Self::inode_size(self.inode_raw(ino)?);
+        let num_blocks = size / block_size as u64;
+        if num_blocks == 0 {
+            return Ok(Some(None));
+        }
+        let (phys0, _) = self.map_block(ino, 0)?;
+        let Some(phys0) = phys0 else {
+            return Ok(None);
+        };
+        if name == "." || name == ".." {
+            return Ok(Some(self.dir_lookup_block(phys0, name.as_bytes())?));
+        }
+        let root = self.read_block(phys0)?.to_vec();
+        if root.len() < 40 {
+            return Ok(None);
+        }
+        let dot_len = usize::from(le16(&root, 4));
+        let dotdot_len = usize::from(le16(&root, 16));
+        if dot_len != 12 || dotdot_len != block_size - 12 || le32(&root, 24) != 0 {
+            return Ok(None);
+        }
+        let hash_version = root[28];
+        let info_len = usize::from(root[29]);
+        let indirect_levels = usize::from(root[30]);
+        let root_entries_off = 24 + info_len;
+        if info_len < 8 || indirect_levels > 2 || root_entries_off + 8 > block_size {
+            return Ok(None);
+        }
+        let Some((target_hash, _)) = dx_hash(
+            hash_version,
+            &self.geometry.hash_seed,
+            name.as_bytes(),
+            self.geometry.sb_flags,
+        ) else {
+            return Ok(None);
+        };
+
+        struct DxFrame {
+            block: Vec<u8>,
+            entries_off: usize,
+            count: usize,
+            idx: usize,
+        }
+
+        let search_entries = |blk: &[u8], off: usize, hash: u32| -> Option<(usize, usize)> {
+            if off + 8 > blk.len() {
+                return None;
+            }
+            let limit = usize::from(le16(blk, off));
+            let count = usize::from(le16(blk, off + 2));
+            if count == 0 || count > limit || off + count * 8 > blk.len() {
+                return None;
+            }
+            let mut lo = 1usize;
+            let mut hi = count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let mid_hash = le32(blk, off + mid * 8);
+                if hash < mid_hash {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            Some((lo - 1, count))
+        };
+
+        let mut frames: Vec<DxFrame> = Vec::with_capacity(indirect_levels + 1);
+        let mut cur_block = root;
+        let mut cur_off = root_entries_off;
+        for level in 0..=indirect_levels {
+            let Some((idx, count)) = search_entries(&cur_block, cur_off, target_hash) else {
+                return Ok(None);
+            };
+            let child_logical = le32(&cur_block, cur_off + idx * 8 + 4) & 0x0FFF_FFFF;
+            frames.push(DxFrame {
+                block: cur_block,
+                entries_off: cur_off,
+                count,
+                idx,
+            });
+            if level < indirect_levels {
+                if u64::from(child_logical) >= num_blocks {
+                    return Ok(None);
+                }
+                let Some(phys) = self.map_block(ino, child_logical)?.0 else {
+                    return Ok(None);
+                };
+                cur_block = self.read_block(phys)?.to_vec();
+                cur_off = 8;
+            } else {
+                cur_block = Vec::new();
+            }
+        }
+
+        // Probe the selected leaf block, and any hash-collision continuation
+        // blocks whose index entry has LSB == 1.
+        let mut guard = 0usize;
+        loop {
+            guard += 1;
+            if guard > 4096 {
+                return Ok(None);
+            }
+            let leaf_logical = {
+                let top = frames.last().unwrap();
+                le32(&top.block, top.entries_off + top.idx * 8 + 4) & 0x0FFF_FFFF
+            };
+            if u64::from(leaf_logical) < num_blocks
+                && let Some(phys) = self.map_block(ino, leaf_logical)?.0
+                && let Some(hit) = self.dir_lookup_block(phys, name.as_bytes())?
+            {
+                return Ok(Some(Some(hit)));
+            }
+
+            // Advance to next entry if it carries the collision-continuation bit.
+            let mut advanced = false;
+            while let Some(mut frame) = frames.pop() {
+                if frame.idx + 1 < frame.count {
+                    let next_hash = le32(&frame.block, frame.entries_off + (frame.idx + 1) * 8);
+                    if next_hash & 1 == 0 {
+                        return Ok(Some(None));
+                    }
+                    frame.idx += 1;
+                    let mut next_logical =
+                        le32(&frame.block, frame.entries_off + frame.idx * 8 + 4) & 0x0FFF_FFFF;
+                    frames.push(frame);
+                    while frames.len() <= indirect_levels {
+                        if u64::from(next_logical) >= num_blocks {
+                            return Ok(None);
+                        }
+                        let Some(phys) = self.map_block(ino, next_logical)?.0 else {
+                            return Ok(None);
+                        };
+                        let blk = self.read_block(phys)?.to_vec();
+                        if blk.len() < 16 {
+                            return Ok(None);
+                        }
+                        let limit = usize::from(le16(&blk, 8));
+                        let count = usize::from(le16(&blk, 10));
+                        if count == 0 || count > limit || 8 + count * 8 > blk.len() {
+                            return Ok(None);
+                        }
+                        next_logical = le32(&blk, 12) & 0x0FFF_FFFF;
+                        frames.push(DxFrame {
+                            block: blk,
+                            entries_off: 8,
+                            count,
+                            idx: 0,
+                        });
+                    }
+                    advanced = true;
+                    break;
+                }
+            }
+            if !advanced {
+                return Ok(Some(None));
+            }
+        }
+    }
+
     fn dir_lookup(&mut self, ino: u32, name: &str) -> Result<Option<(u32, u8)>, VfsError> {
+        if le32(self.inode_raw(ino)?, 0x20) & FL_INDEX != 0
+            && let Some(result) = self.dx_lookup(ino, name)?
+        {
+            return Ok(result);
+        }
         let mut found = None;
         self.dir_scan(ino, |_, _, _, inode, _, ftype, entry| {
             if entry == name.as_bytes() {
@@ -1573,15 +1774,149 @@ impl State {
         Ok(inode_seed(&self.geometry, ino, generation))
     }
 
-    fn dir_writable_check(&mut self, ino: u32) -> Result<(), VfsError> {
-        if le32(self.inode_raw(ino)?, 0x20) & FL_INDEX != 0 {
+    /// Ensure `dir` is writable as a linear directory. If it carries
+    /// `FL_INDEX` (htree), convert it in-place into an e2fsck-clean linear
+    /// directory preserving all existing entries and updating checksums.
+    fn ensure_dir_linear(&mut self, dir: u32) -> Result<(), VfsError> {
+        if self.read_only || self.aborted {
             return Err(VfsError::ReadOnlyFs);
         }
-        Ok(())
+        if le32(self.inode_raw(dir)?, 0x20) & FL_INDEX == 0 {
+            return Ok(());
+        }
+        self.convert_htree_to_linear(dir)
+    }
+
+    fn convert_htree_to_linear(&mut self, dir: u32) -> Result<(), VfsError> {
+        let geometry = self.geometry.clone();
+        let block_size = geometry.block_size;
+        let tail = if geometry.metadata_csum() { 12 } else { 0 };
+        let usable = block_size - tail;
+        let seed = self.dir_seed(dir)?;
+        let size = Self::inode_size(self.inode_raw(dir)?);
+        let num_blocks = size / block_size as u64;
+        if num_blocks == 0 {
+            let flags = le32(self.inode_raw(dir)?, 0x20) & !FL_INDEX;
+            put32(&mut self.inode_mut(dir)?.raw, 0x20, flags);
+            return self.inode_store(dir);
+        }
+
+        let (phys0, _) = self.map_block(dir, 0)?;
+        let phys0 = phys0.ok_or(VfsError::IoError)?;
+        let root = self.read_block(phys0)?.to_vec();
+
+        // Collect all interior `dx_node` blocks before wiping `dx_root` on block 0.
+        let mut node_blocks: BTreeSet<u32> = BTreeSet::new();
+        if root.len() >= 40
+            && usize::from(le16(&root, 4)) == 12
+            && usize::from(le16(&root, 16)) == block_size - 12
+            && le32(&root, 24) == 0
+        {
+            let info_len = usize::from(root[29]);
+            let indirect_levels = usize::from(root[30]);
+            let entries_off = 24 + info_len;
+            if info_len >= 8 && indirect_levels >= 1 && indirect_levels <= 2 {
+                let mut frontier: Vec<(Vec<u8>, usize)> = vec![(root.clone(), entries_off)];
+                for _level in 0..indirect_levels {
+                    let mut next_frontier = Vec::new();
+                    for (blk, off) in frontier {
+                        if off + 8 > blk.len() {
+                            continue;
+                        }
+                        let limit = usize::from(le16(&blk, off));
+                        let count = usize::from(le16(&blk, off + 2));
+                        if count == 0 || count > limit || off + count * 8 > blk.len() {
+                            continue;
+                        }
+                        for entry in 0..count {
+                            let child = le32(&blk, off + entry * 8 + 4) & 0x0FFF_FFFF;
+                            if child == 0 || u64::from(child) >= num_blocks {
+                                continue;
+                            }
+                            if node_blocks.insert(child)
+                                && let Some(phys) = self.map_block(dir, child)?.0
+                            {
+                                let child_blk = self.read_block(phys)?.to_vec();
+                                next_frontier.push((child_blk, 8));
+                            }
+                        }
+                    }
+                    frontier = next_frontier;
+                }
+            }
+        }
+
+        // Convert every interior `dx_node` block into a valid empty linear dir block.
+        for logical in &node_blocks {
+            if let Some(phys) = self.map_block(dir, *logical)?.0 {
+                let raw = self.modify(phys)?;
+                raw.fill(0);
+                put32(raw, 0, 0);
+                put16(raw, 4, usable as u16);
+                if tail != 0 {
+                    dirblock_tail_init(raw);
+                    dirblock_checksum_set(&geometry, seed, raw);
+                }
+            }
+        }
+
+        // Ensure leaf blocks are valid linear directory blocks with checksum tails.
+        if tail != 0 {
+            for logical in 1..num_blocks as u32 {
+                if node_blocks.contains(&logical) {
+                    continue;
+                }
+                let Some(phys) = self.map_block(dir, logical)?.0 else {
+                    continue;
+                };
+                let existing = self.read_block(phys)?;
+                let has_tail = le32(existing, usable) == 0
+                    && usize::from(le16(existing, usable + 4)) == 12
+                    && existing[usable + 6] == 0
+                    && existing[usable + 7] == FT_DIR_CSUM;
+                if has_tail {
+                    continue;
+                }
+                // Empty fake block (`inode=0, rec_len=block_size`) from an unlinked dx_node.
+                if le32(existing, 0) == 0 && usize::from(le16(existing, 4)) == block_size {
+                    let raw = self.modify(phys)?;
+                    raw.fill(0);
+                    put32(raw, 0, 0);
+                    put16(raw, 4, usable as u16);
+                    dirblock_tail_init(raw);
+                    dirblock_checksum_set(&geometry, seed, raw);
+                }
+            }
+        }
+
+        // Rewrite block 0: keep `.` and `..`, clear old `dx_root_info` / `dx_entry[]`,
+        // adjust `..` `rec_len`, and initialize the linear checksum tail.
+        {
+            let raw = self.modify(phys0)?;
+            let dot_len = usize::from(le16(raw, 4));
+            if dot_len != 12
+                || dot_len + 12 > usable
+                || raw[dot_len + 6] != 2
+                || &raw[dot_len + 8..dot_len + 10] != b".."
+            {
+                return Err(VfsError::IoError);
+            }
+            put16(raw, dot_len + 4, (usable - dot_len) as u16);
+            raw[dot_len + 12..usable].fill(0);
+            if tail != 0 {
+                dirblock_tail_init(raw);
+                dirblock_checksum_set(&geometry, seed, raw);
+            }
+        }
+
+        // Clear FL_INDEX and persist inode with updated checksum.
+        let flags = le32(self.inode_raw(dir)?, 0x20) & !FL_INDEX;
+        put32(&mut self.inode_mut(dir)?.raw, 0x20, flags);
+        self.inode_store(dir)
     }
 
     fn dir_add(&mut self, dir: u32, name: &str, target: u32, ftype: u8) -> Result<(), VfsError> {
-        self.dir_writable_check(dir)?;
+        self.ensure_dir_linear(dir)?;
         let block_size = self.geometry.block_size;
         let tail = if self.geometry.metadata_csum() { 12 } else { 0 };
         let usable = block_size - tail;
@@ -1665,7 +2000,7 @@ impl State {
     }
 
     fn dir_remove(&mut self, dir: u32, name: &str) -> Result<(), VfsError> {
-        self.dir_writable_check(dir)?;
+        self.ensure_dir_linear(dir)?;
         let block_size = self.geometry.block_size;
         let tail = if self.geometry.metadata_csum() { 12 } else { 0 };
         let usable = block_size - tail;
@@ -1725,6 +2060,7 @@ impl State {
 
     /// Rewrite the `..` entry of `dir`, used when a directory changes parent.
     fn dir_set_parent(&mut self, dir: u32, parent: u32) -> Result<(), VfsError> {
+        self.ensure_dir_linear(dir)?;
         let seed = self.dir_seed(dir)?;
         let geometry = self.geometry.clone();
         let (physical, _) = self.map_block(dir, 0)?;
@@ -1873,15 +2209,404 @@ impl State {
                 self.free_blocks_range(block, 1, true)?;
             }
         }
+        let acl_block = Self::inode_file_acl(&raw);
+        if acl_block != 0 {
+            self.release_xattr_block(ino, acl_block, false)?;
+            Self::set_inode_file_acl(&mut self.inode_mut(ino)?.raw, 0);
+        }
         let now = now_seconds() as u32;
         let memory = self.inode_mut(ino)?;
         put32(&mut memory.raw, 0x14, now);
         Self::set_inode_size(&mut memory.raw, 0);
         put32(&mut memory.raw, 0x1C, 0);
+        put16(&mut memory.raw, 0x74, 0);
         self.inode_store(ino)?;
         self.free_inode_bit(ino, directory)?;
         self.inodes.remove(&ino);
         Ok(())
+    }
+
+    // ------------------------------------------------------------------ xattrs
+
+    fn inode_file_acl(raw: &[u8]) -> u64 {
+        u64::from(le32(raw, 0x68)) | (u64::from(le16(raw, 0x76)) << 32)
+    }
+
+    fn set_inode_file_acl(raw: &mut [u8], block: u64) {
+        put32(raw, 0x68, block as u32);
+        put16(raw, 0x76, (block >> 32) as u16);
+    }
+
+    fn xattr_encode_name(name: &str) -> Result<(u8, Vec<u8>), VfsError> {
+        if name.is_empty() || name.as_bytes().contains(&0) {
+            return Err(VfsError::InvalidArgument);
+        }
+        if name.len() > XATTR_NAME_MAX {
+            return Err(VfsError::Range);
+        }
+        if name == "system.posix_acl_access" {
+            return Ok((XATTR_INDEX_POSIX_ACL_ACCESS, Vec::new()));
+        }
+        if name == "system.posix_acl_default" {
+            return Ok((XATTR_INDEX_POSIX_ACL_DEFAULT, Vec::new()));
+        }
+        for (prefix, index) in [
+            ("user.", XATTR_INDEX_USER),
+            ("trusted.", XATTR_INDEX_TRUSTED),
+            ("security.", XATTR_INDEX_SECURITY),
+            ("system.", XATTR_INDEX_SYSTEM),
+        ] {
+            if let Some(suffix) = name.strip_prefix(prefix) {
+                if suffix.is_empty() {
+                    return Err(VfsError::InvalidArgument);
+                }
+                return Ok((index, suffix.as_bytes().to_vec()));
+            }
+        }
+        Err(VfsError::NotSupported)
+    }
+
+    fn xattr_decode_name(index: u8, suffix: &[u8]) -> Option<String> {
+        let prefix = xattr_prefix(index)?;
+        let suffix_str = core::str::from_utf8(suffix).ok()?;
+        let mut full = String::with_capacity(prefix.len() + suffix_str.len());
+        full.push_str(prefix);
+        full.push_str(suffix_str);
+        Some(full)
+    }
+
+    fn ibody_xattr_offset(raw: &[u8]) -> Option<usize> {
+        if raw.len() <= 128 {
+            return None;
+        }
+        let extra = usize::from(le16(raw, 0x80));
+        let start = 128 + extra;
+        if start + 4 <= raw.len() {
+            Some(start)
+        } else {
+            None
+        }
+    }
+
+    fn parse_xattr_area(
+        buf: &[u8],
+        entries_start: usize,
+        value_base: usize,
+    ) -> Result<BTreeMap<(u8, Vec<u8>), Vec<u8>>, VfsError> {
+        let mut map = BTreeMap::new();
+        let mut pos = entries_start;
+        while pos + 4 <= buf.len() {
+            if le32(buf, pos) == 0 {
+                break;
+            }
+            if pos + 16 > buf.len() {
+                return Err(VfsError::IoError);
+            }
+            let name_len = usize::from(buf[pos]);
+            let name_index = buf[pos + 1];
+            let value_offs = usize::from(le16(buf, pos + 2));
+            let value_inum = le32(buf, pos + 4);
+            let value_size = le32(buf, pos + 8) as usize;
+            let entry_len = (16 + name_len + 3) & !3;
+            if pos + entry_len > buf.len() {
+                return Err(VfsError::IoError);
+            }
+            if value_inum != 0 {
+                return Err(VfsError::NotSupported);
+            }
+            let suffix = buf[pos + 16..pos + 16 + name_len].to_vec();
+            let value = if value_size == 0 {
+                Vec::new()
+            } else {
+                let start = value_base
+                    .checked_add(value_offs)
+                    .ok_or(VfsError::IoError)?;
+                let end = start.checked_add(value_size).ok_or(VfsError::IoError)?;
+                if end > buf.len() {
+                    return Err(VfsError::IoError);
+                }
+                buf[start..end].to_vec()
+            };
+            map.insert((name_index, suffix), value);
+            pos += entry_len;
+        }
+        Ok(map)
+    }
+
+    fn xattr_serialized_size(entries: &BTreeMap<(u8, Vec<u8>), Vec<u8>>) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        let mut total = 4usize; // 4-byte zero terminator
+        for ((_, name), val) in entries {
+            total += (16 + name.len() + 3) & !3;
+            total += (val.len() + 3) & !3;
+        }
+        total
+    }
+
+    fn serialize_xattr_area(
+        buf: &mut [u8],
+        entries_start: usize,
+        value_base: usize,
+        compute_hashes: bool,
+        entries: &BTreeMap<(u8, Vec<u8>), Vec<u8>>,
+    ) -> Result<u32, VfsError> {
+        let mut sorted: Vec<(u8, &[u8], &[u8])> = entries
+            .iter()
+            .map(|((idx, name), val)| (*idx, name.as_slice(), val.as_slice()))
+            .collect();
+        sorted.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.len().cmp(&b.1.len()))
+                .then_with(|| a.1.cmp(b.1))
+        });
+
+        let mut entry_pos = entries_start;
+        let mut value_end = buf.len();
+        let mut hashes = Vec::with_capacity(sorted.len());
+
+        for (name_index, name, value) in sorted {
+            let entry_len = (16 + name.len() + 3) & !3;
+            let padded_val = (value.len() + 3) & !3;
+            if padded_val > value_end || entry_pos + entry_len + 4 > value_end - padded_val {
+                return Err(VfsError::NoSpace);
+            }
+            let value_offs = if value.is_empty() {
+                0u16
+            } else {
+                value_end -= padded_val;
+                buf[value_end..value_end + padded_val].fill(0);
+                buf[value_end..value_end + value.len()].copy_from_slice(value);
+                u16::try_from(value_end - value_base).map_err(|_| VfsError::NoSpace)?
+            };
+            let entry_hash = if compute_hashes {
+                let h = xattr_entry_hash(name, value);
+                hashes.push(h);
+                h
+            } else {
+                0
+            };
+            buf[entry_pos..entry_pos + entry_len].fill(0);
+            buf[entry_pos] = name.len() as u8;
+            buf[entry_pos + 1] = name_index;
+            put16(buf, entry_pos + 2, value_offs);
+            put32(buf, entry_pos + 4, 0); // e_value_inum
+            put32(buf, entry_pos + 8, value.len() as u32);
+            put32(buf, entry_pos + 12, entry_hash);
+            buf[entry_pos + 16..entry_pos + 16 + name.len()].copy_from_slice(name);
+            entry_pos += entry_len;
+        }
+        put32(buf, entry_pos, 0);
+        Ok(if compute_hashes {
+            xattr_block_hash(&hashes)
+        } else {
+            0
+        })
+    }
+
+    fn load_inode_xattrs(
+        &mut self,
+        ino: u32,
+    ) -> Result<
+        (
+            BTreeMap<(u8, Vec<u8>), Vec<u8>>,
+            BTreeMap<(u8, Vec<u8>), Vec<u8>>,
+            u64,
+        ),
+        VfsError,
+    > {
+        let raw = self.inode_raw(ino)?.to_vec();
+        let ibody = if let Some(start) = Self::ibody_xattr_offset(&raw)
+            && le32(&raw, start) == XATTR_MAGIC
+        {
+            Self::parse_xattr_area(&raw, start + 4, start + 4)?
+        } else {
+            BTreeMap::new()
+        };
+        let acl_block = Self::inode_file_acl(&raw);
+        let external = if acl_block != 0 {
+            let blk = self.read_block(acl_block)?.to_vec();
+            if blk.len() < 36 || le32(&blk, 0) != XATTR_MAGIC || le32(&blk, 8) != 1 {
+                return Err(VfsError::IoError);
+            }
+            Self::parse_xattr_area(&blk, 32, 0)?
+        } else {
+            BTreeMap::new()
+        };
+        Ok((ibody, external, acl_block))
+    }
+
+    fn release_xattr_block(
+        &mut self,
+        ino: u32,
+        block: u64,
+        adjust_inode_blocks: bool,
+    ) -> Result<(), VfsError> {
+        let geometry = self.geometry.clone();
+        let refcount = le32(self.read_block(block)?, 4);
+        if refcount <= 1 {
+            self.free_blocks_range(block, 1, true)?;
+        } else {
+            let raw = self.modify(block)?;
+            put32(raw, 4, refcount - 1);
+            xattr_block_checksum_set(&geometry, block, raw);
+        }
+        if adjust_inode_blocks {
+            self.adjust_blocks(ino, -1)?;
+        }
+        Ok(())
+    }
+
+    fn xattr_get(&mut self, ino: u32, name: &str) -> Result<Vec<u8>, VfsError> {
+        let key = Self::xattr_encode_name(name)?;
+        let (ibody, external, _) = self.load_inode_xattrs(ino)?;
+        if let Some(val) = ibody.get(&key) {
+            return Ok(val.clone());
+        }
+        if let Some(val) = external.get(&key) {
+            return Ok(val.clone());
+        }
+        Err(VfsError::NoData)
+    }
+
+    fn xattr_list(&mut self, ino: u32) -> Result<Vec<String>, VfsError> {
+        let (ibody, external, _) = self.load_inode_xattrs(ino)?;
+        let mut names = BTreeSet::new();
+        for (idx, suffix) in ibody.keys().chain(external.keys()) {
+            if let Some(full) = Self::xattr_decode_name(*idx, suffix) {
+                names.insert(full);
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    fn xattr_commit(
+        &mut self,
+        ino: u32,
+        ibody: &BTreeMap<(u8, Vec<u8>), Vec<u8>>,
+        external: &BTreeMap<(u8, Vec<u8>), Vec<u8>>,
+        old_acl: u64,
+    ) -> Result<(), VfsError> {
+        let geometry = self.geometry.clone();
+        let block_size = geometry.block_size;
+
+        // Pre-validate external block fit before mutating any blocks.
+        if !external.is_empty() && Self::xattr_serialized_size(external) > block_size - 32 {
+            return Err(VfsError::NoSpace);
+        }
+
+        // Write external block first (may allocate/free blocks).
+        let new_acl = if external.is_empty() {
+            if old_acl != 0 {
+                self.release_xattr_block(ino, old_acl, true)?;
+            }
+            0u64
+        } else {
+            let reuse_old = old_acl != 0 && le32(self.read_block(old_acl)?, 4) <= 1;
+            let target_block = if reuse_old {
+                old_acl
+            } else {
+                let goal = self.inode_goal(ino);
+                let (blk, _) = self.alloc_blocks(goal, 1)?;
+                if old_acl != 0 {
+                    // Shared external block: release our reference; i_blocks net delta is 0.
+                    self.release_xattr_block(ino, old_acl, false)?;
+                } else {
+                    self.adjust_blocks(ino, 1)?;
+                }
+                blk
+            };
+            let raw = if reuse_old {
+                let r = self.modify(target_block)?;
+                r.fill(0);
+                r
+            } else {
+                self.modify_fresh(target_block)?
+            };
+            put32(raw, 0, XATTR_MAGIC);
+            put32(raw, 4, 1); // h_refcount
+            put32(raw, 8, 1); // h_blocks
+            let h_hash = Self::serialize_xattr_area(raw, 32, 0, true, external)?;
+            put32(raw, 12, h_hash);
+            xattr_block_checksum_set(&geometry, target_block, raw);
+            target_block
+        };
+
+        // Write ibody xattrs and update inode record.
+        let now = now_seconds();
+        let memory = self.inode_mut(ino)?;
+        if let Some(start) = Self::ibody_xattr_offset(&memory.raw) {
+            memory.raw[start..].fill(0);
+            if !ibody.is_empty() {
+                put32(&mut memory.raw, start, XATTR_MAGIC);
+                Self::serialize_xattr_area(&mut memory.raw, start + 4, start + 4, false, ibody)?;
+            }
+        }
+        Self::set_inode_file_acl(&mut memory.raw, new_acl);
+        Self::set_times(&mut memory.raw, false, false, true, now);
+        self.inode_store(ino)
+    }
+
+    fn xattr_set(
+        &mut self,
+        ino: u32,
+        name: &str,
+        value: &[u8],
+        flags: u32,
+    ) -> Result<(), VfsError> {
+        if self.read_only || self.aborted {
+            return Err(VfsError::ReadOnlyFs);
+        }
+        if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0
+            || (flags & XATTR_CREATE != 0 && flags & XATTR_REPLACE != 0)
+        {
+            return Err(VfsError::InvalidArgument);
+        }
+        let key = Self::xattr_encode_name(name)?;
+        let (mut ibody, mut external, old_acl) = self.load_inode_xattrs(ino)?;
+        let exists = ibody.contains_key(&key) || external.contains_key(&key);
+        if flags & XATTR_CREATE != 0 && exists {
+            return Err(VfsError::AlreadyExists);
+        }
+        if flags & XATTR_REPLACE != 0 && !exists {
+            return Err(VfsError::NoData);
+        }
+
+        ibody.remove(&key);
+        external.remove(&key);
+
+        let ibody_cap = {
+            let raw = self.inode_raw(ino)?;
+            Self::ibody_xattr_offset(raw).map_or(0, |start| raw.len().saturating_sub(start + 4))
+        };
+        let block_cap = self.geometry.block_size.saturating_sub(32);
+
+        // Prefer in-inode storage when it fits; otherwise place in external block.
+        ibody.insert(key.clone(), value.to_vec());
+        if Self::xattr_serialized_size(&ibody) > ibody_cap {
+            ibody.remove(&key);
+            external.insert(key, value.to_vec());
+            if Self::xattr_serialized_size(&external) > block_cap {
+                return Err(VfsError::NoSpace);
+            }
+        }
+
+        self.xattr_commit(ino, &ibody, &external, old_acl)
+    }
+
+    fn xattr_remove(&mut self, ino: u32, name: &str) -> Result<(), VfsError> {
+        if self.read_only || self.aborted {
+            return Err(VfsError::ReadOnlyFs);
+        }
+        let key = Self::xattr_encode_name(name)?;
+        let (mut ibody, mut external, old_acl) = self.load_inode_xattrs(ino)?;
+        let removed_ibody = ibody.remove(&key).is_some();
+        let removed_ext = external.remove(&key).is_some();
+        if !removed_ibody && !removed_ext {
+            return Err(VfsError::NoData);
+        }
+        self.xattr_commit(ino, &ibody, &external, old_acl)
     }
 
     /// Walk the crash-time orphan list and finish its deletions.
@@ -2429,6 +3154,14 @@ fn read_geometry(device: &Arc<dyn BlockDevice>) -> Result<Geometry, VfsError> {
     } else {
         0
     };
+    let hash_seed = [
+        le32(&raw, 0xEC),
+        le32(&raw, 0xF0),
+        le32(&raw, 0xF4),
+        le32(&raw, 0xF8),
+    ];
+    let def_hash_version = raw[0xFC];
+    let sb_flags = le32(&raw, 0x160);
     Ok(Geometry {
         block_size,
         first_data_block,
@@ -2447,6 +3180,9 @@ fn read_geometry(device: &Arc<dyn BlockDevice>) -> Result<Geometry, VfsError> {
         desc_per_block: (block_size / desc_size) as u32,
         sparse_super: ro_compat & RO_SPARSE_SUPER != 0,
         uuid,
+        hash_seed,
+        def_hash_version,
+        sb_flags,
     })
 }
 
@@ -2582,7 +3318,7 @@ impl Ext4Inode {
         if state.dir_lookup(self.ino, name)?.is_some() {
             return Err(VfsError::AlreadyExists);
         }
-        state.dir_writable_check(self.ino)?;
+        state.ensure_dir_linear(self.ino)?;
         let ino = state.new_inode(self.ino, kind, permissions)?;
         if let Some(rdev) = rdev {
             let major = crate::vfs::abi::major(rdev);
@@ -3009,8 +3745,19 @@ impl Inode for Ext4Inode {
                 }
                 _ => {}
             }
+            state.ensure_dir_linear(self.ino)?;
+            state.ensure_dir_linear(destination.ino)?;
+            if moving_dir && destination.ino != self.ino {
+                state.ensure_dir_linear(ino)?;
+            }
             state.dir_remove(destination.ino, new_name)?;
             replaced = Some((existing, existing_dir));
+        } else {
+            state.ensure_dir_linear(self.ino)?;
+            state.ensure_dir_linear(destination.ino)?;
+            if moving_dir && destination.ino != self.ino {
+                state.ensure_dir_linear(ino)?;
+            }
         }
         state.dir_add(destination.ino, new_name, ino, ftype)?;
         state.dir_remove(self.ino, old_name)?;
@@ -3087,6 +3834,28 @@ impl Inode for Ext4Inode {
         let mut state = self.fs.begin()?;
         state.commit()
     }
+
+    fn getxattr(&self, name: &str) -> Result<Vec<u8>, VfsError> {
+        let mut state = self.fs.state.lock();
+        state.xattr_get(self.ino, name)
+    }
+
+    fn setxattr(&self, name: &str, value: &[u8], flags: u32) -> Result<(), VfsError> {
+        let mut state = self.fs.begin()?;
+        state.xattr_set(self.ino, name, value, flags)?;
+        state.operation_end()
+    }
+
+    fn listxattr(&self) -> Result<Vec<String>, VfsError> {
+        let mut state = self.fs.state.lock();
+        state.xattr_list(self.ino)
+    }
+
+    fn removexattr(&self, name: &str) -> Result<(), VfsError> {
+        let mut state = self.fs.begin()?;
+        state.xattr_remove(self.ino, name)?;
+        state.operation_end()
+    }
 }
 
 impl Ext4Fs {
@@ -3109,6 +3878,46 @@ impl Ext4Fs {
     pub fn stats(&self) -> (u64, u64, u64) {
         let state = self.state.lock();
         (state.cache.hits, state.cache.misses, state.commits)
+    }
+
+    /// Read one 4 KiB page directly from an ext4 inode for page-cache fill.
+    /// Trailing bytes beyond EOF are zeroed.
+    pub fn read_page_raw(
+        &self,
+        ino: u32,
+        page_idx: u64,
+        out: &mut [u8; 4096],
+    ) -> Result<usize, VfsError> {
+        let offset = page_idx.checked_mul(4096).ok_or(VfsError::InvalidArgument)?;
+        out.fill(0);
+        let mut state = self.state.lock();
+        state.read_file(ino, offset, out)
+    }
+
+    /// Write one 4 KiB page directly to an ext4 inode for page-cache writeback.
+    pub fn write_page_raw(
+        &self,
+        ino: u32,
+        page_idx: u64,
+        data: &[u8; 4096],
+    ) -> Result<(), VfsError> {
+        let offset = page_idx.checked_mul(4096).ok_or(VfsError::InvalidArgument)?;
+        let mut state = self.begin()?;
+        let file_size = State::inode_size(state.inode_raw(ino)?);
+        let write_len = if offset < file_size && file_size < offset + 4096 {
+            (file_size - offset) as usize
+        } else {
+            4096
+        };
+        let mut done = 0usize;
+        while done < write_len {
+            let written = state.write_file(ino, offset + done as u64, &data[done..write_len])?;
+            if written == 0 {
+                return Err(VfsError::NoSpace);
+            }
+            done += written;
+        }
+        state.operation_end()
     }
 }
 
@@ -3141,4 +3950,372 @@ impl FileSystem for Ext4Fs {
         let mut state = self.begin()?;
         state.sync_all()
     }
+}
+
+/// Self-test covering `dir_index` (2-level htree lookup + write conversion to
+/// linear directory), in-inode and external-block `xattr` CRUD with persistence
+/// across remount, and `read_page_raw` / `write_page_raw`.
+pub fn test_htree_and_xattr() {
+    use crate::block::ramdisk::RamDisk;
+
+    const BLOCK_SIZE: usize = 4096;
+    const TOTAL_BLOCKS: u32 = 128;
+    const INODES_COUNT: u32 = 64;
+    const INODE_SIZE: usize = 256;
+    const USED_BLOCKS: u32 = 13; // 0..13
+    const USED_INODES: u32 = 14; // 1..=14
+
+    let uuid = [0x42u8; 16];
+    let hash_seed = [0x1122_3344u32, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+    let sb_flags = SB_FLAG_UNSIGNED_HASH | SB_FLAG_SIGNED_HASH;
+    let csum_seed = crc32c(!0, &uuid);
+
+    // Verify both HALF_MD4 and TEA dirhash variants produce valid even hashes.
+    let (h_alpha, _) =
+        dx_hash(DX_HASH_HALF_MD4, &hash_seed, b"alpha", sb_flags).expect("HALF_MD4 hash");
+    let (h_beta, _) =
+        dx_hash(DX_HASH_HALF_MD4, &hash_seed, b"beta", sb_flags).expect("HALF_MD4 hash");
+    let (h_tea, _) = dx_hash(DX_HASH_TEA, &hash_seed, b"alpha", sb_flags).expect("TEA hash");
+    assert_eq!(h_alpha & 1, 0);
+    assert_eq!(h_beta & 1, 0);
+    assert_eq!(h_tea & 1, 0);
+
+    let geometry = Geometry {
+        block_size: BLOCK_SIZE,
+        first_data_block: 0,
+        blocks_count: u64::from(TOTAL_BLOCKS),
+        blocks_per_group: TOTAL_BLOCKS,
+        inodes_per_group: INODES_COUNT,
+        inode_size: INODE_SIZE,
+        inodes_count: INODES_COUNT,
+        desc_size: 64,
+        group_count: 1,
+        reserved_gdt: 0,
+        incompat: INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_64BIT,
+        ro_compat: RO_EXTRA_ISIZE | RO_METADATA_CSUM | RO_DIR_NLINK,
+        csum_seed,
+        journal_inum: 0,
+        desc_per_block: (BLOCK_SIZE / 64) as u32,
+        sparse_super: false,
+        uuid,
+        hash_seed,
+        def_hash_version: DX_HASH_HALF_MD4,
+        sb_flags,
+    };
+
+    let disk = RamDisk::new("ext4_htree_xattr", (TOTAL_BLOCKS as usize) * (BLOCK_SIZE / SECTOR_SIZE));
+    let write_blk = |blk: u64, data: &[u8]| {
+        let per = BLOCK_SIZE / SECTOR_SIZE;
+        disk.write_blocks(blk * per as u64, per, data)
+            .expect("ramdisk write");
+    };
+
+    // Block 0: Superblock at offset 1024.
+    let mut blk0 = vec![0u8; BLOCK_SIZE];
+    {
+        let sb = &mut blk0[1024..2048];
+        put32(sb, 0x00, INODES_COUNT);
+        put32(sb, 0x04, TOTAL_BLOCKS);
+        put32(sb, 0x0C, TOTAL_BLOCKS - USED_BLOCKS);
+        put32(sb, 0x10, INODES_COUNT - USED_INODES);
+        put32(sb, 0x14, 0); // s_first_data_block
+        put32(sb, 0x18, 2); // s_log_block_size -> 4096
+        put32(sb, 0x20, TOTAL_BLOCKS);
+        put32(sb, 0x28, INODES_COUNT);
+        put16(sb, 0x38, SUPER_MAGIC);
+        put32(sb, 0x4C, 1); // s_rev_level
+        put32(sb, 0x54, 11); // s_first_ino
+        put16(sb, 0x58, INODE_SIZE as u16);
+        put32(sb, 0x5C, COMPAT_DIR_INDEX);
+        put32(sb, 0x60, geometry.incompat);
+        put32(sb, 0x64, geometry.ro_compat);
+        sb[0x68..0x78].copy_from_slice(&uuid);
+        put32(sb, 0xEC, hash_seed[0]);
+        put32(sb, 0xF0, hash_seed[1]);
+        put32(sb, 0xF4, hash_seed[2]);
+        put32(sb, 0xF8, hash_seed[3]);
+        sb[0xFC] = DX_HASH_HALF_MD4;
+        put16(sb, 0xFE, 64); // s_desc_size
+        put16(sb, 0x15C, 32); // s_min_extra_isize
+        put16(sb, 0x15E, 32); // s_want_extra_isize
+        put32(sb, 0x160, sb_flags);
+        super_checksum_set(&geometry, sb);
+    }
+    write_blk(0, &blk0);
+
+    // Block 2: Block bitmap.
+    let mut bmap = vec![0u8; BLOCK_SIZE];
+    for bit in 0..USED_BLOCKS as usize {
+        bmap[bit / 8] |= 1 << (bit % 8);
+    }
+    for bit in TOTAL_BLOCKS as usize..BLOCK_SIZE * 8 {
+        bmap[bit / 8] |= 1 << (bit % 8);
+    }
+    write_blk(2, &bmap);
+
+    // Block 3: Inode bitmap.
+    let mut imap = vec![0u8; BLOCK_SIZE];
+    for bit in 0..USED_INODES as usize {
+        imap[bit / 8] |= 1 << (bit % 8);
+    }
+    for bit in INODES_COUNT as usize..BLOCK_SIZE * 8 {
+        imap[bit / 8] |= 1 << (bit % 8);
+    }
+    write_blk(3, &imap);
+
+    // Block 1: Group descriptor 0.
+    let mut gdt = vec![0u8; BLOCK_SIZE];
+    {
+        let desc = &mut gdt[0..64];
+        put32(desc, 0x00, 2); // block bitmap
+        put32(desc, 0x04, 3); // inode bitmap
+        put32(desc, 0x08, 4); // inode table (blocks 4..8)
+        put16(desc, 0x0C, (TOTAL_BLOCKS - USED_BLOCKS) as u16);
+        put16(desc, 0x0E, (INODES_COUNT - USED_INODES) as u16);
+        put16(desc, 0x10, 2); // used dirs: root(2) + htree_dir(12)
+        put16(desc, 0x1C, (INODES_COUNT - USED_INODES) as u16); // itable_unused
+        let bcrc = crc32c(csum_seed, &bmap[..(TOTAL_BLOCKS as usize / 8)]);
+        put16(desc, 0x18, bcrc as u16);
+        put16(desc, 0x38, (bcrc >> 16) as u16);
+        let icrc = crc32c(csum_seed, &imap[..(INODES_COUNT as usize / 8)]);
+        put16(desc, 0x1A, icrc as u16);
+        put16(desc, 0x3A, (icrc >> 16) as u16);
+        desc_checksum_set(&geometry, 0, desc);
+    }
+    write_blk(1, &gdt);
+
+    // Helper to build a raw 256-byte inode with one optional extent.
+    let make_inode = |ino: u32,
+                      mode: u16,
+                      nlink: u16,
+                      size: u64,
+                      flags: u32,
+                      extent: Option<(u32, u64, u16)>|
+     -> Vec<u8> {
+        let mut raw = vec![0u8; INODE_SIZE];
+        put16(&mut raw, 0x00, mode);
+        put32(&mut raw, 0x04, size as u32);
+        put32(&mut raw, 0x6C, (size >> 32) as u32);
+        put16(&mut raw, 0x1A, nlink);
+        put32(&mut raw, 0x20, flags);
+        put32(&mut raw, 0x64, ino * 17 + 1); // generation
+        put16(&mut raw, 0x80, 32); // i_extra_isize
+        put16(&mut raw, INODE_BLOCK_OFFSET, EXTENT_MAGIC);
+        put16(&mut raw, INODE_BLOCK_OFFSET + 4, 4);
+        if let Some((logical, phys, len)) = extent {
+            put32(&mut raw, 0x1C, u32::from(len) * (BLOCK_SIZE as u32 / 512));
+            put16(&mut raw, INODE_BLOCK_OFFSET + 2, 1);
+            let off = INODE_BLOCK_OFFSET + 12;
+            put32(&mut raw, off, logical);
+            put16(&mut raw, off + 4, len);
+            put16(&mut raw, off + 6, (phys >> 32) as u16);
+            put32(&mut raw, off + 8, phys as u32);
+        }
+        inode_checksum_set(&geometry, ino, &mut raw);
+        raw
+    };
+
+    // Blocks 4..8: Inode table (16 inodes per 4 KiB block).
+    let mut itab0 = vec![0u8; BLOCK_SIZE];
+    let ino2 = make_inode(2, S_IFDIR | 0o755, 3, BLOCK_SIZE as u64, FL_EXTENTS, Some((0, 8, 1)));
+    let ino12 = make_inode(
+        12,
+        S_IFDIR | 0o755,
+        2,
+        4 * BLOCK_SIZE as u64,
+        FL_EXTENTS | FL_INDEX,
+        Some((0, 9, 4)),
+    );
+    let ino13 = make_inode(13, S_IFREG | 0o644, 1, 0, FL_EXTENTS, None);
+    let ino14 = make_inode(14, S_IFREG | 0o644, 1, 0, FL_EXTENTS, None);
+    itab0[(2 - 1) * INODE_SIZE..2 * INODE_SIZE].copy_from_slice(&ino2);
+    itab0[(12 - 1) * INODE_SIZE..12 * INODE_SIZE].copy_from_slice(&ino12);
+    itab0[(13 - 1) * INODE_SIZE..13 * INODE_SIZE].copy_from_slice(&ino13);
+    itab0[(14 - 1) * INODE_SIZE..14 * INODE_SIZE].copy_from_slice(&ino14);
+    write_blk(4, &itab0);
+
+    // Block 8: Root directory linear block (`.`, `..`, `htree_dir`).
+    let usable = BLOCK_SIZE - 12;
+    let mut root_blk = vec![0u8; BLOCK_SIZE];
+    put32(&mut root_blk, 0, 2);
+    put16(&mut root_blk, 4, 12);
+    root_blk[6] = 1;
+    root_blk[7] = FT_DIR;
+    root_blk[8] = b'.';
+    put32(&mut root_blk, 12, 2);
+    put16(&mut root_blk, 16, 12);
+    root_blk[18] = 2;
+    root_blk[19] = FT_DIR;
+    root_blk[20..22].copy_from_slice(b"..");
+    let hdir_name = b"htree_dir";
+    put32(&mut root_blk, 24, 12);
+    put16(&mut root_blk, 28, (usable - 24) as u16);
+    root_blk[30] = hdir_name.len() as u8;
+    root_blk[31] = FT_DIR;
+    root_blk[32..32 + hdir_name.len()].copy_from_slice(hdir_name);
+    dirblock_tail_init(&mut root_blk);
+    dirblock_checksum_set(&geometry, inode_seed(&geometry, 2, 2 * 17 + 1), &mut root_blk);
+    write_blk(8, &root_blk);
+
+    // Build 2-level htree for `htree_dir` (ino 12):
+    // logical 0 (phys 9) = dx_root (indirect_levels=1 -> logical 1)
+    // logical 1 (phys 10) = dx_node (2 entries -> logical 2, logical 3)
+    // logical 2 (phys 11) = leaf with lower-hash entry
+    // logical 3 (phys 12) = leaf with higher-hash entry
+    let ((first_name, first_ino, first_hash), (second_name, second_ino, second_hash)) =
+        if h_alpha <= h_beta {
+            ((b"alpha".as_slice(), 13u32, h_alpha), (b"beta".as_slice(), 14u32, h_beta))
+        } else {
+            ((b"beta".as_slice(), 14u32, h_beta), (b"alpha".as_slice(), 13u32, h_alpha))
+        };
+    let split_hash = if first_hash == second_hash {
+        second_hash | 1
+    } else {
+        second_hash
+    };
+
+    let mut dx_root = vec![0u8; BLOCK_SIZE];
+    put32(&mut dx_root, 0, 12);
+    put16(&mut dx_root, 4, 12);
+    dx_root[6] = 1;
+    dx_root[7] = FT_DIR;
+    dx_root[8] = b'.';
+    put32(&mut dx_root, 12, 2);
+    put16(&mut dx_root, 16, (BLOCK_SIZE - 12) as u16);
+    dx_root[18] = 2;
+    dx_root[19] = FT_DIR;
+    dx_root[20..22].copy_from_slice(b"..");
+    put32(&mut dx_root, 24, 0); // reserved_zero
+    dx_root[28] = DX_HASH_HALF_MD4;
+    dx_root[29] = 8; // info_length
+    dx_root[30] = 1; // indirect_levels = 1 (2-level htree)
+    dx_root[31] = 0;
+    put16(&mut dx_root, 32, ((BLOCK_SIZE - 40) / 8) as u16); // limit
+    put16(&mut dx_root, 34, 1); // count = 1
+    put32(&mut dx_root, 36, 1); // logical block 1 (dx_node)
+    write_blk(9, &dx_root);
+
+    let mut dx_node = vec![0u8; BLOCK_SIZE];
+    put32(&mut dx_node, 0, 0);
+    put16(&mut dx_node, 4, BLOCK_SIZE as u16);
+    put16(&mut dx_node, 8, ((BLOCK_SIZE - 16) / 8) as u16); // limit
+    put16(&mut dx_node, 10, 2); // count = 2
+    put32(&mut dx_node, 12, 2); // entry 0 -> logical block 2
+    put32(&mut dx_node, 16, split_hash); // entry 1 hash
+    put32(&mut dx_node, 20, 3); // entry 1 -> logical block 3
+    write_blk(10, &dx_node);
+
+    let hdir_seed = inode_seed(&geometry, 12, 12 * 17 + 1);
+    let write_leaf = |phys: u64, name: &[u8], child_ino: u32| {
+        let mut leaf = vec![0u8; BLOCK_SIZE];
+        put32(&mut leaf, 0, child_ino);
+        put16(&mut leaf, 4, usable as u16);
+        leaf[6] = name.len() as u8;
+        leaf[7] = FT_REG;
+        leaf[8..8 + name.len()].copy_from_slice(name);
+        dirblock_tail_init(&mut leaf);
+        dirblock_checksum_set(&geometry, hdir_seed, &mut leaf);
+        write_blk(phys, &leaf);
+    };
+    write_leaf(11, first_name, first_ino);
+    write_leaf(12, second_name, second_ino);
+
+    // 1. Mount and test fast htree lookup BEFORE any write mutation.
+    let fs = Ext4Fs::mount(disk.clone()).expect("ext4 test mount failed");
+    assert_eq!(fs.geometry.def_hash_version, DX_HASH_HALF_MD4);
+    let root = fs.root_inode();
+    let hdir = root.lookup("htree_dir").expect("lookup htree_dir");
+    assert_eq!(hdir.lookup("alpha").expect("dx alpha").metadata().unwrap().ino, 13);
+    assert_eq!(hdir.lookup("beta").expect("dx beta").metadata().unwrap().ino, 14);
+    assert_eq!(hdir.lookup("missing").err(), Some(VfsError::NotFound));
+
+    // 2. Mutate htree directory -> converts 2-level htree to clean linear dir.
+    let gamma = hdir
+        .create("gamma", InodeKind::Regular, 0o644)
+        .expect("create in htree_dir");
+    assert!(gamma.metadata().unwrap().ino >= 15);
+    {
+        let mut st = fs.state.lock();
+        assert_eq!(le32(st.inode_raw(12).unwrap(), 0x20) & FL_INDEX, 0);
+    }
+    assert_eq!(hdir.lookup("alpha").expect("alpha after convert").metadata().unwrap().ino, 13);
+    let beta = hdir.lookup("beta").expect("beta after convert");
+    assert_eq!(beta.metadata().unwrap().ino, 14);
+    hdir.unlink("alpha").expect("unlink alpha in converted dir");
+    assert_eq!(hdir.lookup("alpha").err(), Some(VfsError::NotFound));
+    let sub = hdir.mkdir("sub", 0o755).expect("mkdir in converted dir");
+    hdir.rename("gamma", &sub, "gamma2", false)
+        .expect("rename in converted dir");
+    assert!(sub.lookup("gamma2").is_ok());
+
+    // 3. Test xattr validation, in-inode xattrs, and external-block xattrs.
+    assert_eq!(beta.setxattr("", b"v", 0), Err(VfsError::InvalidArgument));
+    assert_eq!(beta.setxattr("unknown.key", b"v", 0), Err(VfsError::NotSupported));
+    beta.setxattr("user.greeting", b"hello-ext4", XATTR_CREATE)
+        .expect("setxattr user.greeting");
+    assert_eq!(
+        beta.setxattr("user.greeting", b"dup", XATTR_CREATE),
+        Err(VfsError::AlreadyExists)
+    );
+    assert_eq!(
+        beta.setxattr("user.nope", b"v", XATTR_REPLACE),
+        Err(VfsError::NoData)
+    );
+    beta.setxattr("user.greeting", b"updated-ext4", XATTR_REPLACE)
+        .expect("replace user.greeting");
+    assert_eq!(beta.getxattr("user.greeting").unwrap(), b"updated-ext4");
+    beta.setxattr("security.capability", &[0x01, 0x00, 0x00, 0x02], 0)
+        .expect("setxattr security.capability");
+    beta.setxattr("trusted.overlay.opaque", b"y", 0)
+        .expect("setxattr trusted.overlay.opaque");
+
+    // Large value forces allocation of an external xattr block (`i_file_acl`).
+    let big_val = vec![0xABu8; 1024];
+    beta.setxattr("user.big", &big_val, 0)
+        .expect("setxattr external block");
+    assert_eq!(beta.getxattr("user.big").unwrap(), big_val);
+    let listed = beta.listxattr().expect("listxattr");
+    assert!(listed.iter().any(|k| k == "user.greeting"));
+    assert!(listed.iter().any(|k| k == "security.capability"));
+    assert!(listed.iter().any(|k| k == "trusted.overlay.opaque"));
+    assert!(listed.iter().any(|k| k == "user.big"));
+
+    // 4. Test page-cache raw helpers.
+    let mut page_in = [0u8; 4096];
+    page_in[0..8].copy_from_slice(b"PAGECACH");
+    page_in[4088..4096].copy_from_slice(b"EXT4RAW!");
+    fs.write_page_raw(14, 0, &page_in).expect("write_page_raw");
+    let mut page_out = [0x55u8; 4096];
+    assert_eq!(fs.read_page_raw(14, 0, &mut page_out).expect("read_page_raw"), 4096);
+    assert_eq!(page_out, page_in);
+
+    // 5. Sync, drop, remount on the same RamDisk, and verify persistence.
+    fs.sync().expect("ext4 sync");
+    drop(beta);
+    drop(sub);
+    drop(gamma);
+    drop(hdir);
+    drop(root);
+    drop(fs);
+
+    let fs2 = Ext4Fs::mount(disk).expect("ext4 remount failed");
+    let root2 = fs2.root_inode();
+    let hdir2 = root2.lookup("htree_dir").expect("remount lookup htree_dir");
+    assert_eq!(hdir2.lookup("alpha").err(), Some(VfsError::NotFound));
+    let beta2 = hdir2.lookup("beta").expect("remount lookup beta");
+    assert_eq!(beta2.getxattr("user.greeting").unwrap(), b"updated-ext4");
+    assert_eq!(
+        beta2.getxattr("security.capability").unwrap(),
+        &[0x01, 0x00, 0x00, 0x02]
+    );
+    assert_eq!(beta2.getxattr("trusted.overlay.opaque").unwrap(), b"y");
+    assert_eq!(beta2.getxattr("user.big").unwrap(), big_val);
+    beta2.removexattr("user.big").expect("removexattr user.big");
+    assert_eq!(beta2.getxattr("user.big"), Err(VfsError::NoData));
+    assert_eq!(beta2.getxattr("user.greeting").unwrap(), b"updated-ext4");
+    let mut page_out2 = [0u8; 4096];
+    assert_eq!(fs2.read_page_raw(14, 0, &mut page_out2).unwrap(), 4096);
+    assert_eq!(page_out2, page_in);
+
+    kinfo!("ext4: htree + xattr self-test passed");
 }

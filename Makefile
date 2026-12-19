@@ -110,12 +110,15 @@ BUILD_STD = -Z build-std=core,alloc,compiler_builtins
 MODULE_LIST := $(strip \
   $(if $(filter y,$(CONFIG_MODULE_E1000)),e1000) \
   $(if $(filter y,$(CONFIG_MODULE_E1000E)),e1000e) \
+  $(if $(filter y,$(CONFIG_MODULE_R8169)),r8169) \
+  $(if $(filter y,$(CONFIG_MODULE_IGC)),igc) \
   $(if $(filter y,$(CONFIG_MODULE_HELLO)),hello) \
   $(if $(filter y,$(CONFIG_MODULE_HELLO_RUST)),hello-rust) \
   $(if $(and $(filter y,$(CONFIG_MODULE_SB16)),$(filter x86_64,$(ARCH))),sb16) \
   $(if $(filter y,$(CONFIG_MODULE_HDA)),hda) \
   $(if $(filter y,$(CONFIG_MODULE_USB)),usb) \
-  $(if $(filter y,$(CONFIG_MODULE_SIMPLEFB)),simplefb))
+  $(if $(filter y,$(CONFIG_MODULE_SIMPLEFB)),simplefb) \
+  $(if $(and $(filter y,$(CONFIG_MODULE_XJGPU)),$(filter x86_64,$(ARCH))),xjgpu))
 
 OUT := build/$(ARCH)/$(PROFILE)
 MODULE_OUT := build/modules/$(ARCH)
@@ -261,6 +264,8 @@ AUDIO_BACKEND ?= alsa
 AUDIO_CARD ?= 1
 AUDIO_CONFIG := $(OUT)/qemu-asound.conf
 DESKTOP_IMAGE := build/rootfs/ext4.img
+DESKTOP_DISPLAY ?= gtk,gl=on,zoom-to-fit=off
+DESKTOP_GPU ?= virtio-gpu-gl-pci,xres=1280,yres=800
 
 desktop-iso:
 	$(MAKE) iso CMDLINE="$(DESKTOP_CMDLINE)" WITH_ROOTFS=0
@@ -304,7 +309,7 @@ $(AUDIO_CONFIG):
 	@printf 'pcm.!default {\n    type hw\n    card $(AUDIO_CARD)\n    device 0\n}\nctl.!default {\n    type hw\n    card $(AUDIO_CARD)\n}\n' > $@
 
 desktop-run: release-try $(AUDIO_CONFIG)
-	ALSA_CONFIG_PATH=$(AUDIO_CONFIG) qemu-system-x86_64 -enable-kvm -cpu host -machine q35 -m 4096 -smp $(CPUS) -serial stdio -monitor none -no-reboot -vga none -display gtk,zoom-to-fit=off -device virtio-gpu-pci,xres=1280,yres=800 -device virtio-tablet-pci -device virtio-keyboard-pci -nic $(or $(QEMU_NIC),user,model=e1000e) -drive file=$(DESKTOP_IMAGE),if=none,id=root,format=raw -device nvme,serial=SPROOT,drive=root -drive if=pflash,format=raw,readonly=on,file=$(FIRMWARE) -audiodev $(AUDIO_BACKEND),id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 -device sb16,audiodev=snd0 -cdrom $(ISO)
+	ALSA_CONFIG_PATH=$(AUDIO_CONFIG) qemu-system-x86_64 -enable-kvm -cpu host -machine q35 -m 4096 -smp $(CPUS) -serial stdio -monitor none -no-reboot -vga none -display $(DESKTOP_DISPLAY) -device $(DESKTOP_GPU) -device virtio-tablet-pci -device virtio-keyboard-pci -nic $(or $(QEMU_NIC),user,model=e1000e) -drive file=$(DESKTOP_IMAGE),if=none,id=root,format=raw -device nvme,serial=SPROOT,drive=root -drive if=pflash,format=raw,readonly=on,file=$(FIRMWARE) -audiodev $(AUDIO_BACKEND),id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 -device sb16,audiodev=snd0 -cdrom $(ISO)
 
 # Reproducible release candidate requested by the release checklist.  The ISO
 # boots the release kernel; the matching desktop rootfs is build/rootfs/ext4.img.

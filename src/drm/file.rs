@@ -89,6 +89,7 @@ impl Inode for Node {
             device: device.clone(),
             id,
             render: self.render,
+            lessee_id: None,
             handles: SpinLock::new(gem::Handles::new()),
             syncobjs: SpinLock::new(syncobj::Table::new()),
             events: SpinLock::new(VecDeque::new()),
@@ -210,10 +211,19 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
     Ok(())
 }
 
+/// An active KMS resource lease created via `DRM_IOCTL_MODE_CREATE_LEASE`.
+pub(crate) struct LeaseEntry {
+    pub id: u32,
+    pub lessor: u64,
+    pub objects: Vec<u32>,
+    pub revoked: bool,
+}
+
 pub struct File {
     device: Arc<Device>,
     id: u64,
     render: bool,
+    lessee_id: Option<u32>,
     handles: SpinLock<gem::Handles>,
     syncobjs: SpinLock<syncobj::Table>,
     events: SpinLock<VecDeque<Vec<u8>>>,
@@ -353,7 +363,152 @@ impl File {
     // ---- core ioctls ---------------------------------------------------------
 
     fn is_master(&self) -> bool {
-        self.device.master.load(Ordering::Acquire) == self.id
+        let master = self.device.master.load(Ordering::Acquire);
+        if master == self.id {
+            return true;
+        }
+        if let Some(lessee_id) = self.lessee_id {
+            let leases = self.device.leases.lock();
+            return leases
+                .iter()
+                .any(|l| l.id == lessee_id && !l.revoked && l.lessor == master);
+        }
+        false
+    }
+
+    fn create_lease(&self, arg: &mut Ioctl) -> Result<(), VfsError> {
+        let object_ptr = arg.u64(0);
+        let object_count = arg.u32(8) as usize;
+        let flags = arg.u32(12);
+        if flags & !(abi::O_CLOEXEC | abi::O_NONBLOCK) != 0 || object_count > 1024 {
+            return Err(VfsError::InvalidArgument);
+        }
+        let objects = if object_count == 0 {
+            Vec::new()
+        } else {
+            ioctl::read_u32s(object_ptr, object_count)?
+        };
+        // Reject invalid/non-leasable objects or duplicates.
+        for (index, &obj) in objects.iter().enumerate() {
+            if !kms::is_leasable_object(&self.device, obj) || objects[..index].contains(&obj) {
+                return Err(VfsError::InvalidArgument);
+            }
+        }
+        let lessee_id = {
+            let mut leases = self.device.leases.lock();
+            // If caller is itself a lessee, only allow sub-leasing its own objects.
+            if let Some(my_lid) = self.lessee_id {
+                let mine = leases
+                    .iter()
+                    .find(|l| l.id == my_lid && !l.revoked)
+                    .ok_or(VfsError::PermissionDenied)?;
+                if !objects.iter().all(|o| mine.objects.contains(o)) {
+                    return Err(VfsError::PermissionDenied);
+                }
+            }
+            // Reject objects already leased out by this lessor.
+            for lease in leases.iter().filter(|l| !l.revoked && l.lessor == self.id) {
+                if objects.iter().any(|o| lease.objects.contains(o)) {
+                    return Err(VfsError::Busy);
+                }
+            }
+            let lid = self.device.next_lease.fetch_add(1, Ordering::Relaxed);
+            if lid == 0 {
+                return Err(VfsError::NoSpace);
+            }
+            leases.push(LeaseEntry {
+                id: lid,
+                lessor: self.id,
+                objects,
+                revoked: false,
+            });
+            lid
+        };
+        let id = self.device.next_file.fetch_add(1, Ordering::Relaxed);
+        let leased = Arc::new(File {
+            device: self.device.clone(),
+            id,
+            render: false,
+            lessee_id: Some(lessee_id),
+            handles: SpinLock::new(gem::Handles::new()),
+            syncobjs: SpinLock::new(syncobj::Table::new()),
+            events: SpinLock::new(VecDeque::new()),
+            wait: WaitQueue::new(),
+            atomic: AtomicBool::new(false),
+            universal_planes: AtomicBool::new(false),
+            nonblock: AtomicBool::new(flags & abi::O_NONBLOCK != 0),
+            driver: SpinLock::new(None),
+        });
+        {
+            let mut files = self.device.files.lock();
+            files.retain(|f| f.strong_count() != 0);
+            files.push(Arc::downgrade(&leased));
+        }
+        let private = match self.device.driver.open(&leased) {
+            Ok(p) => p,
+            Err(err) => {
+                self.device.leases.lock().retain(|l| l.id != lessee_id);
+                return Err(err);
+            }
+        };
+        *leased.driver.lock() = private;
+        let fd = match syncobj::install_fd(leased, (flags & abi::O_CLOEXEC) | abi::O_RDWR) {
+            Ok(fd) => fd,
+            Err(err) => {
+                self.device.leases.lock().retain(|l| l.id != lessee_id);
+                return Err(err);
+            }
+        };
+        arg.set_u32(16, lessee_id);
+        arg.set_u32(20, fd);
+        Ok(())
+    }
+
+    fn list_lessees(&self, arg: &mut Ioctl) -> Result<(), VfsError> {
+        let lessees: Vec<u32> = self
+            .device
+            .leases
+            .lock()
+            .iter()
+            .filter(|l| !l.revoked && l.lessor == self.id)
+            .map(|l| l.id)
+            .collect();
+        ioctl::copy_out_u32(arg.u64(8), arg.u32(0), &lessees)?;
+        arg.set_u32(0, lessees.len() as u32);
+        Ok(())
+    }
+
+    fn get_lease(&self, arg: &mut Ioctl) -> Result<(), VfsError> {
+        let objects: Vec<u32> = {
+            let leases = self.device.leases.lock();
+            if let Some(lid) = self.lessee_id {
+                leases
+                    .iter()
+                    .find(|l| l.id == lid && !l.revoked)
+                    .map(|l| l.objects.clone())
+                    .unwrap_or_default()
+            } else {
+                let mut all = kms::all_leasable_objects(&self.device);
+                for lease in leases.iter().filter(|l| !l.revoked && l.lessor == self.id) {
+                    all.retain(|o| !lease.objects.contains(o));
+                }
+                all
+            }
+        };
+        ioctl::copy_out_u32(arg.u64(8), arg.u32(0), &objects)?;
+        arg.set_u32(0, objects.len() as u32);
+        Ok(())
+    }
+
+    fn revoke_lease(&self, arg: &mut Ioctl) -> Result<(), VfsError> {
+        let lid = arg.u32(0);
+        let mut leases = self.device.leases.lock();
+        let lease = leases
+            .iter_mut()
+            .find(|l| l.id == lid && l.lessor == self.id && !l.revoked)
+            .ok_or(VfsError::NotFound)?;
+        lease.revoked = true;
+        Ok(())
     }
 
     fn caller(&self) -> Caller<'_> {
@@ -474,22 +629,35 @@ impl File {
                 | MODE_SETPLANE
                 | MODE_OBJ_SETPROPERTY
                 | MODE_ATOMIC
+                | MODE_CREATE_LEASE
+                | MODE_LIST_LESSEES
+                | MODE_GET_LEASE
+                | MODE_REVOKE_LEASE
                 | AUTH_MAGIC
         );
         if master_only && !self.is_master() {
             return Err(VfsError::PermissionDenied);
         }
         // Render nodes: no modesetting, dumb buffers, master or auth.
-        let modeset =
-            (MODE_GETRESOURCES..=MODE_DESTROYPROPBLOB).contains(&arg.nr) || arg.nr == MODE_GETFB2;
+        let modeset = (MODE_GETRESOURCES..=MODE_DESTROYPROPBLOB).contains(&arg.nr)
+            || matches!(
+                arg.nr,
+                MODE_GETFB2
+                    | MODE_CREATE_LEASE
+                    | MODE_LIST_LESSEES
+                    | MODE_GET_LEASE
+                    | MODE_REVOKE_LEASE
+            );
         if self.render
             && (modeset || matches!(arg.nr, SET_MASTER | DROP_MASTER | GET_MAGIC | AUTH_MAGIC))
         {
             return Err(VfsError::PermissionDenied);
         }
         let config = &self.device.config;
+        let is_syncobj = (SYNCOBJ_CREATE..=SYNCOBJ_SIGNAL).contains(&arg.nr)
+            || (SYNCOBJ_TIMELINE_WAIT..=SYNCOBJ_TIMELINE_SIGNAL).contains(&arg.nr);
         if (matches!(arg.nr, PRIME_HANDLE_TO_FD | PRIME_FD_TO_HANDLE) && !config.prime)
-            || ((SYNCOBJ_CREATE..=SYNCOBJ_TIMELINE_SIGNAL).contains(&arg.nr) && !config.syncobj)
+            || (is_syncobj && !config.syncobj)
         {
             return Err(VfsError::InvalidArgument);
         }
@@ -572,7 +740,9 @@ impl File {
                 arg.set_u32(0, handle);
                 Ok(())
             }
-            SYNCOBJ_CREATE..=SYNCOBJ_TIMELINE_SIGNAL => syncobj::ioctl(self, arg),
+            SYNCOBJ_CREATE..=SYNCOBJ_SIGNAL | SYNCOBJ_TIMELINE_WAIT..=SYNCOBJ_TIMELINE_SIGNAL => {
+                syncobj::ioctl(self, arg)
+            }
             MODE_CREATE_DUMB => self.create_dumb(arg),
             MODE_MAP_DUMB => {
                 let object = self.handles.lock().get(arg.u32(0))?;
@@ -609,6 +779,10 @@ impl File {
             MODE_ATOMIC => kms::atomic(&c, arg),
             MODE_CREATEPROPBLOB => kms::create_blob(&c, arg),
             MODE_DESTROYPROPBLOB => kms::destroy_blob(&c, arg),
+            MODE_CREATE_LEASE => self.create_lease(arg),
+            MODE_LIST_LESSEES => self.list_lessees(arg),
+            MODE_GET_LEASE => self.get_lease(arg),
+            MODE_REVOKE_LEASE => self.revoke_lease(arg),
             _ => Err(VfsError::InvalidArgument),
         }
     }
@@ -808,6 +982,11 @@ impl Inode for File {
 impl Drop for File {
     fn drop(&mut self) {
         let device = self.device.clone();
+        if let Some(lid) = self.lessee_id {
+            device.leases.lock().retain(|l| l.id != lid);
+        } else {
+            device.leases.lock().retain(|l| l.lessor != self.id);
+        }
         kms::close_file(&device, self.id);
         let _ = device
             .master

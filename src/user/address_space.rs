@@ -740,6 +740,75 @@ impl UserAddressSpace {
         1u64 << (arch::paging_geometry().virtual_bits - 1)
     }
 
+    /// Fixed read+execute signal-return trampoline virtual address mapped on
+    /// demand in the reserved guard band above `stack_top()`.
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn sigtramp_address() -> u64 {
+        Self::user_limit() - 0x2000
+    }
+
+    /// Ensure the read+execute `rt_sigreturn` trampoline page is mapped into
+    /// this address space (Linux vDSO `__kernel_rt_sigreturn` equivalent for
+    /// AArch64 and RISC-V). Uses one shared permanent physical frame so forks
+    /// and exits never release it.
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn ensure_sigtramp(&mut self) -> Result<u64, VfsError> {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static TRAMP_PHYS: AtomicU64 = AtomicU64::new(0);
+        static TRAMP_INIT: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
+        let va = Self::sigtramp_address();
+        if self.mapped_frames.contains_key(&va) {
+            return Ok(va);
+        }
+        let mut phys = TRAMP_PHYS.load(Ordering::Acquire);
+        if phys == 0 {
+            let _guard = TRAMP_INIT.lock();
+            phys = TRAMP_PHYS.load(Ordering::Acquire);
+            if phys == 0 {
+                let frame = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
+                let virt = pmm::phys_to_virt(frame) as *mut u8;
+                // SAFETY: newly allocated exclusive 4 KiB physical page.
+                unsafe {
+                    core::ptr::write_bytes(virt, 0, PAGE_SIZE as usize);
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        // Linux arch/arm64/kernel/vdso/sigreturn.S:
+                        //   mov x8, #139 (__NR_rt_sigreturn)  -> 0xd2801168
+                        //   svc #0                            -> 0xd4000001
+                        const CODE: [u32; 2] = [0xd280_1168, 0xd400_0001];
+                        core::ptr::copy_nonoverlapping(
+                            CODE.as_ptr() as *const u8,
+                            virt,
+                            core::mem::size_of_val(&CODE),
+                        );
+                    }
+                    #[cfg(target_arch = "riscv64")]
+                    {
+                        // Linux arch/riscv/kernel/vdso/rt_sigreturn.S:
+                        //   addi a7, zero, 139 (__NR_rt_sigreturn) -> 0x08b00893
+                        //   ecall                                  -> 0x00000073
+                        const CODE: [u32; 2] = [0x08b0_0893, 0x0000_0073];
+                        core::ptr::copy_nonoverlapping(
+                            CODE.as_ptr() as *const u8,
+                            virt,
+                            core::mem::size_of_val(&CODE),
+                        );
+                    }
+                }
+                arch::sync_instruction_cache(virt as u64, PAGE_SIZE as usize);
+                TRAMP_PHYS.store(frame, Ordering::Release);
+                phys = frame;
+            }
+        }
+        self.install(va, phys, PROT_READ | PROT_EXEC, false, None)
+            .map_err(|_| VfsError::NoMemory)?;
+        if let Some(mapping) = self.mapped_frames.get_mut(&va) {
+            mapping.max_prot = PROT_READ | PROT_EXEC;
+        }
+        Ok(va)
+    }
+
     pub fn valid_range(address: u64, length: usize) -> bool {
         address >= PAGE_SIZE
             && address

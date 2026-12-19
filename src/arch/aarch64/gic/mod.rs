@@ -178,6 +178,43 @@ pub fn release(intid: u32) -> Result<(), IrqError> {
     irq::unregister(intid)
 }
 
+/// Register a shared GIC interrupt (e.g. PCI INTx level-triggered SPI).
+pub fn request_shared(
+    intid: u32,
+    handler: Handler,
+    token: usize,
+    edge: bool,
+) -> Result<(), IrqError> {
+    if !ready() {
+        return Err(IrqError::NoController);
+    }
+    if !(16..MAX_SPI.load(Ordering::Acquire) as u32).contains(&intid) {
+        return Err(IrqError::Invalid);
+    }
+    let first = irq::register_shared(intid, handler, token)?;
+    if first {
+        let result = match VERSION.load(Ordering::Acquire) {
+            2 => v2::configure(DISTRIBUTOR.load(Ordering::Relaxed), intid, edge),
+            3 => v3::configure(DISTRIBUTOR.load(Ordering::Relaxed), intid, edge),
+            _ => Err(IrqError::NoController),
+        };
+        if result.is_err() {
+            let _ = irq::unregister_shared(intid, token);
+            return result;
+        }
+    }
+    Ok(())
+}
+
+/// Release a shared GIC interrupt; masks the SPI only when the last sharer leaves.
+pub fn release_shared(intid: u32, token: usize) -> Result<(), IrqError> {
+    let last = irq::unregister_shared(intid, token)?;
+    if last {
+        set_mask(intid, true)?;
+    }
+    Ok(())
+}
+
 pub fn handle_irq() {
     if !ready() {
         return;

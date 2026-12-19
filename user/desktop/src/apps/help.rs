@@ -251,19 +251,17 @@ pub fn run() -> Result<()> {
                         CursorKind::Default
                     });
                     if !scroll.is_dragging() {
-                        let next_hover = if x >= content.x
-                            && x < content.x + SIDEBAR_W
-                            && y >= content.y
-                        {
-                            let idx = ((y - (content.y + 24)) / 38) as usize;
-                            if idx < TOPICS.len() {
-                                Some(idx)
+                        let next_hover =
+                            if x >= content.x && x < content.x + SIDEBAR_W && y >= content.y {
+                                let idx = ((y - (content.y + 24)) / 38) as usize;
+                                if idx < TOPICS.len() {
+                                    Some(idx)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
-                            }
-                        } else {
-                            None
-                        };
+                            };
                         if next_hover != hover_topic {
                             hover_topic = next_hover;
                             app.needs_redraw = true;
@@ -309,7 +307,11 @@ fn draw_help(
     canvas.clear(theme.window);
 
     // Left navigation sidebar
-    ui::sidebar_surface(canvas, theme, Rect::new(content.x, content.y, SIDEBAR_W, content.h));
+    ui::sidebar_surface(
+        canvas,
+        theme,
+        Rect::new(content.x, content.y, SIDEBAR_W, content.h),
+    );
 
     text.draw(
         canvas,

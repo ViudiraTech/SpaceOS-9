@@ -20,13 +20,15 @@ pub mod raw;
 use super::{
     dev, ether,
     ip::IPPROTO_ICMPV6,
-    socket::{self, SOCK_DGRAM, SOCK_RAW},
+    socket::{self, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM},
+    tcp,
 };
 use crate::vfs::{OpenFile, VfsError};
 use alloc::sync::Arc;
 
 fn inet6_create(kind: u32, protocol: u32, nonblock: bool) -> Result<Arc<OpenFile>, VfsError> {
     match kind {
+        SOCK_STREAM => tcp::create_stream_v6(kind, protocol, nonblock),
         SOCK_DGRAM if protocol == IPPROTO_ICMPV6 as u32 => raw::create_ping(nonblock),
         SOCK_RAW => raw::create_raw(kind, protocol, nonblock),
         _ => Err(VfsError::ProtocolType),

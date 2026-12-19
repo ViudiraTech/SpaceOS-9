@@ -459,9 +459,7 @@ impl App {
         } else {
             0
         };
-        let _ = self
-            .x
-            .set_glass_extents(self.win, top, 0, 0, 0, corner_r);
+        let _ = self.x.set_glass_extents(self.win, top, 0, 0, 0, corner_r);
     }
 
     fn sync_shape_and_canvas_mode(&mut self) {
@@ -861,7 +859,8 @@ impl App {
                             i32::from(e.width),
                             i32::from(e.height),
                         );
-                        self.x.put_canvas_depth(self.win, &self.canvas, area, self.depth)?;
+                        self.x
+                            .put_canvas_depth(self.win, &self.canvas, area, self.depth)?;
                         self.x.flush()?;
                         events.push(UiEvent::Expose);
                     }
@@ -1171,12 +1170,8 @@ impl App {
                                     if let Ok(cookie) = self.x.conn.get_geometry(self.win) {
                                         if let Ok(geom) = cookie.reply() {
                                             if !self.snapped && !self.maximized {
-                                                self.saved_geom = Some((
-                                                    geom.x,
-                                                    geom.y,
-                                                    self.width,
-                                                    self.height,
-                                                ));
+                                                self.saved_geom =
+                                                    Some((geom.x, geom.y, self.width, self.height));
                                             }
                                         }
                                     }
@@ -1280,9 +1275,7 @@ impl App {
                                     });
                                 } else if !restore_pending {
                                     let nx = orig_x.saturating_add(dx);
-                                    let ny = orig_y
-                                        .saturating_add(dy)
-                                        .max(work_top as i16);
+                                    let ny = orig_y.saturating_add(dy).max(work_top as i16);
                                     self.x.move_window(self.win, nx, ny)?;
                                 }
                                 let zone = if i32::from(e.root_y) <= work_top + 6 {
@@ -1296,9 +1289,8 @@ impl App {
                                 };
                                 if zone != self.drag_snap_zone {
                                     self.drag_snap_zone = zone;
-                                    let _ = self
-                                        .x
-                                        .send_window_cmd_data(self.win, 10, zone, 0, 0, 0);
+                                    let _ =
+                                        self.x.send_window_cmd_data(self.win, 10, zone, 0, 0, 0);
                                 }
                                 self.x.flush()?;
                             }

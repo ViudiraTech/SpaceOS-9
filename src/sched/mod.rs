@@ -24,6 +24,8 @@ mod rbtree;
 #[cfg(feature = "boot-self-test")]
 pub mod sched_test;
 mod task;
+pub mod cap;
+pub mod ns;
 mod wait;
 
 use crate::{

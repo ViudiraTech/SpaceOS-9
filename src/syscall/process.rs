@@ -151,6 +151,7 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     UserAddressSpace::activate_shared(&space);
     // The new image no longer borrows a vfork parent's address space.
     task.complete_vfork();
+    task.set_syscall_frame(0);
     drop(old);
     // enter_user_mode never returns, so anything still owned by this frame would
     // never be dropped; a leaked space would keep every page of this image alive.
@@ -481,6 +482,14 @@ const CLONE_VFORK: u64 = 0x0000_4000;
 const CLONE_PARENT: u64 = 0x0000_8000;
 const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_NEWNS: u64 = 0x0002_0000;
+const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+const CLONE_NEWUTS: u64 = 0x0400_0000;
+const CLONE_NEWIPC: u64 = 0x0800_0000;
+const CLONE_NEWUSER: u64 = 0x1000_0000;
+const CLONE_NEWPID: u64 = 0x2000_0000;
+const CLONE_NEWNET: u64 = 0x4000_0000;
+const CLONE_NEW_OTHER: u64 =
+    CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
 // SysV semaphore operations are not implemented, so there can be no undo
 // list to share yet. Keep this flag accepted for pthread implementations.
 const CLONE_SYSVSEM: u64 = 0x0004_0000;
@@ -505,21 +514,33 @@ const CLONE_KNOWN: u64 = CLONE_VM
     | CLONE_DETACHED
     | CLONE_CHILD_SETTID
     | CLONE_NEWNS
+    | CLONE_NEW_OTHER
     | 0xff;
 
-/// `unshare(2)` for the namespaces P3 sandbox needs. Mount namespace
-/// unsharing implies CLONE_FS, matching Linux.
+/// `unshare(2)` for mount, UTS, IPC, net, PID, user, and cgroup namespaces.
+/// Mount namespace unsharing implies CLONE_FS, matching Linux.
 pub fn unshare(flags: u64) -> i64 {
     const CLONE_FILES: u64 = 0x0000_0400;
     const CLONE_NEWNS: u64 = 0x0002_0000;
-    if flags & !(CLONE_NEWNS | CLONE_FS | CLONE_FILES) != 0 {
+    let supported = CLONE_NEWNS | CLONE_NEW_OTHER | CLONE_FS | CLONE_FILES;
+    if flags & !supported != 0 {
         return -abi::EINVAL;
     }
     let Some(task) = crate::sched::current() else {
         return -abi::ESRCH;
     };
-    if task.credentials().euid != 0 {
+    let ns_other = flags & CLONE_NEW_OTHER;
+    if flags & CLONE_NEWNS != 0
+        && (flags & CLONE_NEWUSER == 0)
+        && !crate::sched::cap::current_capable(crate::sched::cap::CAP_SYS_ADMIN)
+    {
         return -abi::EPERM;
+    }
+    if ns_other != 0 {
+        match crate::sched::ns::unshare_namespaces(ns_other) {
+            Ok(proxy) => task.set_ns_proxy(Arc::new(proxy)),
+            Err(error) => return error.to_errno(),
+        }
     }
     if flags & CLONE_NEWNS != 0 {
         let ns = crate::vfs::copy_mount_namespace(&task.mount_namespace());
@@ -539,9 +560,7 @@ pub fn unshare(flags: u64) -> i64 {
     0
 }
 
-/// Linux clone with process and thread semantics.  CLONE_VFORK is reported as
-/// unimplemented rather than silently emulated with different semantics.
-#[cfg(target_arch = "x86_64")]
+/// Linux clone with process and thread semantics across x86_64, aarch64 and riscv64.
 pub fn clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
     if flags & !CLONE_KNOWN != 0 {
         return -abi::ENOSYS;
@@ -627,10 +646,10 @@ pub fn clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) 
 
     let mut child_context = context;
     if stack != 0 {
-        child_context.rsp = stack;
+        child_context.set_stack(stack);
     }
     if flags & CLONE_SETTLS != 0 {
-        child_context.fs_base = tls;
+        child_context.set_tls(tls);
     }
     let child_context = alloc::boxed::Box::new(child_context);
 
@@ -650,6 +669,34 @@ pub fn clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) 
     let child_space_for_tid = child_space.clone();
 
     let vfork_done = (flags & CLONE_VFORK != 0).then(|| Arc::new(crate::sched::Completion::new()));
+    let child_cg = parent.cgroup();
+    if let Err(error) = crate::vfs::cgroup::check_and_charge_pid(&child_cg) {
+        return error.to_errno();
+    }
+    let parent_creds = parent.credentials();
+    let child_ns_proxy = if flags & CLONE_NEW_OTHER != 0 {
+        match crate::sched::ns::clone_namespaces(
+            &parent.ns_proxy(),
+            flags & CLONE_NEW_OTHER,
+            parent_creds.euid,
+            parent_creds.egid,
+        ) {
+            Ok(proxy) => Arc::new(proxy),
+            Err(error) => {
+                crate::vfs::cgroup::uncharge_pid(&child_cg);
+                return error.to_errno();
+            }
+        }
+    } else {
+        let parent_proxy = parent.ns_proxy();
+        if Arc::ptr_eq(&parent_proxy.pid, &parent_proxy.pid_for_children) {
+            parent_proxy
+        } else {
+            let mut next = (*parent_proxy).clone();
+            next.pid = parent_proxy.pid_for_children.clone();
+            Arc::new(next)
+        }
+    };
     let spec = crate::sched::UserTaskSpec {
         vfork_done: vfork_done.clone(),
         tgid,
@@ -659,10 +706,13 @@ pub fn clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) 
         sid: parent_stats.sid,
         exit_signal,
         clear_child_tid: cleared_tid,
-        creds: parent.credentials(),
+        creds: parent_creds,
         groups: parent.groups(),
         comm: parent.comm(),
         no_new_privs: parent.no_new_privs(),
+        caps: parent.caps(),
+        ns_proxy: child_ns_proxy,
+        cgroup: child_cg,
         fd_table: files,
         files_shared,
         fs,
@@ -689,9 +739,11 @@ pub fn clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) 
             // space (page tables and private pages) allocated forever. The
             // task's own reference keeps the space alive.
             drop(child_space_for_tid);
+            let ctx = *child_context;
+            drop(child_context);
             // SAFETY: the child owns this address space and the captured user
             // context; it never returns to kernel mode here.
-            unsafe { crate::arch::syscall::enter_user_context(&child_context) }
+            unsafe { crate::arch::syscall::enter_user_context(&ctx) }
         },
         0,
         crate::sched::CpuMask::all(),
@@ -985,13 +1037,7 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-pub fn clone3(_args: u64, _size: u64) -> i64 {
-    -abi::ENOSYS
-}
-
 /// `clone3(2)` over the classic entry point. `args` is `struct clone_args`.
-#[cfg(target_arch = "x86_64")]
 pub fn clone3(args: u64, size: u64) -> i64 {
     if !(64..=4096).contains(&size) {
         return -abi::EINVAL;

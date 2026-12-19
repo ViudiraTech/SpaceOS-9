@@ -73,9 +73,13 @@ pub fn pte_kernel(physical: u64, prot: KernelProt) -> u64 {
     entry
 }
 
+/// Make freshly written code visible to instruction fetch on every hart
+/// (Linux `arch/riscv/mm/cacheflush.c` `flush_icache_all`).
 pub fn sync_instruction_cache(_address: u64, _length: usize) {
-    // SAFETY: fence.i orders prior stores before instruction fetch.
+    // SAFETY: local fence.i orders prior stores before instruction fetch.
     unsafe { asm!("fence.i", options(nostack)) };
+    // SBI RFENCE remote_fence_i with hart_mask_base = -1 targets all harts.
+    let _ = super::clint::sbi_call_ext(0x5246_4E43, 0, 0, usize::MAX, 0, 0);
 }
 
 pub fn flush_page(virtual_address: u64) {
@@ -97,19 +101,21 @@ pub fn tlb_shootdown_root(_root: u64, virtual_address: u64, pages: usize) {
 }
 
 pub fn tlb_shootdown(virtual_address: u64, pages: usize) {
-    let size = if pages == 0 { 0 } else { pages * 4096 };
-    let (err, _) = super::clint::sbi_call_ext(
+    let (start, size) = if pages == 0 {
+        (0usize, usize::MAX)
+    } else {
+        (virtual_address as usize, pages.saturating_mul(4096))
+    };
+    // SBI v0.2+ RFENCE: hart_mask_base = usize::MAX (-1) broadcasts to every
+    // available hart in the domain (hart_mask is ignored).
+    let _ = super::clint::sbi_call_ext(
         0x5246_4E43, // RFNC
         1,           // remote_sfence_vma
-        usize::MAX,
         0,
-        virtual_address as usize,
+        usize::MAX,
+        start,
         size,
     );
-    if err != 0 {
-        // Fallback: local sfence
-        unsafe { asm!("sfence.vma x0, x0", options(nostack)) };
-    } else {
-        unsafe { asm!("sfence.vma x0, x0", options(nostack)) };
-    }
+    // SAFETY: always synchronize local hart translations as well.
+    unsafe { asm!("sfence.vma x0, x0", options(nostack)) };
 }

@@ -181,6 +181,7 @@ pub extern "C" fn kmain() -> ! {
     assert!(interrupt_ready, "scheduler requires interrupt controller");
     arch::serial_enable_irq();
     hardware::ps2::init();
+    hardware::acpi::power::init();
     block::init();
     vfs::init();
     net::init();

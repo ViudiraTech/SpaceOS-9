@@ -64,6 +64,11 @@ pub fn counter() -> u64 {
 pub fn system_reset(restart: bool) -> ! {
     use x86_64::instructions::port::Port;
     crate::arch::disable_interrupts();
+    if restart {
+        let _ = crate::hardware::acpi::power::reboot();
+    } else {
+        let _ = crate::hardware::acpi::power::poweroff();
+    }
     // SAFETY: the machine is going down, and these ports only trigger reset or sleep.
     unsafe {
         if restart {

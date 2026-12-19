@@ -29,5 +29,11 @@ pub const P3_SYSCALLS_ELF: &[u8] = include_bytes!("../../user/test/p3_syscalls_x
 #[cfg(target_arch = "aarch64")]
 pub const TEST_USER_ELF: &[u8] = include_bytes!("../../user/test/test_aarch64.elf");
 
+#[cfg(target_arch = "aarch64")]
+pub const CLONE_SIGNAL_TEST_ELF: &[u8] = include_bytes!("../../user/test/clone_signal_aarch64.elf");
+
 #[cfg(target_arch = "riscv64")]
 pub const TEST_USER_ELF: &[u8] = include_bytes!("../../user/test/test_riscv64.elf");
+
+#[cfg(target_arch = "riscv64")]
+pub const CLONE_SIGNAL_TEST_ELF: &[u8] = include_bytes!("../../user/test/clone_signal_riscv64.elf");

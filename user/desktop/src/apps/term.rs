@@ -1749,10 +1749,20 @@ fn draw_terminal(
                     }
                 }
             }
-            if window_active && !ime_preedit.is_empty() && cy + cell_h > body.y && cy < body.bottom() {
-                let pre_w = text.measure(ime_preedit, font_px, Face::Mono).ceil().max(4.0) as i32;
+            if window_active
+                && !ime_preedit.is_empty()
+                && cy + cell_h > body.y
+                && cy < body.bottom()
+            {
+                let pre_w = text
+                    .measure(ime_preedit, font_px, Face::Mono)
+                    .ceil()
+                    .max(4.0) as i32;
                 let pill_w = (pre_w + 6).min((content_clip.w - 4).max(16));
-                let pill_x = cx.clamp(body.x + 2, (content_clip.right() - pill_w - 2).max(body.x + 2));
+                let pill_x = cx.clamp(
+                    body.x + 2,
+                    (content_clip.right() - pill_w - 2).max(body.x + 2),
+                );
                 let pill_r = Rect::new(pill_x, cy, pill_w, cell_h);
                 c.fill(pill_r, theme.input_bg);
                 c.fill(

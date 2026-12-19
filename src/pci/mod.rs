@@ -16,6 +16,7 @@ mod config;
 mod device;
 mod ecam;
 mod enumerate;
+mod irq;
 
 pub use address::Address;
 pub use capability::{
@@ -24,6 +25,7 @@ pub use capability::{
 };
 pub use config::ConfigSpace;
 pub use device::{Bar, BridgeBuses, DeviceInfo};
+pub use irq::{PciIrq, PciIrqError, resolve_irq};
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{

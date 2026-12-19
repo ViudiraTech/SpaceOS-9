@@ -116,6 +116,16 @@ impl Signal {
             value: 0,
         }
     }
+
+    pub fn fault(number: u32, addr: u64) -> Self {
+        Self {
+            number,
+            code: 1, // SEGV_MAPERR / BUS_ADRALN / ILL_ILLOPC / FPE_INTDIV / TRAP_BRKPT
+            pid: 0,
+            uid: 0,
+            value: addr,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -691,6 +701,44 @@ pub fn tgkill(tgid: u64, tid: u64, sig: u64) -> i64 {
     0
 }
 
+// ---- shared signal-frame byte helpers --------------------------------------
+
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn get_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn get_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+fn write_siginfo(bytes: &mut [u8], signal: &Signal) {
+    put_u32(bytes, 0, signal.number);
+    put_u32(bytes, 4, 0);
+    put_u32(bytes, 8, signal.code as u32);
+    if matches!(signal.number, SIGSEGV | SIGBUS | SIGILL | SIGFPE | SIGTRAP) {
+        // Linux 64-bit siginfo_t._sifields._sigfault._addr sits at offset 16.
+        put_u64(bytes, 16, signal.value);
+    } else {
+        put_u32(bytes, 16, signal.pid);
+        put_u32(bytes, 20, signal.uid);
+        if signal.number == SIGCHLD {
+            // _sigchld.si_status occupies the first four bytes of the union
+            // after pid/uid.
+            put_u32(bytes, 24, signal.value as u32);
+        } else {
+            put_u64(bytes, 24, signal.value);
+        }
+    }
+}
+
 // ---- signal frame layout (x86_64) -----------------------------------------
 
 #[cfg(target_arch = "x86_64")]
@@ -856,37 +904,6 @@ mod x86_64 {
         }
     }
 
-    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
-        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
-        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn get_u32(bytes: &[u8], offset: usize) -> u32 {
-        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-    }
-
-    fn get_u64(bytes: &[u8], offset: usize) -> u64 {
-        u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
-    }
-
-    fn write_siginfo(bytes: &mut [u8], signal: &Signal) {
-        put_u32(bytes, 0, signal.number);
-        put_u32(bytes, 4, 0);
-        put_u32(bytes, 8, signal.code as u32);
-        put_u32(bytes, 16, signal.pid);
-        put_u32(bytes, 20, signal.uid);
-        if signal.number == SIGCHLD {
-            // _sigchld.si_status occupies the first four bytes of the union
-            // after pid/uid.
-            put_u32(bytes, 24, signal.value as u32);
-        } else {
-            put_u64(bytes, 24, signal.value);
-        }
-    }
-
     pub fn setup_frame(
         task: &sched::TaskRef,
         regs: &mut UserRegs,
@@ -1045,6 +1062,424 @@ mod x86_64 {
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::{UserRegs, restore_frame, setup_frame};
 
+// ---- signal frame layout (aarch64) ----------------------------------------
+// Follows Linux arch/arm64/include/uapi/asm/{sigcontext,ucontext}.h and
+// arch/arm64/kernel/signal.c (`struct rt_sigframe` + `struct frame_record`).
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64 {
+    use super::*;
+    use crate::arch::TrapFrame;
+
+    const FRAME_SIGINFO: usize = 0;
+    const FRAME_UCONTEXT: usize = 128;
+    const UC_FLAGS: usize = 0;
+    const UC_LINK: usize = 8;
+    const UC_STACK: usize = 16;
+    const UC_SIGMASK: usize = 40;
+    // 1024-bit glibc sigset_t (128 bytes) at 40..168, then 8-byte alignment
+    // pad so `uc_mcontext` (which contains 16-byte aligned `__reserved`) starts
+    // at 176 (FRAME_UCONTEXT + 176 = 304 = 19 * 16).
+    const UC_MCONTEXT: usize = 176;
+
+    const SC_FAULT_ADDR: usize = 0;
+    const SC_REGS: usize = 8; // x0..x30 (31 * 8 = 248 bytes)
+    const SC_SP: usize = 256;
+    const SC_PC: usize = 264;
+    const SC_PSTATE: usize = 272;
+    // 8 bytes padding at 280..288 for `__reserved[4096] __aligned__(16)`.
+    const SC_RESERVED: usize = 288;
+    const SC_RESERVED_LEN: usize = 4096;
+
+    const FPSIMD_MAGIC: u32 = 0x4650_8001;
+    const FPSIMD_SIZE: u32 = 528; // header(8) + fpsr(4) + fpcr(4) + vregs[32](512)
+
+    const RT_SIGFRAME_SIZE: usize = FRAME_UCONTEXT + UC_MCONTEXT + SC_RESERVED + SC_RESERVED_LEN; // 4688
+    const FRAME_RECORD_OFFSET: usize = RT_SIGFRAME_SIZE; // { old_fp, old_pc } (16 bytes)
+    const TOTAL_FRAME_SIZE: usize = RT_SIGFRAME_SIZE + 16; // 4704 (multiple of 16)
+
+    #[derive(Clone, Copy, Default)]
+    pub struct UserRegs {
+        pub x: [u64; 31],
+        pub sp: u64,
+        pub pc: u64,
+        pub pstate: u64,
+    }
+
+    impl UserRegs {
+        pub fn from_trap(frame: &TrapFrame) -> Self {
+            Self {
+                x: frame.x,
+                sp: frame.sp,
+                pc: frame.elr,
+                pstate: frame.spsr,
+            }
+        }
+
+        pub fn to_trap(self, frame: &mut TrapFrame) {
+            frame.x = self.x;
+            frame.sp = self.sp;
+            frame.elr = self.pc;
+            frame.spsr = self.pstate;
+        }
+    }
+
+    pub fn setup_frame(
+        task: &sched::TaskRef,
+        regs: &mut UserRegs,
+        signal: Signal,
+        action: SigAction,
+        blocked: u64,
+    ) -> Result<(), VfsError> {
+        let restorer = if action.flags & SA_RESTORER != 0 && action.restorer != 0 {
+            action.restorer
+        } else {
+            let space = task.address_space().ok_or(VfsError::Fault)?;
+            space.lock().ensure_sigtramp()?
+        };
+
+        let thread = task.thread_signals();
+        let (stack_pointer, stack_size, stack_flags, on_stack) = {
+            let state = thread.lock();
+            (
+                state.altstack_sp,
+                state.altstack_size,
+                state.altstack_flags,
+                state.on_altstack,
+            )
+        };
+        let use_altstack = action.flags & SA_ONSTACK != 0
+            && stack_flags & SS_DISABLE == 0
+            && stack_pointer != 0
+            && stack_size >= TOTAL_FRAME_SIZE as u64
+            && !on_stack;
+        let base_sp = if use_altstack {
+            stack_pointer.saturating_add(stack_size)
+        } else {
+            regs.sp
+        };
+        if base_sp <= (TOTAL_FRAME_SIZE as u64 + 4096) {
+            return Err(VfsError::Fault);
+        }
+        // AAPCS64 requires 16-byte stack alignment.
+        let frame_address = (base_sp - TOTAL_FRAME_SIZE as u64) & !15;
+        if use_altstack && frame_address < stack_pointer {
+            return Err(VfsError::Fault);
+        }
+        let mut frame = alloc::vec![0u8; TOTAL_FRAME_SIZE];
+
+        write_siginfo(&mut frame[FRAME_SIGINFO..FRAME_SIGINFO + 128], &signal);
+        put_u64(&mut frame, FRAME_UCONTEXT + UC_FLAGS, 0);
+        put_u64(&mut frame, FRAME_UCONTEXT + UC_LINK, 0);
+        put_u64(&mut frame, FRAME_UCONTEXT + UC_STACK, stack_pointer);
+        put_u32(
+            &mut frame,
+            FRAME_UCONTEXT + UC_STACK + 8,
+            if on_stack { SS_ONSTACK } else { stack_flags },
+        );
+        put_u64(&mut frame, FRAME_UCONTEXT + UC_STACK + 16, stack_size);
+        put_u64(&mut frame, FRAME_UCONTEXT + UC_SIGMASK, blocked);
+
+        let mc = FRAME_UCONTEXT + UC_MCONTEXT;
+        let fault_addr = if matches!(signal.number, SIGSEGV | SIGBUS | SIGILL | SIGFPE | SIGTRAP) {
+            signal.value
+        } else {
+            0
+        };
+        put_u64(&mut frame, mc + SC_FAULT_ADDR, fault_addr);
+        for (i, &val) in regs.x.iter().enumerate() {
+            put_u64(&mut frame, mc + SC_REGS + i * 8, val);
+        }
+        put_u64(&mut frame, mc + SC_SP, regs.sp);
+        put_u64(&mut frame, mc + SC_PC, regs.pc);
+        put_u64(&mut frame, mc + SC_PSTATE, regs.pstate);
+
+        // Save FPSIMD record (`struct fpsimd_context`) inside `uc_mcontext.__reserved`.
+        // SpaceKernel's internal AArch64 FPU image is: [0..512]=vregs, [512..516]=fpcr, [516..520]=fpsr.
+        let mut fpu = [0u8; 528];
+        let fpu_len = task.fpu_image(&mut fpu);
+        let res = mc + SC_RESERVED;
+        if fpu_len >= 520 {
+            put_u32(&mut frame, res, FPSIMD_MAGIC);
+            put_u32(&mut frame, res + 4, FPSIMD_SIZE);
+            let fpcr = get_u32(&fpu, 512);
+            let fpsr = get_u32(&fpu, 516);
+            put_u32(&mut frame, res + 8, fpsr);
+            put_u32(&mut frame, res + 12, fpcr);
+            frame[res + 16..res + 528].copy_from_slice(&fpu[..512]);
+            // End terminator `{ magic: 0, size: 0 }` is already zeroed at res + 528.
+        }
+
+        // Frame record above rt_sigframe for unwinders (`{ old_fp, old_pc }`).
+        put_u64(&mut frame, FRAME_RECORD_OFFSET, regs.x[29]);
+        put_u64(&mut frame, FRAME_RECORD_OFFSET + 8, regs.pc);
+
+        uaccess::write(frame_address, &frame)?;
+
+        regs.pc = action.handler;
+        regs.sp = frame_address;
+        regs.pstate = 0; // EL0t, DAIF unmasked
+        regs.x[0] = signal.number as u64;
+        regs.x[1] = frame_address + FRAME_SIGINFO as u64;
+        regs.x[2] = frame_address + FRAME_UCONTEXT as u64;
+        regs.x[29] = frame_address + FRAME_RECORD_OFFSET as u64;
+        regs.x[30] = restorer;
+
+        thread.lock().on_altstack = use_altstack;
+        Ok(())
+    }
+
+    pub fn restore_frame(task: &sched::TaskRef, regs: &mut UserRegs) -> Result<(), VfsError> {
+        let frame_address = regs.sp;
+        if frame_address & 15 != 0 {
+            return Err(VfsError::Fault);
+        }
+        let frame = uaccess::read_vec(frame_address, RT_SIGFRAME_SIZE, RT_SIGFRAME_SIZE)?;
+        let old_blocked =
+            get_u64(&frame, FRAME_UCONTEXT + UC_SIGMASK) & !(SIGKILL_MASK | SIGSTOP_MASK);
+        let mc = FRAME_UCONTEXT + UC_MCONTEXT;
+        for i in 0..31 {
+            regs.x[i] = get_u64(&frame, mc + SC_REGS + i * 8);
+        }
+        regs.sp = get_u64(&frame, mc + SC_SP);
+        regs.pc = get_u64(&frame, mc + SC_PC);
+        // Only allow user-controlled NZCV flags; keep EL0t (mode 0) and IRQs unmasked.
+        regs.pstate = get_u64(&frame, mc + SC_PSTATE) & 0xf000_0000;
+
+        // Walk extension records in `__reserved` looking for FPSIMD_MAGIC.
+        let res = mc + SC_RESERVED;
+        let mut cursor = 0usize;
+        while cursor + 8 <= SC_RESERVED_LEN {
+            let magic = get_u32(&frame, res + cursor);
+            let size = get_u32(&frame, res + cursor + 4) as usize;
+            if magic == 0 && size == 0 {
+                break;
+            }
+            if size < 8 || size & 15 != 0 || cursor + size > SC_RESERVED_LEN {
+                return Err(VfsError::Fault);
+            }
+            if magic == FPSIMD_MAGIC && size == FPSIMD_SIZE as usize {
+                let mut image = [0u8; 528];
+                image[..512].copy_from_slice(&frame[res + cursor + 16..res + cursor + 528]);
+                let fpsr = get_u32(&frame, res + cursor + 8);
+                let fpcr = get_u32(&frame, res + cursor + 12);
+                put_u32(&mut image, 512, fpcr);
+                put_u32(&mut image, 516, fpsr);
+                let _ = task.restore_fpu_image(&image);
+                break;
+            }
+            cursor += size;
+        }
+
+        let thread = task.thread_signals();
+        let mut state = thread.lock();
+        state.blocked = old_blocked;
+        state.on_altstack = state.altstack_flags & SS_DISABLE == 0
+            && state.altstack_sp != 0
+            && regs.sp >= state.altstack_sp
+            && regs.sp < state.altstack_sp.saturating_add(state.altstack_size);
+        if let Some(mask) = state.sigsuspend_restore.take() {
+            state.blocked = mask & !(SIGKILL_MASK | SIGSTOP_MASK);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub use aarch64::{UserRegs, restore_frame, setup_frame};
+
+// ---- signal frame layout (riscv64) ----------------------------------------
+// Follows Linux arch/riscv/include/uapi/asm/{sigcontext,ucontext,ptrace}.h and
+// arch/riscv/kernel/signal.c (`struct rt_sigframe`).
+
+#[cfg(target_arch = "riscv64")]
+mod riscv64 {
+    use super::*;
+    use crate::arch::TrapFrame;
+
+    const FRAME_SIGINFO: usize = 0;
+    const FRAME_UCONTEXT: usize = 128;
+    const UC_FLAGS: usize = 0;
+    const UC_LINK: usize = 8;
+    const UC_STACK: usize = 16;
+    const UC_SIGMASK: usize = 40;
+    // 1024-bit glibc sigset_t (128 bytes) at 40..168, plus 8-byte alignment
+    // pad for 16-byte aligned `struct sigcontext` at 176.
+    const UC_MCONTEXT: usize = 176;
+
+    // `struct user_regs_struct`: 32 * 8 = 256 bytes at mc + 0.
+    const SC_REGS: usize = 0;
+    // `union __riscv_fp_state` (sizeof(__riscv_q_ext_state) = 528 bytes) at mc + 256.
+    const SC_FPREGS: usize = 256;
+    const SC_FPREGS_SIZE: usize = 528;
+
+    const RT_SIGFRAME_SIZE: usize = FRAME_UCONTEXT + UC_MCONTEXT + SC_FPREGS + SC_FPREGS_SIZE; // 1088
+
+    #[derive(Clone, Copy, Default)]
+    pub struct UserRegs {
+        pub frame: TrapFrame,
+    }
+
+    impl UserRegs {
+        pub fn from_trap(frame: &TrapFrame) -> Self {
+            Self { frame: *frame }
+        }
+
+        pub fn to_trap(self, frame: &mut TrapFrame) {
+            *frame = self.frame;
+        }
+    }
+
+    pub fn setup_frame(
+        task: &sched::TaskRef,
+        regs: &mut UserRegs,
+        signal: Signal,
+        action: SigAction,
+        blocked: u64,
+    ) -> Result<(), VfsError> {
+        let space = task.address_space().ok_or(VfsError::Fault)?;
+        let sigtramp = space.lock().ensure_sigtramp()?;
+
+        let thread = task.thread_signals();
+        let (stack_pointer, stack_size, stack_flags, on_stack) = {
+            let state = thread.lock();
+            (
+                state.altstack_sp,
+                state.altstack_size,
+                state.altstack_flags,
+                state.on_altstack,
+            )
+        };
+        let use_altstack = action.flags & SA_ONSTACK != 0
+            && stack_flags & SS_DISABLE == 0
+            && stack_pointer != 0
+            && stack_size >= MINSIGSTKSZ
+            && !on_stack;
+        let base_sp = if use_altstack {
+            stack_pointer.saturating_add(stack_size)
+        } else {
+            regs.frame.sp
+        };
+        if base_sp <= (RT_SIGFRAME_SIZE as u64 + 4096) {
+            return Err(VfsError::Fault);
+        }
+        // RISC-V psABI requires 16-byte stack alignment.
+        let frame_address = (base_sp - RT_SIGFRAME_SIZE as u64) & !15;
+        if use_altstack && frame_address < stack_pointer {
+            return Err(VfsError::Fault);
+        }
+        let mut frame = alloc::vec![0u8; RT_SIGFRAME_SIZE];
+
+        write_siginfo(&mut frame[FRAME_SIGINFO..FRAME_SIGINFO + 128], &signal);
+        put_u64(&mut frame, FRAME_UCONTEXT + UC_FLAGS, 0);
+        put_u64(&mut frame, FRAME_UCONTEXT + UC_LINK, 0);
+        put_u64(&mut frame, FRAME_UCONTEXT + UC_STACK, stack_pointer);
+        put_u32(
+            &mut frame,
+            FRAME_UCONTEXT + UC_STACK + 8,
+            if on_stack { SS_ONSTACK } else { stack_flags },
+        );
+        put_u64(&mut frame, FRAME_UCONTEXT + UC_STACK + 16, stack_size);
+        put_u64(&mut frame, FRAME_UCONTEXT + UC_SIGMASK, blocked);
+
+        let f = &regs.frame;
+        let user_regs: [u64; 32] = [
+            f.sepc, f.ra, f.sp, f.gp, f.tp, f.t0, f.t1, f.t2, f.s0, f.s1, f.a0, f.a1, f.a2, f.a3,
+            f.a4, f.a5, f.a6, f.a7, f.s2, f.s3, f.s4, f.s5, f.s6, f.s7, f.s8, f.s9, f.s10, f.s11,
+            f.t3, f.t4, f.t5, f.t6,
+        ];
+        let mc = FRAME_UCONTEXT + UC_MCONTEXT;
+        for (i, &val) in user_regs.iter().enumerate() {
+            put_u64(&mut frame, mc + SC_REGS + i * 8, val);
+        }
+
+        // Save F/D state (`struct __riscv_d_ext_state`: f[32] + fcsr) directly
+        // into `sc_fpregs`; matches SpaceKernel's 264-byte FPU image layout.
+        let mut fpu = [0u8; 264];
+        let fpu_len = task.fpu_image(&mut fpu);
+        if fpu_len >= 260 {
+            frame[mc + SC_FPREGS..mc + SC_FPREGS + 260].copy_from_slice(&fpu[..260]);
+        }
+
+        uaccess::write(frame_address, &frame)?;
+
+        regs.frame.sepc = action.handler;
+        regs.frame.sp = frame_address;
+        regs.frame.ra = sigtramp;
+        regs.frame.a0 = signal.number as u64;
+        regs.frame.a1 = frame_address + FRAME_SIGINFO as u64;
+        regs.frame.a2 = frame_address + FRAME_UCONTEXT as u64;
+
+        thread.lock().on_altstack = use_altstack;
+        Ok(())
+    }
+
+    pub fn restore_frame(task: &sched::TaskRef, regs: &mut UserRegs) -> Result<(), VfsError> {
+        let frame_address = regs.frame.sp;
+        if frame_address & 15 != 0 {
+            return Err(VfsError::Fault);
+        }
+        let frame = uaccess::read_vec(frame_address, RT_SIGFRAME_SIZE, RT_SIGFRAME_SIZE)?;
+        let old_blocked =
+            get_u64(&frame, FRAME_UCONTEXT + UC_SIGMASK) & !(SIGKILL_MASK | SIGSTOP_MASK);
+        let mc = FRAME_UCONTEXT + UC_MCONTEXT;
+        let r = |i: usize| get_u64(&frame, mc + SC_REGS + i * 8);
+        regs.frame.sepc = r(0);
+        regs.frame.ra = r(1);
+        regs.frame.sp = r(2);
+        regs.frame.gp = r(3);
+        regs.frame.tp = r(4);
+        regs.frame.t0 = r(5);
+        regs.frame.t1 = r(6);
+        regs.frame.t2 = r(7);
+        regs.frame.s0 = r(8);
+        regs.frame.s1 = r(9);
+        regs.frame.a0 = r(10);
+        regs.frame.a1 = r(11);
+        regs.frame.a2 = r(12);
+        regs.frame.a3 = r(13);
+        regs.frame.a4 = r(14);
+        regs.frame.a5 = r(15);
+        regs.frame.a6 = r(16);
+        regs.frame.a7 = r(17);
+        regs.frame.s2 = r(18);
+        regs.frame.s3 = r(19);
+        regs.frame.s4 = r(20);
+        regs.frame.s5 = r(21);
+        regs.frame.s6 = r(22);
+        regs.frame.s7 = r(23);
+        regs.frame.s8 = r(24);
+        regs.frame.s9 = r(25);
+        regs.frame.s10 = r(26);
+        regs.frame.s11 = r(27);
+        regs.frame.t3 = r(28);
+        regs.frame.t4 = r(29);
+        regs.frame.t5 = r(30);
+        regs.frame.t6 = r(31);
+
+        if task.fpu_size() >= 264 {
+            let mut image = [0u8; 264];
+            image[..260].copy_from_slice(&frame[mc + SC_FPREGS..mc + SC_FPREGS + 260]);
+            let _ = task.restore_fpu_image(&image);
+        }
+
+        let thread = task.thread_signals();
+        let mut state = thread.lock();
+        state.blocked = old_blocked;
+        state.on_altstack = state.altstack_flags & SS_DISABLE == 0
+            && state.altstack_sp != 0
+            && regs.frame.sp >= state.altstack_sp
+            && regs.frame.sp < state.altstack_sp.saturating_add(state.altstack_size);
+        if let Some(mask) = state.sigsuspend_restore.take() {
+            state.blocked = mask & !(SIGKILL_MASK | SIGSTOP_MASK);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+pub use riscv64::{UserRegs, restore_frame, setup_frame};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DefaultAction {
     Ignore,
@@ -1114,7 +1549,6 @@ fn terminate_group(task: &sched::TaskRef, signal: u32, core: bool) -> ! {
     crate::sched::exit(status)
 }
 
-#[cfg(target_arch = "x86_64")]
 fn stop_current(task: &sched::TaskRef, signal: u32) {
     let stats = task.stats();
     let thread = task.thread_signals();
@@ -1140,7 +1574,6 @@ fn stop_current(task: &sched::TaskRef, signal: u32) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn deliver(task: &sched::TaskRef, mut regs: UserRegs) -> Option<UserRegs> {
     loop {
         let Some((signal, action)) = take_pending(task) else {
@@ -1217,10 +1650,63 @@ pub fn deliver_on_interrupt(frame: &mut crate::arch::InterruptFrame) {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn deliver_on_syscall_return(_frame: &mut ()) {}
+pub fn deliver_on_syscall_return(frame: &mut crate::arch::TrapFrame) {
+    let Some(task) = sched::current() else {
+        return;
+    };
+    if let Some(regs) = deliver(&task, UserRegs::from_trap(frame)) {
+        regs.to_trap(frame);
+    } else {
+        let thread = task.thread_signals();
+        let mut state = thread.lock();
+        if let Some(mask) = state.sigsuspend_restore.take() {
+            state.blocked = mask & !(SIGKILL_MASK | SIGSTOP_MASK);
+        }
+    }
+}
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn deliver_on_interrupt(_frame: &mut ()) {}
+pub fn deliver_on_interrupt(frame: &mut crate::arch::TrapFrame) {
+    let Some(task) = sched::current() else {
+        return;
+    };
+    if let Some(regs) = deliver(&task, UserRegs::from_trap(frame)) {
+        regs.to_trap(frame);
+    }
+}
+
+/// Deliver a synchronous hardware fault (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP),
+/// following Linux `force_sig_fault`: if the process installed an unblocked
+/// handler, invoke it with `si_addr = fault_addr`; otherwise terminate the group.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn deliver_sync_fault(frame: &mut crate::arch::TrapFrame, sig: u32, fault_addr: u64) {
+    let Some(task) = sched::current() else {
+        crate::syscall::set_last_user_exit_code(128 + sig as i32);
+        crate::sched::exit(sig as i32 | 0x80);
+    };
+    let action = task.signals().action(sig);
+    let blocked = task.thread_signals().lock().blocked;
+    let is_blocked = blocked & signal_bit(sig) != 0;
+    if action.handler > SIG_IGN && !is_blocked {
+        let mut regs = UserRegs::from_trap(frame);
+        let signal = Signal::fault(sig, fault_addr);
+        if setup_frame(&task, &mut regs, signal, action, blocked).is_ok() {
+            update_blocked(&task, sig, action);
+            if action.flags & SA_RESETHAND != 0 {
+                task.signals().set_action(sig, SigAction::default());
+            }
+            regs.to_trap(frame);
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    let (ip, sp) = (frame.elr, frame.sp);
+    #[cfg(target_arch = "riscv64")]
+    let (ip, sp) = (frame.sepc, frame.sp);
+    crate::user::uaccess::report_fatal_fault(fault_addr, ip, sp);
+    crate::syscall::set_last_user_exit_code(128 + sig as i32);
+    terminate_group(&task, sig, true);
+}
 
 /// Restore the frame saved by `setup_frame`; called with IRQs disabled.
 #[cfg(target_arch = "x86_64")]
@@ -1235,12 +1721,29 @@ pub fn rt_sigreturn(frame: &mut crate::arch::SyscallFrame) {
     regs.to_syscall(frame);
 }
 
+/// Restore the frame saved by `setup_frame`; called with IRQs disabled.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn rt_sigreturn(frame: &mut crate::arch::TrapFrame) {
+    let Some(task) = sched::current() else {
+        return;
+    };
+    let mut regs = UserRegs::from_trap(frame);
+    if restore_frame(&task, &mut regs).is_err() {
+        terminate_group(&task, SIGSEGV, true);
+    }
+    regs.to_trap(frame);
+}
+
 // ---- system calls ----------------------------------------------------------
+// Kernel `struct sigaction` ABI (`include/linux/signal_types.h` +
+// `include/uapi/asm-generic/signal.h`):
+// - x86_64 & aarch64 define SA_RESTORER: [handler(8), flags(8), restorer(8), mask(8)] = 32 bytes.
+// - riscv64 omits SA_RESTORER:           [handler(8), flags(8), mask(8)]              = 24 bytes.
 
 fn read_action(address: u64) -> Result<SigAction, VfsError> {
-    let bytes = uaccess::read_vec(address, 32, 32)?;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
+        let bytes = uaccess::read_vec(address, 32, 32)?;
         Ok(SigAction {
             handler: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
             flags: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
@@ -1248,34 +1751,36 @@ fn read_action(address: u64) -> Result<SigAction, VfsError> {
             mask: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
         })
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "riscv64")]
     {
+        let bytes = uaccess::read_vec(address, 24, 24)?;
         Ok(SigAction {
             handler: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
-            mask: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as u64,
-            restorer: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+            flags: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            restorer: 0,
+            mask: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
         })
     }
 }
 
 fn write_action(address: u64, action: &SigAction) -> Result<(), VfsError> {
-    let mut bytes = [0u8; 32];
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
+        let mut bytes = [0u8; 32];
         bytes[0..8].copy_from_slice(&action.handler.to_le_bytes());
         bytes[8..16].copy_from_slice(&action.flags.to_le_bytes());
         bytes[16..24].copy_from_slice(&action.restorer.to_le_bytes());
         bytes[24..32].copy_from_slice(&action.mask.to_le_bytes());
+        uaccess::write(address, &bytes)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "riscv64")]
     {
+        let mut bytes = [0u8; 24];
         bytes[0..8].copy_from_slice(&action.handler.to_le_bytes());
-        bytes[8..16].copy_from_slice(&action.mask.to_le_bytes());
-        bytes[16..20].copy_from_slice(&(action.flags as u32).to_le_bytes());
-        bytes[24..32].copy_from_slice(&action.restorer.to_le_bytes());
+        bytes[8..16].copy_from_slice(&action.flags.to_le_bytes());
+        bytes[16..24].copy_from_slice(&action.mask.to_le_bytes());
+        uaccess::write(address, &bytes)
     }
-    uaccess::write(address, &bytes)
 }
 
 pub fn rt_sigaction(signo: u64, act: u64, oldact: u64, sigsetsize: u64) -> i64 {

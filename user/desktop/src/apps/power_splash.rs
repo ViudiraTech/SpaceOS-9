@@ -574,7 +574,14 @@ fn draw_frame_win98(
         Face::Bold,
     );
 
-    icons::draw(canvas, Icon::SpaceLogo, dialog.x + 22, tb.bottom() + 18, 42, None);
+    icons::draw(
+        canvas,
+        Icon::SpaceLogo,
+        dialog.x + 22,
+        tb.bottom() + 18,
+        42,
+        None,
+    );
     let heading = if tailer.done {
         if is_reboot {
             "即将重新启动计算机…"
@@ -899,7 +906,15 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut show_logs = false;
     let start = Instant::now();
 
-    draw_frame(&mut canvas, &mut text, &theme, action, 0.0, &tailer, show_logs);
+    draw_frame(
+        &mut canvas,
+        &mut text,
+        &theme,
+        action,
+        0.0,
+        &tailer,
+        show_logs,
+    );
     let _ = x.put_canvas(win, &canvas, canvas.bounds());
     x.map(win)?;
     x.raise(win)?;

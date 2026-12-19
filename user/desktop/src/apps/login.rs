@@ -198,7 +198,12 @@ fn draw_login(
     canvas.clear(theme.window);
     let bw = theme.window_border_width();
     let th = theme.titlebar_height();
-    let content = Rect::new(bw, th, (w - bw * 2).max(1), (canvas.height as i32 - th - bw).max(1));
+    let content = Rect::new(
+        bw,
+        th,
+        (w - bw * 2).max(1),
+        (canvas.height as i32 - th - bw).max(1),
+    );
 
     let card = Rect::new(content.x + 18, content.y + 16, content.w - 36, 152);
     ui::card(canvas, theme, card);

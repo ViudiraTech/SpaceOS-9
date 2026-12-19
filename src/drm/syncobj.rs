@@ -431,12 +431,24 @@ pub(crate) fn ioctl(file: &File, arg: &mut Ioctl) -> Result<(), VfsError> {
             destination.insert(arg.u64(16), fence)
         }
         SYNCOBJ_WAIT | SYNCOBJ_TIMELINE_WAIT => {
+            // Linux drm_syncobj.c:
+            //   WAIT_ALL = 1, WAIT_FOR_SUBMIT = 2, WAIT_AVAILABLE = 4 (timeline only),
+            //   WAIT_DEADLINE = 8 (scheduling hint).
+            const WAIT_ALL: u32 = 1;
+            const WAIT_FOR_SUBMIT: u32 = 2;
+            const WAIT_AVAILABLE: u32 = 4;
+            const WAIT_DEADLINE: u32 = 8;
             let timeline = arg.nr == SYNCOBJ_TIMELINE_WAIT;
             let count = arg.u32(if timeline { 24 } else { 16 }) as usize;
             let flags = arg.u32(if timeline { 28 } else { 20 });
+            let allowed = if timeline {
+                WAIT_ALL | WAIT_FOR_SUBMIT | WAIT_AVAILABLE | WAIT_DEADLINE
+            } else {
+                WAIT_ALL | WAIT_FOR_SUBMIT | WAIT_DEADLINE
+            };
             if count == 0
                 || count > 4096
-                || flags & !7 != 0
+                || flags & !allowed != 0
                 || arg.u32(if timeline { 36 } else { 28 }) != 0
             {
                 return Err(VfsError::InvalidArgument);
@@ -449,26 +461,27 @@ pub(crate) fn ioctl(file: &File, arg: &mut Ioctl) -> Result<(), VfsError> {
             };
             let timeout = arg.u64(if timeline { 16 } else { 8 }) as i64;
             let device = file.device().clone();
+            let allow_unsubmitted = flags & (WAIT_FOR_SUBMIT | WAIT_AVAILABLE) != 0;
             let first = loop {
                 let seen = fence_events();
                 let mut ready = 0;
                 let mut first = 0;
                 for (index, (object, point)) in objects.iter().zip(&points).enumerate() {
                     if let Some(fence) = object.fence(*point) {
-                        // WAIT_AVAILABLE (4): a fence being attached is enough.
-                        if flags & 4 != 0 || fence.status() != 0 {
+                        // WAIT_AVAILABLE: a fence materialized at >= point is enough.
+                        if flags & WAIT_AVAILABLE != 0 || fence.status() != 0 {
                             if ready == 0 {
                                 first = index;
                             }
                             ready += 1;
                         }
-                    } else if flags & 2 == 0 {
-                        // No fence and not WAIT_FOR_SUBMIT.
+                    } else if !allow_unsubmitted {
+                        // No fence and neither WAIT_FOR_SUBMIT nor WAIT_AVAILABLE.
                         return Err(VfsError::InvalidArgument);
                     }
                 }
                 // WAIT_ALL (1) or any.
-                if flags & 1 != 0 && ready == count || flags & 1 == 0 && ready != 0 {
+                if flags & WAIT_ALL != 0 && ready == count || flags & WAIT_ALL == 0 && ready != 0 {
                     break first;
                 }
                 if timeout >= 0

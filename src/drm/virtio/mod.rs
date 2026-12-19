@@ -246,7 +246,9 @@ impl Gpu {
         let aligned = super_align(size)?;
         let pages = Self::backing(size)?;
         let id = Self::id(&self.next_resource)?;
-        self.call(0x101, 0, &[id, 2, width, height], 24)?;
+        // Match Linux virtio_gpu_mode_dumb_create: B8G8R8A8_UNORM (1) preserves
+        // alpha for 32-bit ARGB dumb cursor buffers while staying XRGB-compatible.
+        self.call(0x101, 0, &[id, 1, width, height], 24)?;
         if let Err(e) = self.attach(id, &pages) {
             let _ = self.call(0x102, 0, &[id, 0], 24);
             return Err(e);
@@ -259,6 +261,7 @@ impl Gpu {
             pages,
             host: None,
             blob_mem: 0,
+            dumb: true,
             width,
             height,
             stride,
@@ -301,6 +304,7 @@ impl Gpu {
             pages,
             host: None,
             blob_mem: 0,
+            dumb: false,
             width: arg.r32(12)?,
             height: arg.r32(16)?,
             stride: arg.r32(52)?,
@@ -465,6 +469,7 @@ impl Gpu {
             pages,
             host,
             blob_mem: memory,
+            dumb: memory == 1,
             width: 0,
             height: 0,
             stride: 0,
@@ -718,6 +723,9 @@ pub struct Resource {
     pages: Vec<Dma>,
     host: Option<HostMapping>,
     pub blob_mem: u32,
+    /// True for 2D dumb/guest buffers that need TRANSFER_TO_HOST_2D on scanout;
+    /// false for 3D VirGL/host3d resources whose contents already live on host GPU.
+    pub dumb: bool,
     pub width: u32,
     pub height: u32,
     pub stride: u32,

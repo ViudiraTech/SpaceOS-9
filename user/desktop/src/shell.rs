@@ -14,12 +14,12 @@
 //! search) and notification toasts, synchronized live with `uxconfd`.
 
 use crate::compositor::{
-    attach_window_pixmap, blit_scaled_window, blit_window_pixels_split, capture_dirty_windows,
-    capture_one_window, composite_shell_layer, compute_thumb_popup, detach_window_resources,
-    draw_aero_peek_sheet, draw_alt_tab_hud, draw_flip3d_scene, draw_thumb_preview, lerp_rect,
-    paint_shell_glass_region, scaled_rect_around_center, window_damage_bounds, AltTabState,
-    AnimKind, ClosingGhost, CompWindow, Compositor, Flip3dState, SnapZone, SwitcherEntry,
-    WindowAnim,
+    active_aero_blur_radius, attach_window_pixmap, blit_scaled_window, blit_window_pixels_split,
+    capture_dirty_windows, capture_one_window, composite_shell_layer, compute_thumb_popup,
+    detach_window_resources, draw_aero_peek_sheet, draw_alt_tab_hud, draw_flip3d_scene,
+    draw_thumb_preview, lerp_rect, paint_shell_glass_region, scaled_rect_around_center,
+    window_damage_bounds, AltTabState, AnimKind, ClosingGhost, CompWindow, Compositor, Flip3dState,
+    SnapZone, SwitcherEntry, WindowAnim,
 };
 use crate::ddm::wire::PowerAction;
 use crate::desktop_entries::{
@@ -28,15 +28,13 @@ use crate::desktop_entries::{
 use crate::draw::{mix, BlurScratch, Canvas, Rect, RectRegion, Sprite};
 use crate::icons::{self, Icon};
 use crate::start_screen::{ShellConfigHost, StartAction, StartScreenState};
-use spime::client::SpimeClient;
-use spime::proto::DaemonReply;
 use crate::text::{Face, TextGlow, TextRenderer};
 use crate::theme::{Theme, VORTEX_TITLEBAR_HEIGHT};
 use crate::ui;
-use crate::vortex::{
-    draw_space_start_orb, draw_vortex_frame_chrome_cached, smootherstep, AERO_BLUR_RADIUS,
-};
+use crate::vortex::{draw_space_start_orb, draw_vortex_frame_chrome_cached, smootherstep};
 use crate::x11::{CursorKind, Key, Result, X};
+use spime::client::SpimeClient;
+use spime::proto::DaemonReply;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -616,8 +614,7 @@ fn draw_menu_scrollbar(
         (list_vp.h - 8).max(12),
     );
     canvas.rounded_rect(track, 2, theme.panel_border, 0.35);
-    let thumb_h =
-        ((track.h as f32 * list_vp.h as f32 / total_h as f32) as i32).clamp(22, track.h);
+    let thumb_h = ((track.h as f32 * list_vp.h as f32 / total_h as f32) as i32).clamp(22, track.h);
     let max_scroll = (total_h - list_vp.h).max(1);
     let max_offset = (track.h - thumb_h).max(0);
     let thumb_y = track.y
@@ -642,7 +639,12 @@ fn custom_menu_viewport(sm: &crate::theme::StartMenuSkin) -> Rect {
     let body_top = sm.header_height + 4;
     let left_w = (sm.width / 2 + 6).clamp(180, sm.width - 140);
     let search_r = custom_menu_search_rect(sm);
-    Rect::new(4, body_top, (left_w - 6).max(80), (search_r.y - 28 - body_top).max(40))
+    Rect::new(
+        4,
+        body_top,
+        (left_w - 6).max(80),
+        (search_r.y - 28 - body_top).max(40),
+    )
 }
 
 fn vortex_menu_search_rect() -> Rect {
@@ -666,12 +668,7 @@ fn custom_menu_row_rect(sm: &crate::theme::StartMenuSkin, index: usize) -> Rect 
     let body_top = sm.header_height + 8;
     let left_w = (sm.width / 2 + 6).clamp(180, sm.width - 140);
     let extra_gap = if index >= 2 { 8 } else { 0 };
-    Rect::new(
-        8,
-        body_top + index as i32 * 44 + extra_gap,
-        left_w - 14,
-        42,
-    )
+    Rect::new(8, body_top + index as i32 * 44 + extra_gap, left_w - 14, 42)
 }
 
 fn custom_menu_search_rect(sm: &crate::theme::StartMenuSkin) -> Rect {
@@ -693,9 +690,7 @@ fn custom_menu_place_rect(sm: &crate::theme::StartMenuSkin, index: usize) -> Rec
     )
 }
 
-fn custom_menu_footer_rects(
-    sm: &crate::theme::StartMenuSkin,
-) -> (Rect, Rect, Rect, Rect, Rect) {
+fn custom_menu_footer_rects(sm: &crate::theme::StartMenuSkin) -> (Rect, Rect, Rect, Rect, Rect) {
     let fy = sm.height - sm.footer_height + (sm.footer_height - 28) / 2;
     let power_off = Rect::new(sm.width - 108, fy, 98, 28);
     let reboot = Rect::new(sm.width - 182, fy, 68, 28);
@@ -876,14 +871,7 @@ impl TaskbarLayout {
         show_pinned: bool,
         is_vortex: bool,
     ) -> Self {
-        Self::compute_with_start(
-            screen_w,
-            panel_h,
-            tray_w,
-            show_pinned,
-            is_vortex,
-            None,
-        )
+        Self::compute_with_start(screen_w, panel_h, tray_w, show_pinned, is_vortex, None)
     }
 
     fn compute_for_theme(
@@ -1128,12 +1116,7 @@ impl Shell {
         )?;
         x.set_wm_type(menu, x.atoms.net_wm_type_dialog)?;
         if !config.panel_start_fullscreen {
-            x.set_rounded_shape(
-                menu,
-                base_mw as u16,
-                base_mh as u16,
-                theme.radius_popup(),
-            )?;
+            x.set_rounded_shape(menu, base_mw as u16, base_mh as u16, theme.radius_popup())?;
         }
 
         // Bind global Start Screen, Alt+Tab, and Win+Tab Flip 3D shortcuts.
@@ -1649,7 +1632,11 @@ impl Shell {
             &uxconf::Value::String(next_hidden),
         );
         self.show_toast(
-            if currently_shown { "已从桌面移除" } else { "已添加到桌面" },
+            if currently_shown {
+                "已从桌面移除"
+            } else {
+                "已添加到桌面"
+            },
             &app.name,
         );
         let _ = self.draw_desktop();
@@ -1705,7 +1692,7 @@ impl Shell {
             .pinned_rect(self.panel_height(), index)
     }
 
-    fn apply_x11_settings(&self, prev: Option<&DesktopConfig>) {
+    fn apply_x11_settings(&mut self, prev: Option<&DesktopConfig>) {
         if prev.is_none_or(|p| p.mouse_left_handed != self.config.mouse_left_handed) {
             self.x.apply_pointer_mapping(self.config.mouse_left_handed);
         }
@@ -1734,7 +1721,20 @@ impl Shell {
             None => self.config.display_resolution != current_mode,
         };
         if res_changed {
+            let had_direct = self.comp.is_direct_gpu();
+            if had_direct {
+                self.comp.release_direct_lease(&self.x);
+            }
             apply_display_mode(&self.config.display_resolution);
+            if had_direct {
+                // Re-acquire lease if resolution stayed unchanged (if it changed,
+                // ConfigureNotify(root) will call handle_screen_resize and re-acquire).
+                let _ = self.x.sync();
+                let new_mode = format!("{}x{}", self.x.width, self.x.height);
+                if new_mode == current_mode {
+                    self.comp.ensure_direct_lease(&self.x);
+                }
+            }
         }
     }
 
@@ -2051,7 +2051,11 @@ impl Shell {
             "/theme/mode",
             uxconf::Value::String(self.config.mode.as_str().to_string()),
         );
-        self.persist_config_prop("appearance", "/theme/accent", uxconf::Value::String(accent_hex));
+        self.persist_config_prop(
+            "appearance",
+            "/theme/accent",
+            uxconf::Value::String(accent_hex),
+        );
         self.persist_config_prop(
             "desktop",
             "/backdrop/wallpaper",
@@ -2181,7 +2185,8 @@ impl Shell {
                 }
                 if self.comp.active {
                     let now_idle = Instant::now();
-                    if self.comp.is_dirty() || self.wm_drag.as_ref().is_some_and(|d| d.has_pending) {
+                    if self.comp.is_dirty() || self.wm_drag.as_ref().is_some_and(|d| d.has_pending)
+                    {
                         let budget = if self.wm_drag.is_some() {
                             Duration::from_millis(12)
                         } else {
@@ -2195,7 +2200,10 @@ impl Shell {
                     }
                     for cw in self.comps.values() {
                         if let Some(dl) = cw.resize_wait_until {
-                            let rem = dl.saturating_duration_since(now_idle).as_millis().clamp(1, 85) as i32;
+                            let rem = dl
+                                .saturating_duration_since(now_idle)
+                                .as_millis()
+                                .clamp(1, 85) as i32;
                             timeout = timeout.min(rem);
                         }
                     }
@@ -2264,11 +2272,23 @@ impl Shell {
                 }
             }
 
-            // Coalesce burst MotionNotify, ConfigureNotify & geometry ConfigureRequest events cleanly.
+            // Coalesce burst MotionNotify, ConfigureNotify, geometry ConfigureRequest,
+            // and XInput2/XFixes hardware cursor events cleanly.
+            let mut cursor_moved = false;
+            let mut cursor_shape_dirty = false;
             let mut events: Vec<Event> = Vec::with_capacity(raw.len());
             for ev in raw {
                 match &ev {
+                    Event::XinputRawMotion(_) => {
+                        cursor_moved = true;
+                        continue;
+                    }
+                    Event::XfixesCursorNotify(_) => {
+                        cursor_shape_dirty = true;
+                        continue;
+                    }
                     Event::MotionNotify(curr) => {
+                        cursor_moved = true;
                         if let Some(slot) = events
                             .iter_mut()
                             .rev()
@@ -2315,7 +2335,8 @@ impl Shell {
                         }
                     }
                     Event::ConfigureRequest(curr)
-                        if u16::from(curr.value_mask) & u16::from(ConfigWindow::STACK_MODE) == 0 =>
+                        if u16::from(curr.value_mask) & u16::from(ConfigWindow::STACK_MODE)
+                            == 0 =>
                     {
                         if let Some(prev) = events
                             .iter_mut()
@@ -2361,6 +2382,28 @@ impl Shell {
 
             for event in events {
                 self.handle(event)?;
+            }
+
+            let mut cursor_dirty_frame = false;
+            if self.comp.is_direct_gpu() {
+                if cursor_shape_dirty {
+                    if let Some(ref mut d) = self.comp.direct {
+                        if d.sync_cursor_image(&self.x) {
+                            cursor_dirty_frame = true;
+                        }
+                    }
+                } else if cursor_moved {
+                    if let Some((rx, ry, _)) = self.x.query_pointer_root() {
+                        if let Some(ref mut d) = self.comp.direct {
+                            if d.move_cursor(i32::from(rx), i32::from(ry)) {
+                                cursor_dirty_frame = true;
+                            }
+                        }
+                    }
+                }
+                if cursor_dirty_frame {
+                    self.comp.mark_full_dirty();
+                }
             }
 
             let now = Instant::now();
@@ -2426,6 +2469,7 @@ impl Shell {
 
             if self.comp.active {
                 let pre_anim_dirty = self.active_anim_dirty_bounds();
+                let prev_ghosts: Vec<Window> = self.comp.ghosts.iter().map(|g| g.window).collect();
                 let mut win_anims: Vec<Option<WindowAnim>> = self
                     .z_stack
                     .iter()
@@ -2441,6 +2485,17 @@ impl Shell {
                     start_orb_hov,
                     &mut win_anims,
                 );
+                if !prev_ghosts.is_empty() {
+                    if let Some(ref mut direct) = self.comp.direct {
+                        for gw in prev_ghosts {
+                            if !self.comps.contains_key(&gw)
+                                && !self.comp.ghosts.iter().any(|g| g.window == gw)
+                            {
+                                direct.evict_window(gw);
+                            }
+                        }
+                    }
+                }
                 comp_animating = tick_out.animating;
                 for (&w, anim) in self.z_stack.iter().zip(win_anims.into_iter()) {
                     if let Some(cw) = self.comps.get_mut(&w) {
@@ -2454,8 +2509,10 @@ impl Shell {
                 self.mark_tick_dirty(tick_out, pre_anim_dirty);
                 let frame_elapsed = now.duration_since(self.last_composite);
                 let drag_due = self.wm_drag.is_some() && frame_elapsed >= Duration::from_millis(12);
+                let min_interval = if cursor_dirty_frame { 8 } else { 14 };
                 let non_drag_due = self.wm_drag.is_none()
-                    && (frame_elapsed >= Duration::from_millis(14) || tick_out.peek_or_flip_changed);
+                    && (frame_elapsed >= Duration::from_millis(min_interval)
+                        || tick_out.peek_or_flip_changed);
                 if drag_due {
                     self.apply_pending_wm_drag()?;
                     self.composite_frame()?;
@@ -2670,7 +2727,12 @@ impl Shell {
                         if (or_flag || e.override_redirect) && viewable && ww > 0 && wh > 0 {
                             self.track_override_window(
                                 e.window,
-                                Rect::new(i32::from(wx), i32::from(wy), i32::from(ww), i32::from(wh)),
+                                Rect::new(
+                                    i32::from(wx),
+                                    i32::from(wy),
+                                    i32::from(ww),
+                                    i32::from(wh),
+                                ),
                                 depth,
                             );
                         }
@@ -2999,17 +3061,15 @@ impl Shell {
                     if let Some(r) = thumb_rect {
                         self.comp.mark_dirty(r);
                     }
-                    let over_other_btn = self
-                        .taskbar_local_coords(e.root_x, e.root_y)
-                        .is_some_and(|(tx, ty)| match self.taskbar_hit(tx, ty) {
-                            Hit::Window(idx) => self
-                                .comp
-                                .thumb
-                                .as_ref()
-                                .is_some_and(|t| t.win_index != idx),
-                            Hit::None => false,
-                            _ => true,
-                        });
+                    let over_other_btn =
+                        self.taskbar_local_coords(e.root_x, e.root_y)
+                            .is_some_and(|(tx, ty)| match self.taskbar_hit(tx, ty) {
+                                Hit::Window(idx) => {
+                                    self.comp.thumb.as_ref().is_some_and(|t| t.win_index != idx)
+                                }
+                                Hit::None => false,
+                                _ => true,
+                            });
                     if over_other_btn {
                         self.close_thumb()?;
                     } else if self.comp.thumb.is_some() {
@@ -3360,7 +3420,11 @@ impl Shell {
                             Hit::Window(idx) => {
                                 if let Some(m) = self.windows.get(idx) {
                                     let win = m.window;
-                                    if self.comp.thumb.as_ref().is_some_and(|t| t.target_window == win)
+                                    if self
+                                        .comp
+                                        .thumb
+                                        .as_ref()
+                                        .is_some_and(|t| t.target_window == win)
                                     {
                                         self.comp.thumb_leave_at = None;
                                     } else if self
@@ -3371,7 +3435,10 @@ impl Shell {
                                     {
                                         self.open_thumb(idx)?;
                                     } else if self.comp.thumb.is_none()
-                                        && !self.comp.thumb_hover_start.is_some_and(|(i, _)| i == idx)
+                                        && !self
+                                            .comp
+                                            .thumb_hover_start
+                                            .is_some_and(|(i, _)| i == idx)
                                     {
                                         self.comp.thumb_hover_start = Some((idx, Instant::now()));
                                     }
@@ -3477,8 +3544,8 @@ impl Shell {
                     sym: self.x.key_symbol(e.detail, state),
                 };
                 if self.menu_open && self.menu_confirm_power.is_none() {
-                    let wants_ime = !self.config.panel_start_fullscreen
-                        || self.start_screen.wants_ime();
+                    let wants_ime =
+                        !self.config.panel_start_fullscreen || self.start_screen.wants_ime();
                     self.menu_ime_focused = wants_ime;
                     if wants_ime {
                         if let Some(reply) = self.ime_client.key_event(
@@ -3623,11 +3690,8 @@ impl Shell {
                                     sn.target_rect(i32::from(self.x.width), wt, wh);
                             }
                             if let Some(sr) = prev_sr.or(self.comp.snap_rect) {
-                                let merged = self
-                                    .comp
-                                    .snap_rect
-                                    .map_or(sr, |nr| sr.union(nr))
-                                    .expand(20);
+                                let merged =
+                                    self.comp.snap_rect.map_or(sr, |nr| sr.union(nr)).expand(20);
                                 self.comp.mark_dirty(merged);
                             } else {
                                 self.comp.mark_full_dirty();
@@ -3821,11 +3885,17 @@ impl Shell {
             i32::from(self.windows[win_idx].height),
         );
         let btn_local = self.window_button_rect(win_idx);
-        let btn_screen = Rect::new(btn_local.x, self.taskbar_y() + btn_local.y, btn_local.w, btn_local.h);
+        let btn_screen = Rect::new(
+            btn_local.x,
+            self.taskbar_y() + btn_local.y,
+            btn_local.w,
+            btn_local.h,
+        );
         if self.comp.active {
             if let Some(cw) = self.comps.get_mut(&window) {
                 if cw.has_pixels && !cw.pixels.is_empty() {
                     self.comp.ghosts.push(ClosingGhost {
+                        window,
                         pixels: cw.pixels.clone(),
                         pw: cw.pw,
                         ph: cw.ph,
@@ -3849,11 +3919,7 @@ impl Shell {
                 .rev()
                 .copied()
                 .find(|&zw| {
-                    zw != window
-                        && self
-                            .windows
-                            .iter()
-                            .any(|w| w.window == zw && !w.minimized)
+                    zw != window && self.windows.iter().any(|w| w.window == zw && !w.minimized)
                 })
                 .or_else(|| {
                     self.windows
@@ -3899,6 +3965,7 @@ impl Shell {
         if let Some(mut cw) = self.comps.remove(&window) {
             if self.comp.active && !m.minimized && cw.has_pixels && !cw.pixels.is_empty() {
                 self.comp.ghosts.push(ClosingGhost {
+                    window,
                     pixels: std::mem::take(&mut cw.pixels),
                     pw: cw.pw,
                     ph: cw.ph,
@@ -3913,6 +3980,8 @@ impl Shell {
                     start: Instant::now(),
                     duration_ms: 170,
                 });
+            } else if let Some(ref mut direct) = self.comp.direct {
+                direct.evict_window(window);
             }
             detach_window_resources(&self.x, &mut cw);
             let close_rect = Rect::new(
@@ -3974,7 +4043,14 @@ impl Shell {
             .windows
             .iter()
             .find(|w| w.window == window && !w.minimized)
-            .map(|w| (i32::from(w.x), i32::from(w.y), i32::from(w.width), i32::from(w.height)))
+            .map(|w| {
+                (
+                    i32::from(w.x),
+                    i32::from(w.y),
+                    i32::from(w.width),
+                    i32::from(w.height),
+                )
+            })
         else {
             return Ok(());
         };
@@ -4059,11 +4135,7 @@ impl Shell {
                     self.comp.snap_rect = zone.target_rect(scr_w, work_top, work_h);
                 }
                 if let Some(sr) = prev_sr.or(self.comp.snap_rect) {
-                    let merged = self
-                        .comp
-                        .snap_rect
-                        .map_or(sr, |nr| sr.union(nr))
-                        .expand(20);
+                    let merged = self.comp.snap_rect.map_or(sr, |nr| sr.union(nr)).expand(20);
                     self.comp.mark_dirty(merged);
                 }
             }
@@ -4217,7 +4289,9 @@ impl Shell {
                 let scr_w = i32::from(self.x.width);
                 let (work_top, work_h) = self.work_area_vertical();
                 let (sx, sy, sw, sh, zone_code) = match zone {
-                    SnapZone::Maximize => (0i16, work_top as i16, scr_w as u16, work_h as u16, 3u32),
+                    SnapZone::Maximize => {
+                        (0i16, work_top as i16, scr_w as u16, work_h as u16, 3u32)
+                    }
                     SnapZone::Left => {
                         let half = (scr_w / 2).max(200);
                         (0i16, work_top as i16, half as u16, work_h as u16, 1u32)
@@ -4234,8 +4308,8 @@ impl Shell {
                     }
                     SnapZone::None => (0, 0, 0, 0, 0),
                 };
-                let packed_xy =
-                    (u32::from(drag.orig_x as i16 as u16) << 16) | u32::from(drag.orig_y as i16 as u16);
+                let packed_xy = (u32::from(drag.orig_x as i16 as u16) << 16)
+                    | u32::from(drag.orig_y as i16 as u16);
                 let packed_wh =
                     (u32::from(drag.orig_w as u16) << 16) | u32::from(drag.orig_h as u16);
                 let _ = self.x.send_window_notify_data(
@@ -4259,7 +4333,8 @@ impl Shell {
                     m.y = sy;
                     m.width = sw;
                     m.height = sh;
-                    let new_rect = Rect::new(i32::from(sx), i32::from(sy), i32::from(sw), i32::from(sh));
+                    let new_rect =
+                        Rect::new(i32::from(sx), i32::from(sy), i32::from(sw), i32::from(sh));
                     if self.comp.active {
                         snap_dirty = Some(
                             window_damage_bounds(old_rect, is_vortex, false)
@@ -4274,10 +4349,12 @@ impl Shell {
             }
         }
         if self.comp.active {
-            if matches!(
-                self.config.wm_compositor_quality,
-                CompositorQuality::Balanced | CompositorQuality::Quality
-            ) {
+            if crate::gpu3d::is_active()
+                || matches!(
+                    self.config.wm_compositor_quality,
+                    CompositorQuality::Balanced | CompositorQuality::Quality
+                )
+            {
                 if let Some((r, is_max)) = self
                     .windows
                     .iter()
@@ -4572,8 +4649,12 @@ impl Shell {
             self.x.map(window)?;
             if self.comp.active {
                 let btn_local = self.window_button_rect(win_idx);
-                let btn_screen =
-                    Rect::new(btn_local.x, self.taskbar_y() + btn_local.y, btn_local.w, btn_local.h);
+                let btn_screen = Rect::new(
+                    btn_local.x,
+                    self.taskbar_y() + btn_local.y,
+                    btn_local.w,
+                    btn_local.h,
+                );
                 if let Some(cw) = self.comps.get_mut(&window) {
                     let mw = self.windows[win_idx].width;
                     let mh = self.windows[win_idx].height;
@@ -5282,7 +5363,8 @@ impl Shell {
             self.present_menu()?;
             self.present_taskbar()?;
             self.x.focus(self.menu)?;
-            self.menu_ime_focused = !self.config.panel_start_fullscreen || self.start_screen.wants_ime();
+            self.menu_ime_focused =
+                !self.config.panel_start_fullscreen || self.start_screen.wants_ime();
             if self.menu_ime_focused {
                 self.ime_client.focus_in(self.menu);
                 if let Some((rx, ry, h)) = self.menu_ime_spot {
@@ -5697,8 +5779,16 @@ impl Shell {
         let sep_h = (h - 14).clamp(16, 26);
         let sep_y = (h - sep_h) / 2;
         if skin_opt.is_some() || is_vortex {
-            canvas.fill_alpha(Rect::new(layout.start_sep_x, sep_y, 1, sep_h), 0x0a1420, 0.30);
-            canvas.fill_alpha(Rect::new(layout.start_sep_x + 1, sep_y, 1, sep_h), 0xffffff, 0.38);
+            canvas.fill_alpha(
+                Rect::new(layout.start_sep_x, sep_y, 1, sep_h),
+                0x0a1420,
+                0.30,
+            );
+            canvas.fill_alpha(
+                Rect::new(layout.start_sep_x + 1, sep_y, 1, sep_h),
+                0xffffff,
+                0.38,
+            );
         } else {
             draw_etched_sep(canvas, &self.theme, layout.start_sep_x, sep_y, sep_h);
         }
@@ -5714,20 +5804,21 @@ impl Shell {
                 let hov_t = ui::animate_bool(rect, self.hover == Hit::Pinned(i), ui::MOTION_HOVER);
                 if let Some(skin) = skin_opt {
                     if pin_pressed {
-                        skin.taskbar
-                            .button_pressed
-                            .paint(canvas, rect, [skin.taskbar.button_radius; 4]);
+                        skin.taskbar.button_pressed.paint(
+                            canvas,
+                            rect,
+                            [skin.taskbar.button_radius; 4],
+                        );
                     } else if self.hover == Hit::Pinned(i) {
-                        skin.taskbar
-                            .button_hover
-                            .paint(canvas, rect, [skin.taskbar.button_radius; 4]);
+                        skin.taskbar.button_hover.paint(
+                            canvas,
+                            rect,
+                            [skin.taskbar.button_radius; 4],
+                        );
                     }
                 } else if is_win98 {
                     if pin_pressed {
-                        canvas.fill(
-                            rect,
-                            mix(self.theme.panel, self.theme.bevel_shadow, 0.14),
-                        );
+                        canvas.fill(rect, mix(self.theme.panel, self.theme.bevel_shadow, 0.14));
                         canvas.bevel_1px(rect, self.theme.bevel_shadow, self.theme.bevel_light);
                     } else if self.hover == Hit::Pinned(i) {
                         canvas.fill(rect, self.theme.panel_hover);
@@ -5765,8 +5856,16 @@ impl Shell {
                 );
             }
             if skin_opt.is_some() || is_vortex {
-                canvas.fill_alpha(Rect::new(layout.pinned_sep_x, sep_y, 1, sep_h), 0x0a1420, 0.30);
-                canvas.fill_alpha(Rect::new(layout.pinned_sep_x + 1, sep_y, 1, sep_h), 0xffffff, 0.38);
+                canvas.fill_alpha(
+                    Rect::new(layout.pinned_sep_x, sep_y, 1, sep_h),
+                    0x0a1420,
+                    0.30,
+                );
+                canvas.fill_alpha(
+                    Rect::new(layout.pinned_sep_x + 1, sep_y, 1, sep_h),
+                    0xffffff,
+                    0.38,
+                );
             } else {
                 draw_etched_sep(canvas, &self.theme, layout.pinned_sep_x, sep_y, sep_h);
             }
@@ -5800,10 +5899,7 @@ impl Shell {
                     if is_active {
                         canvas.dither_checkerboard(rect, self.theme.panel, self.theme.bevel_light);
                     } else {
-                        canvas.fill(
-                            rect,
-                            mix(self.theme.panel, self.theme.bevel_shadow, 0.14),
-                        );
+                        canvas.fill(rect, mix(self.theme.panel, self.theme.bevel_shadow, 0.14));
                     }
                     ui::sunken_bevel(canvas, &self.theme, rect);
                     win_shift = 1;
@@ -5918,7 +6014,11 @@ impl Shell {
                 }
             } else if is_vortex {
                 if self.theme.is_dark() {
-                    if managed.minimized { 0xbccad8 } else { 0xf5f9fd }
+                    if managed.minimized {
+                        0xbccad8
+                    } else {
+                        0xf5f9fd
+                    }
                 } else if is_active {
                     0x0c1828
                 } else if managed.minimized {
@@ -5943,10 +6043,12 @@ impl Shell {
             if is_vortex {
                 let glow = TextGlow::aero_compact(self.theme.is_dark(), is_active);
                 canvas.with_clip(rect.inset(1), |c| {
-                    self.text.draw_glow(c, &label, label_x, label_y, 12.0, face, glow);
+                    self.text
+                        .draw_glow(c, &label, label_x, label_y, 12.0, face, glow);
                 });
             }
-            self.text.draw(canvas, &label, label_x, label_y, 12.0, fg, face);
+            self.text
+                .draw(canvas, &label, label_x, label_y, 12.0, fg, face);
         }
 
         // Right tray: IME toggle, wired network status, speaker volume icon, bell & clock.
@@ -6017,7 +6119,11 @@ impl Shell {
             }
         }
         let ime_fg = if let Some((t_fg, t_muted)) = tray_fg_override {
-            if !ime_on { t_muted } else { t_fg }
+            if !ime_on {
+                t_muted
+            } else {
+                t_fg
+            }
         } else if !ime_on {
             self.theme.text_muted
         } else if is_vortex {
@@ -6197,7 +6303,11 @@ impl Shell {
             bell.y + (bell.h - 18) / 2 + bell_shift,
             18,
             Some(if let Some((t_fg, t_muted)) = tray_fg_override {
-                if self.toast.is_some() { 0xffe066 } else { t_fg.max(t_muted) }
+                if self.toast.is_some() {
+                    0xffe066
+                } else {
+                    t_fg.max(t_muted)
+                }
             } else if self.toast.is_some() {
                 self.theme.accent
             } else {
@@ -6206,8 +6316,16 @@ impl Shell {
         );
         if !is_win98 {
             if is_vortex || tray_fg_override.is_some() {
-                canvas.fill_alpha(Rect::new(layout.clock_sep_x, sep_y, 1, sep_h), 0x0a1420, 0.25);
-                canvas.fill_alpha(Rect::new(layout.clock_sep_x + 1, sep_y, 1, sep_h), 0xffffff, 0.36);
+                canvas.fill_alpha(
+                    Rect::new(layout.clock_sep_x, sep_y, 1, sep_h),
+                    0x0a1420,
+                    0.25,
+                );
+                canvas.fill_alpha(
+                    Rect::new(layout.clock_sep_x + 1, sep_y, 1, sep_h),
+                    0xffffff,
+                    0.36,
+                );
             } else {
                 canvas.fill(
                     Rect::new(layout.clock_sep_x, sep_y, 1, sep_h),
@@ -6244,14 +6362,22 @@ impl Shell {
         let clock_fg = if let Some((t_fg, _)) = tray_fg_override {
             t_fg
         } else if is_vortex {
-            if self.theme.is_dark() { 0xf4f8fc } else { 0x0d1826 }
+            if self.theme.is_dark() {
+                0xf4f8fc
+            } else {
+                0x0d1826
+            }
         } else {
             self.theme.text
         };
         let date_fg = if let Some((_, t_muted)) = tray_fg_override {
             t_muted
         } else if is_vortex {
-            if self.theme.is_dark() { 0xc0d0e0 } else { 0x1e2c3e }
+            if self.theme.is_dark() {
+                0xc0d0e0
+            } else {
+                0x1e2c3e
+            }
         } else {
             self.theme.text_muted
         };
@@ -6272,17 +6398,45 @@ impl Shell {
             if is_vortex {
                 canvas.with_clip(clock_clip, |c| {
                     self.text.draw_right_with_glow(
-                        c, &time_str, right_x, mid - 2.0, 12.5, clock_fg, Face::Bold, clock_glow,
+                        c,
+                        &time_str,
+                        right_x,
+                        mid - 2.0,
+                        12.5,
+                        clock_fg,
+                        Face::Bold,
+                        clock_glow,
                     );
                     self.text.draw_right_with_glow(
-                        c, &date_str, right_x, mid + 13.0, 10.0, date_fg, Face::Ui, clock_glow,
+                        c,
+                        &date_str,
+                        right_x,
+                        mid + 13.0,
+                        10.0,
+                        date_fg,
+                        Face::Ui,
+                        clock_glow,
                     );
                 });
             } else {
-                self.text
-                    .draw_right(canvas, &time_str, right_x, mid - 2.0, 12.5, clock_fg, Face::Bold);
-                self.text
-                    .draw_right(canvas, &date_str, right_x, mid + 13.0, 10.0, date_fg, Face::Ui);
+                self.text.draw_right(
+                    canvas,
+                    &time_str,
+                    right_x,
+                    mid - 2.0,
+                    12.5,
+                    clock_fg,
+                    Face::Bold,
+                );
+                self.text.draw_right(
+                    canvas,
+                    &date_str,
+                    right_x,
+                    mid + 13.0,
+                    10.0,
+                    date_fg,
+                    Face::Ui,
+                );
             }
         } else if is_vortex {
             canvas.with_clip(clock_clip, |c| {
@@ -6315,7 +6469,11 @@ impl Shell {
             let sd_hov = ui::animate_bool(sd, self.hover == Hit::ShowDesktop, ui::MOTION_HOVER);
             canvas.fill_alpha(sd, 0xffffff, 0.14 + 0.28 * sd_hov);
             canvas.fill_alpha(Rect::new(sd.x, 1, 1, h - 2), 0x0a1420, 0.40);
-            canvas.fill_alpha(Rect::new(sd.x + 1, 1, 1, h - 2), 0xffffff, 0.45 + 0.30 * sd_hov);
+            canvas.fill_alpha(
+                Rect::new(sd.x + 1, 1, 1, h - 2),
+                0xffffff,
+                0.45 + 0.30 * sd_hov,
+            );
         }
     }
 
@@ -6347,12 +6505,20 @@ impl Shell {
 
         // Left pane: frosted crisp app list + recessed Win7 Search box.
         let left_pane = Rect::new(10, 10, 252, h - 20);
-        let left_bg = if self.theme.is_dark() { 0x162230 } else { 0xfafdff };
+        let left_bg = if self.theme.is_dark() {
+            0x162230
+        } else {
+            0xfafdff
+        };
         canvas.rounded_rect(left_pane, 5, left_bg, 0.94);
         canvas.rounded_border(
             left_pane,
             5,
-            if self.theme.is_dark() { 0x3a526c } else { 0x8aa2ba },
+            if self.theme.is_dark() {
+                0x3a526c
+            } else {
+                0x8aa2ba
+            },
             0.78,
             1,
         );
@@ -6431,12 +6597,23 @@ impl Shell {
         );
 
         // Right smoky Aero column: user emblem + place links + split Win7 power bar.
-        let right_fg = if self.theme.is_dark() { 0xf4f8fc } else { 0x0d1a2a };
+        let right_fg = if self.theme.is_dark() {
+            0xf4f8fc
+        } else {
+            0x0d1a2a
+        };
         let avatar_box = Rect::new(280, 14, 48, 48);
         canvas.rounded_rect(avatar_box, 6, 0xffffff, 0.35);
         canvas.rounded_border(avatar_box, 6, 0x0a1624, 0.45, 1);
         canvas.rounded_border(avatar_box.inset(1), 5, 0xffffff, 0.72, 1);
-        icons::draw(canvas, Icon::SpaceLogo, avatar_box.x + 8, avatar_box.y + 8, 32, None);
+        icons::draw(
+            canvas,
+            Icon::SpaceLogo,
+            avatar_box.x + 8,
+            avatar_box.y + 8,
+            32,
+            None,
+        );
 
         let identity = session_identity();
         let shown_id = self.text.truncate(&identity, 96.0, 13.0, Face::Bold);
@@ -6608,7 +6785,9 @@ impl Shell {
             None,
         );
         let identity = session_identity();
-        let shown_id = self.text.truncate(&identity, (w - 80) as f32, 14.5, Face::Bold);
+        let shown_id = self
+            .text
+            .truncate(&identity, (w - 80) as f32, 14.5, Face::Bold);
         let id_y = (sm.header_height / 2 + 5) as f32;
         if let Some(sh) = sm.header_text_shadow {
             self.text
@@ -6809,8 +6988,7 @@ impl Shell {
         // 3. Bottom Footer Bar with Iconic Square Logout / Reboot / Turn Off Computer Badges
         let footer_r = Rect::new(0, h - sm.footer_height, w, sm.footer_height);
         sm.footer_bg.paint(canvas, footer_r, [0, 0, bot_r, bot_r]);
-        let (logout, reboot, power_off, confirm_cancel, confirm_ok) =
-            custom_menu_footer_rects(sm);
+        let (logout, reboot, power_off, confirm_cancel, confirm_ok) = custom_menu_footer_rects(sm);
         if let Some(action) = self.menu_confirm_power {
             let (prompt, ok_label, ok_icon) = match action {
                 PowerAction::Reboot => ("确认重新启动计算机？", "重启", Icon::Refresh),
@@ -7224,6 +7402,7 @@ impl Shell {
         }
         if self.comp.active {
             self.comp.invalidate_desktop_blur();
+            self.comp.bump_layer(0, Some(area));
             self.comp.mark_dirty(area);
             return self.x.flush();
         }
@@ -7269,12 +7448,9 @@ impl Shell {
             dirty
         };
         if self.comp.active {
-            self.comp.mark_dirty(Rect::new(
-                area.x,
-                self.taskbar_y() + area.y,
-                area.w,
-                area.h,
-            ));
+            self.comp.bump_layer(1, Some(area));
+            self.comp
+                .mark_dirty(Rect::new(area.x, self.taskbar_y() + area.y, area.w, area.h));
             return Ok(());
         }
         self.x
@@ -7286,6 +7462,7 @@ impl Shell {
         let area = self.menu_canvas.bounds();
         self.menu_canvas.take_dirty();
         if self.comp.active {
+            self.comp.bump_layer(2, None);
             let r = if self.config.panel_start_fullscreen {
                 area
             } else {
@@ -7302,6 +7479,7 @@ impl Shell {
         let area = self.ctx_canvas.bounds();
         self.ctx_canvas.take_dirty();
         if self.comp.active {
+            self.comp.bump_layer(4, None);
             let (cx, cy) = self.ctx_pos;
             self.comp
                 .mark_dirty(Rect::new(i32::from(cx), i32::from(cy), area.w, area.h).expand(16));
@@ -7315,6 +7493,7 @@ impl Shell {
         let area = self.toast_canvas.bounds();
         self.toast_canvas.take_dirty();
         if self.comp.active {
+            self.comp.bump_layer(5, None);
             let tx = i32::from(self.x.width) - TOAST_WIDTH - 12;
             self.comp
                 .mark_dirty(Rect::new(tx, self.toast_y(), area.w, area.h).expand(28));
@@ -7466,6 +7645,7 @@ impl Shell {
         let area = self.vol_canvas.bounds();
         self.vol_canvas.take_dirty();
         if self.comp.active {
+            self.comp.bump_layer(3, None);
             let (vx, vy) = self.vol_popup_pos();
             self.comp
                 .mark_dirty(Rect::new(i32::from(vx), i32::from(vy), area.w, area.h).expand(16));
@@ -7537,8 +7717,13 @@ impl Shell {
         if tick_out.vol_changed {
             let (vx, vy) = self.vol_popup_pos();
             self.comp.mark_dirty(
-                Rect::new(i32::from(vx), i32::from(vy), VOL_POPUP_WIDTH, VOL_POPUP_HEIGHT)
-                    .expand(20),
+                Rect::new(
+                    i32::from(vx),
+                    i32::from(vy),
+                    VOL_POPUP_WIDTH,
+                    VOL_POPUP_HEIGHT,
+                )
+                .expand(20),
             );
         }
         if tick_out.toast_changed {
@@ -7635,6 +7820,9 @@ impl Shell {
         };
         let mut ov = self.override_wins.remove(pos);
         detach_window_resources(&self.x, &mut ov.cw);
+        if let Some(ref mut direct) = self.comp.direct {
+            direct.evict_window(window);
+        }
         if self.comp.active {
             self.comp.mark_dirty(ov.rect.expand(24));
         }
@@ -7691,7 +7879,10 @@ impl Shell {
                 } else {
                     window_damage_bounds(rect, is_vortex, is_max)
                 };
-                if !cw.has_pixels || is_thumb || exposed.intersects_rect(bounds.expand(AERO_BLUR_RADIUS)) {
+                if !cw.has_pixels
+                    || is_thumb
+                    || exposed.intersects_rect(bounds.expand(active_aero_blur_radius()))
+                {
                     self.capture_keep_buf.push(w);
                 }
                 if cw.has_pixels
@@ -7726,6 +7917,16 @@ impl Shell {
             )
         };
         for (win, local_area, first_capture) in captured {
+            if let Some(ref mut direct) = self.comp.direct {
+                if let Some(cw) = self.comps.get(&win).filter(|c| c.has_pixels) {
+                    let up = if first_capture {
+                        Rect::new(0, 0, cw.pw as i32, cw.ph as i32)
+                    } else {
+                        local_area
+                    };
+                    direct.upload_window_rect(win, &cw.pixels, cw.pw, cw.ph, up);
+                }
+            }
             if let Some((rect, is_max)) = self
                 .windows
                 .iter()
@@ -7735,11 +7936,12 @@ impl Shell {
                 let dmg = if first_capture {
                     window_damage_bounds(rect, is_vortex, is_max)
                 } else {
+                    let blur_r = active_aero_blur_radius();
                     Rect::new(
-                        rect.x + local_area.x - AERO_BLUR_RADIUS,
-                        rect.y + local_area.y - AERO_BLUR_RADIUS,
-                        local_area.w + AERO_BLUR_RADIUS * 2,
-                        local_area.h + AERO_BLUR_RADIUS * 2,
+                        rect.x + local_area.x - blur_r,
+                        rect.y + local_area.y - blur_r,
+                        local_area.w + blur_r * 2,
+                        local_area.h + blur_r * 2,
                     )
                 };
                 self.comp.mark_dirty(dmg);
@@ -7750,14 +7952,25 @@ impl Shell {
             if let Some((local_area, first_capture)) =
                 capture_one_window(&self.x, self.comp.shm_read.as_ref(), &mut ov.cw, now)
             {
+                if let Some(ref mut direct) = self.comp.direct {
+                    if ov.cw.has_pixels {
+                        let up = if first_capture {
+                            Rect::new(0, 0, ov.cw.pw as i32, ov.cw.ph as i32)
+                        } else {
+                            local_area
+                        };
+                        direct.upload_window_rect(ov.window, &ov.cw.pixels, ov.cw.pw, ov.cw.ph, up);
+                    }
+                }
                 let dmg = if first_capture {
                     ov.rect.expand(24)
                 } else {
+                    let blur_r = active_aero_blur_radius();
                     Rect::new(
-                        ov.rect.x + local_area.x - AERO_BLUR_RADIUS,
-                        ov.rect.y + local_area.y - AERO_BLUR_RADIUS,
-                        local_area.w + AERO_BLUR_RADIUS * 2,
-                        local_area.h + AERO_BLUR_RADIUS * 2,
+                        ov.rect.x + local_area.x - blur_r,
+                        ov.rect.y + local_area.y - blur_r,
+                        local_area.w + blur_r * 2,
+                        local_area.h + blur_r * 2,
                     )
                 };
                 self.comp.mark_dirty(dmg);
@@ -7766,6 +7979,16 @@ impl Shell {
 
         if !self.comp.is_dirty() || scr.is_empty() {
             return Ok(());
+        }
+
+        if self.comp.is_direct_gpu() {
+            self.comp.dirty.clear();
+            if self.composite_frame_gpu(now) {
+                self.last_composite = Instant::now();
+                return self.x.flush();
+            }
+            // Fall through cleanly to CPU compositor if a direct flip failed.
+            self.comp.mark_full_dirty();
         }
 
         let mut dirty_rects = std::mem::take(&mut self.dirty_rects_buf);
@@ -7779,10 +8002,15 @@ impl Shell {
             return Ok(());
         };
 
-        let (live_blur, with_sheen) = match self.config.wm_compositor_quality {
-            CompositorQuality::Quality => (true, true),
-            CompositorQuality::Balanced => (self.wm_drag.is_none(), true),
-            CompositorQuality::Fast => (false, false),
+        let full_aero = crate::gpu3d::is_active();
+        let (live_blur, with_sheen) = if full_aero {
+            (true, true)
+        } else {
+            match self.config.wm_compositor_quality {
+                CompositorQuality::Quality => (true, true),
+                CompositorQuality::Balanced => (self.wm_drag.is_none(), true),
+                CompositorQuality::Fast => (false, false),
+            }
         };
         if is_vortex || self.comp.flip3d.is_some() {
             self.comp.ensure_desktop_blur(&self.desktop_canvas);
@@ -7823,11 +8051,7 @@ impl Shell {
                     self.composite_override_windows(&mut dst, dirty_area, live_blur);
                 } else {
                     self.composite_scene_occlusion_culled(
-                        &mut dst,
-                        dirty_area,
-                        now,
-                        live_blur,
-                        with_sheen,
+                        &mut dst, dirty_area, now, live_blur, with_sheen,
                     );
                     dst.with_clip(dirty_area, |d| {
                         self.composite_ghosts(d, now);
@@ -7870,6 +8094,706 @@ impl Shell {
         flush_res
     }
 
+    /// Zero-readback Full-GPU Aero composition & direct KMS page flip.
+    fn composite_frame_gpu(&mut self, now: Instant) -> bool {
+        use crate::gpu3d::{
+            GpuFlip3dCard, GpuGhostItem, GpuOverrideItem, GpuPopupItem, GpuScene, GpuThumbWindow,
+            GpuWindowItem, ShellLayer,
+        };
+        use std::hash::{Hash, Hasher};
+
+        let is_vortex = self.theme.is_vortexglass();
+        let sw = i32::from(self.x.width);
+        let sh = i32::from(self.x.height);
+        let panel_top = self.config.panel_position == PanelPosition::Top;
+        let tb_rect = Rect::new(0, self.taskbar_y(), sw, self.panel_height());
+
+        // 1. Sync dirty shell canvases into host GPU VRAM (skipped when generation unchanged).
+        let desk_dirty = self.comp.desktop_gpu_dirty.take();
+        let tb_dirty = self.comp.taskbar_gpu_dirty.take();
+        let gens = self.comp.layer_gen;
+        {
+            let Some(ref mut direct) = self.comp.direct else {
+                return false;
+            };
+            direct.sync_layer(
+                ShellLayer::Desktop,
+                self.desktop_canvas.pixels(),
+                self.desktop_canvas.width,
+                self.desktop_canvas.height,
+                gens[0],
+                desk_dirty,
+            );
+            direct.sync_layer(
+                ShellLayer::Taskbar,
+                self.taskbar_canvas.pixels(),
+                self.taskbar_canvas.width,
+                self.taskbar_canvas.height,
+                gens[1],
+                tb_dirty,
+            );
+            if self.comp.menu_anim > 0.01 {
+                direct.sync_layer(
+                    ShellLayer::Menu,
+                    self.menu_canvas.pixels(),
+                    self.menu_canvas.width,
+                    self.menu_canvas.height,
+                    gens[2],
+                    None,
+                );
+            }
+            if self.comp.vol_anim > 0.01 {
+                direct.sync_layer(
+                    ShellLayer::Vol,
+                    self.vol_canvas.pixels(),
+                    self.vol_canvas.width,
+                    self.vol_canvas.height,
+                    gens[3],
+                    None,
+                );
+            }
+            if self.comp.ctx_anim > 0.01 {
+                direct.sync_layer(
+                    ShellLayer::Ctx,
+                    self.ctx_canvas.pixels(),
+                    self.ctx_canvas.width,
+                    self.ctx_canvas.height,
+                    gens[4],
+                    None,
+                );
+            }
+            if self.comp.toast_anim > 0.01 {
+                direct.sync_layer(
+                    ShellLayer::Toast,
+                    self.toast_canvas.pixels(),
+                    self.toast_canvas.width,
+                    self.toast_canvas.height,
+                    gens[5],
+                    None,
+                );
+            }
+        }
+
+        // 2. Build managed window list (and lazily upload any window not yet resident in VRAM).
+        let peek_factor = self.comp.peek_factor;
+        let peek_target = self
+            .comp
+            .thumb
+            .as_ref()
+            .filter(|t| t.pointer_inside)
+            .map(|t| t.target_window);
+        let mut gpu_windows = Vec::with_capacity(self.z_stack.len());
+        for &w in &self.z_stack {
+            let Some((base_rect, is_max)) = self
+                .windows
+                .iter()
+                .find(|m| m.window == w && !m.minimized)
+                .map(|m| self.window_rect_for(m))
+            else {
+                continue;
+            };
+            let Some(cw) = self.comps.get(&w).filter(|c| c.has_pixels) else {
+                continue;
+            };
+            if let Some(ref mut direct) = self.comp.direct {
+                if !direct.has_window_tex(w) {
+                    direct.upload_window_rect(
+                        w,
+                        &cw.pixels,
+                        cw.pw,
+                        cw.ph,
+                        Rect::new(0, 0, cw.pw as i32, cw.ph as i32),
+                    );
+                }
+            }
+            let (draw_rect, base_op, is_anim) = match cw.anim {
+                Some(a) => {
+                    let t = smootherstep(a.progress(now));
+                    match a.kind {
+                        AnimKind::Open => {
+                            let scale = 0.90 + 0.10 * t;
+                            let dy = ((1.0 - t) * 14.0).round() as i32;
+                            (scaled_rect_around_center(base_rect, scale, dy), t, true)
+                        }
+                        AnimKind::Restore { taskbar_btn } => {
+                            (lerp_rect(taskbar_btn, base_rect, t), 0.28 + 0.72 * t, true)
+                        }
+                    }
+                }
+                None => (base_rect, 1.0, false),
+            };
+            let peeking_out = peek_factor > 0.01 && peek_target != Some(w);
+            let eff_op = if peeking_out {
+                (base_op * (1.0 - peek_factor)).clamp(0.0, 1.0)
+            } else {
+                base_op.clamp(0.0, 1.0)
+            };
+            let glass_top = if is_vortex && cw.depth == 32 {
+                cw.glass_extents
+                    .map(|e| e[0])
+                    .unwrap_or(VORTEX_TITLEBAR_HEIGHT)
+                    .clamp(1, draw_rect.h)
+            } else {
+                0
+            };
+            let has_vortex_glass = is_vortex && !is_anim && cw.depth == 32 && eff_op > 0.995;
+            gpu_windows.push(GpuWindowItem {
+                window: w,
+                rect: draw_rect,
+                is_max,
+                active: self.active == Some(w),
+                has_vortex_glass,
+                glass_top,
+                depth: cw.depth,
+                opacity: eff_op,
+                peeking_out,
+                peek_factor,
+            });
+        }
+
+        // 3. Build closing / minimizing ghost list.
+        let mut gpu_ghosts = Vec::with_capacity(self.comp.ghosts.len());
+        for ghost in &self.comp.ghosts {
+            if let Some(ref mut direct) = self.comp.direct {
+                if !direct.has_window_tex(ghost.window) && !ghost.pixels.is_empty() {
+                    direct.upload_window_rect(
+                        ghost.window,
+                        &ghost.pixels,
+                        ghost.pw,
+                        ghost.ph,
+                        Rect::new(0, 0, ghost.pw as i32, ghost.ph as i32),
+                    );
+                }
+            }
+            let t = smootherstep(ghost.progress(now));
+            let (rect, opacity) = if let Some(tb) = ghost.to_taskbar {
+                (
+                    lerp_rect(ghost.from, tb, t),
+                    (1.0 - t * 0.78).clamp(0.0, 1.0),
+                )
+            } else {
+                let scale = 1.0 - 0.10 * t;
+                let dy = (t * 12.0).round() as i32;
+                (
+                    scaled_rect_around_center(ghost.from, scale, dy),
+                    (1.0 - t).clamp(0.0, 1.0),
+                )
+            };
+            gpu_ghosts.push(GpuGhostItem {
+                window: ghost.window,
+                rect,
+                opacity,
+            });
+        }
+
+        // 4. Build shell popup layers (Menu, Volume, Context Menu, Toast).
+        let mut gpu_popups = Vec::with_capacity(4);
+        let popup_r = self.theme.radius_popup() as f32;
+        if self.comp.menu_anim > 0.01 {
+            let t = smootherstep(self.comp.menu_anim);
+            let fullscreen = self.config.panel_start_fullscreen;
+            let (mx, base_y) = if fullscreen {
+                (0, 0)
+            } else {
+                (self.menu_x(), self.menu_y())
+            };
+            let slide = if fullscreen {
+                0
+            } else {
+                ((1.0 - t) * if panel_top { -12.0 } else { 12.0 }).round() as i32
+            };
+            gpu_popups.push(GpuPopupItem {
+                layer: ShellLayer::Menu,
+                rect: Rect::new(
+                    mx,
+                    base_y + slide,
+                    self.menu_canvas.width as i32,
+                    self.menu_canvas.height as i32,
+                ),
+                opacity: t,
+                argb: self.menu_canvas.is_argb(),
+                glass: !fullscreen,
+                corner_r: if fullscreen { 0.0 } else { popup_r },
+                sheen: 0.44,
+                shadow_alpha: if fullscreen { 0.0 } else { 0.36 },
+            });
+        }
+        if self.comp.vol_anim > 0.01 {
+            let t = smootherstep(self.comp.vol_anim);
+            let (vx, vy) = self.vol_popup_pos();
+            let slide = ((1.0 - t) * if panel_top { -10.0 } else { 10.0 }).round() as i32;
+            gpu_popups.push(GpuPopupItem {
+                layer: ShellLayer::Vol,
+                rect: Rect::new(
+                    i32::from(vx),
+                    i32::from(vy) + slide,
+                    VOL_POPUP_WIDTH,
+                    VOL_POPUP_HEIGHT,
+                ),
+                opacity: t,
+                argb: self.vol_canvas.is_argb(),
+                glass: true,
+                corner_r: popup_r,
+                sheen: 0.38,
+                shadow_alpha: 0.34,
+            });
+        }
+        if self.comp.ctx_anim > 0.01 {
+            let t = smootherstep(self.comp.ctx_anim);
+            let (cx, cy) = self.ctx_pos;
+            let slide = ((1.0 - t) * 6.0).round() as i32;
+            gpu_popups.push(GpuPopupItem {
+                layer: ShellLayer::Ctx,
+                rect: Rect::new(i32::from(cx), i32::from(cy) + slide, CTX_WIDTH, CTX_HEIGHT),
+                opacity: t,
+                argb: self.ctx_canvas.is_argb(),
+                glass: true,
+                corner_r: popup_r,
+                sheen: 0.34,
+                shadow_alpha: 0.34,
+            });
+        }
+        if self.comp.toast_anim > 0.01 {
+            let t = smootherstep(self.comp.toast_anim);
+            let slide_x = ((1.0 - t) * 28.0).round() as i32;
+            gpu_popups.push(GpuPopupItem {
+                layer: ShellLayer::Toast,
+                rect: Rect::new(
+                    sw - TOAST_WIDTH - 12 + slide_x,
+                    self.toast_y(),
+                    TOAST_WIDTH,
+                    TOAST_HEIGHT,
+                ),
+                opacity: t,
+                argb: self.toast_canvas.is_argb(),
+                glass: true,
+                corner_r: popup_r,
+                sheen: 0.38,
+                shadow_alpha: 0.34,
+            });
+        }
+
+        // 5. Build override-redirect windows.
+        let mut gpu_overrides = Vec::with_capacity(self.override_wins.len());
+        for ov in &self.override_wins {
+            if !ov.cw.has_pixels || ov.cw.pixels.is_empty() {
+                continue;
+            }
+            if let Some(ref mut direct) = self.comp.direct {
+                if !direct.has_window_tex(ov.window) {
+                    direct.upload_window_rect(
+                        ov.window,
+                        &ov.cw.pixels,
+                        ov.cw.pw,
+                        ov.cw.ph,
+                        Rect::new(0, 0, ov.cw.pw as i32, ov.cw.ph as i32),
+                    );
+                }
+            }
+            let r = Rect::new(
+                ov.rect.x,
+                ov.rect.y,
+                (ov.cw.pw as i32).min(ov.rect.w),
+                (ov.cw.ph as i32).min(ov.rect.h),
+            );
+            if r.is_empty() {
+                continue;
+            }
+            let glass_popup =
+                is_vortex && ov.cw.depth == 32 && ov.cw.glass_extents.is_some_and(|e| e[1] == -1);
+            let corner_r = ov.cw.glass_extents.map_or(6, |e| e[4].clamp(0, 16)) as f32;
+            gpu_overrides.push(GpuOverrideItem {
+                window: ov.window,
+                rect: r,
+                depth: ov.cw.depth,
+                glass_popup,
+                corner_r,
+            });
+        }
+
+        // 6. Build Flip 3D, Taskbar Live Thumbnail, or Alt+Tab HUD overlays.
+        let mut flip3d_open = 0.0f32;
+        let mut flip3d_cards = Vec::new();
+        let mut live_thumbs = Vec::new();
+        let mut hud_rect = None;
+        let mut hud_glass = true;
+        let mut hud_corner_r = 8.0f32;
+        let mut hud_opacity = 1.0f32;
+
+        if let Some(ref flip) = self.comp.flip3d {
+            flip3d_open = smootherstep(
+                (now.duration_since(flip.opened).as_secs_f32() / 0.22).clamp(0.0, 1.0),
+            );
+            let n = self.windows.len();
+            if n > 0 {
+                let max_vis = n.min(7);
+                let mut order: Vec<(usize, f32)> = (0..n)
+                    .map(|i| {
+                        let mut rel = (i as f32 - flip.scroll).rem_euclid(n as f32);
+                        if rel > n as f32 - 0.5 && (i as f32 - flip.scroll).abs() < 1.0 {
+                            rel -= n as f32;
+                        }
+                        (i, rel)
+                    })
+                    .collect();
+                order.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let base_w = (sw as f32 * 0.44).clamp(320.0, 620.0);
+                let base_h = (sh as f32 * 0.54).clamp(220.0, 440.0);
+                for (idx, rel) in order {
+                    if rel < -0.5 || rel >= max_vis as f32 {
+                        continue;
+                    }
+                    let m = &self.windows[idx];
+                    if let Some(cw) = self.comps.get(&m.window).filter(|c| c.has_pixels) {
+                        if let Some(ref mut direct) = self.comp.direct {
+                            if !direct.has_window_tex(m.window) {
+                                direct.upload_window_rect(
+                                    m.window,
+                                    &cw.pixels,
+                                    cw.pw,
+                                    cw.ph,
+                                    Rect::new(0, 0, cw.pw as i32, cw.ph as i32),
+                                );
+                            }
+                        }
+                    }
+                    let depth = rel.max(0.0);
+                    let scale =
+                        (1.0 - depth * 0.115).clamp(0.32, 1.0) * (0.84 + 0.16 * flip3d_open);
+                    let cw_px = (base_w * scale) as i32;
+                    let h_left = (base_h * scale) as i32;
+                    let h_right = (h_left as f32 * 0.74) as i32;
+                    let cx = sw as f32 * (0.58 - depth * 0.095);
+                    let cy = sh as f32 * (0.52 - depth * 0.042);
+                    let x0 = (cx - cw_px as f32 * 0.5) as i32;
+                    let y0 = (cy - h_left as f32 * 0.5) as i32;
+                    let op = ((1.0 - 0.53 * (depth / max_vis.max(1) as f32).clamp(0.0, 1.0))
+                        * flip3d_open)
+                        .clamp(0.0, 1.0);
+                    flip3d_cards.push(GpuFlip3dCard {
+                        window: m.window,
+                        x0,
+                        y0_top: y0,
+                        h_left,
+                        card_w: cw_px,
+                        h_right,
+                        opacity: op,
+                        highlight_color: (depth < 0.35).then_some(self.theme.accent),
+                    });
+                }
+
+                if let Some(front) = self.windows.get(flip.selected) {
+                    let badge = Rect::new(sw / 2 - 200, sh - 72, 400, 38);
+                    hud_rect = Some(badge);
+                    hud_glass = true;
+                    hud_corner_r = 8.0;
+                    hud_opacity = flip3d_open;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    1u8.hash(&mut h);
+                    front.window.hash(&mut h);
+                    front.title.hash(&mut h);
+                    let key = h.finish().max(1);
+                    if self.comp.hud_key != key {
+                        let mut c = Canvas::new(badge.w as usize, badge.h as usize, 0);
+                        c.set_argb(true);
+                        c.pixels_mut().fill(0);
+                        icons::draw(&mut c, front.icon, 12, 7, 24, None);
+                        let title = self.text.truncate(&front.title, 336.0, 13.5, Face::Bold);
+                        self.text
+                            .draw(&mut c, &title, 44.0, 24.0, 13.5, 0xf4f8fc, Face::Bold);
+                        self.comp.hud_canvas = Some(c);
+                        self.comp.hud_key = key;
+                        self.comp.hud_gen = self.comp.hud_gen.wrapping_add(1).max(1);
+                    }
+                }
+            }
+        } else if let Some(ref alt) = self.comp.alt_tab {
+            let selected = alt.selected;
+            if !self.windows.is_empty() {
+                let cols = self.windows.len().clamp(1, 6);
+                let rows = self.windows.len().div_ceil(cols);
+                let cell_w = 152;
+                let cell_h = 114;
+                let pad = 16;
+                let hud_w = (cols as i32 * cell_w + pad * 2).min(sw - 32);
+                let hud_h = (rows as i32 * cell_h + pad * 2 + 34).min(sh - 48);
+                let hud = Rect::new((sw - hud_w) / 2, (sh - hud_h) / 2, hud_w, hud_h);
+                hud_rect = Some(hud);
+                hud_glass = true;
+                hud_corner_r = 10.0;
+
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                2u8.hash(&mut h);
+                selected.hash(&mut h);
+                self.windows.len().hash(&mut h);
+                for m in &self.windows {
+                    m.window.hash(&mut h);
+                    m.title.hash(&mut h);
+                }
+                let key = h.finish().max(1);
+                if self.comp.hud_key != key {
+                    let mut c = Canvas::new(hud.w as usize, hud.h as usize, 0);
+                    c.set_argb(true);
+                    c.pixels_mut().fill(0);
+                    let fg = if self.theme.is_dark() {
+                        0xffffff
+                    } else {
+                        0x101824
+                    };
+                    for (idx, m) in self.windows.iter().enumerate() {
+                        let col = (idx % cols) as i32;
+                        let row = (idx / cols) as i32;
+                        let cell = Rect::new(
+                            pad + col * cell_w,
+                            pad + row * cell_h,
+                            cell_w - 8,
+                            cell_h - 8,
+                        );
+                        let is_sel = idx == selected;
+                        if is_sel {
+                            c.rounded_rect(cell, 7, 0xffffff, 0.34);
+                            c.rounded_border(cell, 7, self.theme.accent, 0.92, 2);
+                        } else {
+                            c.rounded_rect(cell, 6, 0x000000, 0.14);
+                        }
+                        icons::draw(&mut c, m.icon, cell.x + 8, cell.bottom() - 22, 16, None);
+                        let label =
+                            self.text
+                                .truncate(&m.title, (cell.w - 32) as f32, 11.5, Face::Ui);
+                        self.text.draw(
+                            &mut c,
+                            &label,
+                            (cell.x + 28) as f32,
+                            (cell.bottom() - 9) as f32,
+                            11.5,
+                            fg,
+                            if is_sel { Face::Bold } else { Face::Ui },
+                        );
+                    }
+                    if let Some(sel_m) = self.windows.get(selected) {
+                        let title_fg = if self.theme.is_dark() {
+                            0xf4f8fc
+                        } else {
+                            0x0b1626
+                        };
+                        let shown =
+                            self.text
+                                .truncate(&sel_m.title, (hud.w - 48) as f32, 13.0, Face::Bold);
+                        self.text.draw_centered_with_glow(
+                            &mut c,
+                            &shown,
+                            hud.w as f32 * 0.5,
+                            (hud.h - 15) as f32,
+                            13.0,
+                            title_fg,
+                            Face::Bold,
+                            crate::text::TextGlow::aero_compact(self.theme.is_dark(), true),
+                        );
+                    }
+                    self.comp.hud_canvas = Some(c);
+                    self.comp.hud_key = key;
+                    self.comp.hud_gen = self.comp.hud_gen.wrapping_add(1).max(1);
+                }
+
+                for (idx, m) in self.windows.iter().enumerate() {
+                    let Some(cw) = self
+                        .comps
+                        .get(&m.window)
+                        .filter(|c| c.has_pixels && c.pw > 0 && c.ph > 0)
+                    else {
+                        continue;
+                    };
+                    if let Some(ref mut direct) = self.comp.direct {
+                        if !direct.has_window_tex(m.window) {
+                            direct.upload_window_rect(
+                                m.window,
+                                &cw.pixels,
+                                cw.pw,
+                                cw.ph,
+                                Rect::new(0, 0, cw.pw as i32, cw.ph as i32),
+                            );
+                        }
+                    }
+                    let col = (idx % cols) as i32;
+                    let row = (idx / cols) as i32;
+                    let thumb_r = Rect::new(
+                        hud.x + pad + col * cell_w + 8,
+                        hud.y + pad + row * cell_h + 8,
+                        cell_w - 24,
+                        cell_h - 40,
+                    );
+                    let (tw, th) = crate::compositor::fit_aspect(
+                        cw.pw as i32,
+                        cw.ph as i32,
+                        thumb_r.w,
+                        thumb_r.h,
+                    );
+                    live_thumbs.push(GpuThumbWindow {
+                        window: m.window,
+                        rect: Rect::new(
+                            thumb_r.x + (thumb_r.w - tw) / 2,
+                            thumb_r.y + (thumb_r.h - th) / 2,
+                            tw,
+                            th,
+                        ),
+                        opacity: if m.minimized { 0.72 } else { 1.0 },
+                    });
+                }
+            }
+        } else if let Some(ref thumb) = self.comp.thumb {
+            if let Some(m) = self
+                .windows
+                .iter()
+                .find(|w| w.window == thumb.target_window)
+            {
+                let r = thumb.rect;
+                hud_rect = Some(r);
+                hud_glass = true;
+                hud_corner_r = 8.0;
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                3u8.hash(&mut h);
+                m.window.hash(&mut h);
+                m.title.hash(&mut h);
+                thumb.close_hover.hash(&mut h);
+                r.w.hash(&mut h);
+                r.h.hash(&mut h);
+                let key = h.finish().max(1);
+                if self.comp.hud_key != key {
+                    let mut c = Canvas::new(r.w as usize, r.h as usize, 0);
+                    c.set_argb(true);
+                    c.pixels_mut().fill(0);
+                    icons::draw(&mut c, m.icon, 10, 8, 16, None);
+                    let fg = if self.theme.is_dark() {
+                        0xf4f8fc
+                    } else {
+                        0x0f1a28
+                    };
+                    let shown = self
+                        .text
+                        .truncate(&m.title, (r.w - 66) as f32, 11.5, Face::Bold);
+                    self.text
+                        .draw(&mut c, &shown, 32.0, 20.0, 11.5, fg, Face::Bold);
+                    let cr = Rect::new(
+                        thumb.close_rect.x - r.x,
+                        thumb.close_rect.y - r.y,
+                        thumb.close_rect.w,
+                        thumb.close_rect.h,
+                    );
+                    if thumb.close_hover {
+                        c.rounded_rect(cr, 4, 0xe84848, 0.92);
+                    } else {
+                        c.rounded_rect(cr, 4, 0x000000, 0.18);
+                    }
+                    let x_col = if thumb.close_hover { 0xffffff } else { fg };
+                    c.line(
+                        cr.x + 5,
+                        cr.y + 5,
+                        cr.right() - 6,
+                        cr.bottom() - 6,
+                        x_col,
+                        1.0,
+                    );
+                    c.line(
+                        cr.right() - 6,
+                        cr.y + 5,
+                        cr.x + 5,
+                        cr.bottom() - 6,
+                        x_col,
+                        1.0,
+                    );
+                    let ir = Rect::new(
+                        thumb.img_rect.x - r.x,
+                        thumb.img_rect.y - r.y,
+                        thumb.img_rect.w,
+                        thumb.img_rect.h,
+                    );
+                    c.rounded_rect(ir, 4, 0x0a1420, 0.25);
+                    c.rounded_border(ir, 4, 0xffffff, 0.32, 1);
+                    self.comp.hud_canvas = Some(c);
+                    self.comp.hud_key = key;
+                    self.comp.hud_gen = self.comp.hud_gen.wrapping_add(1).max(1);
+                }
+                if let Some(cw) = self
+                    .comps
+                    .get(&m.window)
+                    .filter(|c| c.has_pixels && c.pw > 0 && c.ph > 0)
+                {
+                    if let Some(ref mut direct) = self.comp.direct {
+                        if !direct.has_window_tex(m.window) {
+                            direct.upload_window_rect(
+                                m.window,
+                                &cw.pixels,
+                                cw.pw,
+                                cw.ph,
+                                Rect::new(0, 0, cw.pw as i32, cw.ph as i32),
+                            );
+                        }
+                    }
+                    let ir = thumb.img_rect;
+                    let (tw, th) = crate::compositor::fit_aspect(
+                        cw.pw as i32,
+                        cw.ph as i32,
+                        ir.w - 4,
+                        ir.h - 4,
+                    );
+                    live_thumbs.push(GpuThumbWindow {
+                        window: m.window,
+                        rect: Rect::new(ir.x + (ir.w - tw) / 2, ir.y + (ir.h - th) / 2, tw, th),
+                        opacity: 1.0,
+                    });
+                }
+            }
+        }
+
+        // Sync HUD overlay canvas to GPU ONLY if active and generation changed.
+        if hud_rect.is_some() {
+            if let (Some(ref mut direct), Some(ref hc)) =
+                (self.comp.direct.as_mut(), self.comp.hud_canvas.as_ref())
+            {
+                direct.sync_layer(
+                    ShellLayer::Hud,
+                    hc.pixels(),
+                    hc.width,
+                    hc.height,
+                    self.comp.hud_gen,
+                    None,
+                );
+            }
+        }
+
+        let scene = GpuScene {
+            theme: &self.theme,
+            is_vortex,
+            windows: &gpu_windows,
+            ghosts: &gpu_ghosts,
+            snap_rect: self.comp.snap_rect,
+            snap_alpha: self.comp.snap_alpha,
+            taskbar_rect: tb_rect,
+            taskbar_argb: self.taskbar_canvas.is_argb(),
+            popups: &gpu_popups,
+            overrides: &gpu_overrides,
+            flip3d_open,
+            flip3d_cards: &flip3d_cards,
+            live_thumbs: &live_thumbs,
+            hud_rect,
+            hud_glass,
+            hud_corner_r,
+            hud_opacity,
+        };
+
+        let Some(ref mut direct) = self.comp.direct else {
+            return false;
+        };
+        if !direct.cursor_synced() {
+            direct.sync_cursor_image(&self.x);
+        } else if !direct.has_xinput() {
+            if let Some((rx, ry, _)) = self.x.query_pointer_root() {
+                direct.move_cursor(i32::from(rx), i32::from(ry));
+            }
+        }
+        direct.render_and_flip(&scene)
+    }
+
     fn try_fast_top_opaque_blit(&self, dst: &mut Canvas, dirty: Rect) -> bool {
         if self.comp.flip3d.is_some()
             || self.comp.alt_tab.is_some()
@@ -7894,7 +8818,11 @@ impl Shell {
         let Some(&top_w) = self.z_stack.last() else {
             return false;
         };
-        let Some(m) = self.windows.iter().find(|w| w.window == top_w && !w.minimized) else {
+        let Some(m) = self
+            .windows
+            .iter()
+            .find(|w| w.window == top_w && !w.minimized)
+        else {
             return false;
         };
         let Some(cw) = self.comps.get(&top_w).filter(|c| {
@@ -8089,10 +9017,11 @@ impl Shell {
         }
 
         // Single-pass front-to-back exact occlusion culling + blur-halo preservation.
+        let full_aero = crate::gpu3d::is_active();
         plan_window_occlusion(
             dirty_area,
             live_blur,
-            self.wm_drag.is_some(),
+            self.wm_drag.is_some() && !full_aero,
             &mut plans[..used],
             &mut self.comp.desktop_need,
             &mut self.comp.strip_scratch,
@@ -8101,11 +9030,7 @@ impl Shell {
         // Step 1: Copy ONLY exposed desktop wallpaper regions into `dst`.
         for &dr in &self.comp.desktop_need.rects {
             dst.with_clip(dr, |d| {
-                d.copy_rect_from(
-                    self.desktop_canvas.pixels(),
-                    self.desktop_canvas.width,
-                    dr,
-                );
+                d.copy_rect_from(self.desktop_canvas.pixels(), self.desktop_canvas.width, dr);
             });
         }
 
@@ -8140,7 +9065,10 @@ impl Shell {
                         0,
                     );
                 }
-                let mut fc = self.comps.get_mut(&p.window).and_then(|c| c.frame_cache.take());
+                let mut fc = self
+                    .comps
+                    .get_mut(&p.window)
+                    .and_then(|c| c.frame_cache.take());
                 for &vr in &p.win_vis {
                     dst.with_clip(vr, |d| {
                         draw_vortex_frame_chrome_cached(
@@ -8158,15 +9086,17 @@ impl Shell {
                 if let Some(cw) = self.comps.get_mut(&p.window) {
                     cw.frame_cache = fc;
                 }
-            } else if !p.is_anim && !p.is_max && p.eff_op > 128 {
+            } else if !p.is_max && ((full_aero && p.eff_op > 40) || (!p.is_anim && p.eff_op > 128))
+            {
+                let op_scale = p.eff_op as f32 / 255.0;
                 for &vr in &p.win_vis {
                     dst.with_clip(vr, |d| {
                         d.rounded_drop_shadow(
                             p.draw_rect,
                             self.theme.radius_window(),
-                            if p.active { 10 } else { 6 },
-                            2,
-                            if p.active { 0.28 } else { 0.15 },
+                            if p.active { 12 } else { 7 },
+                            3,
+                            (if p.active { 0.32 } else { 0.17 }) * op_scale,
                         );
                     });
                 }
@@ -8215,23 +9145,30 @@ impl Shell {
     }
 
     fn composite_ghosts(&self, dst: &mut Canvas, now: Instant) {
+        let full_aero = crate::gpu3d::is_active();
         for ghost in &self.comp.ghosts {
             let t = smootherstep(ghost.progress(now));
             if let Some(tb) = ghost.to_taskbar {
                 let target = lerp_rect(ghost.from, tb, t);
                 let op = ((1.0 - t * 0.78) * 255.0).round().clamp(0.0, 255.0) as u8;
+                if full_aero && op > 40 {
+                    dst.rounded_drop_shadow(target, 6, 10, 3, 0.24 * (op as f32 / 255.0));
+                }
                 blit_scaled_window(dst, &ghost.pixels, ghost.pw, ghost.ph, target, op);
             } else {
                 let scale = 1.0 - 0.10 * t;
                 let dy = (t * 12.0).round() as i32;
                 let target = scaled_rect_around_center(ghost.from, scale, dy);
                 let op = ((1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8;
+                if full_aero && op > 40 {
+                    dst.rounded_drop_shadow(target, 6, 10, 3, 0.24 * (op as f32 / 255.0));
+                }
                 blit_scaled_window(dst, &ghost.pixels, ghost.pw, ghost.ph, target, op);
             }
         }
     }
 
-    fn composite_snap_preview(&self, dst: &mut Canvas) {
+    fn composite_snap_preview(&mut self, dst: &mut Canvas) {
         let a = self.comp.snap_alpha;
         if a <= 0.01 {
             return;
@@ -8239,10 +9176,19 @@ impl Shell {
         let Some(sr) = self.comp.snap_rect else {
             return;
         };
-        dst.rounded_rect(sr, 6, self.theme.accent, 0.22 * a);
-        dst.rounded_border(sr, 6, 0xffffff, 0.86 * a, 2);
+        if crate::gpu3d::is_active() && self.theme.is_vortexglass() && a > 0.2 {
+            paint_shell_glass_region(
+                dst,
+                sr,
+                &self.theme,
+                &mut self.comp.blur_scratch,
+                (110.0 * a).round().clamp(0.0, 255.0) as u8,
+            );
+        }
+        dst.rounded_rect(sr, 6, self.theme.accent, 0.20 * a);
+        dst.rounded_border(sr, 6, 0xffffff, 0.90 * a, 2);
         if sr.w > 8 && sr.h > 8 {
-            dst.rounded_border(sr.inset(2), 4, self.theme.accent, 0.65 * a, 1);
+            dst.rounded_border(sr.inset(2), 4, self.theme.accent, 0.68 * a, 1);
         }
     }
 
@@ -8270,7 +9216,7 @@ impl Shell {
                 false
             } else {
                 let tb_ex = tb_dirty
-                    .expand(AERO_BLUR_RADIUS)
+                    .expand(active_aero_blur_radius())
                     .intersect(dirty_area)
                     .intersect(dst.bounds());
                 self.comp.snap_alpha > 0.01
@@ -8284,7 +9230,9 @@ impl Shell {
                             return false;
                         }
                         let (r, is_max) = self.window_rect_for(m);
-                        !window_damage_bounds(r, true, is_max).intersect(tb_ex).is_empty()
+                        !window_damage_bounds(r, true, is_max)
+                            .intersect(tb_ex)
+                            .is_empty()
                     })
             };
             let mut ft = self.comp.frost_tmp.take();
@@ -8321,12 +9269,7 @@ impl Shell {
         });
     }
 
-    fn composite_override_windows(
-        &mut self,
-        dst: &mut Canvas,
-        dirty_area: Rect,
-        live_blur: bool,
-    ) {
+    fn composite_override_windows(&mut self, dst: &mut Canvas, dirty_area: Rect, live_blur: bool) {
         if self.override_wins.is_empty() {
             return;
         }
@@ -8352,19 +9295,27 @@ impl Shell {
                 let clip = r.intersect(dirty_area).intersect(dst.bounds());
                 if !clip.is_empty() {
                     if live_blur {
+                        let blur_r = active_aero_blur_radius();
                         let ex = clip
-                            .expand(AERO_BLUR_RADIUS)
+                            .expand(blur_r)
                             .intersect(dirty_area)
                             .intersect(dst.bounds());
                         if let Some(ft_ref) = ft.as_mut() {
                             ft_ref.with_clip(ex, |f| {
                                 f.copy_rect_from(dst.pixels(), dst.width, ex);
-                                f.blur_rect(ex, AERO_BLUR_RADIUS, &mut self.comp.blur_scratch);
+                                f.blur_rect(ex, blur_r, &mut self.comp.blur_scratch);
                             });
                             dst.with_clip(dirty_area, |d| {
                                 d.rounded_drop_shadow(r, corner_r, 10, 3, 0.34);
                             });
-                            copy_rounded_from_buf(dst, ft_ref.pixels(), ft_ref.width, r, clip, corner_r);
+                            copy_rounded_from_buf(
+                                dst,
+                                ft_ref.pixels(),
+                                ft_ref.width,
+                                r,
+                                clip,
+                                corner_r,
+                            );
                         }
                     } else {
                         dst.with_clip(dirty_area, |d| {
@@ -8575,7 +9526,6 @@ impl Shell {
             }
         }
     }
-
 }
 
 fn build_switcher_entries<'a>(
@@ -8620,9 +9570,10 @@ fn plan_window_occlusion(
                 let strip = plans[i].glass_strips[s_idx];
                 need.intersect_rect_into(strip, strip_scratch);
                 for &gr in strip_scratch.iter() {
-                    let ex = gr.expand(AERO_BLUR_RADIUS).intersect(dirty_area);
-                    // During active drags, keep live blur on the main titlebar strip (s_idx == 0)
-                    // and reuse static desktop blur on thin side/bottom frame borders until drop.
+                    let ex = gr.expand(active_aero_blur_radius()).intersect(dirty_area);
+                    // During active drags under CPU fallback, keep live blur on the main titlebar
+                    // strip and reuse static blur on thin side/bottom borders until drop;
+                    // under 3D hardware acceleration, `drag_active` is false so all edges stay live.
                     let has_lower = live_blur
                         && !(drag_active && s_idx > 0)
                         && (0..i).any(|j| !plans[j].cull_bounds.intersect(ex).is_empty());
@@ -8636,7 +9587,7 @@ fn plan_window_occlusion(
         }
         for &(gr, has_lower) in &plans[i].glass_vis {
             if has_lower {
-                let ex = gr.expand(AERO_BLUR_RADIUS).intersect(dirty_area);
+                let ex = gr.expand(active_aero_blur_radius()).intersect(dirty_area);
                 need.add_rect(ex);
             }
         }
@@ -8665,15 +9616,23 @@ fn frost_clip_from_dst(
                 d.copy_rect_from(desktop_blur_cache, desktop_stride, clip);
             });
         } else {
-            copy_rounded_from_buf(dst, desktop_blur_cache, desktop_stride, clip, clip, corner_r);
+            copy_rounded_from_buf(
+                dst,
+                desktop_blur_cache,
+                desktop_stride,
+                clip,
+                clip,
+                corner_r,
+            );
         }
         return;
     }
     let Some(ft) = ft else {
         return;
     };
+    let blur_r = active_aero_blur_radius();
     let ex = clip
-        .expand(AERO_BLUR_RADIUS)
+        .expand(blur_r)
         .intersect(dirty_area)
         .intersect(dst.bounds());
     if ex.is_empty() {
@@ -8681,7 +9640,7 @@ fn frost_clip_from_dst(
     }
     ft.with_clip(ex, |f| {
         f.copy_rect_from(dst.pixels(), dst.width, ex);
-        f.blur_rect(ex, AERO_BLUR_RADIUS, blur_scratch);
+        f.blur_rect(ex, blur_r, blur_scratch);
     });
     if corner_r <= 1 {
         dst.with_clip(clip, |d| {
@@ -8776,14 +9735,7 @@ mod tests {
                 for top_y in [0, 28, 44] {
                     let usable_h = 720 - 44;
                     let (wx, wy, w, h) = place_window_in_work_area(
-                        1280,
-                        top_y,
-                        usable_h,
-                        84,
-                        req_w,
-                        req_h,
-                        placement,
-                        2,
+                        1280, top_y, usable_h, 84, req_w, req_h, placement, 2,
                     );
                     assert!(wx >= 8 && wx + i32::from(w) <= 1280);
                     assert!(wy >= top_y + 8 && wy + i32::from(h) <= top_y + usable_h);
@@ -9166,7 +10118,14 @@ mod tests {
         let mut plans = [p0, p1];
         let mut desktop_need = RectRegion::new();
         let mut scratch = Vec::new();
-        plan_window_occlusion(dirty, true, false, &mut plans, &mut desktop_need, &mut scratch);
+        plan_window_occlusion(
+            dirty,
+            true,
+            false,
+            &mut plans,
+            &mut desktop_need,
+            &mut scratch,
+        );
 
         // Top window glass overlaps bottom window -> needs live dynamic blur (`has_lower = true`).
         assert_eq!(plans[1].glass_vis.len(), 1);

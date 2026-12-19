@@ -89,6 +89,27 @@ pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
         IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    let total = header.total_len as usize;
+    if total < header.header_len() || total > skb.len() {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    skb.trim(total);
+    skb.mark_network_header();
+    if super::super::nat::hook_ipv4(
+        super::super::nat::Hook::PreRouting,
+        Some(dev),
+        None,
+        &mut skb,
+    ) == super::super::nat::Verdict::Drop
+    {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let Some(header) = Ipv4Header::parse(skb.data()) else {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
     let meta = IpMeta::from_header(&header);
     if meta.total_len > skb.len() {
         IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
@@ -109,6 +130,16 @@ pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
     };
     if !local {
         forward(dev, skb, &meta);
+        return;
+    }
+    if super::super::nat::hook_ipv4(
+        super::super::nat::Hook::LocalIn,
+        Some(dev),
+        None,
+        &mut skb,
+    ) == super::super::nat::Verdict::Drop
+    {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
         return;
     }
     IN_DELIVERED.fetch_add(1, Ordering::Relaxed);
@@ -136,8 +167,8 @@ pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
 }
 
 /// `ip_forward`. Errors are reported to the source where ICMP defines one.
-fn forward(dev: &Arc<NetDevice>, skb: SkBuff, meta: &IpMeta) {
-    if !super::forwarding() || meta.destination.is_multicast() {
+fn forward(dev: &Arc<NetDevice>, mut skb: SkBuff, meta: &IpMeta) {
+    if !super::super::nat::ipv4_forwarding() || meta.destination.is_multicast() {
         IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -148,6 +179,51 @@ fn forward(dev: &Arc<NetDevice>, skb: SkBuff, meta: &IpMeta) {
             icmp::ICMP_TIME_EXCEEDED,
             icmp::ICMP_EXC_TTL,
         );
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let Some(route) = fib::lookup(IpAddr::V4(meta.destination)) else {
+        icmp::send_error(
+            dev,
+            skb.network_slice().unwrap_or_default(),
+            icmp::ICMP_DEST_UNREACH,
+            icmp::ICMP_NET_UNREACH,
+        );
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if matches!(
+        route.kind,
+        RTN_LOCAL | RTN_BROADCAST | RTN_BLACKHOLE | RTN_PROHIBIT | RTN_UNREACHABLE
+    ) {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let Some(out_dev) = dev::by_index(route.ifindex) else {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if !out_dev.is_up() {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if super::super::nat::hook_ipv4(
+        super::super::nat::Hook::Forward,
+        Some(dev),
+        Some(&out_dev),
+        &mut skb,
+    ) == super::super::nat::Verdict::Drop
+    {
+        IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if super::super::nat::hook_ipv4(
+        super::super::nat::Hook::PostRouting,
+        Some(dev),
+        Some(&out_dev),
+        &mut skb,
+    ) == super::super::nat::Verdict::Drop
+    {
         IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
         return;
     }

@@ -66,6 +66,8 @@ pub enum VfsError {
     HostDown,
     InProgress,
     AlreadyInProgress,
+    NoData,
+    Range,
 }
 
 impl VfsError {
@@ -122,6 +124,8 @@ impl VfsError {
             Self::HostDown => -abi::EHOSTDOWN,
             Self::InProgress => -abi::EINPROGRESS,
             Self::AlreadyInProgress => -abi::EALREADY,
+            Self::NoData => -abi::ENODATA,
+            Self::Range => -abi::ERANGE,
         }
     }
 }
@@ -381,6 +385,26 @@ pub trait Inode: Send + Sync + core::any::Any {
 
     fn seek(&self, _offset: i64, _whence: u32) -> Result<u64, VfsError> {
         Err(VfsError::IllegalSeek)
+    }
+
+    /// Extended attribute read (Linux `getxattr(2)`).
+    fn getxattr(&self, _name: &str) -> Result<Vec<u8>, VfsError> {
+        Err(VfsError::NotSupported)
+    }
+
+    /// Extended attribute create/replace (Linux `setxattr(2)`, `flags`: `XATTR_CREATE=1`, `XATTR_REPLACE=2`).
+    fn setxattr(&self, _name: &str, _value: &[u8], _flags: u32) -> Result<(), VfsError> {
+        Err(VfsError::NotSupported)
+    }
+
+    /// List extended attribute names (Linux `listxattr(2)`).
+    fn listxattr(&self) -> Result<Vec<String>, VfsError> {
+        Err(VfsError::NotSupported)
+    }
+
+    /// Remove an extended attribute (Linux `removexattr(2)`).
+    fn removexattr(&self, _name: &str) -> Result<(), VfsError> {
+        Err(VfsError::NotSupported)
     }
 }
 

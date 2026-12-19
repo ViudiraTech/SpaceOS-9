@@ -18,13 +18,14 @@ pub mod fpu;
 pub mod gic;
 mod paging;
 mod serial;
+pub mod syscall;
 
 pub use context::{Context, context_init, switch};
 pub use cpu::{
     counter, disable_interrupts, enable_interrupts, halt, irq_restore, irq_save, irqs_enabled,
     system_reset,
 };
-pub use exceptions::{init_bsp as init_exceptions, load_cpu as load_exceptions};
+pub use exceptions::{TrapFrame, init_bsp as init_exceptions, load_cpu as load_exceptions};
 pub use paging::{
     flush_page, flush_table, page_root, paging_geometry, pte_is_table, pte_kernel, pte_leaf,
     pte_phys, pte_present, pte_table, set_page_root, setup_device_memory, sync_instruction_cache,
@@ -34,9 +35,12 @@ pub use serial::{SERIAL_PHYS, serial_enable_irq, serial_init, serial_try_read, s
 
 pub(crate) use exceptions::current_cpu_index;
 
-pub fn set_kernel_stack(_cpu: usize, _stack_top: u64) {}
+pub fn set_kernel_stack(cpu: usize, stack_top: u64) {
+    exceptions::set_kernel_stack(cpu, stack_top);
+}
 
 pub unsafe fn enter_user_mode(entry: u64, user_sp: u64) -> ! {
+    let ksp = exceptions::current_kernel_stack();
     unsafe {
         core::arch::asm!(
             "msr daifset, #0xf",
@@ -44,6 +48,9 @@ pub unsafe fn enter_user_mode(entry: u64, user_sp: u64) -> ! {
             "msr sp_el0, {sp}",
             "msr spsr_el1, xzr",
             "isb",
+            "cbz {ksp}, 1f",
+            "mov sp, {ksp}",
+            "1:",
             "mov x0, xzr",
             "mov x1, xzr",
             "mov x2, xzr",
@@ -78,6 +85,7 @@ pub unsafe fn enter_user_mode(entry: u64, user_sp: u64) -> ! {
             "eret",
             entry = in(reg) entry,
             sp = in(reg) user_sp,
+            ksp = in(reg) ksp,
             options(noreturn)
         );
     }

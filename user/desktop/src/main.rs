@@ -19,6 +19,7 @@ mod ddm;
 mod desktop_entries;
 mod draw;
 mod fonts;
+mod gpu3d;
 mod icons;
 mod netmgr;
 mod shell;
@@ -49,10 +50,7 @@ fn run_external_helper(helper: &str, pkg: &str, args: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().collect();
-    let mode = arguments
-        .get(1)
-        .map(String::as_str)
-        .unwrap_or("shell");
+    let mode = arguments.get(1).map(String::as_str).unwrap_or("shell");
     if matches!(mode, "auth" | "askpass") {
         return run_external_helper(
             "/usr/bin/spui-askpass",
@@ -85,6 +83,7 @@ fn main() -> ExitCode {
             arguments.get(3).map(String::as_str).unwrap_or(""),
         ),
         "xprobe" => xprobe::run(arguments.get(2..).unwrap_or(&[])),
+        "gpu-probe" => gpu3d::run_probe_cli(),
         "version" => {
             println!("SPUI 4.0 (SpaceOS-9)");
             Ok(())

@@ -831,7 +831,10 @@ impl X {
             )
             .ok()
             .and_then(|c| c.reply().ok())
-            .is_some_and(|r| r.value.len() >= 4 && u32::from_ne_bytes([r.value[0], r.value[1], r.value[2], r.value[3]]) != 0)
+            .is_some_and(|r| {
+                r.value.len() >= 4
+                    && u32::from_ne_bytes([r.value[0], r.value[1], r.value[2], r.value[3]]) != 0
+            })
     }
 
     /// Read `(chinese_mode, ime_enabled)` published by `spimed` on `_SPIME_STATUS`.
@@ -931,19 +934,15 @@ impl X {
                 let _ = libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
                 return None;
             }
-            let attached = self
-                .conn
-                .generate_id()
-                .ok()
-                .and_then(|seg| {
-                    let ok = self
-                        .conn
-                        .shm_attach(seg, shmid as u32, false)
-                        .ok()
-                        .and_then(|c| c.check().ok())
-                        .is_some();
-                    ok.then_some(seg)
-                });
+            let attached = self.conn.generate_id().ok().and_then(|seg| {
+                let ok = self
+                    .conn
+                    .shm_attach(seg, shmid as u32, false)
+                    .ok()
+                    .and_then(|c| c.check().ok())
+                    .is_some();
+                ok.then_some(seg)
+            });
             let _ = libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
             if let Some(seg) = attached {
                 return Some(ShmReadBuf {
@@ -1002,7 +1001,8 @@ impl X {
                     if cookie.reply().is_ok() {
                         let src = unsafe { std::slice::from_raw_parts(s.ptr, wu * hu) };
                         for row in 0..hu {
-                            let d_row = &mut dst[(yu + row) * dst_stride + xu..(yu + row) * dst_stride + xu + wu];
+                            let d_row = &mut dst
+                                [(yu + row) * dst_stride + xu..(yu + row) * dst_stride + xu + wu];
                             let s_row = &src[row * wu..(row + 1) * wu];
                             if depth == 32 {
                                 d_row.copy_from_slice(s_row);
@@ -1017,9 +1017,9 @@ impl X {
                 }
             }
         }
-        let Ok(cookie) =
-            self.conn
-                .get_image(ImageFormat::Z_PIXMAP, pixmap, x, y, w, h, !0u32)
+        let Ok(cookie) = self
+            .conn
+            .get_image(ImageFormat::Z_PIXMAP, pixmap, x, y, w, h, !0u32)
         else {
             return false;
         };

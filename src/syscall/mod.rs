@@ -93,26 +93,66 @@ pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::SyscallFrame) -
     u64::from(full_restore)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
 #[unsafe(no_mangle)]
-pub extern "C" fn spacekernel_syscall_c(
-    num: u64,
-    arg0: u64,
-    arg1: u64,
-    arg2: u64,
-    arg3: u64,
-    arg4: u64,
-    arg5: u64,
-) -> i64 {
+pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) {
+    // SAFETY: vector.S passes its live 272-byte trap frame on this task's stack.
+    let frame = unsafe { &mut *frame };
     crate::fpu::disable_current();
     crate::arch::enable_interrupts();
-    let result = dispatch(num, arg0, arg1, arg2, arg3, arg4, arg5);
+    let nr = frame.x[8];
+    if nr == SYS_RT_SIGRETURN {
+        crate::signal::rt_sigreturn(frame);
+    } else {
+        let task = sched::current();
+        if let Some(ref task) = task {
+            task.set_syscall_frame(frame as *mut crate::arch::TrapFrame as usize);
+        }
+        let result = dispatch(
+            nr, frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
+        );
+        if let Some(ref task) = task {
+            task.set_syscall_frame(0);
+        }
+        frame.x[0] = result as u64;
+    }
     crate::arch::disable_interrupts();
-    // SAFETY: the scheduler restored the current task before this return.
+    crate::signal::deliver_on_syscall_return(frame);
+    // SAFETY: this CPU owns the task and interrupts are masked until ERET.
     unsafe {
         let _ = crate::fpu::enable_user();
     }
-    result
+}
+
+#[cfg(target_arch = "riscv64")]
+#[unsafe(no_mangle)]
+pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) {
+    // SAFETY: vector.S passes its live 272-byte trap frame on this task's stack.
+    let frame = unsafe { &mut *frame };
+    crate::fpu::disable_current();
+    crate::arch::enable_interrupts();
+    let nr = frame.a7;
+    if nr == SYS_RT_SIGRETURN {
+        crate::signal::rt_sigreturn(frame);
+    } else {
+        let task = sched::current();
+        if let Some(ref task) = task {
+            task.set_syscall_frame(frame as *mut crate::arch::TrapFrame as usize);
+        }
+        let result = dispatch(
+            nr, frame.a0, frame.a1, frame.a2, frame.a3, frame.a4, frame.a5,
+        );
+        if let Some(ref task) = task {
+            task.set_syscall_frame(0);
+        }
+        frame.a0 = result as u64;
+    }
+    crate::arch::disable_interrupts();
+    crate::signal::deliver_on_syscall_return(frame);
+    // SAFETY: this CPU owns the task and interrupts are masked until SRET.
+    unsafe {
+        let _ = crate::fpu::enable_user();
+    }
 }
 
 /// Syscall each task is currently inside, exposed as `/proc/<pid>/syscall`
@@ -239,6 +279,7 @@ fn dispatch_inner(
         // Filesystem & Sync
         SYS_FSYNC => sys_fsync(arg0 as i32),
         SYS_SYNC => {
+            let _ = crate::mm::page_cache::sync_all();
             vfs::sync_all();
             0
         }
@@ -356,18 +397,33 @@ fn dispatch_inner(
         SYS_FUTEX => {
             crate::ipc::futex::futex(arg0, arg1 as u32, arg2 as u32, arg3, arg4, arg5 as u32)
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        SYS_RT_SIGRETURN => -abi::ENOSYS,
         SYS_WAIT4 => process::wait4(arg0 as i64, arg1, arg2 as u32, arg3),
         SYS_WAITID => process::waitid(arg0 as u32, arg1 as u32, arg2, arg3 as u32, arg4),
         #[cfg(target_arch = "x86_64")]
         SYS_CLONE => process::clone(arg0, arg1, arg2, arg3, arg4),
+        // Linux CONFIG_CLONE_BACKWARDS on aarch64 and riscv64:
+        // raw clone(flags, newsp, parent_tidptr, tls, child_tidptr).
+        #[cfg(not(target_arch = "x86_64"))]
+        SYS_CLONE => process::clone(arg0, arg1, arg2, arg4, arg3),
         SYS_UNSHARE => process::unshare(arg0),
+        SYS_SETNS => crate::sched::ns::setns(arg0 as i32, arg1 as i32),
+        SYS_SWAPON => crate::block::zram::sys_swapon(arg0, arg1 as i32),
+        SYS_SWAPOFF => crate::block::zram::sys_swapoff(arg0),
+        SYS_IO_URING_SETUP => crate::ipc::io_uring::io_uring_setup(arg0 as u32, arg1),
+        SYS_IO_URING_ENTER => crate::ipc::io_uring::io_uring_enter(
+            arg0 as u32,
+            arg1 as u32,
+            arg2 as u32,
+            arg3 as u32,
+            arg4,
+            arg5 as usize,
+        ),
+        SYS_IO_URING_REGISTER => {
+            crate::ipc::io_uring::io_uring_register(arg0 as u32, arg1 as u32, arg2, arg3 as u32)
+        }
         SYS_SECCOMP => crate::seccomp::syscall(arg0, arg1, arg2),
         #[cfg(target_arch = "x86_64")]
         SYS_FORK => process::fork(),
-        #[cfg(not(target_arch = "x86_64"))]
-        SYS_CLONE => -abi::ENOSYS,
         SYS_SCHED_YIELD => sys_sched_yield(),
         SYS_NANOSLEEP => sys_nanosleep(arg0),
         SYS_EXIT => sys_exit(arg0 as i32, false),
@@ -451,10 +507,18 @@ fn dispatch_inner(
         SYS_SCHED_GET_PRIORITY_MIN => linux::sched_get_priority_limit(arg0 as u32),
         SYS_SCHED_RR_GET_INTERVAL => linux::sched_rr_get_interval(arg0, arg1),
         SYS_REBOOT => linux::reboot(arg0 as u32, arg1 as u32, arg2 as u32),
-        SYS_SETXATTR | SYS_LSETXATTR | SYS_FSETXATTR => linux::xattr_unsupported(),
-        SYS_REMOVEXATTR | SYS_LREMOVEXATTR | SYS_FREMOVEXATTR => linux::xattr_unsupported(),
-        SYS_GETXATTR | SYS_LGETXATTR | SYS_FGETXATTR => linux::xattr_get_missing(),
-        SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR => linux::xattr_list_empty(),
+        SYS_SETXATTR => linux::setxattr(arg0, arg1, arg2, arg3, arg4 as u32, true),
+        SYS_LSETXATTR => linux::setxattr(arg0, arg1, arg2, arg3, arg4 as u32, false),
+        SYS_FSETXATTR => linux::fsetxattr(arg0 as i32, arg1, arg2, arg3, arg4 as u32),
+        SYS_REMOVEXATTR => linux::removexattr(arg0, arg1, true),
+        SYS_LREMOVEXATTR => linux::removexattr(arg0, arg1, false),
+        SYS_FREMOVEXATTR => linux::fremovexattr(arg0 as i32, arg1),
+        SYS_GETXATTR => linux::getxattr(arg0, arg1, arg2, arg3, true),
+        SYS_LGETXATTR => linux::getxattr(arg0, arg1, arg2, arg3, false),
+        SYS_FGETXATTR => linux::fgetxattr(arg0 as i32, arg1, arg2, arg3),
+        SYS_LISTXATTR => linux::listxattr(arg0, arg1, arg2, true),
+        SYS_LLISTXATTR => linux::listxattr(arg0, arg1, arg2, false),
+        SYS_FLISTXATTR => linux::flistxattr(arg0 as i32, arg1, arg2),
         SYS_CHROOT => sys_chroot(arg0 as *const u8),
         SYS_SETITIMER => process::setitimer(arg0 as u32, arg1, arg2),
         SYS_GETITIMER => process::getitimer(arg0 as u32, arg1),

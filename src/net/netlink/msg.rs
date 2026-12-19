@@ -127,7 +127,7 @@ pub struct Attr<'a> {
     pub offset: usize,
 }
 
-impl Attr<'_> {
+impl<'a> Attr<'a> {
     pub fn u8(&self) -> Option<u8> {
         self.data.first().copied()
     }
@@ -145,7 +145,7 @@ impl Attr<'_> {
     }
 
     /// NUL-terminated string without the terminator (`nla_strdup` semantics).
-    pub fn string(&self) -> Option<&str> {
+    pub fn string(&self) -> Option<&'a str> {
         let end = self
             .data
             .iter()
@@ -154,7 +154,7 @@ impl Attr<'_> {
         core::str::from_utf8(&self.data[..end]).ok()
     }
 
-    pub fn nested(&self) -> Attrs<'_> {
+    pub fn nested(&self) -> Attrs<'a> {
         Attrs::new(self.data)
     }
 }

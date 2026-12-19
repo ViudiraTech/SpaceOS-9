@@ -110,19 +110,23 @@ __spacekernel_riscv64_trap:
     addi t0, t0, 4
     sd t0, 240(sp)
 
-    // 2. Invoke syscall dispatcher: a0=num, a1..a6=args
-    ld a0, 88(sp)
-    ld a1, 32(sp)
-    ld a2, 40(sp)
-    ld a3, 48(sp)
-    ld a4, 56(sp)
-    ld a5, 64(sp)
-    ld a6, 72(sp)
+    // 2. Invoke syscall dispatcher with live &mut TrapFrame in a0
+    mv a0, sp
     call spacekernel_syscall_c
-    sd a0, 32(sp)
     j 4f
 
 3:
+    // Check if the exception came from U-mode (sstatus.SPP == 0).
+    // User faults stay on this task's kernel stack so resolved page faults
+    // and delivered signals can return via `4:` / sret.
+    ld t0, 248(sp)
+    andi t0, t0, 0x100
+    bnez t0, .Lkernel_exception
+    mv a0, sp
+    call spacekernel_riscv64_user_exception
+    j 4f
+
+.Lkernel_exception:
     // Exception branch: switch to panic stack
     csrr t0, sscratch
     beqz t0, 2f
@@ -136,7 +140,8 @@ __spacekernel_riscv64_trap:
     j 2b
 
 1:
-    // Interrupt branch: call spacekernel_riscv64_irq
+    // Interrupt branch: a0 = scause, a1 = &mut TrapFrame
+    mv a1, sp
     call spacekernel_riscv64_irq
 
 4:

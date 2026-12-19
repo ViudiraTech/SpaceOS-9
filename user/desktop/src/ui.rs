@@ -390,9 +390,15 @@ pub fn list_item_bg(
         let dark = theme.is_dark();
         if selected {
             let (top_c, bot_c) = if dark {
-                (mix(0x22466e, theme.accent, 0.30), mix(0x16314f, theme.accent, 0.25))
+                (
+                    mix(0x22466e, theme.accent, 0.30),
+                    mix(0x16314f, theme.accent, 0.25),
+                )
             } else {
-                (mix(0xe1f0fe, theme.accent, 0.14), mix(0xbddbfd, theme.accent, 0.20))
+                (
+                    mix(0xe1f0fe, theme.accent, 0.14),
+                    mix(0xbddbfd, theme.accent, 0.20),
+                )
             };
             canvas.rounded_rect(rect, RADIUS_CONTROL, bot_c, 0.96);
             canvas.with_clip(rect.inset(1), |c| {
@@ -421,20 +427,25 @@ pub fn list_item_bg(
             canvas.rounded_border(
                 rect,
                 RADIUS_CONTROL,
-                if dark { theme.aero_hover_border() } else { 0x9fc2e6 },
+                if dark {
+                    theme.aero_hover_border()
+                } else {
+                    0x9fc2e6
+                },
                 0.78,
                 1,
             );
         }
-        if dark { 0xf2f7fd } else { 0x0c1828 }
+        if dark {
+            0xf2f7fd
+        } else {
+            0x0c1828
+        }
     } else {
         if selected {
             canvas.rounded_rect(rect, RADIUS_CONTROL, theme.accent_soft, 1.0);
             if rect.h >= 20 {
-                canvas.fill(
-                    Rect::new(rect.x, rect.y + 5, 3, rect.h - 10),
-                    theme.accent,
-                );
+                canvas.fill(Rect::new(rect.x, rect.y + 5, 3, rect.h - 10), theme.accent);
             }
         } else if hovered {
             canvas.rounded_rect(rect, RADIUS_CONTROL, theme.panel_hover, 1.0);
@@ -822,8 +833,7 @@ pub fn titlebar(
                     if sp.width == btn.w as u32 && sp.height == btn.h as u32 {
                         canvas.blit_sprite_opacity(btn.x, btn.y, sp, op);
                     } else {
-                        let scaled =
-                            sp.scale_bilinear(btn.w.max(1) as u32, btn.h.max(1) as u32);
+                        let scaled = sp.scale_bilinear(btn.w.max(1) as u32, btn.h.max(1) as u32);
                         canvas.blit_sprite_opacity(btn.x, btn.y, &scaled, op);
                     }
                     continue;
@@ -964,7 +974,11 @@ pub fn titlebar(
             text.draw_glow(c, &shown, title_x, 20.0, 12.5, Face::Ui, glow);
         });
         let title_color = if theme.is_dark() {
-            if active { 0xf4f8fc } else { 0xb8c8da }
+            if active {
+                0xf4f8fc
+            } else {
+                0xb8c8da
+            }
         } else if active {
             0x000000
         } else {
@@ -972,7 +986,11 @@ pub fn titlebar(
         };
         text.draw(canvas, &shown, title_x, 20.0, 12.5, title_color, Face::Ui);
 
-        for kind in [CaptionHit::Minimize, CaptionHit::Maximize, CaptionHit::Close] {
+        for kind in [
+            CaptionHit::Minimize,
+            CaptionHit::Maximize,
+            CaptionHit::Close,
+        ] {
             let btn = caption_button_rect_for(theme, width, kind, buttons_left);
             let hov_t = animate_bool(btn, hover == kind, MOTION_HOVER);
             let pressed = is_rect_pressed(btn);
@@ -989,7 +1007,12 @@ pub fn titlebar(
                 } else {
                     0xffffff
                 };
-                canvas.rounded_rect(btn, 3, col, if pressed { 0.65 } else { 0.25 + 0.35 * hov_t });
+                canvas.rounded_rect(
+                    btn,
+                    3,
+                    col,
+                    if pressed { 0.65 } else { 0.25 + 0.35 * hov_t },
+                );
             }
         }
         return;
@@ -1174,7 +1197,11 @@ pub fn window_border(canvas: &mut Canvas, theme: &Theme, active: bool, maximized
                 (r - 1).max(1),
                 0xffffff,
                 if active {
-                    if theme.is_dark() { 0.26 } else { 0.56 }
+                    if theme.is_dark() {
+                        0.26
+                    } else {
+                        0.56
+                    }
                 } else {
                     0.22
                 },
@@ -1256,7 +1283,12 @@ pub fn card(canvas: &mut Canvas, theme: &Theme, rect: Rect) {
         };
         canvas.rounded_rect(rect, 6, theme.window_high, 1.0);
         if rect.w > 4 && rect.h > 6 {
-            let gloss = Rect::new(rect.x + 1, rect.y + 1, rect.w - 2, (rect.h / 2).clamp(4, 24));
+            let gloss = Rect::new(
+                rect.x + 1,
+                rect.y + 1,
+                rect.w - 2,
+                (rect.h / 2).clamp(4, 24),
+            );
             canvas.with_clip(rect.inset(1), |c| {
                 c.fill_gradient_v(gloss, top_c, theme.window_high, 1.0, 0.0);
             });
@@ -1293,13 +1325,7 @@ pub fn draw_win7_glossy_box(
     }
     canvas.rounded_glossy_4stop(rect, radius, top_hi, top_lo, bot_hi, bot_lo, 1.0);
     if rect.w > 2 && rect.h > 2 && inner_rim > 0.002 {
-        canvas.rounded_border(
-            rect.inset(1),
-            (radius - 1).max(0),
-            0xffffff,
-            inner_rim,
-            1,
-        );
+        canvas.rounded_border(rect.inset(1), (radius - 1).max(0), 0xffffff, inner_rim, 1);
     }
     canvas.rounded_border(rect, radius, border, 1.0, 1);
 }
@@ -1513,16 +1539,10 @@ pub fn status_bar_surface(canvas: &mut Canvas, theme: &Theme, rect: Rect) {
     }
     if theme.is_vortexglass() {
         draw_aero_surface(canvas, theme, rect, 0, false, false, 0.0, false);
-        canvas.fill(
-            Rect::new(rect.x, rect.y, rect.w, 1),
-            theme.window_border,
-        );
+        canvas.fill(Rect::new(rect.x, rect.y, rect.w, 1), theme.window_border);
     } else if let Some(skin) = theme.skin() {
         skin.controls.toolbar_bg.paint(canvas, rect, [0; 4]);
-        canvas.fill(
-            Rect::new(rect.x, rect.y, rect.w, 1),
-            theme.window_border,
-        );
+        canvas.fill(Rect::new(rect.x, rect.y, rect.w, 1), theme.window_border);
     } else if theme.is_win98() {
         canvas.fill(rect, theme.panel);
         canvas.fill(Rect::new(rect.x, rect.y, rect.w, 1), theme.bevel_shadow);
@@ -1531,10 +1551,7 @@ pub fn status_bar_surface(canvas: &mut Canvas, theme: &Theme, rect: Rect) {
         }
     } else {
         canvas.fill(rect, theme.panel);
-        canvas.fill(
-            Rect::new(rect.x, rect.y, rect.w, 1),
-            theme.window_border,
-        );
+        canvas.fill(Rect::new(rect.x, rect.y, rect.w, 1), theme.window_border);
     }
 }
 
@@ -1957,7 +1974,11 @@ pub fn action_button_surface(
     } else {
         theme.radius_control()
     };
-    let base = if primary { theme.accent } else { theme.panel_high };
+    let base = if primary {
+        theme.accent
+    } else {
+        theme.panel_high
+    };
     let bg = if pressed {
         mix(base, 0x000000, 0.14)
     } else if hovered {
@@ -1973,7 +1994,11 @@ pub fn action_button_surface(
     if !primary {
         canvas.rounded_border(rect, radius, theme.window_border, 1.0, 1);
     }
-    if primary { 0xffffff } else { theme.text }
+    if primary {
+        0xffffff
+    } else {
+        theme.text
+    }
 }
 
 /// Return tactile 1px press offset for classic/skeuomorphic themes.
@@ -2169,7 +2194,14 @@ pub fn button_anim(
                 )
             }
         } else if dark {
-            (0x314154, 0x263445, 0x1a2533, 0x202d3d, theme.panel_border, 0.22)
+            (
+                0x314154,
+                0x263445,
+                0x1a2533,
+                0x202d3d,
+                theme.panel_border,
+                0.22,
+            )
         } else {
             (0xf4f5f6, 0xebedef, 0xdddddd, 0xcfcfcf, 0x707070, 0.85)
         };
@@ -2776,12 +2808,7 @@ pub fn slider(
         let track_h = 4;
         let track_y = rect.y + (rect.h - track_h) / 2;
         let track_rect = Rect::new(rect.x, track_y, rect.w, track_h);
-        canvas.rounded_rect(
-            track_rect,
-            2,
-            if dark { 0x1a2533 } else { 0xd0d7df },
-            1.0,
-        );
+        canvas.rounded_rect(track_rect, 2, if dark { 0x1a2533 } else { 0xd0d7df }, 1.0);
 
         let active_w = (((rect.w - 2).max(0) as f32) * p).round() as i32;
         if active_w > 0 {
@@ -2797,14 +2824,24 @@ pub fn slider(
         let thumb_y = rect.y + (rect.h - thumb_h) / 2;
         let thumb_r = Rect::new(thumb_x, thumb_y, thumb_w, thumb_h);
         let (th, tl, bh, bl, brd) = if dragging {
-            (0xbee6fd, 0xa7d9f5, 0x89c7eb, 0x6cb7e2, theme.aero_press_border())
+            (
+                0xbee6fd,
+                0xa7d9f5,
+                0x89c7eb,
+                0x6cb7e2,
+                theme.aero_press_border(),
+            )
         } else if hover_t > 0.01 {
             (
                 mix(0xf4f5f6, 0xeaf6fd, hover_t),
                 mix(0xebedef, 0xd9f0fc, hover_t),
                 mix(0xdddddd, 0xbee6fd, hover_t),
                 mix(0xcfcfcf, 0xa7d9f5, hover_t),
-                mix(if dark { theme.panel_border } else { 0x707070 }, theme.aero_hover_border(), hover_t),
+                mix(
+                    if dark { theme.panel_border } else { 0x707070 },
+                    theme.aero_hover_border(),
+                    hover_t,
+                ),
             )
         } else if dark {
             (0x3a4c62, 0x2c3c4f, 0x202d3c, 0x28384a, theme.panel_border)
@@ -3007,7 +3044,11 @@ pub fn segmented_control_anim(
                 canvas.rounded_rect(seg, rad, if dark { 0x2c425a } else { 0xeef7fe }, 0.72);
             }
             let fg = if is_sel {
-                if dark { 0xf4f8fc } else { 0x0a1c30 }
+                if dark {
+                    0xf4f8fc
+                } else {
+                    0x0a1c30
+                }
             } else {
                 theme.text_dim
             };
@@ -3755,21 +3796,43 @@ pub fn scrollbar_v_animated(
         );
         let (th, brd) = if dragging {
             (
-                if dark { (0x244668, 0x1b3754, 0x152b44, 0x1e3c5c) } else { (0xd2ebfc, 0xbbe1fa, 0x9ed4f7, 0xb5dff9) },
+                if dark {
+                    (0x244668, 0x1b3754, 0x152b44, 0x1e3c5c)
+                } else {
+                    (0xd2ebfc, 0xbbe1fa, 0x9ed4f7, 0xb5dff9)
+                },
                 theme.aero_press_border(),
             )
         } else if hovered {
             (
-                if dark { (0x365270, 0x2b435c, 0x203347, 0x284058) } else { (0xeaf6fd, 0xd8effc, 0xbce4fc, 0xa8dbfa) },
+                if dark {
+                    (0x365270, 0x2b435c, 0x203347, 0x284058)
+                } else {
+                    (0xeaf6fd, 0xd8effc, 0xbce4fc, 0xa8dbfa)
+                },
                 theme.aero_hover_border(),
             )
         } else {
             (
-                if dark { (0x2c3b4c, 0x243140, 0x1b2633, 0x212d3c) } else { (0xf6f7f9, 0xeef0f3, 0xdcdedf, 0xe8eaed) },
+                if dark {
+                    (0x2c3b4c, 0x243140, 0x1b2633, 0x212d3c)
+                } else {
+                    (0xf6f7f9, 0xeef0f3, 0xdcdedf, 0xe8eaed)
+                },
                 theme.window_border,
             )
         };
-        draw_win7_glossy_box(canvas, thumb_r, 3, th.0, th.1, th.2, th.3, brd, if dark { 0.25 } else { 0.72 });
+        draw_win7_glossy_box(
+            canvas,
+            thumb_r,
+            3,
+            th.0,
+            th.1,
+            th.2,
+            th.3,
+            brd,
+            if dark { 0.25 } else { 0.72 },
+        );
         if thumb_r.h >= 24 {
             let cy = thumb_r.y + thumb_r.h / 2;
             let gx = thumb_r.x + 2;

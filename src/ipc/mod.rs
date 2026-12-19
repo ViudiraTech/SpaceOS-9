@@ -11,6 +11,7 @@
 pub mod epoll;
 pub mod futex;
 pub mod inotify;
+pub mod io_uring;
 pub mod memfd;
 pub use crate::net::netlink;
 pub mod pollwait;

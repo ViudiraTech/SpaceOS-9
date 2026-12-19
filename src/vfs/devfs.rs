@@ -372,6 +372,8 @@ impl Inode for DevRootInode {
             }
             "ttyS0" => Ok(Arc::new(ConsoleInode::with_ino(18))),
             "kmsg" => Ok(Arc::new(KmsgInode)),
+            "fuse" => Ok(super::fuse::dev_inode()),
+            "net" => Ok(Arc::new(NetDirInode)),
             _ => {
                 if let Some((dev_id, dev)) = block::find_device(name) {
                     Ok(Arc::new(BlockDevInode { dev_id, dev }))
@@ -396,7 +398,7 @@ impl Inode for DevRootInode {
         });
         for (idx, name) in [
             "null", "zero", "full", "random", "urandom", "console", "tty", "tty0", "ttyS0", "ptmx",
-            "tty1", "tty2", "tty3", "tty4", "tty5", "tty6", "tty7", "tty8", "kmsg",
+            "tty1", "tty2", "tty3", "tty4", "tty5", "tty6", "tty7", "tty8", "kmsg", "fuse",
         ]
         .iter()
         .enumerate()
@@ -414,7 +416,48 @@ impl Inode for DevRootInode {
                 kind: InodeKind::BlockDevice,
             });
         }
+        entries.push(DirEntry {
+            ino: 1999,
+            name: String::from("net"),
+            kind: InodeKind::Directory,
+        });
         Ok(entries)
+    }
+}
+
+struct NetDirInode;
+
+impl Inode for NetDirInode {
+    fn metadata(&self) -> Result<Stat, VfsError> {
+        Ok(Stat::simple(1999, InodeKind::Directory, 0o755, 0))
+    }
+
+    fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>, VfsError> {
+        if name == "tun" {
+            Ok(crate::net::tun::new_inode())
+        } else {
+            Err(VfsError::NotFound)
+        }
+    }
+
+    fn readdir(&self) -> Result<Vec<DirEntry>, VfsError> {
+        Ok(alloc::vec![
+            DirEntry {
+                ino: 1999,
+                name: String::from("."),
+                kind: InodeKind::Directory,
+            },
+            DirEntry {
+                ino: 1,
+                name: String::from(".."),
+                kind: InodeKind::Directory,
+            },
+            DirEntry {
+                ino: 1998,
+                name: String::from("tun"),
+                kind: InodeKind::CharDevice,
+            },
+        ])
     }
 }
 

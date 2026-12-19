@@ -76,6 +76,9 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
         groups: alloc::vec::Vec::new(),
         comm: sched::comm_from_path(path),
         no_new_privs: false,
+        caps: sched::cap::CapSet::root(),
+        ns_proxy: sched::ns::init_ns_proxy(),
+        cgroup: crate::vfs::cgroup::root_cgroup(),
         fd_table: Arc::new(SpinLock::new(
             crate::vfs::FileDescriptorTable::new_with_stdio(),
         )),
@@ -131,6 +134,9 @@ pub fn spawn_user_elf(data: &[u8], name: &str) -> Result<u64, &'static str> {
         groups: alloc::vec::Vec::new(),
         comm: sched::comm_from_path(name),
         no_new_privs: false,
+        caps: sched::cap::CapSet::root(),
+        ns_proxy: sched::ns::init_ns_proxy(),
+        cgroup: crate::vfs::cgroup::root_cgroup(),
         fd_table: Arc::new(SpinLock::new(
             crate::vfs::FileDescriptorTable::new_with_stdio(),
         )),
