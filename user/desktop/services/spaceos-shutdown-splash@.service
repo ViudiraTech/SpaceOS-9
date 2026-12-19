@@ -1,0 +1,23 @@
+#
+#       user/desktop/services/spaceos-shutdown-splash@.service
+#       Kernel splash for the poweroff, reboot and halt transactions
+#
+#       2026/12/18 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech.
+#
+# Instantiated as poweroff, reboot or halt and pulled in by the matching
+# target, like plymouth-poweroff.service. The kernel keeps the splash hidden
+# while Xorg still owns the screen and takes it over once Xorg exits; its log
+# panel then follows the shutdown messages until the machine goes down.
+
+[Unit]
+Description=Show the %i splash screen
+DefaultDependencies=no
+Before=systemd-%i.service
+ConditionKernelCommandLine=splash
+ConditionPathIsReadWrite=/sys/kernel/splash
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/sh -c "echo %i >/sys/kernel/splash"

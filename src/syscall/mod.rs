@@ -14,9 +14,11 @@ pub mod identity;
 #[cfg(feature = "modules")]
 mod kmod;
 mod linux;
-pub use linux::{flock_release, inherit_limits};
+pub use linux::{flock_release, format_proc_limits, inherit_limits, release_process_locks};
+mod fsops;
 mod memory;
 mod metadata;
+mod newmount;
 pub mod numbers;
 mod prctl;
 mod process;
@@ -27,7 +29,7 @@ use crate::{
     user::uaccess,
     vfs::{
         self, FdEntry, VfsError,
-        abi::{self, IoVec, LinuxStat, LinuxStatFs, WinSize},
+        abi::{self, IoVec, LinuxStat, LinuxStatFs},
     },
 };
 use alloc::{string::String, vec};
@@ -235,6 +237,9 @@ fn dispatch_inner(
         SYS_PIPE2 => sys_pipe2(arg0 as *mut i32, arg1 as u32),
         SYS_EVENTFD2 => crate::ipc::eventfd2(arg0 as u32, arg1 as u32),
         SYS_SOCKETPAIR => crate::ipc::socketpair(arg0, arg1, arg2, arg3),
+        // No CONFIG_KEYS or CONFIG_BPF_SYSCALL equivalent is enabled.
+        SYS_KEYCTL | SYS_BPF => -abi::ENOSYS,
+        SYS_SENDMMSG => crate::ipc::sendmmsg(arg0, arg1, arg2 as u32, arg3),
         SYS_SENDMSG => crate::ipc::sendmsg(arg0, arg1, arg2),
         SYS_RECVMSG => crate::ipc::recvmsg(arg0, arg1, arg2),
         SYS_SHUTDOWN => crate::ipc::shutdown(arg0, arg1 as u32),
@@ -369,35 +374,62 @@ fn dispatch_inner(
         SYS_RT_SIGPENDING => crate::signal::rt_sigpending(arg0, arg1),
         SYS_RT_SIGSUSPEND => crate::signal::rt_sigsuspend(arg0, arg1),
         SYS_SIGALTSTACK => crate::signal::sigaltstack(arg0, arg1),
-        SYS_KILL => crate::signal::kill(arg0 as i64, arg1),
+        SYS_RT_SIGQUEUEINFO => crate::signal::rt_sigqueueinfo(arg0 as i32, arg1 as u32, arg2),
+        SYS_KILL => crate::signal::kill(arg0 as i32 as i64, arg1),
         SYS_TKILL => crate::signal::tkill(arg0, arg1),
         SYS_TGKILL => crate::signal::tgkill(arg0, arg1, arg2),
         #[cfg(target_arch = "x86_64")]
         SYS_PAUSE => crate::signal::pause(),
-        SYS_SETPGID => process::setpgid(arg0 as i64, arg1 as i64),
-        SYS_GETPGID => process::getpgid(arg0 as i64),
+        SYS_SETPGID => process::setpgid(arg0 as i32 as i64, arg1 as i32 as i64),
+        SYS_GETPGID => process::getpgid(arg0 as i32 as i64),
         SYS_SETSID => process::setsid(),
-        SYS_GETSID => process::getsid(arg0 as i64),
+        SYS_GETSID => process::getsid(arg0 as i32 as i64),
         SYS_MEMFD_CREATE => crate::ipc::memfd_create(arg0, arg1 as u32),
+        SYS_PIDFD_OPEN => process::pidfd_open(arg0 as i32 as i64, arg1 as u32),
+        #[cfg(target_arch = "x86_64")]
+        SYS_GETPGRP => process::getpgid(0),
+        SYS_NAME_TO_HANDLE_AT => {
+            fsops::name_to_handle_at(arg0 as i32, arg1, arg2, arg3, arg4 as u32)
+        }
+        SYS_COPY_FILE_RANGE => fsops::copy_file_range(
+            arg0 as i32,
+            arg1,
+            arg2 as i32,
+            arg3,
+            arg4 as usize,
+            arg5 as u32,
+        ),
+        SYS_OPEN_TREE => newmount::open_tree(arg0 as i32, arg1, arg2 as u32),
+        SYS_MOVE_MOUNT => newmount::move_mount(arg0 as i32, arg1, arg2 as i32, arg3, arg4 as u32),
+        SYS_FSOPEN => newmount::fsopen(arg0, arg1 as u32),
+        SYS_FSCONFIG => newmount::fsconfig(arg0 as i32, arg1 as u32, arg2, arg3, arg4 as i32),
+        SYS_FSMOUNT => newmount::fsmount(arg0 as i32, arg1 as u32, arg2),
+        SYS_FSPICK => newmount::fspick(arg0 as i32, arg1, arg2 as u32),
+        SYS_MOUNT_SETATTR => {
+            newmount::mount_setattr(arg0 as i32, arg1, arg2 as u32, arg3, arg4 as usize)
+        }
+        SYS_PIDFD_SEND_SIGNAL => {
+            process::pidfd_send_signal(arg0 as i32, arg1 as i32, arg2, arg3 as u32)
+        }
         SYS_EPOLL_CREATE1 => crate::ipc::epoll_create1(arg0 as u32),
         #[cfg(target_arch = "x86_64")]
         SYS_EPOLL_CREATE => crate::ipc::epoll_create(arg0 as i32),
         SYS_EPOLL_CTL => crate::ipc::epoll_ctl(arg0, arg1 as u32, arg2 as i32, arg3),
         #[cfg(target_arch = "x86_64")]
-        SYS_EPOLL_WAIT => crate::ipc::epoll_wait(arg0, arg1, arg2 as u32, arg3 as i64),
+        SYS_EPOLL_WAIT => crate::ipc::epoll_wait(arg0, arg1, arg2 as u32, arg3 as i32 as i64),
         SYS_EPOLL_PWAIT => {
-            crate::ipc::epoll_pwait(arg0, arg1, arg2 as u32, arg3 as i64, arg4, arg5)
+            crate::ipc::epoll_pwait(arg0, arg1, arg2 as u32, arg3 as i32 as i64, arg4, arg5)
         }
         #[cfg(target_arch = "x86_64")]
-        SYS_SIGNALFD => crate::ipc::signalfd(arg0 as i64, arg1, arg2),
-        SYS_SIGNALFD4 => crate::ipc::signalfd4(arg0 as i64, arg1, arg2, arg3 as u32),
+        SYS_SIGNALFD => crate::ipc::signalfd(arg0 as i32 as i64, arg1, arg2),
+        SYS_SIGNALFD4 => crate::ipc::signalfd4(arg0 as i32 as i64, arg1, arg2, arg3 as u32),
         SYS_TIMERFD_CREATE => crate::ipc::timerfd_create(arg0 as u32, arg1 as u32),
         SYS_TIMERFD_SETTIME => crate::ipc::timerfd_settime(arg0, arg1 as u32, arg2, arg3),
         SYS_TIMERFD_GETTIME => crate::ipc::timerfd_gettime(arg0, arg1),
         SYS_FUTEX => {
             crate::ipc::futex::futex(arg0, arg1 as u32, arg2 as u32, arg3, arg4, arg5 as u32)
         }
-        SYS_WAIT4 => process::wait4(arg0 as i64, arg1, arg2 as u32, arg3),
+        SYS_WAIT4 => process::wait4(arg0 as i32 as i64, arg1, arg2 as u32, arg3),
         SYS_WAITID => process::waitid(arg0 as u32, arg1 as u32, arg2, arg3 as u32, arg4),
         #[cfg(target_arch = "x86_64")]
         SYS_CLONE => process::clone(arg0, arg1, arg2, arg3, arg4),
@@ -431,6 +463,7 @@ fn dispatch_inner(
         SYS_SET_TID_ADDRESS => sys_set_tid_address(arg0),
         SYS_MKNODAT => metadata::mknodat(arg0 as i32, arg1, arg2 as u32, arg3),
         SYS_FCHMOD => metadata::fchmod(arg0 as i32, arg1 as u32),
+        SYS_FCHMODAT2 => metadata::fchmodat(arg0 as i32, arg1, arg2 as u32, arg3 as u32),
         SYS_FCHMODAT => metadata::fchmodat(arg0 as i32, arg1, arg2 as u32, 0),
         SYS_FCHOWN => metadata::fchown(arg0 as i32, arg1 as u32, arg2 as u32),
         SYS_FCHOWNAT => {
@@ -509,6 +542,9 @@ fn dispatch_inner(
         SYS_SCHED_GET_PRIORITY_MIN => linux::sched_get_priority_limit(arg0 as u32),
         SYS_SCHED_RR_GET_INTERVAL => linux::sched_rr_get_interval(arg0, arg1),
         SYS_REBOOT => linux::reboot(arg0 as u32, arg1 as u32, arg2 as u32),
+        SYS_SETXATTRAT | SYS_GETXATTRAT | SYS_LISTXATTRAT | SYS_REMOVEXATTRAT => {
+            linux::xattrat(num, [arg0, arg1, arg2, arg3, arg4, arg5])
+        }
         SYS_SETXATTR => linux::setxattr(arg0, arg1, arg2, arg3, arg4 as u32, true),
         SYS_LSETXATTR => linux::setxattr(arg0, arg1, arg2, arg3, arg4 as u32, false),
         SYS_FSETXATTR => linux::fsetxattr(arg0 as i32, arg1, arg2, arg3, arg4 as u32),
@@ -608,7 +644,19 @@ fn sys_openat(dirfd: i32, path_ptr: *const u8, flags: u32, mode: u32) -> i64 {
             Err(e) => return e.to_errno(),
         }
     };
-    let file = match vfs::open_abs(&abs_path, flags, mode) {
+    // "." refers to the open directory itself, including an unlinked
+    // directory or a mount that has not yet entered the namespace.
+    let opened = if path_str == "." && dirfd != abi::AT_FDCWD {
+        get_open_file(dirfd).and_then(|entry| {
+            if flags & (abi::O_CREAT | abi::O_EXCL) == (abi::O_CREAT | abi::O_EXCL) {
+                return Err(vfs::VfsError::AlreadyExists);
+            }
+            vfs::open_inode(entry.file.inode.clone(), entry.file.abs_path.clone(), flags)
+        })
+    } else {
+        vfs::open_abs(&abs_path, flags, mode)
+    };
+    let file = match opened {
         Ok(f) => f,
         Err(e) => return e.to_errno(),
     };
@@ -662,14 +710,22 @@ fn sys_openat2(dirfd: i32, path_ptr: *const u8, how_ptr: u64, size: usize) -> i6
         | abi::O_TRUNC
         | abi::O_APPEND
         | abi::O_NONBLOCK
-        | abi::O_DIRECTORY_GENERIC
-        | abi::O_DIRECTORY_ARM64
+        | abi::O_DIRECTORY
+        | abi::O_DIRECT
+        | abi::O_DSYNC
+        | abi::O_LARGEFILE
+        | abi::O_NOATIME
+        | abi::O_SYNC
+        | abi::O_TMPFILE
         | abi::O_NOFOLLOW
         | abi::O_CLOEXEC
         | abi::O_PATH) as u64
         | abi::OPENAT2_REGULAR;
     if flags & !VALID_FLAGS != 0 {
         return -abi::EINVAL;
+    }
+    if (flags as u32 & abi::O_TMPFILE) == abi::O_TMPFILE {
+        return -abi::EOPNOTSUPP;
     }
     if resolve & !abi::VALID_RESOLVE_FLAGS != 0 {
         return -abi::EINVAL;
@@ -703,6 +759,10 @@ fn sys_openat2(dirfd: i32, path_ptr: *const u8, how_ptr: u64, size: usize) -> i6
         xdev_start: None,
         allow_final_symlink: path_op && nofollow,
     };
+    // Linux: O_CREAT on a name that must be a directory fails with EISDIR.
+    if create && vfs::trailing_slash(&path) {
+        return -abi::EISDIR;
+    }
     let result = if create {
         let real = match vfs::normalize_scoped(&anchor, &path, &opts) {
             Ok(real) => real,
@@ -751,6 +811,17 @@ fn sys_close(fd: i32) -> i64 {
         return -abi::EBADF;
     }
     let tbl = vfs::current_fd_table();
+    if linux::has_record_locks() {
+        let entry = tbl.lock().get(fd as usize);
+        if let Some(entry) = entry
+            && let Ok(meta) = entry.file.inode.metadata()
+        {
+            linux::release_process_locks(
+                crate::signal::current_pid() as u64,
+                Some((meta.dev, meta.ino)),
+            );
+        }
+    }
     let res = tbl.lock().close(fd as usize);
     match res {
         Ok(()) => 0,
@@ -963,9 +1034,10 @@ fn sys_readv(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
 }
 
 fn sys_writev(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
-    if let Err(e) = get_open_file(fd) {
-        return e.to_errno();
-    }
+    let entry = match get_open_file(fd) {
+        Ok(e) => e,
+        Err(e) => return e.to_errno(),
+    };
     if iovcnt > 1024 {
         return -abi::EINVAL;
     }
@@ -974,6 +1046,64 @@ fn sys_writev(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
     }
     if iov_ptr.is_null() {
         return -abi::EFAULT;
+    }
+    if entry
+        .file
+        .inode
+        .metadata()
+        .is_ok_and(|m| m.kind == vfs::InodeKind::CharDevice)
+    {
+        let mut iovs = alloc::vec::Vec::with_capacity(iovcnt);
+        let mut sum = 0usize;
+        let mut fits = true;
+        for i in 0..iovcnt {
+            let address =
+                match (iov_ptr as u64).checked_add((i * core::mem::size_of::<IoVec>()) as u64) {
+                    Some(a) => a,
+                    None => return -abi::EFAULT,
+                };
+            let iov = match uaccess::read_value::<IoVec>(address) {
+                Ok(v) => v,
+                Err(e) => return e.to_errno(),
+            };
+            if iov.iov_len > i64::MAX as u64 {
+                return -abi::EINVAL;
+            }
+            if iov.iov_len == 0 {
+                continue;
+            }
+            match usize::try_from(iov.iov_len)
+                .ok()
+                .and_then(|n| sum.checked_add(n))
+            {
+                Some(total_len) if total_len <= 8192 => {
+                    sum = total_len;
+                    iovs.push(iov);
+                }
+                _ => {
+                    fits = false;
+                    break;
+                }
+            }
+        }
+        if fits {
+            if sum == 0 {
+                return 0;
+            }
+            let mut gathered = vec![0u8; sum];
+            let mut off = 0usize;
+            for iov in iovs {
+                let n = iov.iov_len as usize;
+                if let Err(e) = uaccess::read(iov.iov_base, &mut gathered[off..off + n]) {
+                    return e.to_errno();
+                }
+                off += n;
+            }
+            return match entry.file.write(&gathered) {
+                Ok(n) => n as i64,
+                Err(e) => e.to_errno(),
+            };
+        }
     }
     let mut total = 0i64;
     for i in 0..iovcnt {
@@ -1212,6 +1342,7 @@ fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> i64 {
                 Err(e) => e.to_errno(),
             }
         }
+        5..=7 | 36..=38 => linux::record_lock(&entry, cmd, arg),
         abi::F_GETFD => {
             if entry.cloexec {
                 abi::FD_CLOEXEC as i64
@@ -1256,7 +1387,7 @@ const TERMIOS_CREAD: u32 = 0x80;
 fn encode_termios(settings: &crate::tty::Termios) -> [u8; 36] {
     let mut bytes = [0u8; 36];
     let iflag = if settings.icrnl { TERMIOS_ICRNL } else { 0 };
-    let cflag = TERMIOS_CS8 | TERMIOS_CREAD;
+    let cflag = TERMIOS_CS8 | TERMIOS_CREAD | 0xf; // B38400
     let mut lflag = 0;
     if settings.signals {
         lflag |= TERMIOS_ISIG;
@@ -1345,26 +1476,58 @@ fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
         _ => {}
     }
     let console_vt = entry.file.inode.console_vt();
-    if let Some(vt) = console_vt
-        && let Some(result) = crate::tty::vt::ioctl(vt, cmd, arg)
-    {
-        return match result {
-            Ok(value) => value as i64,
-            Err(e) => e.to_errno(),
-        };
-    }
-    if console_vt.is_some() && cmd == abi::TIOCGWINSZ {
-        let status = crate::tty::status();
-        let ws = WinSize {
-            ws_row: status.rows.max(25) as u16,
-            ws_col: status.columns.max(80) as u16,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        return match uaccess::write_value(arg, &ws) {
-            Ok(()) => 0,
-            Err(e) => e.to_errno(),
-        };
+    if let Some(vt) = console_vt {
+        use crate::tty::TtyDevice;
+        let device = vfs::fd::console_device(entry.file.inode.metadata().map_or(0, |m| m.rdev), vt);
+        if device != TtyDevice::Serial0
+            && let Some(result) = crate::tty::vt::ioctl(vt, cmd, arg)
+        {
+            return result.map_or_else(|e| e.to_errno(), |n| n as i64);
+        }
+        if matches!(cmd, abi::TIOCGWINSZ | 0x5414 | 0x80045432) {
+            static WINSIZES: crate::sync::SpinLock<[Option<[u16; 4]>; 9]> =
+                crate::sync::SpinLock::new([None; 9]);
+            let status = crate::tty::status();
+            let index = match device {
+                TtyDevice::Serial0 => 0,
+                TtyDevice::Foreground => status.active_vt,
+                TtyDevice::Virtual(n) => n,
+            };
+            if index >= 9 {
+                return -abi::ENOTTY;
+            }
+            if cmd == 0x80045432 {
+                // TIOCGDEV
+                let dev = abi::makedev(4, if index == 0 { 64 } else { index as u64 }) as u32;
+                return uaccess::write_value(arg, &dev).map_or_else(|e| e.to_errno(), |_| 0);
+            }
+            let default = if index == 0 {
+                [25, 80, 0, 0]
+            } else {
+                [
+                    status.rows.max(25) as u16,
+                    status.columns.max(80) as u16,
+                    0,
+                    0,
+                ]
+            };
+            let current = WINSIZES.lock()[index].unwrap_or(default);
+            if cmd == abi::TIOCGWINSZ {
+                return uaccess::write_value(arg, &current).map_or_else(|e| e.to_errno(), |_| 0);
+            }
+            let size = match uaccess::read_value::<[u16; 4]>(arg) {
+                Ok(s) => s,
+                Err(e) => return e.to_errno(),
+            };
+            if size != current {
+                WINSIZES.lock()[index] = Some(size);
+                let pgid = crate::tty::foreground_pgrp();
+                if pgid != 0 {
+                    let _ = crate::signal::send_to_pgrp(pgid, crate::signal::SIGWINCH);
+                }
+            }
+            return 0;
+        }
     }
     let console = console_vt.is_some();
     if console && cmd == TIOCNOTTY {
@@ -1401,32 +1564,40 @@ fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
         crate::tty::set_foreground_pgrp(stats.sid, stats.pgid);
         return 0;
     }
-    if console && matches!(cmd, abi::TCGETS | abi::TCSETS | abi::TCSETSW | abi::TCSETSF) {
-        if cmd == abi::TCGETS {
-            let settings = match crate::tty::termios(crate::tty::TtyDevice::Foreground) {
-                Ok(settings) => settings,
-                Err(_) => return -abi::ENOTTY,
+    const TCGETS2: u64 = 0x802c542a;
+    const TCSETS2: u64 = 0x402c542b;
+    const TCSETSW2: u64 = 0x402c542c;
+    const TCSETSF2: u64 = 0x402c542d;
+    if let Some(vt) = console_vt
+        && matches!(
+            cmd,
+            abi::TCGETS
+                | abi::TCSETS
+                | abi::TCSETSW
+                | abi::TCSETSF
+                | TCGETS2
+                | TCSETS2
+                | TCSETSW2
+                | TCSETSF2
+        )
+    {
+        let device = vfs::fd::console_device(entry.file.inode.metadata().map_or(0, |m| m.rdev), vt);
+        let size = if cmd > 0xffff { 44 } else { 36 };
+        if matches!(cmd, abi::TCGETS | TCGETS2) {
+            let Ok(settings) = crate::tty::termios(device) else {
+                return -abi::ENOTTY;
             };
-            let bytes = encode_termios(&settings);
-            return match uaccess::write(arg, &bytes) {
-                Ok(()) => 0,
-                Err(e) => e.to_errno(),
-            };
+            let mut bytes = [0u8; 44];
+            bytes[..36].copy_from_slice(&encode_termios(&settings));
+            bytes[36..40].copy_from_slice(&38400u32.to_ne_bytes());
+            bytes[40..44].copy_from_slice(&38400u32.to_ne_bytes());
+            return uaccess::write(arg, &bytes[..size]).map_or_else(|e| e.to_errno(), |_| 0);
         }
-        let bytes = match uaccess::read_vec(arg, 36, 36) {
+        let bytes = match uaccess::read_vec(arg, size, 44) {
             Ok(bytes) => bytes,
             Err(e) => return e.to_errno(),
         };
-        let settings = decode_termios(&bytes);
-        // The console merges the serial and framebuffer input paths, so the
-        // controlling terminal's termios applies to both queues.
-        let foreground = crate::tty::set_termios(crate::tty::TtyDevice::Foreground, settings);
-        let serial = crate::tty::set_termios(crate::tty::TtyDevice::Serial0, settings);
-        return if foreground.is_ok() || serial.is_ok() {
-            0
-        } else {
-            -abi::ENOTTY
-        };
+        return crate::tty::set_termios(device, decode_termios(&bytes)).map_or(-abi::ENOTTY, |_| 0);
     }
     // Only the console is handled here; other terminals (pty slaves) implement
     // these requests in their own `Inode::ioctl`.
@@ -1526,7 +1697,12 @@ fn sys_fstat(fd: i32, stat_ptr: *mut LinuxStat) -> i64 {
         Err(e) => return e.to_errno(),
     };
     match entry.file.inode.metadata() {
-        Ok(meta) => {
+        Ok(mut meta) => {
+            if meta.dev == 1
+                && let Ok((mount, _)) = vfs::find_mount(&entry.file.abs_path)
+            {
+                meta.dev = vfs::mount_dev_id(&mount);
+            }
             let lstat = LinuxStat::from(meta);
             match uaccess::write_value(stat_ptr as u64, &lstat) {
                 Ok(()) => 0,
@@ -1578,7 +1754,12 @@ fn sys_newfstatat(dirfd: i32, path_ptr: *const u8, stat_ptr: *mut LinuxStat, fla
         Err(e) => return e.to_errno(),
     };
     match inode.metadata() {
-        Ok(meta) => {
+        Ok(mut meta) => {
+            if meta.dev == 1
+                && let Ok((mount, _)) = vfs::find_mount(&abs_path)
+            {
+                meta.dev = vfs::mount_dev_id(&mount);
+            }
             let lstat = LinuxStat::from(meta);
             match uaccess::write_value(stat_ptr as u64, &lstat) {
                 Ok(()) => 0,
@@ -1696,15 +1877,14 @@ fn sys_readlinkat(dirfd: i32, path_ptr: *const u8, buf: *mut u8, bufsiz: usize) 
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let tbl = vfs::current_fd_table();
-    let abs_path = {
-        let guard = tbl.lock();
-        match vfs::resolve_at_path(&guard, dirfd, &path_str) {
-            Ok(p) => p,
-            Err(e) => return e.to_errno(),
-        }
+    let result = if path_str.is_empty() {
+        get_open_file(dirfd).and_then(|entry| entry.file.inode.readlink())
+    } else {
+        let table = vfs::current_fd_table();
+        let path = vfs::resolve_at_path(&table.lock(), dirfd, &path_str);
+        path.and_then(|path| vfs::readlink_abs(&path))
     };
-    match vfs::readlink_abs(&abs_path) {
+    match result {
         Ok(target) => {
             let bytes = target.as_bytes();
             let copy_len = bytes.len().min(bufsiz);
@@ -1718,26 +1898,34 @@ fn sys_readlinkat(dirfd: i32, path_ptr: *const u8, buf: *mut u8, bufsiz: usize) 
 }
 
 fn sys_faccessat(dirfd: i32, path_ptr: *const u8, mode: u32, flags: u32) -> i64 {
-    if mode & !7 != 0 || flags & !(abi::AT_SYMLINK_NOFOLLOW | abi::AT_EACCESS) != 0 {
+    if mode & !7 != 0
+        || flags & !(abi::AT_SYMLINK_NOFOLLOW | abi::AT_EACCESS | abi::AT_EMPTY_PATH) != 0
+    {
         return -abi::EINVAL;
     }
     let path_str = match read_c_string(path_ptr, 512) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let tbl = vfs::current_fd_table();
-    let abs_path = {
-        let guard = tbl.lock();
-        match vfs::resolve_at_path(&guard, dirfd, &path_str) {
-            Ok(p) => p,
-            Err(e) => return e.to_errno(),
-        }
+    let meta_res = if (flags & abi::AT_EMPTY_PATH) != 0 && path_str.is_empty() {
+        get_open_file(dirfd).and_then(|entry| entry.file.inode.metadata())
+    } else {
+        let tbl = vfs::current_fd_table();
+        let abs_path = {
+            let guard = tbl.lock();
+            match vfs::resolve_at_path(&guard, dirfd, &path_str) {
+                Ok(p) => p,
+                Err(e) => return e.to_errno(),
+            }
+        };
+        let follow = (flags & abi::AT_SYMLINK_NOFOLLOW) == 0;
+        vfs::lookup_abs(&abs_path, follow).and_then(|(inode, _)| inode.metadata())
     };
-    let follow = (flags & abi::AT_SYMLINK_NOFOLLOW) == 0;
-    match vfs::lookup_abs(&abs_path, follow).and_then(|(inode, _)| inode.metadata()) {
+    match meta_res {
         Ok(meta) => {
-            if (mode & 4 != 0 && meta.mode & 0o444 == 0)
-                || (mode & 2 != 0 && meta.mode & 0o222 == 0)
+            let dac_override = sched::cap::current_capable(sched::cap::CAP_DAC_OVERRIDE);
+            if (!dac_override && mode & 4 != 0 && meta.mode & 0o444 == 0)
+                || (!dac_override && mode & 2 != 0 && meta.mode & 0o222 == 0)
                 || (mode & 1 != 0 && meta.mode & 0o111 == 0)
             {
                 return -abi::EACCES;
@@ -1854,6 +2042,28 @@ fn sys_fstatfs(fd: i32, buf_ptr: *mut LinuxStatFs) -> i64 {
         Ok(e) => e,
         Err(e) => return e.to_errno(),
     };
+    // Anonymous pidfs and nsfs descriptors have no pathname mount.
+    let inode: alloc::sync::Arc<dyn core::any::Any + Send + Sync> = entry.file.inode.clone();
+    let magic = if inode.is::<vfs::fd::PidFdInode>() {
+        Some(0x50494446)
+    } else if inode.is::<sched::ns::NsFileInode>() {
+        Some(0x6e736673)
+    } else {
+        None
+    };
+    if let Some(magic) = magic {
+        let stat = vfs::StatFs {
+            magic,
+            block_size: 4096,
+            total_blocks: 0,
+            free_blocks: 0,
+            total_files: 0,
+            free_files: 0,
+            max_name_len: 255,
+        };
+        return uaccess::write_value(buf_ptr as u64, &LinuxStatFs::from(stat))
+            .map_or_else(|e| e.to_errno(), |_| 0);
+    }
     let (mount, _) = match vfs::find_mount(&entry.file.abs_path) {
         Ok(m) => m,
         Err(e) => return e.to_errno(),
@@ -1902,9 +2112,26 @@ fn sys_mount(
             Err(error) => return error.to_errno(),
         }
     };
+    // Linux resolves the mount point with LOOKUP_FOLLOW relative to the
+    // caller's cwd, so `/proc/self/fd/N` magic links name the opened object
+    // (systemd mounts through O_PATH descriptors this way).
+    let target = match resolve_mount_path(&target) {
+        Ok(path) => path,
+        Err(error) => return error.to_errno(),
+    };
     let bind = flags & vfs::abi::MS_BIND != 0;
+    let source = if flags & abi::MS_REMOUNT == 0 && (bind || flags & abi::MS_MOVE != 0) {
+        match resolve_mount_path(&source) {
+            Ok(path) => path,
+            Err(error) => return error.to_errno(),
+        }
+    } else {
+        source
+    };
     let result = if bind && flags & vfs::abi::MS_REMOUNT != 0 {
         vfs::remount_bind(&target, flags)
+    } else if flags & vfs::abi::MS_REMOUNT != 0 {
+        vfs::remount(&target, flags)
     } else if bind {
         vfs::bind_mount(&source, &target, flags)
     } else if flags
@@ -1915,6 +2142,8 @@ fn sys_mount(
         != 0
     {
         vfs::set_mount_propagation(&target, flags, flags & vfs::abi::MS_REC != 0)
+    } else if flags & vfs::abi::MS_MOVE != 0 {
+        vfs::move_mount_path(&source, &target)
     } else {
         vfs::mount_by_type_flags(&source, &target, &fstype, flags, &data)
     };
@@ -1922,6 +2151,18 @@ fn sys_mount(
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
+}
+
+/// Resolve a user path for mount(2)/umount2(2): relative to cwd, following
+/// every symlink (including `/proc/<pid>/fd/N` magic links).
+fn resolve_mount_path(path: &str) -> Result<String, vfs::VfsError> {
+    let abs = {
+        let table = vfs::current_fd_table();
+        let guard = table.lock();
+        vfs::resolve_at_path(&guard, abi::AT_FDCWD, path)?
+    };
+    let (_, resolved) = vfs::lookup_abs(&abs, true)?;
+    Ok(resolved)
 }
 
 fn sys_pivot_root(new_root_ptr: *const u8, put_old_ptr: *const u8) -> i64 {
@@ -2009,6 +2250,14 @@ fn sys_umount2(target_ptr: *const u8, _flags: u32) -> i64 {
             Ok(path) => path,
             Err(error) => return error.to_errno(),
         }
+    };
+    let target = if _flags & vfs::abi::UMOUNT_NOFOLLOW == 0 {
+        match vfs::lookup_abs(&target, true) {
+            Ok((_, resolved)) => resolved,
+            Err(error) => return error.to_errno(),
+        }
+    } else {
+        target
     };
     match vfs::umount_with_flags(&target, _flags & vfs::abi::MNT_DETACH != 0) {
         Ok(()) => 0,

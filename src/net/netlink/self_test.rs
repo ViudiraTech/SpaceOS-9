@@ -209,14 +209,17 @@ pub fn run() {
     // Not a valid message, so the kernel-side input handler ignores it.
     a.send(&sockaddr(0, 1 << 4), b"mc").unwrap();
     let (sender, groups, _) = b.receive(true).unwrap();
-    assert_eq!((sender, groups), (0, 1 << 4));
+    // User multicast must not impersonate a kernel-originated event.
+    assert_eq!((sender, groups), (a.portid(), 1 << 4));
     assert!(
         a.receive(true).is_err(),
         "the sender is excluded from its own broadcast"
     );
     assert!(c.receive(true).is_err());
     assert_eq!(super::broadcast(NETLINK_USERSOCK, 0, 39, b"hi"), 1);
-    assert_eq!(c.receive(true).unwrap().2, b"hi");
+    let (origin, _, data) = c.receive(true).unwrap();
+    assert_eq!(origin, 0, "kernel multicast");
+    assert_eq!(data, b"hi");
     assert_eq!(
         c.getsockopt(270, 9).unwrap()[4..8],
         (1u32 << 6).to_le_bytes(),

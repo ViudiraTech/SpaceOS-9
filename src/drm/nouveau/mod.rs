@@ -653,10 +653,7 @@ pub fn register(
     config.takes_over_console = false;
     config.claims_firmware_fb = false;
     config.parent = Some(info.pci_address);
-    config.attributes = vec![
-        ("vendor", format!("0x{:04x}", info.pci_vendor)),
-        ("device", format!("0x{:04x}", info.pci_device)),
-        ("chipset", format!("0x{:x}", info.chipset_id)),
-    ];
+    // vendor/device are attributes of the PCI function behind `device`.
+    config.attributes = vec![("chipset", format!("0x{:x}", info.chipset_id))];
     drm::register(config, Arc::new(NouveauDevice::new(backend)))
 }

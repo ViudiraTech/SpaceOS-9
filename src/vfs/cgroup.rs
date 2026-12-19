@@ -53,6 +53,8 @@ pub struct CgroupNode {
     parent: Option<Weak<CgroupNode>>,
     children: SpinLock<BTreeMap<String, Arc<CgroupNode>>>,
     subtree_control: SpinLock<u32>,
+    // Attributes belong to the cgroup, not the ephemeral lookup inode.
+    attrs: SpinLock<BTreeMap<u64, (u32, u32, Option<u32>)>>,
     procs: SpinLock<BTreeSet<u64>>,
 
     // CPU controller state.
@@ -80,6 +82,34 @@ pub struct CgroupNode {
 }
 
 impl CgroupNode {
+    fn apply_attrs(&self, stat: &mut Stat) {
+        if let Some(&(uid, gid, mode)) = self.attrs.lock().get(&stat.ino) {
+            stat.uid = uid;
+            stat.gid = gid;
+            if let Some(mode) = mode {
+                stat.mode = mode;
+            }
+        }
+    }
+
+    fn change_attrs(
+        &self,
+        ino: u64,
+        owner: Option<(u32, u32)>,
+        mode: Option<u32>,
+    ) -> Result<(), VfsError> {
+        let mut attrs = self.attrs.lock();
+        let entry = attrs.entry(ino).or_insert((0, 0, None));
+        if let Some((uid, gid)) = owner {
+            entry.0 = uid;
+            entry.1 = gid;
+        }
+        if let Some(mode) = mode {
+            entry.2 = Some(mode & 0o7777);
+        }
+        Ok(())
+    }
+
     fn new_node(id: u64, name: String, parent: Option<Weak<CgroupNode>>) -> Arc<Self> {
         Arc::new(Self {
             id,
@@ -87,6 +117,7 @@ impl CgroupNode {
             parent,
             children: SpinLock::new(BTreeMap::new()),
             subtree_control: SpinLock::new(0),
+            attrs: SpinLock::new(BTreeMap::new()),
             procs: SpinLock::new(BTreeSet::new()),
             cpu_weight: AtomicU32::new(DEFAULT_CPU_WEIGHT),
             cpu_quota_us: SpinLock::new(None),
@@ -291,6 +322,27 @@ impl CgroupNode {
         self.cpu_usage_us.load(Ordering::Acquire)
     }
 
+    fn collect_subtree_tgids(&self, out: &mut Vec<u64>) {
+        for &tgid in self.procs.lock().iter() {
+            if !out.contains(&tgid) {
+                out.push(tgid);
+            }
+        }
+        let children: Vec<Arc<CgroupNode>> = self.children.lock().values().cloned().collect();
+        for child in children {
+            child.collect_subtree_tgids(out);
+        }
+    }
+
+    fn count_descendants(&self) -> usize {
+        let children: Vec<Arc<CgroupNode>> = self.children.lock().values().cloned().collect();
+        let mut count = children.len();
+        for child in children {
+            count += child.count_descendants();
+        }
+        count
+    }
+
     /// Record `tgid` in this cgroup's `cgroup.procs` table (used at task creation).
     pub fn register_tgid(&self, tgid: u64) {
         self.procs.lock().insert(tgid);
@@ -298,7 +350,11 @@ impl CgroupNode {
 
     /// Remove `tgid` from this cgroup's `cgroup.procs` table (used at task exit).
     pub fn unregister_tgid(&self, tgid: u64) {
+        let was_populated = self.is_populated();
         self.procs.lock().remove(&tgid);
+        if was_populated && !self.is_populated() {
+            notify_events_chain(self);
+        }
     }
 
     /// Migrate thread group `tgid` (or current task if `tgid == 0`) into `target`.
@@ -320,7 +376,9 @@ impl CgroupNode {
         }
 
         let old_cg = threads[0].cgroup();
+        let mut old_emptied = false;
         if !Arc::ptr_eq(&old_cg, target) {
+            let old_was = old_cg.is_populated();
             let count = threads.len() as u64;
             old_cg.procs.lock().remove(&resolved_tgid);
             for node in ancestors(&old_cg) {
@@ -333,8 +391,12 @@ impl CgroupNode {
             for thread in &threads {
                 thread.set_cgroup(target.clone());
             }
+            old_emptied = old_was && !old_cg.is_populated();
         } else {
             target.procs.lock().insert(resolved_tgid);
+        }
+        if old_emptied {
+            notify_events_chain(&old_cg);
         }
         Ok(())
     }
@@ -368,6 +430,28 @@ pub fn new_fs() -> Arc<CgroupFs> {
     Arc::new(CgroupFs {
         root: root_cgroup(),
     })
+}
+
+fn notify_events_chain(start: &CgroupNode) {
+    let mut cur = Some(start.path());
+    while let Some(path) = cur {
+        let events_path = if path == "/" {
+            String::from("/sys/fs/cgroup/cgroup.events")
+        } else {
+            format!("/sys/fs/cgroup{path}/cgroup.events")
+        };
+        crate::ipc::inotify::notify(&events_path, crate::ipc::inotify::IN_MODIFY);
+        if path == "/" {
+            break;
+        }
+        cur = path.rsplit_once('/').map(|(parent, _)| {
+            if parent.is_empty() {
+                String::from("/")
+            } else {
+                String::from(parent)
+            }
+        });
+    }
 }
 
 fn ancestors(cg: &Arc<CgroupNode>) -> Vec<Arc<CgroupNode>> {
@@ -648,6 +732,12 @@ enum ControlFile {
     PidsMax,
     PidsCurrent,
     PidsEvents,
+    Threads,
+    Type,
+    Kill,
+    Freeze,
+    Stat,
+    MemoryOomGroup,
 }
 
 impl ControlFile {
@@ -656,6 +746,11 @@ impl ControlFile {
         ("cgroup.subtree_control", ControlFile::SubtreeControl, 0),
         ("cgroup.procs", ControlFile::Procs, 0),
         ("cgroup.events", ControlFile::Events, 0),
+        ("cgroup.threads", ControlFile::Threads, 0),
+        ("cgroup.type", ControlFile::Type, 0),
+        ("cgroup.kill", ControlFile::Kill, 0),
+        ("cgroup.freeze", ControlFile::Freeze, 0),
+        ("cgroup.stat", ControlFile::Stat, 0),
         ("cpu.weight", ControlFile::CpuWeight, CTRL_CPU),
         ("cpu.max", ControlFile::CpuMax, CTRL_CPU),
         ("cpu.stat", ControlFile::CpuStat, CTRL_CPU),
@@ -663,6 +758,7 @@ impl ControlFile {
         ("memory.current", ControlFile::MemoryCurrent, CTRL_MEMORY),
         ("memory.peak", ControlFile::MemoryPeak, CTRL_MEMORY),
         ("memory.events", ControlFile::MemoryEvents, CTRL_MEMORY),
+        ("memory.oom.group", ControlFile::MemoryOomGroup, CTRL_MEMORY),
         ("pids.max", ControlFile::PidsMax, CTRL_PIDS),
         ("pids.current", ControlFile::PidsCurrent, CTRL_PIDS),
         ("pids.events", ControlFile::PidsEvents, CTRL_PIDS),
@@ -692,6 +788,11 @@ impl ControlFile {
                 | ControlFile::CpuMax
                 | ControlFile::MemoryMax
                 | ControlFile::PidsMax
+                | ControlFile::Threads
+                | ControlFile::Type
+                | ControlFile::Kill
+                | ControlFile::Freeze
+                | ControlFile::MemoryOomGroup
         )
     }
 
@@ -711,6 +812,12 @@ impl ControlFile {
             ControlFile::PidsMax => 12,
             ControlFile::PidsCurrent => 13,
             ControlFile::PidsEvents => 14,
+            ControlFile::Threads => 15,
+            ControlFile::Type => 16,
+            ControlFile::Kill => 17,
+            ControlFile::Freeze => 18,
+            ControlFile::Stat => 19,
+            ControlFile::MemoryOomGroup => 20,
         }
     }
 }
@@ -784,15 +891,39 @@ impl CgroupFileInode {
                 let max_ev = self.node.pids_max_events.load(Ordering::Acquire);
                 format!("max {}\n", max_ev)
             }
+            ControlFile::Threads => {
+                let mut out = String::new();
+                for &tgid in self.node.procs.lock().iter() {
+                    out.push_str(&format!("{}\n", tgid));
+                }
+                out
+            }
+            ControlFile::Type => String::from("domain\n"),
+            ControlFile::Kill => String::new(),
+            ControlFile::Freeze => String::from("0\n"),
+            ControlFile::Stat => format!(
+                "nr_descendants {}\nnr_dying_descendants 0\n",
+                self.node.count_descendants()
+            ),
+            ControlFile::MemoryOomGroup => String::from("0\n"),
         }
     }
 }
 
 impl Inode for CgroupFileInode {
+    fn chmod(&self, mode: u32) -> Result<(), VfsError> {
+        self.node.change_attrs(self.ino(), None, Some(mode))
+    }
+    fn chown(&self, uid: u32, gid: u32) -> Result<(), VfsError> {
+        self.node.change_attrs(self.ino(), Some((uid, gid)), None)
+    }
+
     fn metadata(&self) -> Result<Stat, VfsError> {
         let mode = if self.file.writable() { 0o644 } else { 0o444 };
         let len = self.render().len() as u64;
-        Ok(Stat::simple(self.ino(), InodeKind::Regular, mode, len))
+        let mut stat = Stat::simple(self.ino(), InodeKind::Regular, mode, len);
+        self.node.apply_attrs(&mut stat);
+        Ok(stat)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -800,11 +931,11 @@ impl Inode for CgroupFileInode {
         Ok(tree::read_slice(text.as_bytes(), offset, buf))
     }
 
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+    fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
         if !self.file.writable() {
             return Err(VfsError::PermissionDenied);
         }
-        if offset != 0 || buf.len() > 4096 {
+        if buf.len() > 4096 {
             return Err(VfsError::InvalidArgument);
         }
         let text = core::str::from_utf8(buf).map_err(|_| VfsError::InvalidArgument)?;
@@ -837,6 +968,23 @@ impl Inode for CgroupFileInode {
                 let limit = parse_limit_u64(text)?;
                 self.node.set_pids_max(limit);
             }
+            ControlFile::Kill => {
+                if text.trim() == "1" {
+                    let mut tgids = Vec::new();
+                    self.node.collect_subtree_tgids(&mut tgids);
+                    let sender = crate::signal::current_pid();
+                    for tgid in tgids {
+                        let _ = crate::signal::send_to_process(
+                            tgid,
+                            crate::signal::Signal::user(crate::signal::SIGKILL, sender),
+                        );
+                    }
+                }
+            }
+            ControlFile::Threads
+            | ControlFile::Type
+            | ControlFile::Freeze
+            | ControlFile::MemoryOomGroup => {}
             _ => return Err(VfsError::PermissionDenied),
         }
         Ok(buf.len())
@@ -876,10 +1024,20 @@ fn valid_cgroup_name(name: &str) -> bool {
 }
 
 impl Inode for CgroupDirInode {
+    fn chmod(&self, mode: u32) -> Result<(), VfsError> {
+        self.node
+            .change_attrs(cgroup_dir_ino(self.node.id), None, Some(mode))
+    }
+    fn chown(&self, uid: u32, gid: u32) -> Result<(), VfsError> {
+        self.node
+            .change_attrs(cgroup_dir_ino(self.node.id), Some((uid, gid)), None)
+    }
+
     fn metadata(&self) -> Result<Stat, VfsError> {
         let count = self.node.children.lock().len() as u32;
         let mut stat = Stat::simple(cgroup_dir_ino(self.node.id), InodeKind::Directory, 0o755, 0);
         stat.nlink = 2 + count;
+        self.node.apply_attrs(&mut stat);
         Ok(stat)
     }
 
@@ -1004,9 +1162,79 @@ impl CgroupFs {
     }
 }
 
+/// cgroup2 root flags (Linux `cgrp_dfl_root.flags` subset).
+pub const CGRP_ROOT_NS_DELEGATE: u32 = 1 << 0;
+pub const CGRP_ROOT_FAVOR_DYNMODS: u32 = 1 << 1;
+pub const CGRP_ROOT_MEMORY_RECURSIVE_PROT: u32 = 1 << 2;
+pub const CGRP_ROOT_MEMORY_HUGETLB_ACCOUNTING: u32 = 1 << 3;
+
+static ROOT_FLAGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Parse one cgroup2 mount parameter (Linux `cgroup2_parse_param`).
+///
+/// * `nsdelegate`, `favordynmods`: delegation/locking policy flags.
+/// * `memory_recursiveprot`: recursive memory.min/low protection; this
+///   kernel exposes no memory.min/low knobs, so no protection is ever set.
+/// * `memory_hugetlb_accounting`: charge hugetlb pages to memcg; this kernel
+///   has no hugetlb pool, so there is nothing that could be charged.
+///
+/// `memory_localevents`/`pids_localevents` change event-counter semantics
+/// that are not implemented and are therefore rejected with EINVAL, as are
+/// unknown keys.
+pub fn parse_param(key: &str, value: Option<&str>) -> Result<u32, VfsError> {
+    if value.is_some() {
+        return Err(VfsError::InvalidArgument);
+    }
+    match key {
+        "nsdelegate" => Ok(CGRP_ROOT_NS_DELEGATE),
+        "favordynmods" => Ok(CGRP_ROOT_FAVOR_DYNMODS),
+        "memory_recursiveprot" => Ok(CGRP_ROOT_MEMORY_RECURSIVE_PROT),
+        "memory_hugetlb_accounting" => Ok(CGRP_ROOT_MEMORY_HUGETLB_ACCOUNTING),
+        _ => Err(VfsError::InvalidArgument),
+    }
+}
+
+/// Parse a comma-separated legacy mount(2) data string.
+pub fn parse_options(data: &str) -> Result<u32, VfsError> {
+    let mut flags = 0;
+    for option in data.split(',').filter(|o| !o.is_empty()) {
+        let (key, value) = match option.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (option, None),
+        };
+        flags |= parse_param(key, value)?;
+    }
+    Ok(flags)
+}
+
+/// cgroup2 has a single default hierarchy: a new mount (or reconfigure)
+/// applies its flags to the shared root, as Linux `cgroup_apply_root_flags`.
+pub fn apply_root_flags(flags: u32) {
+    ROOT_FLAGS.store(flags, core::sync::atomic::Ordering::Release);
+}
+
 impl FileSystem for CgroupFs {
     fn fs_type(&self) -> &'static str {
         "cgroup2"
+    }
+
+    fn super_options(&self) -> String {
+        let flags = ROOT_FLAGS.load(core::sync::atomic::Ordering::Acquire);
+        let mut out = String::new();
+        for (bit, name) in [
+            (CGRP_ROOT_NS_DELEGATE, ",nsdelegate"),
+            (CGRP_ROOT_FAVOR_DYNMODS, ",favordynmods"),
+            (CGRP_ROOT_MEMORY_RECURSIVE_PROT, ",memory_recursiveprot"),
+            (
+                CGRP_ROOT_MEMORY_HUGETLB_ACCOUNTING,
+                ",memory_hugetlb_accounting",
+            ),
+        ] {
+            if flags & bit != 0 {
+                out.push_str(name);
+            }
+        }
+        out
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {

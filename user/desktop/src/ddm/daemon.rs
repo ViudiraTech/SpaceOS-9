@@ -357,7 +357,7 @@ impl Daemon {
                 );
                 self.log("factory reset complete; next screen is OOBE");
                 self.state = State::default();
-                let _ = Command::new("/bin/systemctl")
+                let _ = Command::new("/usr/bin/systemctl")
                     .args(["restart", "uxconfd.service"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -610,7 +610,7 @@ impl Daemon {
     }
 
     fn base_greeter_env(&self) -> Vec<(String, String)> {
-        let mut env = vec![
+        let env = vec![
             (
                 "PATH".to_string(),
                 "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
@@ -618,9 +618,8 @@ impl Daemon {
             ("LANG".to_string(), "zh_CN.UTF-8".to_string()),
             ("LC_ALL".to_string(), "zh_CN.UTF-8".to_string()),
         ];
-        if let Ok(tz) = fs::read_to_string("/etc/TZ") {
-            env.push(("TZ".to_string(), tz.trim().to_string()));
-        }
+        // No TZ: like every process on a systemd system, the greeter follows
+        // /etc/localtime, which timedated keeps current.
         env
     }
 
@@ -702,13 +701,12 @@ impl Daemon {
             }
         };
         let locale = read_locale();
-        let tz = read_tz();
         let desktop_names = if session.desktop_names.is_empty() {
             "SPUI".to_string()
         } else {
             session.desktop_names.clone()
         };
-        let mut env = vec![
+        let env = vec![
             ("HOME".to_string(), user.home.clone()),
             ("USER".to_string(), user.name.clone()),
             ("LOGNAME".to_string(), user.name.clone()),
@@ -748,9 +746,6 @@ impl Daemon {
             ("XDG_VTNR".to_string(), "1".to_string()),
             ("MAIL".to_string(), format!("/var/mail/{}", user.name)),
         ];
-        if let Some(tz) = tz {
-            env.push(("TZ".to_string(), tz));
-        }
         let mut argv = vec!["/bin/sh".to_string()];
         argv.push("-c".to_string());
         argv.push(session.exec.clone());
@@ -1522,28 +1517,28 @@ impl Daemon {
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
             let _ = writeln!(
                 file,
-                "[  0.050s] [DDM   ] Handing {action_name} sequence to systemg PID 1 (/bin/systemctl --no-ddm {action_name})..."
+                "[  0.050s] [DDM   ] Handing {action_name} sequence to systemd PID 1 (/usr/bin/systemctl --no-block {action_name})..."
             );
         }
 
-        match Command::new("/bin/systemctl")
-            .arg("--no-ddm")
+        match Command::new("/usr/bin/systemctl")
+            .arg("--no-block")
             .arg(action_name)
             .status()
         {
             Ok(exit) if exit.success() => {
                 self.log(&format!(
-                    "handed {action_name} workflow cleanly to systemg PID 1"
+                    "handed {action_name} workflow cleanly to systemd PID 1"
                 ));
                 return;
             }
             Ok(exit) => self.log(&format!(
-                "systemctl --no-ddm {action_name} exited with {exit}"
+                "systemctl --no-block {action_name} exited with {exit}"
             )),
             Err(error) => self.log(&format!("failed to invoke systemctl: {error}")),
         }
 
-        // Emergency fallback only if PID 1 is not systemg.
+        // Emergency fallback only if PID 1 is not systemd.
         self.shutdown_children();
         unsafe {
             libc::sync();
@@ -2013,35 +2008,42 @@ fn read_locale() -> String {
     "zh_CN".to_string()
 }
 
+/// The system time zone: the zoneinfo file /etc/localtime links to, as
+/// systemd-timedated reports it.
 fn read_timezone() -> String {
-    fs::read_to_string("/etc/timezone")
+    fs::read_link("/etc/localtime")
         .ok()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
+        .and_then(|target| {
+            target
+                .to_str()
+                .and_then(|text| text.rsplit_once("zoneinfo/"))
+                .map(|(_, zone)| zone.to_string())
+        })
+        .filter(|zone| crate::ddm::accounts::is_safe_zone(zone))
         .unwrap_or_else(|| "UTC".to_string())
 }
 
+/// The X11 layout localed wrote (00-keyboard.conf), or the pre-systemd
+/// 20-input.conf of an older image.
 fn read_keyboard() -> String {
-    let text = fs::read_to_string("/etc/X11/xorg.conf.d/20-input.conf").unwrap_or_default();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split('"').collect();
-        if let Some(index) = parts.iter().position(|part| part.trim() == "XkbLayout") {
-            if let Some(value) = parts.get(index + 2) {
-                let value = value.trim();
-                if !value.is_empty() {
-                    return value.to_string();
+    for path in [
+        "/etc/X11/xorg.conf.d/00-keyboard.conf",
+        "/etc/X11/xorg.conf.d/20-input.conf",
+    ] {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('"').collect();
+            if let Some(index) = parts.iter().position(|part| part.trim() == "XkbLayout") {
+                if let Some(value) = parts.get(index + 2) {
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        return value.to_string();
+                    }
                 }
             }
         }
     }
     "us".to_string()
-}
-
-fn read_tz() -> Option<String> {
-    fs::read_to_string("/etc/TZ")
-        .ok()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
 }
 
 fn suggested_username(users: &[UserRecord]) -> String {

@@ -1,10 +1,14 @@
 [Unit]
 Description=SpaceOS Display Manager (DDM graphical login)
-After=uxconfd.service
+After=uxconfd.service systemd-user-sessions.service systemd-logind.service dbus.service
 Requires=uxconfd.service
+Conflicts=getty@tty1.service
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/spui ddm
 Restart=on-failure
 RestartSec=3
+
+[Install]
+WantedBy=graphical.target

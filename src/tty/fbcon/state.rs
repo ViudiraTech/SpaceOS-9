@@ -33,6 +33,8 @@ impl Cell {
 pub(super) enum Escape {
     Ground,
     Esc,
+    StringControl(bool),
+    IgnoreCsi,
     Csi { values: [u16; 8], index: usize },
 }
 

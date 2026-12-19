@@ -82,6 +82,27 @@ pub fn resolve_fault(
             offset,
             prot,
         } => {
+            let any: alloc::sync::Arc<dyn core::any::Any + Send + Sync> = file.clone();
+            if let Ok(inode) = any.downcast::<crate::vfs::ext4::Ext4Inode>() {
+                let (frame, owner) = inode.shared_read_page(offset)?;
+                let mut locked = space.lock();
+                // Revalidate the reservation after the blocking disk read.
+                if let FaultWork::MapShared {
+                    file: current,
+                    offset: pos,
+                    prot,
+                    ..
+                } = locked.fault(address, write, exec)?
+                    && alloc::sync::Arc::ptr_eq(&current, &file)
+                    && pos == offset
+                {
+                    locked
+                        .map_external(page, frame, prot, owner)
+                        .map_err(|_| VfsError::NoMemory)?;
+                    locked.restrict_permissions(page, 4096, 5)?;
+                }
+                return Ok(true);
+            }
             let mut locked = space.lock();
             if !locked.page_present(page) {
                 file.mmap_page(&mut locked, page, offset, prot)?;

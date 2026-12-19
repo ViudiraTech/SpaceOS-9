@@ -47,13 +47,13 @@ pub const CLONE_NEW_ALL: u64 = CLONE_NEWNS
     | CLONE_NEWNET;
 
 // Initial namespace inode numbers matching Linux include/linux/proc_ns.h.
-pub const PROC_CGROUP_INIT_INO: u64 = 0xEFFF_FFEB; // 4026531835
-pub const PROC_PID_INIT_INO: u64 = 0xEFFF_FFEC; // 4026531836
-pub const PROC_USER_INIT_INO: u64 = 0xEFFF_FFED; // 4026531837
-pub const PROC_UTS_INIT_INO: u64 = 0xEFFF_FFEE; // 4026531838
-pub const PROC_IPC_INIT_INO: u64 = 0xEFFF_FFEF; // 4026531839
-pub const PROC_MNT_INIT_INO: u64 = 0xF000_0000; // 4026531840
-pub const PROC_NET_INIT_INO: u64 = 0xF000_0001; // 4026531841
+pub const PROC_CGROUP_INIT_INO: u64 = 0xEFFF_FFFB;
+pub const PROC_PID_INIT_INO: u64 = 0xEFFF_FFFC;
+pub const PROC_USER_INIT_INO: u64 = 0xEFFF_FFFD;
+pub const PROC_UTS_INIT_INO: u64 = 0xEFFF_FFFE;
+pub const PROC_IPC_INIT_INO: u64 = 0xEFFF_FFFF;
+pub const PROC_MNT_INIT_INO: u64 = 0xEFFF_FFF8;
+pub const PROC_NET_INIT_INO: u64 = 0xEFFF_FFF9;
 
 /// Maximum nesting depth for PID and User namespaces (Linux MAX_PID_NS_LEVEL).
 pub const MAX_PID_NS_LEVEL: u32 = 32;
@@ -1095,6 +1095,26 @@ impl Inode for NsFileInode {
             target: self.target.clone(),
             opened: true,
         })))
+    }
+
+    fn magic_target(&self) -> Option<(Arc<dyn Inode>, String)> {
+        if self.opened {
+            return None;
+        }
+        Some((
+            Arc::new(Self {
+                target: self.target.clone(),
+                opened: true,
+            }),
+            self.readlink().ok()?,
+        ))
+    }
+
+    fn ioctl(&self, cmd: u64, _arg: u64) -> Result<u64, VfsError> {
+        match cmd {
+            0xb703 => Ok(self.nstype_bit()), // NS_GET_NSTYPE
+            _ => Err(VfsError::NotATty),
+        }
     }
 
     fn readlink(&self) -> Result<String, VfsError> {

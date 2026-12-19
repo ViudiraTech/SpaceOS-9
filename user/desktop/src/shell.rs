@@ -490,17 +490,13 @@ pub fn now_local() -> (i32, i32, i32, i32, i32, i32, i32) {
     }
 }
 
+/// Follow the desktop's time zone in this process. The system zone
+/// (/etc/localtime) belongs to systemd-timedated; uxconfd sets it there.
 fn apply_timezone(tz: &str) {
     if tz.is_empty() || tz.contains("..") || tz.starts_with('/') {
         return;
     }
-    let zone_path = format!("/usr/share/zoneinfo/{tz}");
-    if Path::new(&zone_path).exists() {
-        let _ = fs::remove_file("/etc/localtime");
-        let _ = std::os::unix::fs::symlink(&zone_path, "/etc/localtime");
-    }
     let posix_tz = uxconf::posix_tz_for_zone(tz);
-    let _ = fs::write("/etc/TZ", format!("{posix_tz}\n"));
     std::env::set_var("TZ", &posix_tz);
     // SAFETY: `tzset` refreshes libc's timezone state from `TZ` / `/etc/localtime` in this single-threaded process.
     unsafe {

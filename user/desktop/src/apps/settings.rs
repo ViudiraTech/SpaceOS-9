@@ -614,6 +614,7 @@ enum HitTarget {
     Clock24h,
     ClockSeconds,
     ClockShowDate,
+    ClockNtp,
     Timezone(usize),
     FactoryReset,
     LogFilter(usize),
@@ -655,11 +656,156 @@ struct LogViewerState {
     uptime_str: String,
 }
 
+/// The last `limit` journal entries of this boot as field maps, from
+/// `journalctl --output=json` (one flat JSON object per line).
+fn journal_records(limit: usize) -> Vec<std::collections::HashMap<String, String>> {
+    let Ok(output) = Command::new("/usr/bin/journalctl")
+        .args(["--boot", "--output=json", "--no-pager", "--quiet"])
+        .arg(format!("--lines={limit}"))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(parse_journal_json)
+        .collect()
+}
+
+/// Parse one journalctl JSON object. Values are strings, `null`, numbers,
+/// byte arrays (fields that are not valid UTF-8) or arrays of strings (a
+/// field set more than once, of which the first is kept).
+fn parse_journal_json(line: &str) -> Option<std::collections::HashMap<String, String>> {
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        at: usize,
+    }
+    impl Parser<'_> {
+        fn skip_space(&mut self) {
+            while self.bytes.get(self.at).is_some_and(|b| b.is_ascii_whitespace()) {
+                self.at += 1;
+            }
+        }
+        fn eat(&mut self, byte: u8) -> Option<()> {
+            self.skip_space();
+            (self.bytes.get(self.at) == Some(&byte)).then(|| self.at += 1)
+        }
+        fn hex4(&mut self) -> Option<u32> {
+            let digits = std::str::from_utf8(self.bytes.get(self.at..self.at + 4)?).ok()?;
+            self.at += 4;
+            u32::from_str_radix(digits, 16).ok()
+        }
+        fn string(&mut self) -> Option<String> {
+            self.eat(b'"')?;
+            let mut out = Vec::new();
+            loop {
+                let byte = *self.bytes.get(self.at)?;
+                self.at += 1;
+                match byte {
+                    b'"' => return Some(String::from_utf8_lossy(&out).into_owned()),
+                    b'\\' => {
+                        let escaped = *self.bytes.get(self.at)?;
+                        self.at += 1;
+                        let ch = match escaped {
+                            b'n' => '\n',
+                            b'r' => '\r',
+                            b't' => '\t',
+                            b'b' => '\u{8}',
+                            b'f' => '\u{c}',
+                            b'u' => {
+                                let high = self.hex4()?;
+                                let code = if (0xd800..0xdc00).contains(&high)
+                                    && self.bytes.get(self.at..self.at + 2) == Some(b"\\u")
+                                {
+                                    self.at += 2;
+                                    let low = self.hex4()?;
+                                    0x10000 + ((high - 0xd800) << 10) + (low.wrapping_sub(0xdc00) & 0x3ff)
+                                } else {
+                                    high
+                                };
+                                char::from_u32(code).unwrap_or('\u{fffd}')
+                            }
+                            other => other as char,
+                        };
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    other => out.push(other),
+                }
+            }
+        }
+        fn scalar(&mut self) -> Option<String> {
+            self.skip_space();
+            let start = self.at;
+            while self
+                .bytes
+                .get(self.at)
+                .is_some_and(|b| !matches!(b, b',' | b']' | b'}') && !b.is_ascii_whitespace())
+            {
+                self.at += 1;
+            }
+            let text = std::str::from_utf8(&self.bytes[start..self.at]).ok()?;
+            Some(if text == "null" { String::new() } else { text.to_string() })
+        }
+        fn value(&mut self) -> Option<String> {
+            self.skip_space();
+            match self.bytes.get(self.at)? {
+                b'"' => self.string(),
+                b'[' => {
+                    self.at += 1;
+                    let mut bytes = Vec::new();
+                    let mut first = None;
+                    loop {
+                        self.skip_space();
+                        if self.eat(b']').is_some() {
+                            break;
+                        }
+                        let item = self.value()?;
+                        match item.parse::<u8>() {
+                            Ok(byte) if first.is_none() => bytes.push(byte),
+                            _ => {
+                                first.get_or_insert(item);
+                            }
+                        }
+                        self.skip_space();
+                        if self.eat(b',').is_none() {
+                            self.eat(b']')?;
+                            break;
+                        }
+                    }
+                    Some(first.unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()))
+                }
+                _ => self.scalar(),
+            }
+        }
+    }
+    let mut parser = Parser {
+        bytes: line.as_bytes(),
+        at: 0,
+    };
+    parser.eat(b'{')?;
+    let mut fields = std::collections::HashMap::new();
+    if parser.eat(b'}').is_some() {
+        return Some(fields);
+    }
+    loop {
+        let key = parser.string()?;
+        parser.eat(b':')?;
+        let value = parser.value()?;
+        fields.insert(key, value);
+        if parser.eat(b',').is_none() {
+            parser.eat(b'}')?;
+            return Some(fields);
+        }
+    }
+}
+
 impl LogViewerState {
     fn load() -> Self {
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::Read;
         use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::net::UnixStream;
 
         let mut entries = Vec::new();
 
@@ -702,46 +848,37 @@ impl LogViewerState {
             }
         }
 
-        // 2. Query journal daemon if active
-        if let Ok(mut stream) = UnixStream::connect("/run/systemd/journal/query.sock") {
-            let _ = stream.write_all(b"QUERY limit=2000\n");
-            let reader = BufReader::new(stream);
-            for line in reader.lines().flatten() {
-                if line == "END" {
-                    break;
-                }
-                if let Some(rest) = line.strip_prefix("ENTRY|") {
-                    let parts: Vec<&str> = rest.split('|').collect();
-                    if parts.len() >= 13 {
-                        let seq: u64 = parts[0].parse().unwrap_or(0);
-                        let mono_us: u64 = parts[2].parse().unwrap_or(0);
-                        let prio: u8 = parts[3].parse().unwrap_or(6);
-                        let unit = parts[9].to_string();
-                        let comm = parts[10].to_string();
-                        let ident = parts[11].to_string();
-                        let msg = parts[12].replace("\\n", " ").replace("\\r", "");
-                        let tag = if !ident.is_empty() {
-                            ident
-                        } else if !comm.is_empty() {
-                            comm
-                        } else {
-                            unit.clone()
-                        };
-
-                        if unit == "kernel" && entries.iter().any(|e| e.mono_us == mono_us) {
-                            continue;
-                        }
-                        entries.push(SystemLogEntry {
-                            seq,
-                            mono_us,
-                            prio,
-                            unit,
-                            tag,
-                            message: msg,
-                        });
-                    }
-                }
+        // 2. systemd-journald, through journalctl's JSON output (the stable
+        //    interface journald offers; members of wheel may read it).
+        for record in journal_records(2000) {
+            let field = |key: &str| record.get(key).cloned().unwrap_or_default();
+            let mono_us: u64 = field("__MONOTONIC_TIMESTAMP").parse().unwrap_or(0);
+            let unit = if field("_TRANSPORT") == "kernel" {
+                "kernel".to_string()
+            } else {
+                field("_SYSTEMD_UNIT")
+            };
+            // /dev/kmsg already supplied the kernel's own records.
+            if unit == "kernel" && entries.iter().any(|e| e.mono_us == mono_us) {
+                continue;
             }
+            let ident = field("SYSLOG_IDENTIFIER");
+            let comm = field("_COMM");
+            let tag = if !ident.is_empty() {
+                ident
+            } else if !comm.is_empty() {
+                comm
+            } else {
+                unit.clone()
+            };
+            entries.push(SystemLogEntry {
+                seq: field("__SEQNUM").parse().unwrap_or(0),
+                mono_us,
+                prio: field("PRIORITY").parse().unwrap_or(6),
+                unit,
+                tag,
+                message: field("MESSAGE").replace(['\n', '\r'], " "),
+            });
         }
 
         entries.sort_by_key(|e| e.mono_us);
@@ -2439,6 +2576,11 @@ impl SettingsState {
                 let next = !host.config().clock_show_date;
                 host.set_config_property("datetime", "/clock-show-date", Value::Bool(next));
             }
+            HitTarget::ClockNtp => {
+                // uxconfd applies this through systemd-timedated.
+                let next = !host.config().ntp;
+                host.set_config_property("datetime", "/ntp", Value::Bool(next));
+            }
             HitTarget::Timezone(i) => {
                 let (tz_id, _) = TIMEZONES[i];
                 apply_local_timezone(tz_id);
@@ -3959,7 +4101,7 @@ impl SettingsState {
                         card_w,
                         y,
                         "启用有线网络",
-                        "由 systemg 托管的 NetworkManager 服务自动维护链路、DHCP 与路由",
+                        "由 systemd 托管的 NetworkManager 服务自动维护链路、DHCP 与路由",
                         cfg.net_enabled,
                         HitTarget::NetEnabled,
                         hover,
@@ -5357,7 +5499,7 @@ impl SettingsState {
                     y = hero.bottom() + 16;
 
                     y = draw_section_heading(canvas, text, theme, content_x, y, "时钟格式");
-                    let c1 = Rect::new(content_x, y, card_w, ROW_H * 3);
+                    let c1 = Rect::new(content_x, y, card_w, ROW_H * 4);
                     ui::card(canvas, theme, c1);
                     draw_toggle_row(
                         canvas,
@@ -5404,6 +5546,22 @@ impl SettingsState {
                         "在桌面面板右侧时钟旁同时显示月日与星期",
                         cfg.clock_show_date,
                         HitTarget::ClockShowDate,
+                        hover,
+                    );
+                    draw_row_divider(canvas, theme, content_x, card_w, y + ROW_H * 3);
+                    draw_toggle_row(
+                        canvas,
+                        text,
+                        theme,
+                        viewport,
+                        hits,
+                        content_x,
+                        card_w,
+                        y + ROW_H * 3,
+                        "自动同步时间",
+                        "由 systemd-timesyncd 与网络时间服务器同步系统时钟",
+                        cfg.ntp,
+                        HitTarget::ClockNtp,
                         hover,
                     );
                     y += c1.h + 16;
@@ -6122,6 +6280,19 @@ mod tests {
         assert!(hits.iter().any(|item| item.page == Page::DesktopPanel));
         let net_hits = search_settings("DHCP");
         assert!(net_hits.iter().any(|item| item.page == Page::Network));
+    }
+
+    #[test]
+    fn journal_json_lines_parse_into_fields() {
+        let line = r#"{"__MONOTONIC_TIMESTAMP":"1234","PRIORITY":"3","_SYSTEMD_UNIT":"ddm.service","MESSAGE":"Xorg \"started\" \u00e9","_TRANSPORT":"stdout","BIN":[104,105],"MULTI":["a","b"],"NIL":null}"#;
+        let fields = parse_journal_json(line).expect("valid journal JSON");
+        assert_eq!(fields["__MONOTONIC_TIMESTAMP"], "1234");
+        assert_eq!(fields["_SYSTEMD_UNIT"], "ddm.service");
+        assert_eq!(fields["MESSAGE"], "Xorg \"started\" \u{e9}");
+        assert_eq!(fields["BIN"], "hi");
+        assert_eq!(fields["MULTI"], "a");
+        assert_eq!(fields["NIL"], "");
+        assert!(parse_journal_json("not json").is_none());
     }
 
     #[test]

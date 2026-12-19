@@ -29,12 +29,15 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
+import time
 import urllib.error
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build" / "rootfs"
 CACHE = ROOT / "build" / "downloads" / "alpine"
+ARCH_CACHE = ROOT / "build" / "downloads" / "arch"
 STAGE = BUILD / "stage"
 IMAGE = BUILD / "ext4.img"
 USERLAND = ROOT / "build" / "userland" / "bin"
@@ -42,6 +45,117 @@ USERLAND = ROOT / "build" / "userland" / "bin"
 ALPINE_RELEASE = "v3.24"
 MIRROR = f"https://dl-cdn.alpinelinux.org/alpine/{ALPINE_RELEASE}"
 REPOSITORIES = ("main", "community")
+
+ARCH_REPOS = ("core", "extra")
+ARCH_MIRRORS = tuple(
+    dict.fromkeys(
+        [
+            os.environ.get(
+                "ARCH_MIRROR", "https://mirrors.tuna.tsinghua.edu.cn/archlinux"
+            ).rstrip("/"),
+            "https://geo.mirror.pkgbuild.com",
+        ]
+    )
+)
+ARCH_PACKAGES = [
+    "filesystem",
+    "glibc",
+    "gcc-libs",
+    "bash",
+    "coreutils",
+    "util-linux",
+    "procps-ng",
+    "shadow",
+    "systemd",
+    "systemd-sysvcompat",
+    "dbus-broker",
+    "dbus-broker-units",
+    "kmod",
+    "iproute2",
+    "iputils",
+    "findutils",
+    "gawk",
+    "grep",
+    "sed",
+    "gzip",
+    "tar",
+    "diffutils",
+    "less",
+    "which",
+    "file",
+    "nano",
+    "sudo",
+    "opendoas",
+    "tzdata",
+    "ca-certificates",
+    "pacman",
+    "archlinux-keyring",
+    "iana-etc",
+    "ncurses",
+    "readline",
+    "zlib",
+    "zstd",
+    "openssl",
+    "psmisc",
+    "xorg-server",
+    "xf86-input-libinput",
+    "xf86-input-evdev",
+    "xkeyboard-config",
+    "xorg-xkbcomp",
+    "xorg-setxkbmap",
+    "xorg-fonts-misc",
+    "xorg-fonts-alias-misc",
+    "xterm",
+    "xorg-xrandr",
+    "xorg-xdpyinfo",
+    "xorg-xset",
+    "xorg-xsetroot",
+    "xorg-xprop",
+    "ttf-dejavu",
+    "noto-fonts-cjk",
+    "breeze-cursors",
+    "mesa",
+    "htop",
+    "tree",
+    "fastfetch",
+]
+ARCH_PROVIDER_PREFERENCE = {
+    "dbus-units": "dbus-broker-units",
+    "init-system": "systemd-sysvcompat",
+    "sh": "bash",
+    "awk": "gawk",
+    "libgl": "mesa",
+    "opengl-driver": "mesa",
+    "ttf-font": "ttf-dejavu",
+    "emoji-font": "ttf-dejavu",
+    "libudev": "systemd-libs",
+    "udev": "systemd",
+    "libsystemd": "systemd-libs",
+    "libnss_systemd": "systemd",
+    "libpam": "pam",
+    "ca-certificates-provider": "ca-certificates-utils",
+    "cron": "systemd",
+    "default-cursors": "breeze-cursors",
+    "libdbus-1.so": "dbus",
+    "libudev.so": "systemd-libs",
+    "libsystemd.so": "systemd-libs",
+}
+SYSTEMD_MASKED_UNITS = (
+    "dev-hugepages.mount",
+    "dev-mqueue.mount",
+    "sys-kernel-config.mount",
+    "sys-kernel-debug.mount",
+    "sys-kernel-tracing.mount",
+    "sys-fs-fuse-connections.mount",
+    "proc-sys-fs-binfmt_misc.automount",
+    "systemd-binfmt.service",
+    "systemd-modules-load.service",
+    "kmod-static-nodes.service",
+    "systemd-hwdb-update.service",
+    "systemd-firstboot.service",
+    "var-lib-machines.mount",
+    "dm-event.socket",
+)
 
 # Roots of the package closure. libudev-zero provides libudev without a daemon,
 # so it replaces eudev-libs as the provider of so:libudev.so.1.
@@ -455,10 +569,300 @@ def generate_fallback_wallpaper(filename: str, dest: pathlib.Path) -> None:
     temp.rename(dest)
 
 
-def install_spui_assets() -> None:
+def fetch_arch(rel_url: str, path: pathlib.Path) -> None:
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".part")
+    last_err: Exception | None = None
+    for mirror in ARCH_MIRRORS:
+        url = f"{mirror}/{rel_url.lstrip('/')}"
+        try:
+            with urllib.request.urlopen(url, timeout=180) as response, open(temporary, "wb") as out:
+                shutil.copyfileobj(response, out)
+            temporary.rename(path)
+            return
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            temporary.unlink(missing_ok=True)
+            last_err = exc
+            log(f"warning: mirror failed for {url}: {exc}")
+    raise SystemExit(f"failed to fetch {rel_url} from Arch mirrors: {last_err}")
+
+
+def parse_arch_desc(text: str, repository: str) -> dict:
+    record: dict = {"repository": repository}
+    key: str | None = None
+    values: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("%") and line.endswith("%") and len(line) > 2:
+            if key is not None:
+                record[key] = values
+            key = line[1:-1]
+            values = []
+        elif line == "":
+            if key is not None:
+                record[key] = values
+                key = None
+                values = []
+        elif key is not None:
+            values.append(line)
+    if key is not None:
+        record[key] = values
+    return record
+
+
+def arch_first(record: dict, key: str, default: str = "") -> str:
+    vals = record.get(key)
+    return vals[0] if vals else default
+
+
+def load_arch_indexes() -> tuple[dict[str, dict], dict[str, list[str]]]:
+    packages: dict[str, dict] = {}
+    providers: dict[str, list[str]] = {}
+    for repo in ARCH_REPOS:
+        db_path = ARCH_CACHE / f"{repo}.db"
+        fetch_arch(f"{repo}/os/x86_64/{repo}.db", db_path)
+        with tarfile.open(db_path, mode="r:*") as archive:
+            for member in archive.getmembers():
+                if not member.isfile() or not member.name.endswith("/desc"):
+                    continue
+                f = archive.extractfile(member)
+                if f is None:
+                    continue
+                record = parse_arch_desc(f.read().decode("utf-8", "replace"), repo)
+                name = arch_first(record, "NAME")
+                if not name or name in packages:
+                    continue
+                packages[name] = record
+                providers.setdefault(name, []).append(name)
+                for prov in record.get("PROVIDES", []):
+                    providers.setdefault(prov, []).append(name)
+                    base = prov.split("=", 1)[0]
+                    if base != prov:
+                        providers.setdefault(base, []).append(name)
+    return packages, providers
+
+
+def resolve_arch(packages: dict[str, dict], providers: dict[str, list[str]]) -> dict[str, dict]:
+    roots = set(ARCH_PACKAGES)
+    selected: dict[str, dict] = {}
+    pending = list(ARCH_PACKAGES)
+    while pending:
+        raw = pending.pop().strip()
+        if not raw or raw.startswith("!"):
+            continue
+        base = clean_dependency(raw)
+        eq_base = raw.split("=", 1)[0]
+        preferred = (
+            ARCH_PROVIDER_PREFERENCE.get(raw)
+            or ARCH_PROVIDER_PREFERENCE.get(eq_base)
+            or ARCH_PROVIDER_PREFERENCE.get(base)
+        )
+        if preferred and preferred in packages:
+            target = preferred
+        elif base in packages:
+            target = base
+        else:
+            cands = (
+                providers.get(raw)
+                or providers.get(eq_base)
+                or providers.get(base)
+                or []
+            )
+            if not cands:
+                raise SystemExit(f"unresolvable Arch dependency: {raw}")
+            unique = sorted(set(cands))
+            in_selected = [c for c in unique if c in selected]
+            in_roots = [c for c in unique if c in roots]
+            target = in_selected[0] if in_selected else (in_roots[0] if in_roots else unique[0])
+        if target in selected:
+            continue
+        record = packages[target]
+        selected[target] = record
+        pending.extend(record.get("DEPENDS", []))
+    return selected
+
+
+def download_arch(record: dict) -> pathlib.Path:
+    filename = arch_first(record, "FILENAME")
+    repo = record["repository"]
+    path = ARCH_CACHE / "packages" / filename
+    fetch_arch(f"{repo}/os/x86_64/{filename}", path)
+    expected_size = int(arch_first(record, "CSIZE", "0"))
+    if expected_size and path.stat().st_size != expected_size:
+        path.unlink()
+        raise SystemExit(f"{filename}: size mismatch (expected {expected_size})")
+    expected_sha = arch_first(record, "SHA256SUM").lower()
+    if expected_sha:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != expected_sha:
+            path.unlink()
+            raise SystemExit(f"{filename}: SHA256 mismatch")
+    return path
+
+
+def _resolve_stage_path(rel_name: str, follow_last: bool = False) -> pathlib.Path:
+    stage_root = STAGE.resolve()
+    parts = [p for p in pathlib.PurePosixPath(rel_name.lstrip("/")).parts if p not in ("", ".")]
+    if ".." in parts:
+        raise SystemExit(f"unsafe archive member: {rel_name}")
+    cur = stage_root
+    idx = 0
+    hops = 0
+    while idx < len(parts):
+        part = parts[idx]
+        is_last = idx == len(parts) - 1
+        candidate = cur / part
+        if candidate.is_symlink() and (follow_last or not is_last):
+            hops += 1
+            if hops > 32:
+                raise SystemExit(f"symlink loop while extracting: {rel_name}")
+            link_target = os.readlink(candidate)
+            rest = parts[idx + 1 :]
+            if link_target.startswith("/"):
+                cur = stage_root
+                link_parts = [
+                    p for p in pathlib.PurePosixPath(link_target).parts if p not in ("", ".")
+                ]
+            else:
+                link_parts = [
+                    p for p in pathlib.PurePosixPath(link_target).parts if p not in ("", ".")
+                ]
+            new_parts: list[str] = []
+            # Rebuild relative to stage_root so ".." cannot escape STAGE.
+            base_rel = [] if cur == stage_root else list(cur.relative_to(stage_root).parts)
+            for p in base_rel + link_parts + rest:
+                if p == "..":
+                    if new_parts:
+                        new_parts.pop()
+                elif p not in ("", "."):
+                    new_parts.append(p)
+            cur = stage_root
+            parts = new_parts
+            idx = 0
+            continue
+        cur = candidate
+        idx += 1
+    return cur
+
+
+def extract_arch_pkg(path: pathlib.Path) -> list[str]:
+    files: list[str] = []
+    proc = subprocess.Popen(
+        ["zstd", "-dc", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    assert proc.stdout is not None
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            for member in archive:
+                name = member.name
+                while name.startswith("./"):
+                    name = name[2:]
+                name = name.rstrip("/")
+                if not name or name == ".":
+                    continue
+                if name.startswith(".") and "/" not in name:
+                    continue
+                if name.startswith("/") or ".." in pathlib.PurePosixPath(name).parts:
+                    raise SystemExit(f"unsafe archive member: {member.name}")
+                if member.islnk() and (
+                    member.linkname.startswith("/") or ".." in pathlib.PurePosixPath(member.linkname).parts
+                ):
+                    raise SystemExit(f"unsafe hard link: {member.name} -> {member.linkname}")
+
+                target = _resolve_stage_path(name, follow_last=False)
+                if member.isdir():
+                    if target.is_symlink():
+                        resolved = _resolve_stage_path(name, follow_last=True)
+                        resolved.mkdir(parents=True, exist_ok=True)
+                        os.chmod(resolved, (member.mode & 0o7777) | 0o700)
+                    else:
+                        target.mkdir(parents=True, exist_ok=True)
+                        os.chmod(target, (member.mode & 0o7777) | 0o700)
+                    files.append(f"{name}/")
+                    continue
+
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.is_symlink() or target.exists():
+                    if target.is_dir() and not target.is_symlink():
+                        continue
+                    target.unlink()
+
+                if member.issym():
+                    os.symlink(member.linkname, target)
+                    files.append(name)
+                elif member.islnk():
+                    link_src = _resolve_stage_path(
+                        member.linkname.lstrip("./"), follow_last=False
+                    )
+                    os.link(link_src, target)
+                    files.append(name)
+                elif member.isfile():
+                    source = archive.extractfile(member)
+                    if source is not None:
+                        with source, open(target, "wb") as out:
+                            shutil.copyfileobj(source, out)
+                        os.chmod(target, (member.mode & 0o7777) | 0o400)
+                        files.append(name)
+    finally:
+        proc.stdout.close()
+        stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+        if proc.stderr:
+            proc.stderr.close()
+        rc = proc.wait()
+        if rc != 0:
+            raise SystemExit(f"zstd failed extracting {path.name}: {stderr.strip()}")
+    return files
+
+
+def write_pacman_db(selected: dict[str, dict], pkg_files: dict[str, list[str]]) -> None:
+    local_dir = STAGE / "var" / "lib" / "pacman" / "local"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    (STAGE / "var" / "lib" / "pacman" / "sync").mkdir(parents=True, exist_ok=True)
+    write("/var/lib/pacman/local/ALPM_DB_VERSION", "9\n")
+    roots = set(ARCH_PACKAGES)
+    now = str(int(time.time()))
+    for name, record in sorted(selected.items()):
+        ver = arch_first(record, "VERSION")
+        entry = local_dir / f"{name}-{ver}"
+        entry.mkdir(parents=True, exist_ok=True)
+        lines: list[str] = []
+        for field, val in (
+            ("NAME", name),
+            ("VERSION", ver),
+            ("BASE", arch_first(record, "BASE", name)),
+            ("DESC", arch_first(record, "DESC")),
+            ("URL", arch_first(record, "URL")),
+            ("ARCH", arch_first(record, "ARCH", "x86_64")),
+            ("BUILDDATE", arch_first(record, "BUILDDATE", now)),
+            ("INSTALLDATE", now),
+            ("PACKAGER", arch_first(record, "PACKAGER")),
+            ("SIZE", arch_first(record, "ISIZE", "0")),
+            ("REASON", "0" if name in roots else "1"),
+        ):
+            if val:
+                lines.append(f"%{field}%\n{val}\n")
+        for list_field in ("LICENSE", "PROVIDES", "DEPENDS"):
+            items = record.get(list_field, [])
+            if items:
+                lines.append(f"%{list_field}%\n" + "\n".join(items) + "\n")
+        (entry / "desc").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.chmod(entry / "desc", 0o644)
+        flist = pkg_files.get(name, [])
+        (entry / "files").write_text(
+            "%FILES%\n" + "\n".join(flist) + ("\n" if flist else ""), encoding="utf-8"
+        )
+        os.chmod(entry / "files", 0o644)
+    mirrorlist = "".join(f"Server = {m}/$repo/os/$arch\n" for m in ARCH_MIRRORS)
+    write("/etc/pacman.d/mirrorlist", mirrorlist)
+
+
+def install_spui_assets(arch_packages: dict[str, dict] | None = None) -> None:
     if not (STAGE / "usr/share/icons/breeze_cursors/cursors/left_ptr").exists():
-        log("installing breeze-cursors into stage")
-        extract(ensure_cached_package("breeze-cursors"))
+        log("warning: breeze-cursors missing from stage")
 
     icon_dir = STAGE / "usr/share/spui/icons/breeze"
     icon_dir.mkdir(parents=True, exist_ok=True)
@@ -470,19 +874,29 @@ def install_spui_assets() -> None:
         or manifest_path.read_text(encoding="utf-8") != expected_manifest
     )
     if missing_icons or manifest_stale:
-        log(f"extracting {len(BREEZE_ICONS)} curated Breeze SVG icons")
-        apk = ensure_cached_package("breeze-icons")
-        data = split_gzip_members(apk.read_bytes())[-1]
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-            names = {m.name: m for m in archive.getmembers()}
-            for key, member_path in BREEZE_ICONS.items():
-                resolved = resolve_tar_symlink(names, member_path)
-                source = archive.extractfile(resolved)
-                if source is None:
-                    raise SystemExit(f"unreadable breeze icon: {member_path}")
-                out_path = icon_dir / f"{key}.svg"
-                out_path.write_bytes(source.read())
-                os.chmod(out_path, 0o644)
+        log(f"extracting {len(BREEZE_ICONS)} curated Breeze SVG icons from Arch breeze-icons")
+        if arch_packages is None:
+            arch_packages, _ = load_arch_indexes()
+        record = arch_packages.get("breeze-icons")
+        if record is None:
+            raise SystemExit("breeze-icons not found in Arch index")
+        pkg_path = download_arch(record)
+        with tempfile.TemporaryFile() as tf:
+            proc = subprocess.run(
+                ["zstd", "-dc", str(pkg_path)], stdout=tf, stderr=subprocess.PIPE, check=True
+            )
+            _ = proc
+            tf.seek(0)
+            with tarfile.open(fileobj=tf, mode="r:") as archive:
+                names = {m.name.lstrip("./"): m for m in archive.getmembers()}
+                for key, member_path in BREEZE_ICONS.items():
+                    resolved = resolve_tar_symlink(names, member_path)
+                    source = archive.extractfile(resolved)
+                    if source is None:
+                        raise SystemExit(f"unreadable breeze icon: {member_path}")
+                    out_path = icon_dir / f"{key}.svg"
+                    out_path.write_bytes(source.read())
+                    os.chmod(out_path, 0o644)
         manifest_path.write_text(expected_manifest, encoding="utf-8")
         os.chmod(manifest_path, 0o644)
 
@@ -559,14 +973,181 @@ def generate_misc_font_index() -> None:
     )
 
 
-def configure() -> None:
+def ensure_ddm_account() -> None:
+    passwd_path = STAGE / "etc" / "passwd"
+    group_path = STAGE / "etc" / "group"
+    shadow_path = STAGE / "etc" / "shadow"
+    gshadow_path = STAGE / "etc" / "gshadow"
+
+    passwd_lines = passwd_path.read_text(encoding="utf-8").splitlines() if passwd_path.exists() else []
+    group_lines = group_path.read_text(encoding="utf-8").splitlines() if group_path.exists() else []
+    shadow_lines = shadow_path.read_text(encoding="utf-8").splitlines() if shadow_path.exists() else []
+    gshadow_lines = gshadow_path.read_text(encoding="utf-8").splitlines() if gshadow_path.exists() else []
+
+    # Allow passwordless root on serial console for bring-up; ddm.conf keeps AllowRoot = false.
+    new_shadow = []
+    saw_root = False
+    for line in shadow_lines:
+        if line.startswith("root:"):
+            new_shadow.append("root:::0:99999:7:::")
+            saw_root = True
+        else:
+            new_shadow.append(line)
+    if not saw_root:
+        new_shadow.insert(0, "root:::0:99999:7:::")
+    shadow_lines = new_shadow
+
+    has_ddm_user = any(l.startswith("ddm:") for l in passwd_lines)
+    has_ddm_group = any(l.startswith("ddm:") for l in group_lines)
+    if not has_ddm_user or not has_ddm_group:
+        used_uids = set()
+        for line in passwd_lines:
+            parts = line.split(":")
+            if len(parts) >= 3 and parts[2].isdigit():
+                used_uids.add(int(parts[2]))
+        used_gids = set()
+        for line in group_lines:
+            parts = line.split(":")
+            if len(parts) >= 3 and parts[2].isdigit():
+                used_gids.add(int(parts[2]))
+        used = used_uids | used_gids
+        ddm_id = next((cand for cand in range(969, 899, -1) if cand not in used), None)
+        if ddm_id is None:
+            raise SystemExit("no free UID/GID in 900..969 for ddm")
+        if not has_ddm_group:
+            group_lines.append(f"ddm:x:{ddm_id}:")
+        if not has_ddm_user:
+            passwd_lines.append(
+                f"ddm:x:{ddm_id}:{ddm_id}:SpaceOS Display Manager:/var/lib/ddm:/usr/bin/nologin"
+            )
+    if not any(l.startswith("ddm:") for l in shadow_lines):
+        shadow_lines.append("ddm:!:0:0:99999:7:::")
+    if not any(l.startswith("ddm:") for l in gshadow_lines):
+        gshadow_lines.append("ddm:!::")
+
+    write("/etc/passwd", "\n".join(passwd_lines) + "\n", 0o644)
+    write("/etc/group", "\n".join(group_lines) + "\n", 0o644)
+    write("/etc/shadow", "\n".join(shadow_lines) + "\n", 0o600)
+    write("/etc/gshadow", "\n".join(gshadow_lines) + "\n", 0o600)
+
+
+def install_font_symlinks() -> None:
+    fonts_root = STAGE / "usr" / "share" / "fonts"
+    fonts_root.mkdir(parents=True, exist_ok=True)
+    dejavu_link = fonts_root / "dejavu"
+    if (fonts_root / "TTF").is_dir():
+        if dejavu_link.is_symlink() or dejavu_link.exists():
+            if dejavu_link.is_dir() and not dejavu_link.is_symlink():
+                shutil.rmtree(dejavu_link)
+            else:
+                dejavu_link.unlink()
+        os.symlink("/usr/share/fonts/TTF", dejavu_link)
+
+    noto_cjk_dir = fonts_root / "noto-cjk"
+    if noto_cjk_dir.is_dir():
+        noto_dir = fonts_root / "noto"
+        noto_dir.mkdir(parents=True, exist_ok=True)
+        real_files = sorted(p.name for p in noto_cjk_dir.iterdir() if p.is_file())
+        mapping = {
+            "NotoSansCJK-Regular.ttc": ("NotoSansCJK-Regular.ttc", "NotoSansCJKsc-Regular.otf"),
+            "NotoSansCJK-Bold.ttc": ("NotoSansCJK-Bold.ttc", "NotoSansCJKsc-Bold.otf"),
+            "NotoSerifCJK-Regular.ttc": ("NotoSerifCJK-Regular.ttc", "NotoSerifCJKsc-Regular.otf"),
+            "NotoSerifCJK-Bold.ttc": ("NotoSerifCJK-Bold.ttc", "NotoSerifCJKsc-Bold.otf"),
+        }
+        for link_name, candidates in mapping.items():
+            found = next((c for c in candidates if c in real_files), None)
+            if found is None:
+                log(f"warning: no noto-cjk match for {link_name} in {real_files[:8]}")
+                continue
+            link_path = noto_dir / link_name
+            if link_path.is_symlink() or link_path.exists():
+                link_path.unlink()
+            os.symlink(f"/usr/share/fonts/noto-cjk/{found}", link_path)
+
+
+def restore_systemd_owned_files(arch_packages: dict[str, dict] | None) -> dict[str, dict] | None:
+    """Undo what images before the systemd switch wrote over Arch's files.
+
+    A reused stage still carries the musl-era /etc/TZ and /etc/timezone, the
+    keyboard layout in 20-input.conf (which would override localed's
+    00-keyboard.conf) and a generated /etc/profile in place of Arch's, which
+    sources /etc/profile.d. Returns the (possibly loaded) Arch index.
+    """
+    for relative in ("etc/TZ", "etc/timezone", "etc/X11/xorg.conf.d/20-input.conf"):
+        stale = STAGE / relative
+        if stale.exists() or stale.is_symlink():
+            stale.unlink()
+    profile = STAGE / "etc" / "profile"
+    if profile.is_file() and "/etc/profile.d" in profile.read_text(errors="replace"):
+        return arch_packages
+    if arch_packages is None:
+        arch_packages, _ = load_arch_indexes()
+    record = arch_packages.get("filesystem")
+    if record is None:
+        raise SystemExit("filesystem not found in Arch index")
+    pkg_path = download_arch(record)
+    with tempfile.TemporaryFile() as tf:
+        subprocess.run(["zstd", "-dc", str(pkg_path)], stdout=tf, stderr=subprocess.PIPE, check=True)
+        tf.seek(0)
+        with tarfile.open(fileobj=tf, mode="r:") as archive:
+            source = archive.extractfile("etc/profile")
+            if source is None:
+                raise SystemExit("filesystem package has no etc/profile")
+            write("/etc/profile", source.read().decode())
+    return arch_packages
+
+
+def configure_systemd_units() -> None:
+    etc_systemd = STAGE / "etc" / "systemd" / "system"
+    etc_systemd.mkdir(parents=True, exist_ok=True)
+
+    services = pathlib.Path(os.environ.get("SPACEOS_SERVICES", ROOT / "user" / "desktop" / "services"))
+    if services.is_dir():
+        install_binary(ROOT / "user/desktop/services/load-modules", "/usr/lib/spaceos/load-modules", 0o755)
+        for path in sorted(services.iterdir()):
+            if path.is_file() and path.suffix in (".service", ".target", ".socket", ".timer"):
+                write(f"/etc/systemd/system/{path.name}", path.read_text())
+
+    def link_unit(link_rel: str, target: str) -> None:
+        dest = etc_systemd / link_rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink() or dest.exists():
+            dest.unlink()
+        os.symlink(target, dest)
+
+    link_unit("default.target", "/usr/lib/systemd/system/graphical.target")
+    link_unit("sysinit.target.wants/spaceos-modules.service", "/etc/systemd/system/spaceos-modules.service")
+    link_unit("multi-user.target.wants/uxconfd.service", "/etc/systemd/system/uxconfd.service")
+    link_unit("multi-user.target.wants/NetworkManager.service", "/etc/systemd/system/NetworkManager.service")
+    link_unit("graphical.target.wants/ddm.service", "/etc/systemd/system/ddm.service")
+    link_unit("getty.target.wants/serial-getty@ttyS0.service", "/usr/lib/systemd/system/serial-getty@.service")
+    # Network time for timedated's NTP switch (Settings > Date & time).
+    if (STAGE / "usr/lib/systemd/system/systemd-timesyncd.service").exists():
+        link_unit("sysinit.target.wants/systemd-timesyncd.service", "/usr/lib/systemd/system/systemd-timesyncd.service")
+    # Kernel splash during shutdown (src/tty/fbcon/splash.rs).
+    for transaction in ("poweroff", "reboot", "halt"):
+        link_unit(
+            f"{transaction}.target.wants/spaceos-shutdown-splash@{transaction}.service",
+            "/etc/systemd/system/spaceos-shutdown-splash@.service",
+        )
+    if (STAGE / "usr/lib/systemd/system/dbus-broker.service").exists():
+        link_unit("multi-user.target.wants/dbus-broker.service", "/usr/lib/systemd/system/dbus-broker.service")
+        if not (etc_systemd / "dbus.service").exists() and not (etc_systemd / "dbus.service").is_symlink():
+            link_unit("dbus.service", "/usr/lib/systemd/system/dbus-broker.service")
+
+    for unit in SYSTEMD_MASKED_UNITS:
+        link_unit(unit, "/dev/null")
+
+
+def configure(arch_packages: dict[str, dict] | None = None) -> None:
     for directory in (
         "dev", "proc", "sys", "tmp", "run", "root", "home", "etc/X11/xorg.conf.d",
         "var/log", "var/log/ddm", "var/lib/xkb", "var/lib/ddm", "var/lib/spaceos",
-        "etc/systemg", "etc/ddm", "usr/share/spui", "usr/share/xsessions", "etc/spui",
+        "etc/ddm", "usr/share/spui", "usr/share/xsessions", "etc/spui",
         "etc/uxconf/channels", "var/lib/uxconf/channels", "var/cache/fontconfig",
         "var/mail", "run/ddm", "run/user", "run/NetworkManager",
-        "etc/NetworkManager/system-connections", "usr/sbin",
+        "etc/NetworkManager/system-connections", "etc/systemd/system",
+        "usr/lib/modules/6.0-spk/extra", "usr/lib/firmware/nvidia",
     ):
         (STAGE / directory).mkdir(parents=True, exist_ok=True)
     os.chmod(STAGE / "tmp", 0o1777)
@@ -585,16 +1166,13 @@ def configure() -> None:
     write("/var/log/wtmp", "", 0o664)
     write("/var/log/btmp", "", 0o600)
     write("/var/log/lastlog", "", 0o644)
-    busybox_links()
 
     for stale_probe in (
         "usr/bin/drmprobe",
         "usr/bin/drm-probe",
         "etc/spui/settings.conf",
-        "etc/systemg/desktop.service",
-        "etc/systemg/netmgr.service",
+        "etc/systemg",
         "home/user",
-        "etc/systemg/oobe.service",
     ):
         probe_path = STAGE / stale_probe
         if probe_path.is_dir() and not probe_path.is_symlink():
@@ -691,37 +1269,47 @@ def configure() -> None:
         write(f"/etc/uxconf/channels/{channel_name}.conf", channel_body)
 
     write("/etc/hostname", "spaceos\n")
+    machine_id = hashlib.sha256(b"spaceos-arch-systemd-machine-id").hexdigest()[:32]
+    write("/etc/machine-id", f"{machine_id}\n", 0o444)
+    write("/usr/bin/bootlog", "#!/bin/sh\nif [ -t 1 ]; then exec /usr/bin/less -FX /proc/bootlog; fi\nexec /usr/bin/cat /proc/bootlog\n", 0o755)
+    ensure_ddm_account()
+    # Extraction bypasses Arch's 20-systemd-sysusers.hook. Populate the
+    # image from the installed sysusers.d files before the first boot.
+    subprocess.run(["fakeroot", "systemd-sysusers", f"--root={STAGE}"], check=True)
+    arch_packages = restore_systemd_owned_files(arch_packages)
+    # Arch's /etc/profile sets PATH and sources /etc/profile.d (locale.sh
+    # reads /etc/locale.conf, which localed owns); add only SpaceOS's part.
     write(
-        "/etc/passwd",
-        "root:x:0:0:root:/root:/bin/sh\n"
-        "ddm:x:990:990:SpaceOS Display Manager:/var/lib/ddm:/bin/nologin\n",
+        "/etc/profile.d/spaceos.sh",
+        "export TERM=${TERM:-xterm-256color}\n"
+        "export COLORTERM=truecolor\n"
+        "export XMODIFIERS=@im=spime\n",
     )
     write(
-        "/etc/group",
-        "root:x:0:\n"
-        "wheel:x:10:\n"
-        "video:x:27:\n"
-        "input:x:97:\n"
-        "ddm:x:990:\n",
+        "/usr/lib/os-release",
+        'NAME="SpaceOS"\n'
+        'PRETTY_NAME="SpaceOS"\n'
+        'ID=spaceos\n'
+        'ID_LIKE=arch\n'
+        'VERSION="9"\n'
+        'VERSION_ID="9"\n'
+        'ANSI_COLOR="38;2;23;147;209"\n'
+        'HOME_URL="https://github.com/ViudiraTech/SpaceOS-9"\n',
     )
+    os_release_link = STAGE / "etc" / "os-release"
+    if os_release_link.exists() or os_release_link.is_symlink():
+        os_release_link.unlink()
+    os.symlink("../usr/lib/os-release", os_release_link)
+    write("/etc/fstab", "/dev/nvme0n1 / ext4 defaults 0 1\n")
     write(
-        "/etc/shadow",
-        "root:!:0:0:99999:7:::\n"
-        "ddm:!:0:0:99999:7:::\n",
-        0o600,
+        "/etc/motd",
+        "SpaceOS (Arch Linux userland, systemd PID 1, ext4 + jbd2)\n"
+        "Graphical login is provided by DDM; root graphical login is disabled.\n",
     )
-    write(
-        "/etc/gshadow",
-        "root:*::\nwheel:*::\nddm:!::\n",
-        0o600,
-    )
-    write("/etc/profile", "export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\nexport TERM=${TERM:-xterm-256color}\nexport COLORTERM=truecolor\nexport LANG=zh_CN.UTF-8\nexport XMODIFIERS=@im=spime\nexport PS1='\\u@\\h:\\w\\$ '\n")
-    write("/etc/os-release", 'NAME="SpaceOS"\nVERSION="9"\nID=spaceos9\nID_LIKE=alpine\nVERSION_ID="9"\nPRETTY_NAME="SpaceOS 9"\nHOME_URL="https://github.com/ViudiraTech/SpaceOS-9"\n')
-    write("/etc/fstab", "/dev/nvme0n1 / ext4 defaults 0 1\nproc /proc proc defaults 0 0\nsysfs /sys sysfs defaults 0 0\ndevtmpfs /dev devtmpfs defaults 0 0\ntmpfs /tmp tmpfs defaults 0 0\n")
-    write("/etc/motd", "SpaceOS 9 desktop (Alpine userland, ext4 + jbd2)\nGraphical login is provided by DDM; root graphical login is disabled.\n")
-    write("/etc/locale.conf", "LANG=zh_CN.UTF-8\n")
-    write("/etc/TZ", "UTC0\n")
-    write("/etc/timezone", "UTC\n")
+    # systemd's own configuration: localed owns locale.conf/vconsole.conf,
+    # timedated owns the /etc/localtime link (no /etc/TZ or /etc/timezone).
+    write("/etc/locale.conf", "LANG=C.UTF-8\n")
+    write("/etc/vconsole.conf", "KEYMAP=us\n")
     localtime = STAGE / "etc" / "localtime"
     if localtime.exists() or localtime.is_symlink():
         localtime.unlink()
@@ -793,70 +1381,55 @@ Section "Extensions"
     Option "XVideo" "Disable"
 EndSection
 """)
-    write("/etc/X11/xorg.conf.d/20-input.conf", """Section "InputClass"
-    Identifier "keyboard"
+    # The layout is localed's (localectl set-x11-keymap rewrites this file);
+    # the image has no xf86-input-libinput 40-libinput.conf, so provide one.
+    write("/etc/X11/xorg.conf.d/00-keyboard.conf", """Section "InputClass"
+    Identifier "system-keyboard"
+    MatchIsKeyboard "on"
+    Option "XkbLayout" "us"
+EndSection
+""")
+    write("/etc/X11/xorg.conf.d/40-libinput.conf", """Section "InputClass"
+    Identifier "libinput keyboard"
     MatchIsKeyboard "on"
     Driver "libinput"
-    Option "XkbLayout" "us"
 EndSection
 
 Section "InputClass"
-    Identifier "pointer"
+    Identifier "libinput pointer"
     MatchIsPointer "on"
     Driver "libinput"
 EndSection
 
 Section "InputClass"
-    Identifier "tablet"
+    Identifier "libinput tablet"
     MatchIsTablet "on"
     Driver "libinput"
 EndSection
 """)
 
-    services = pathlib.Path(os.environ.get("SPACEOS_SERVICES", ROOT / "user" / "desktop" / "services"))
-    if services.is_dir():
-        for path in sorted(services.iterdir()):
-            write(f"/etc/systemg/{path.name}", path.read_text())
+    configure_systemd_units()
 
-    for name in ("systemg",):
+    for name in ("hello", "mp3play", "wavplay"):
         source = USERLAND / name
         if source.exists():
-            install_binary(source, f"/sbin/{name}")
-    for name in ("hello", "systemctl", "systemg-analyze", "journald", "journalctl", "dmesg",
-                 "mp3play", "wavplay"):
-        source = USERLAND / name
-        if source.exists():
-            install_binary(source, f"/bin/{name}")
-            for p in (f"/usr/bin/{name}", f"/sbin/{name}"):
-                dest = STAGE / p.lstrip("/")
-                if dest.is_symlink() or dest.exists():
-                    dest.unlink()
-                dest.symlink_to(f"/bin/{name}")
-
-    for p in ("/bin/systemd-journald", "/usr/bin/systemd-journald"):
-        dest = STAGE / p.lstrip("/")
-        if dest.is_symlink() or dest.exists():
-            dest.unlink()
-        dest.symlink_to("/bin/journald")
+            install_binary(source, f"/usr/bin/{name}")
 
     module_dir = ROOT / "build" / "modules" / "x86_64"
     if module_dir.is_dir():
         module_names = []
         for ko in sorted(module_dir.glob("*.ko")):
-            install_binary(ko, f"/lib/modules/{ko.name}", 0o644)
-            module_names.append(ko.stem)
+            install_binary(ko, f"/usr/lib/modules/{ko.name}", 0o644)
+            install_binary(ko, f"/usr/lib/modules/6.0-spk/extra/{ko.name}", 0o644)
+            # The ISA SB16 driver probes fixed ports and requires explicit opt-in.
+            if ko.stem != "sb16":
+                module_names.append(ko.stem)
         write("/etc/modules", "".join(f"{name}\n" for name in module_names))
 
     nv_fw_dir = ROOT / "build" / "firmware" / "nvidia"
     if nv_fw_dir.is_dir():
         for fw in sorted(nv_fw_dir.glob("*-570.190.bin")):
-            install_binary(fw, f"/lib/firmware/nvidia/{fw.name}", 0o644)
-
-    for p in ("/bin/systemd-analyze", "/usr/bin/systemd-analyze"):
-        dest = STAGE / p.lstrip("/")
-        if dest.is_symlink() or dest.exists():
-            dest.unlink()
-        dest.symlink_to("/bin/systemg-analyze")
+            install_binary(fw, f"/usr/lib/firmware/nvidia/{fw.name}", 0o644)
 
     spui = ROOT / "target" / "x86_64-unknown-linux-musl" / os.environ.get("SPUI_PROFILE", "release")
     if spui.is_dir():
@@ -872,11 +1445,6 @@ EndSection
                 path = STAGE / "usr/bin" / legacy
                 if path.is_symlink():
                     path.unlink()
-        if (STAGE / "usr/bin/NetworkManager").exists():
-            nm_sbin = STAGE / "usr/sbin/NetworkManager"
-            if nm_sbin.is_symlink() or nm_sbin.exists():
-                nm_sbin.unlink()
-            nm_sbin.symlink_to("/usr/bin/NetworkManager")
     music_dir = ROOT / "user" / "assets" / "music"
     if music_dir.is_dir():
         for track in sorted(music_dir.glob("*.mp3")):
@@ -894,19 +1462,33 @@ EndSection
     if session_script.is_file():
         os.chmod(session_script, 0o755)
 
-    install_spui_assets()
+    install_spui_assets(arch_packages)
     generate_misc_font_index()
+    install_font_symlinks()
 
     # Autotools-style module search needs this directory even when empty.
     (STAGE / "usr" / "share" / "fonts").mkdir(parents=True, exist_ok=True)
     # The Xorg wrapper needs a setuid helper; root starts the server directly.
-    wrapper = STAGE / "usr" / "bin" / "Xorg"
-    if wrapper.exists() or wrapper.is_symlink():
-        wrapper.unlink()
-    os.symlink("/usr/libexec/Xorg", wrapper)
+    if (STAGE / "usr" / "lib" / "Xorg").exists():
+        wrapper = STAGE / "usr" / "bin" / "Xorg"
+        if wrapper.exists() or wrapper.is_symlink():
+            wrapper.unlink()
+        os.symlink("/usr/lib/Xorg", wrapper)
+
+    ldconfig = shutil.which("ldconfig")
+    if ldconfig:
+        subprocess.run([ldconfig, "-r", str(STAGE)], check=False)
 
 
 def make_image(size_mib: int) -> None:
+    for root, _, filenames in os.walk(STAGE):
+        for fname in filenames:
+            fpath = os.path.join(root, fname)
+            if os.path.islink(fpath):
+                continue
+            st = os.lstat(fpath)
+            if stat.S_ISREG(st.st_mode) and not (st.st_mode & stat.S_IRUSR):
+                os.chmod(fpath, (st.st_mode & 0o7777) | 0o400)
     if IMAGE.exists():
         IMAGE.unlink()
     with open(IMAGE, "wb") as image:
@@ -925,7 +1507,7 @@ def make_image(size_mib: int) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--size-mib", type=int, default=2048)
+    parser.add_argument("--size-mib", type=int, default=3072)
     parser.add_argument("--reuse-stage", action="store_true",
                         help="Skip package extraction and only refresh SpaceOS files")
     parser.add_argument("--image", type=pathlib.Path,
@@ -937,24 +1519,28 @@ def main() -> int:
         IMAGE.parent.mkdir(parents=True, exist_ok=True)
 
     BUILD.mkdir(parents=True, exist_ok=True)
+    arch_packages: dict[str, dict] | None = None
     if not arguments.reuse_stage or not STAGE.exists():
-        packages, providers = load_indexes()
-        selected = resolve(packages, providers)
-        total = sum(int(record.get("I", 0)) for record in selected.values())
-        log(f"{len(selected)} packages, {total / 1048576:.0f} MiB installed")
+        arch_packages, providers = load_arch_indexes()
+        selected = resolve_arch(arch_packages, providers)
+        total = sum(int(arch_first(record, "ISIZE", "0")) for record in selected.values())
+        log(f"Arch Linux: {len(selected)} packages, {total / 1048576:.0f} MiB installed")
         if STAGE.exists():
             shutil.rmtree(STAGE)
         STAGE.mkdir(parents=True)
-        for name in ("musl",):
-            extract(download(selected[name]))
-        for name, record in sorted(selected.items()):
-            if name != "musl":
-                extract(download(record))
+        pkg_files: dict[str, list[str]] = {}
+        order = ["filesystem"] + [n for n in sorted(selected) if n != "filesystem"]
+        for name in order:
+            if name not in selected:
+                continue
+            pkg_path = download_arch(selected[name])
+            log(f"extracting {name} {arch_first(selected[name], 'VERSION')}")
+            pkg_files[name] = extract_arch_pkg(pkg_path)
+        write_pacman_db(selected, pkg_files)
         (BUILD / "packages.txt").write_text(
-            "".join(f"{name} {selected[name]['V']}\n" for name in sorted(selected))
+            "".join(f"{name} {arch_first(selected[name], 'VERSION')}\n" for name in sorted(selected))
         )
-        busybox_links()
-    configure()
+    configure(arch_packages)
     make_image(arguments.size_mib)
     log(f"image ready: {IMAGE}")
     return 0

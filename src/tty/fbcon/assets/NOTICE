@@ -1,0 +1,8 @@
+Rasterized glyphs and wordmark derived from JetBrains Mono Medium and Bold.
+Copyright 2020 JetBrains s.r.o. Licensed under Apache License 2.0 (see LICENSE).
+Generated with tools/build_console_font.py. The kernel embeds only alpha coverage.
+
+hankaku.bin: the 8x16 "hankaku" ASCII bitmap font of HariboteOS, from
+"30-Day OS Development" (30日でできる！OS自作入門) by Hidemi Kawai, distributed
+under the KL-01 license (free use, modification and redistribution). Used by
+the boot splash text and log panel (src/tty/fbcon/splash.rs).

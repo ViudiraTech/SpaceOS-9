@@ -147,9 +147,10 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
         )?;
         record(&mut ids, entry.id);
         if let Some(parent) = &config.parent {
-            let _ = entry
+            // Linux: /sys/class/drm/cardN/device -> the bus device.
+            entry
                 .directory
-                .insert("device", Symlink::new(&format!("../{}", parent)));
+                .insert("device", Symlink::new(&format!("../{}", parent)))?;
         }
     }
     for (pipe, info) in device.config.pipes.iter().enumerate() {

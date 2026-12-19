@@ -112,6 +112,15 @@ pub fn receive(device: TtyDevice, byte: u8) -> InputEvent {
 
 pub fn read(device: TtyDevice, output: &mut [u8]) -> Result<usize, ReadError> {
     let mut state = CONSOLE.lock();
+    // Someone wants input from a virtual terminal (a getty, a rescue shell):
+    // it needs to see that terminal, so the boot splash gives way.
+    if device != TtyDevice::Serial0
+        && crate::tty::fbcon::splash::active()
+        && let Some(framebuffer) = state.framebuffer.as_mut()
+    {
+        super::DIRTY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        framebuffer.end_splash();
+    }
     match device {
         TtyDevice::Serial0 => state.serial_line.read(output),
         TtyDevice::Foreground => {

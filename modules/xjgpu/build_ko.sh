@@ -26,7 +26,7 @@ if "$LD_CMD" --help 2>/dev/null | grep -q -- '--force-group-allocation'; then
     LD_FLAGS="-r --force-group-allocation -T $DIR/xjgpu.ld"
 fi
 
-VERMAGIC="3.0-spk $ARCH SMP"
+VERMAGIC="6.0-spk $ARCH SMP"
 
 CFLAGS="-target x86_64-unknown-none -mcmodel=kernel -mno-red-zone \
  -mno-sse -mno-mmx -mno-80387 -mno-avx \

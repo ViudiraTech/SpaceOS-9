@@ -23,12 +23,114 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_FDS: usize = 4096;
 
+pub struct PidFdInode {
+    target: crate::sched::TaskWeak,
+    ino: u64,
+}
+
+impl PidFdInode {
+    pub fn new(target: crate::sched::TaskWeak) -> Arc<Self> {
+        // pidfs identifies the task, not an individual pidfd open. The
+        // scheduler's monotonic task ID survives exec and is never a PID
+        // namespace-relative identifier.
+        Arc::new(Self {
+            ino: target.tid(),
+            target,
+        })
+    }
+
+    pub fn target(&self) -> &crate::sched::TaskWeak {
+        &self.target
+    }
+
+    pub fn target_tgid(&self) -> Option<u64> {
+        self.target.upgrade().map(|t| t.stats().tgid)
+    }
+}
+
+impl Inode for PidFdInode {
+    fn ioctl(&self, cmd: u64, arg: u64) -> Result<u64, VfsError> {
+        // PIDFD_GET_INFO uses the ioctl size field for ABI versioning.
+        if cmd & 0xc000_ffff != 0xc000_ff0b {
+            return Err(VfsError::NotATty);
+        }
+        let size = ((cmd >> 16) & 0x3fff) as usize;
+        if size < 64 {
+            return Err(VfsError::InvalidArgument);
+        }
+        let request = crate::user::uaccess::read_value::<u64>(arg)?;
+        let task = self.target.upgrade().ok_or(VfsError::NoSuchProcess)?;
+        let stats = task.stats();
+        let cred = task.credentials();
+        let mut info = [0u8; 88];
+        let mut mask = 3u64; // PID and CREDS
+        if size >= 88 && request & 32 != 0 {
+            mask |= 32;
+            info[80..88].copy_from_slice(&mask.to_ne_bytes());
+        }
+        info[..8].copy_from_slice(&mask.to_ne_bytes());
+        let fields = [
+            stats.ltid as u32,
+            stats.tgid as u32,
+            stats.ppid as u32,
+            cred.uid,
+            cred.gid,
+            cred.euid,
+            cred.egid,
+            cred.suid,
+            cred.sgid,
+            cred.fsuid,
+            cred.fsgid,
+        ];
+        for (chunk, value) in info[16..60].chunks_exact_mut(4).zip(fields) {
+            chunk.copy_from_slice(&value.to_ne_bytes());
+        }
+        crate::user::uaccess::write(arg, &info[..size.min(info.len())])?;
+        Ok(0)
+    }
+
+    fn metadata(&self) -> Result<Stat, VfsError> {
+        Ok(Stat::simple(self.ino, InodeKind::Regular, 0o600, 0))
+    }
+
+    fn poll(&self) -> u32 {
+        match self.target.upgrade() {
+            None => 0x0001 | 0x0040, // POLLIN | POLLRDNORM
+            Some(task) => match task.stats().state {
+                crate::sched::TaskState::Zombie | crate::sched::TaskState::Dead => 0x0001 | 0x0040,
+                _ => 0,
+            },
+        }
+    }
+}
+
 /// Console character device inode backing `/dev/console` and default FDs 0, 1, 2.
 pub struct ConsoleInode {
     nonblock: AtomicBool,
     ino: u64,
     vt: usize,
     rdev: u64,
+}
+
+pub(crate) fn console_device(rdev: u64, vt: usize) -> TtyDevice {
+    if rdev == abi::makedev(4, 64) {
+        return TtyDevice::Serial0;
+    }
+    if rdev == abi::makedev(5, 1) {
+        let status = tty::status();
+        let preferred = crate::boot::cmdline()
+            .split_ascii_whitespace()
+            .filter_map(|word| word.strip_prefix("console="))
+            .last();
+        if status.serial && (!status.framebuffer || preferred == Some("ttyS0")) {
+            return TtyDevice::Serial0;
+        }
+    }
+    if vt == 0 {
+        TtyDevice::Foreground
+    } else {
+        TtyDevice::Virtual(vt)
+    }
 }
 
 impl ConsoleInode {
@@ -41,7 +143,11 @@ impl ConsoleInode {
             nonblock: AtomicBool::new(false),
             ino,
             vt: 0,
-            rdev: (5 << 8) | 1,
+            rdev: if ino == 18 {
+                abi::makedev(4, 64)
+            } else {
+                abi::makedev(5, 1)
+            },
         }
     }
 
@@ -76,9 +182,7 @@ impl Inode for ControllingTty {
         if let Some(slave) = crate::tty::pty::open_controlling() {
             return Ok(Some(slave));
         }
-        let console = Arc::new(ConsoleInode::new());
-        console.open(flags)?;
-        Ok(Some(console))
+        ConsoleInode::new().open(flags)
     }
 }
 
@@ -87,10 +191,13 @@ impl Inode for ConsoleInode {
         Some(self.vt)
     }
 
-    fn open(&self, _flags: u32) -> Result<Option<Arc<dyn Inode>>, VfsError> {
+    fn open(&self, flags: u32) -> Result<Option<Arc<dyn Inode>>, VfsError> {
         // Linux assigns the controlling terminal when a session leader opens
         // it for reading and no session owns it yet.
-        if let Some(task) = crate::sched::current() {
+        if flags & abi::O_NOCTTY == 0
+            && self.rdev != abi::makedev(5, 1)
+            && let Some(task) = crate::sched::current()
+        {
             let stats = task.stats();
             if stats.user
                 && stats.sid != 0
@@ -101,7 +208,13 @@ impl Inode for ConsoleInode {
                 crate::tty::set_foreground_pgrp(stats.sid, stats.pgid);
             }
         }
-        Ok(None)
+        // O_NONBLOCK belongs to this open description, not the device.
+        Ok(Some(Arc::new(Self {
+            nonblock: AtomicBool::new(flags & abi::O_NONBLOCK != 0),
+            ino: self.ino,
+            vt: self.vt,
+            rdev: self.rdev,
+        })))
     }
 
     fn metadata(&self) -> Result<Stat, VfsError> {
@@ -135,27 +248,30 @@ impl Inode for ConsoleInode {
         }
         loop {
             tty::poll_serial();
-            match tty::read(TtyDevice::Serial0, buf) {
-                Ok(n) if n > 0 => return Ok(n),
-                _ => match tty::read(TtyDevice::Foreground, buf) {
-                    Ok(n) if n > 0 => return Ok(n),
-                    Ok(_) | Err(ReadError::WouldBlock) => {
-                        if self.nonblock.load(Ordering::Acquire) {
-                            return Err(VfsError::WouldBlock);
-                        }
-                        if crate::signal::pending_for_current() {
-                            return Err(VfsError::Interrupted);
-                        }
-                        crate::sched::sleep_micros(1000);
+            match tty::read(console_device(self.rdev, self.vt), buf) {
+                Ok(n) => return Ok(n),
+                Err(ReadError::WouldBlock) => {
+                    if self.nonblock.load(Ordering::Acquire) {
+                        return Err(VfsError::WouldBlock);
                     }
-                    Err(_) => return Err(VfsError::IoError),
-                },
+                    if crate::signal::pending_for_current() {
+                        return Err(VfsError::Interrupted);
+                    }
+                    crate::sched::sleep_micros(1000);
+                }
+                Err(_) => return Err(VfsError::IoError),
             }
         }
     }
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
-        tty::write_kernel(buf);
+        if self.rdev == abi::makedev(5, 1)
+            && crate::sched::current().is_some_and(|task| task.stats().tgid == 1)
+        {
+            tty::write_boot_console(buf);
+        } else {
+            tty::write(console_device(self.rdev, self.vt), buf);
+        }
         Ok(buf.len())
     }
 
@@ -169,7 +285,7 @@ impl Inode for ConsoleInode {
     fn poll(&self) -> u32 {
         tty::poll_serial();
         let mut events = 0x04; // POLLOUT
-        if tty::readable(TtyDevice::Serial0) || tty::readable(TtyDevice::Foreground) {
+        if tty::readable(console_device(self.rdev, self.vt)) {
             events |= 0x01; // POLLIN
         }
         events
@@ -509,10 +625,13 @@ impl OpenFile {
         if !self.can_write() {
             return Err(VfsError::BadFileDescriptor);
         }
-        if crate::vfs::path_read_only(&self.abs_path) {
+        let meta = self.inode.metadata()?;
+        if meta.kind == InodeKind::Regular
+            && self.abs_path.starts_with('/')
+            && crate::vfs::path_read_only(&self.abs_path)
+        {
             return Err(VfsError::ReadOnlyFs);
         }
-        let meta = self.inode.metadata()?;
         if meta.kind == InodeKind::Directory {
             return Err(VfsError::IsADirectory);
         }
@@ -550,10 +669,13 @@ impl OpenFile {
         if !self.can_write() {
             return Err(VfsError::BadFileDescriptor);
         }
-        if crate::vfs::path_read_only(&self.abs_path) {
+        let meta = self.inode.metadata()?;
+        if meta.kind == InodeKind::Regular
+            && self.abs_path.starts_with('/')
+            && crate::vfs::path_read_only(&self.abs_path)
+        {
             return Err(VfsError::ReadOnlyFs);
         }
-        let meta = self.inode.metadata()?;
         if meta.kind == InodeKind::Directory {
             return Err(VfsError::IsADirectory);
         }

@@ -24,7 +24,7 @@ extern "C" {
  * ENOEXEC by finit_module/init_module.
  */
 #ifndef SPK_VERMAGIC
-#define SPK_VERMAGIC "3.0-spk unknown SMP"
+#define SPK_VERMAGIC "6.0-spk unknown SMP"
 #endif
 
 struct spk_module {

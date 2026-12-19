@@ -38,7 +38,6 @@ fn strings(
     if items.len() > 4096 {
         return Err("too many arguments");
     }
-    let mut pointers = Vec::new();
     let mut flat = Vec::new();
     for item in items {
         if item.as_bytes().contains(&0) {
@@ -46,9 +45,19 @@ fn strings(
         }
         let mut value = item.as_bytes().to_vec();
         value.push(0);
-        pointers.push(push(space, sp, base, &value)?);
         flat.extend_from_slice(&value);
     }
+    // Linux places argv then envp strings contiguously in increasing
+    // address order. setproctitle users rely on this writable span.
+    let mut cursor = push(space, sp, base, &flat)?;
+    let pointers = items
+        .iter()
+        .map(|item| {
+            let addr = cursor;
+            cursor += item.len() as u64 + 1;
+            addr
+        })
+        .collect();
     Ok((pointers, flat))
 }
 pub fn setup_user_stack(
@@ -75,11 +84,11 @@ pub fn setup(
     space.map_zeroed(base, top - base, 3)?;
     let result = (|| {
         let mut sp = top;
-        let (args, argv_flat) = strings(space, &mut sp, base, argv)?;
-        let (envp, env_flat) = strings(space, &mut sp, base, env)?;
         let mut executable = name.as_bytes().to_vec();
         executable.push(0);
         let execfn = push(space, &mut sp, base, &executable)?;
+        let (envp, env_flat) = strings(space, &mut sp, base, env)?;
+        let (args, argv_flat) = strings(space, &mut sp, base, argv)?;
         #[cfg(target_arch = "x86_64")]
         let platform_str = b"x86_64\0";
         #[cfg(target_arch = "aarch64")]

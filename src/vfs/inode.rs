@@ -36,6 +36,7 @@ pub enum VfsError {
     IllegalSeek,
     TooManyOpenFiles,
     NotATty,
+    NoSuchProcess,
     BrokenPipe,
     NoMemory,
     NoDevice,
@@ -50,6 +51,7 @@ pub enum VfsError {
     AlreadyConnected,
     NotConnected,
     ProtocolType,
+    ProtocolNotSupported,
     AddressFamilyNotSupported,
     Interrupted,
     MessageTooLong,
@@ -68,6 +70,10 @@ pub enum VfsError {
     AlreadyInProgress,
     NoData,
     Range,
+    /// EOVERFLOW: value too large for the caller's buffer or type.
+    Overflow,
+    /// E2BIG: argument structure larger than supported with non-zero tail.
+    TooBig,
 }
 
 impl VfsError {
@@ -93,6 +99,7 @@ impl VfsError {
             Self::WouldBlock => -abi::EAGAIN,
             Self::IllegalSeek => -abi::ESPIPE,
             Self::TooManyOpenFiles => -abi::EMFILE,
+            Self::NoSuchProcess => -abi::ESRCH,
             Self::NotATty => -abi::ENOTTY,
             Self::BrokenPipe => -abi::EPIPE,
             Self::NoMemory => -abi::ENOMEM,
@@ -107,6 +114,7 @@ impl VfsError {
             Self::ConnectionReset => -abi::ECONNRESET,
             Self::AlreadyConnected => -abi::EISCONN,
             Self::NotConnected => -abi::ENOTCONN,
+            Self::ProtocolNotSupported => -abi::EPROTONOSUPPORT,
             Self::ProtocolType => -abi::EPROTOTYPE,
             Self::AddressFamilyNotSupported => -abi::EAFNOSUPPORT,
             Self::Interrupted => -abi::EINTR,
@@ -118,6 +126,8 @@ impl VfsError {
             Self::TooManyLinks => -31,
             Self::MessageNotSupported => -abi::EOPNOTSUPP,
             Self::NoBuffers => -105,
+            Self::Overflow => -75,
+            Self::TooBig => -7,
             Self::NetworkUnreachable => -abi::ENETUNREACH,
             Self::HostUnreachable => -abi::EHOSTUNREACH,
             Self::NetworkDown => -abi::ENETDOWN,
@@ -221,6 +231,20 @@ pub trait Inode: Send + Sync + core::any::Any {
     #[cfg(feature = "sound")]
     fn sound_substream(&self) -> Option<alloc::sync::Arc<crate::sound::pcm::Substream>> {
         None
+    }
+
+    /// For Linux magic symlinks such as `/proc/<pid>/fd/<N>`, return the
+    /// underlying open-file inode and path without re-walking the filesystem.
+    fn magic_target(&self) -> Option<(alloc::sync::Arc<dyn Inode>, alloc::string::String)> {
+        None
+    }
+
+    /// True for a bare character/block special file stored by a filesystem
+    /// (ext4, tmpfs). Opening it goes to the driver that owns `stat.rdev`,
+    /// as Linux `init_special_inode()` arranges; driver-backed devtmpfs nodes
+    /// keep the default and open themselves.
+    fn device_special(&self) -> bool {
+        false
     }
 
     fn poll(&self) -> u32 {
@@ -427,5 +451,16 @@ pub trait FileSystem: Send + Sync {
     }
     fn cache_mode(&self) -> CacheMode {
         CacheMode::Stable
+    }
+    /// Filesystem-specific superblock options shown after `rw`/`ro` in
+    /// `/proc/<pid>/mountinfo` (Linux `->show_options`), each with a
+    /// leading comma.
+    fn super_options(&self) -> alloc::string::String {
+        alloc::string::String::new()
+    }
+    /// The filesystem whose superblock this one presents (a bind mount's
+    /// source), or `None` for a filesystem instance of its own.
+    fn backing_fs(&self) -> Option<alloc::sync::Arc<dyn FileSystem>> {
+        None
     }
 }

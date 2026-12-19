@@ -97,13 +97,27 @@ pub struct Signal {
 }
 
 impl Signal {
+    /// kill(2) and friends: Linux `prepare_kill_siginfo()` records the sender's
+    /// tgid and real uid with `si_code = SI_USER`.
     pub fn user(number: u32, sender: u32) -> Self {
         Self {
             number,
             code: SI_USER,
             pid: sender,
-            uid: 0,
+            uid: current_uid(),
             value: 0,
+        }
+    }
+
+    /// tkill(2)/tgkill(2): Linux `do_tkill()` builds the same siginfo as
+    /// kill(2) but with `si_code = SI_TKILL`. glibc relies on this: its
+    /// SIGSETXID and SIGCANCEL handlers ignore any signal whose `si_code` is
+    /// not `SI_TKILL` or whose `si_pid` is not the own process, so setuid()
+    /// family calls in threaded programs (Xorg) would otherwise wait forever.
+    pub fn tkill(number: u32, sender: u32) -> Self {
+        Self {
+            code: SI_TKILL,
+            ..Self::user(number, sender)
         }
     }
 
@@ -155,6 +169,11 @@ pub struct SignalState {
     // signal makes the receiving sibling exit itself instead of zapping the
     // whole group.
     exec_leader: SpinLock<Option<u64>>,
+    /// Linux `signal->group_exit_code` with `SIGNAL_GROUP_EXIT`: set by the
+    /// first exit_group(2) or fatal signal in the thread group; every thread
+    /// then exits with it, so wait(2) reports why the process ended instead
+    /// of the SIGKILL used internally to stop the other threads.
+    group_exit: SpinLock<Option<i32>>,
     /// Bumped whenever a child of this process exits, stops or continues;
     /// wait4/waitid sleep on `child_wait` until it moves.
     child_events: core::sync::atomic::AtomicU64,
@@ -207,6 +226,7 @@ impl SignalState {
             actions: SpinLock::new([SigAction::default(); 65]),
             shared: SpinLock::new(Vec::new()),
             exec_leader: SpinLock::new(None),
+            group_exit: SpinLock::new(None),
             child_events: core::sync::atomic::AtomicU64::new(0),
             child_wait: sched::WaitQueue::new(),
             signal_events: core::sync::atomic::AtomicU64::new(0),
@@ -220,11 +240,18 @@ impl SignalState {
             actions: SpinLock::new(actions),
             shared: SpinLock::new(Vec::new()),
             exec_leader: SpinLock::new(None),
+            group_exit: SpinLock::new(None),
             child_events: core::sync::atomic::AtomicU64::new(0),
             child_wait: sched::WaitQueue::new(),
             signal_events: core::sync::atomic::AtomicU64::new(0),
             signal_wait: sched::WaitQueue::new(),
         }
+    }
+
+    /// Start a group exit with wait status `status` unless one is already
+    /// under way; returns the status every thread of the group exits with.
+    pub fn start_group_exit(&self, status: i32) -> i32 {
+        *self.group_exit.lock().get_or_insert(status)
     }
 
     pub fn exec_leader(&self) -> Option<u64> {
@@ -361,7 +388,10 @@ pub fn send_to_process(pid: u64, signal: Signal) -> bool {
             })
             .unwrap_or(&members[0]);
         let action = leader.signals().action(signal.number);
-        if action.handler == SIG_DFL
+        // A blocked signal remains observable via signalfd even with
+        // default disposition. Preserve init's immunity on delivery.
+        let blocked = leader.thread_signals().lock().blocked & signal_bit(signal.number) != 0;
+        if (action.handler == SIG_DFL && !(blocked && signal.number == SIGCHLD))
             || signal.number == SIGKILL
             || signal.number == SIGSTOP
             || signal.number == SIGCONT
@@ -514,7 +544,7 @@ pub fn rt_sigtimedwait(set: u64, info: u64, timeout: u64, sigsetsize: u64) -> i6
         if let Some(signal) = take_pending_masked(mask) {
             if info != 0 {
                 let mut raw = [0u8; 128];
-                raw[0..4].copy_from_slice(&signal.number.to_le_bytes());
+                write_siginfo(&mut raw, &signal);
                 if let Err(error) = uaccess::write(info, &raw) {
                     return error.to_errno();
                 }
@@ -600,6 +630,13 @@ pub fn current_pid() -> u32 {
         .unwrap_or(0)
 }
 
+/// Real uid of the sending task (`si_uid`), 0 for kernel context.
+pub fn current_uid() -> u32 {
+    sched::current()
+        .map(|task| task.credentials().uid)
+        .unwrap_or(0)
+}
+
 /// Permission model: this kernel has a single root user, so existence and range
 /// checks remain, while uid/gid checks cannot fail.
 fn send_by_pid(pid: i64, signal: Signal) -> Result<(), i64> {
@@ -680,7 +717,7 @@ pub fn tkill(tid: u64, sig: u64) -> i64 {
     if sig == 0 {
         return 0;
     }
-    send_to_thread(&task, Signal::user(sig as u32, current_pid()));
+    send_to_thread(&task, Signal::tkill(sig as u32, current_pid()));
     0
 }
 
@@ -697,7 +734,7 @@ pub fn tgkill(tgid: u64, tid: u64, sig: u64) -> i64 {
     if sig == 0 {
         return 0;
     }
-    send_to_thread(&task, Signal::user(sig as u32, current_pid()));
+    send_to_thread(&task, Signal::tkill(sig as u32, current_pid()));
     0
 }
 
@@ -1537,6 +1574,11 @@ fn terminate_group(task: &sched::TaskRef, signal: u32, core: bool) -> ! {
         };
         crate::sched::exit(status);
     }
+    // Linux do_group_exit: the first fatal event names the group's status;
+    // a thread reached by the resulting SIGKILL exits with that status too.
+    let status = task
+        .signals()
+        .start_group_exit(signal as i32 | if core { 0x80 } else { 0 });
     if stats.tgid != 0 {
         crate::tty::vt::release_owner(stats.tgid);
         for member in sched::tasks_in_group(stats.tgid) {
@@ -1545,7 +1587,6 @@ fn terminate_group(task: &sched::TaskRef, signal: u32, core: bool) -> ! {
             }
         }
     }
-    let status = signal as i32 | if core { 0x80 } else { 0 };
     crate::sched::exit(status)
 }
 
@@ -2126,3 +2167,49 @@ pub const CLD_KILLED: i32 = 2;
 pub const CLD_DUMPED: i32 = 3;
 pub const CLD_STOPPED: i32 = 5;
 pub const CLD_CONTINUED: i32 = 6;
+
+/// Queue a process-directed signal with sigval from Linux siginfo_t.
+pub fn rt_sigqueueinfo(pid: i32, number: u32, info: u64) -> i64 {
+    if pid <= 0 || number > SIGRTMAX {
+        return -abi::EINVAL;
+    }
+    let bytes = match uaccess::read_vec(info, 128, 128) {
+        Ok(b) => b,
+        Err(e) => return e.to_errno(),
+    };
+    let code = i32::from_ne_bytes(bytes[8..12].try_into().unwrap());
+    if (code >= 0 || code == -6) && pid as u32 != current_pid() {
+        return -abi::EPERM;
+    }
+    let Some(target) = sched::find_tgid(pid as u64) else {
+        return -abi::ESRCH;
+    };
+    let Some(sender) = sched::current() else {
+        return -abi::ESRCH;
+    };
+    let src = sender.credentials();
+    let dst = target.credentials();
+    if ![dst.uid, dst.suid]
+        .iter()
+        .any(|u| *u == src.euid || *u == src.uid)
+        && !sched::cap::current_capable(sched::cap::CAP_KILL)
+        && !(number == SIGCONT && sender.stats().sid == target.stats().sid)
+    {
+        return -abi::EPERM;
+    }
+    if number == 0 {
+        return 0;
+    }
+    let signal = Signal {
+        number,
+        code,
+        pid: u32::from_ne_bytes(bytes[16..20].try_into().unwrap()),
+        uid: u32::from_ne_bytes(bytes[20..24].try_into().unwrap()),
+        value: u64::from_ne_bytes(bytes[24..32].try_into().unwrap()),
+    };
+    if send_to_process(pid as u64, signal) {
+        0
+    } else {
+        -abi::ESRCH
+    }
+}

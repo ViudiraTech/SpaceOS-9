@@ -111,6 +111,10 @@ fn main() -> ExitCode {
         }
     };
 
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        server.adopt_system_settings();
+    }
     eprintln!("uxconfd: listening on {}", server.socket_path().display());
     if let Err(err) = server.run(&STOP) {
         eprintln!("uxconfd: {err}");

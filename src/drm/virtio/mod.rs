@@ -1381,11 +1381,9 @@ pub fn init() {
         config.render = true;
         config.prime = true;
         config.syncobj = true;
+        // vendor/device belong to the PCI function, reached through the
+        // card's `device` link as on Linux.
         config.parent = Some(format!("{}", pci.address));
-        config.attributes = vec![
-            ("vendor", alloc::string::String::from("0x1af4\n")),
-            ("device", format!("0x{:04x}\n", pci.device_id)),
-        ];
         let registered = drm::register(config, gpu.clone())?;
         *gpu.drm.lock() = Arc::downgrade(&registered);
         Ok(())

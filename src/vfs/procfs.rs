@@ -15,6 +15,7 @@ use crate::{
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 const SYSTEM: &[&str] = &[
+    "bootlog",
     "cpuinfo",
     "meminfo",
     "swaps",
@@ -35,9 +36,32 @@ const SYSTEM: &[&str] = &[
     "asound",
 ];
 const PROCESS: &[&str] = &[
-    "status", "stat", "statm", "syscall", "comm", "cmdline", "environ", "maps", "auxv", "cwd",
-    "exe", "root", "fd", "fdinfo", "task", "mounts", "cgroup", "ns", "uid_map", "gid_map",
+    "status",
+    "stat",
+    "statm",
+    "syscall",
+    "comm",
+    "cmdline",
+    "environ",
+    "maps",
+    "auxv",
+    "cwd",
+    "exe",
+    "root",
+    "fd",
+    "fdinfo",
+    "task",
+    "mounts",
+    "mountinfo",
+    "cgroup",
+    "ns",
+    "uid_map",
+    "gid_map",
     "setgroups",
+    "oom_score_adj",
+    "loginuid",
+    "sessionid",
+    "limits",
 ];
 const NS_ENTRIES: &[&str] = &[
     "mnt",
@@ -49,14 +73,90 @@ const NS_ENTRIES: &[&str] = &[
     "user",
     "cgroup",
 ];
-const SYS_FS: &[&str] = &["dentry-state", "inode-nr", "inode-state"];
+const SYS_FS: &[&str] = &[
+    "dentry-state",
+    "inode-nr",
+    "inode-state",
+    "file-max",
+    "nr_open",
+];
+const SYS_FS_INOTIFY: &[&str] = &[
+    "max_user_instances",
+    "max_user_watches",
+    "max_queued_events",
+];
+const SYS_KERNEL: &[&str] = &[
+    "osrelease",
+    "ostype",
+    "hostname",
+    "domainname",
+    "cap_last_cap",
+    "pid_max",
+    "threads-max",
+    "ngroups_max",
+    "tainted",
+    "printk",
+    "printk_devkmsg",
+    "ctrl-alt-del",
+    "core_pattern",
+    "sysrq",
+    "dmesg_restrict",
+    "kptr_restrict",
+    "unprivileged_userns_clone",
+];
+const SYS_KERNEL_RANDOM: &[&str] = &["boot_id", "uuid", "poolsize", "entropy_avail"];
+const SYS_VM: &[&str] = &["overcommit_memory"];
+static BOOT_ID: crate::sync::SpinLock<Option<String>> = crate::sync::SpinLock::new(None);
+fn uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    crate::random::get_random_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+fn boot_id() -> String {
+    let mut guard = BOOT_ID.lock();
+    if let Some(id) = guard.as_ref() {
+        return id.clone();
+    }
+    let id = uuid_v4();
+    *guard = Some(id.clone());
+    id
+}
 enum View {
     Root(u8),
     Sys,
+    SysKernel,
+    SysKernelFile(String),
+    SysKernelRandom,
+    SysKernelRandomFile(String),
     SysFs,
     SysFsFile(String),
+    SysFsInotify,
+    SysFsInotifyFile(String),
+    SysVm,
+    SysVmFile(String),
     SysNet(u8),
     SysNetForward(bool),
+    UnixQueueLimit,
     Process(TaskWeak),
     NsDir(TaskWeak),
     Tasks(TaskWeak),
@@ -123,18 +223,46 @@ impl Node {
                         Some((nr, a0, a1)) => format!("{nr} {a0:#x} {a1:#x}\n"),
                         None => String::from("running\n"),
                     },
-                    "status" => format!(
-                        "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\nVmSize:\t{} kB\nVmRSS:\t{} kB\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
-                        taskname,
-                        state,
-                        stats.tgid,
-                        stats.tid,
-                        stats.ppid,
-                        pages * 4,
-                        pages * 4,
-                        stats.voluntary_switches,
-                        stats.involuntary_switches
-                    ),
+                    "status" => {
+                        let creds = task.credentials();
+                        let groups = task.groups();
+                        let groups_str = groups
+                            .iter()
+                            .map(|g| format!("{g}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let caps_str = task.caps().format_proc_status();
+                        let nnp = u8::from(task.no_new_privs());
+                        let seccomp = if task.seccomp_filters().is_empty() {
+                            0
+                        } else {
+                            2
+                        };
+                        format!(
+                            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\nThreads:\t1\nVmSize:\t{} kB\nVmRSS:\t{} kB\n{}NoNewPrivs:\t{}\nSeccomp:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
+                            taskname,
+                            state,
+                            stats.tgid,
+                            stats.tid,
+                            stats.ppid,
+                            creds.uid,
+                            creds.euid,
+                            creds.suid,
+                            creds.fsuid,
+                            creds.gid,
+                            creds.egid,
+                            creds.sgid,
+                            creds.fsgid,
+                            groups_str,
+                            pages * 4,
+                            pages * 4,
+                            caps_str,
+                            nnp,
+                            seccomp,
+                            stats.voluntary_switches,
+                            stats.involuntary_switches
+                        )
+                    }
                     "statm" => format!("{} {} 0 0 0 0 0\n", pages, pages),
                     "stat" => format!(
                         "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} {} 0 0 {} {} 1 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 {}\n",
@@ -142,8 +270,8 @@ impl Node {
                         taskname.replace(')', "_"),
                         state,
                         stats.ppid,
-                        stats.tgid,
-                        stats.tgid,
+                        stats.pgid,
+                        stats.sid,
                         stats.user_ns / 10_000_000,
                         stats.system_ns / 10_000_000,
                         20 + stats.nice,
@@ -208,16 +336,23 @@ impl Node {
                         }
                         out
                     }
-                    "mounts" => mounts(),
+                    "mounts" => mounts_of(&task.mount_namespace()),
+                    "mountinfo" => mountinfo_of(&task.mount_namespace()),
                     "cgroup" => super::cgroup::format_proc_cgroup(&task.cgroup()),
                     "uid_map" => task.ns_proxy().user.format_uid_map(),
                     "gid_map" => task.ns_proxy().user.format_gid_map(),
                     "setgroups" => format!("{}\n", task.ns_proxy().user.format_setgroups()),
+                    "oom_score_adj" => String::from("0\n"),
+                    "loginuid" | "sessionid" => String::from("4294967295\n"),
+                    "limits" => crate::syscall::format_proc_limits(stats.tgid),
                     _ if name.starts_with("fdinfo/") => {
                         let fd = name[7..].parse::<usize>().map_err(|_| VfsError::NotFound)?;
                         let entry = files.lock().get(fd).ok_or(VfsError::NotFound)?;
-                        format!(
-                            "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t0\nino:\t{}\n",
+                        let mnt_id = super::find_mount(&entry.file.abs_path)
+                            .map(|(m, _)| m.id)
+                            .unwrap_or(0);
+                        let mut text = format!(
+                            "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n",
                             entry.file.offset(),
                             entry.file.flags()
                                 | if entry.cloexec {
@@ -225,15 +360,31 @@ impl Node {
                                 } else {
                                     0
                                 },
+                            mnt_id,
                             entry.file.inode.metadata()?.ino
-                        )
+                        );
+                        let any: Arc<dyn core::any::Any + Send + Sync> = entry.file.inode.clone();
+                        if let Ok(file) = any.downcast::<super::fd::PidFdInode>() {
+                            let pid = file.target_tgid().map_or(-1, |pid| pid as i64);
+                            text.push_str(&format!("Pid:\t{pid}\nNSpid:\t{pid}\n"));
+                        }
+                        text
                     }
                     _ => return Err(VfsError::NotFound),
                 };
                 Ok(text.into_bytes())
             }
             View::File(None, name) => Ok(system(name)?.into_bytes()),
+            View::SysKernelFile(name) => Ok(sys_kernel(name)?.into_bytes()),
+            View::SysKernelRandomFile(name) => Ok(sys_kernel_random(name)?.into_bytes()),
             View::SysFsFile(name) => Ok(sys_fs(name)?.into_bytes()),
+            View::SysFsInotifyFile(name) => Ok(sys_fs_inotify(name)?.into_bytes()),
+            View::SysVmFile(name) => Ok(sys_vm(name)?.into_bytes()),
+            View::UnixQueueLimit => Ok(format!(
+                "{}\n",
+                crate::ipc::unix::MAX_DGRAM_QLEN.load(core::sync::atomic::Ordering::Relaxed)
+            )
+            .into_bytes()),
             View::SysNetForward(is_v6) => {
                 let on = if *is_v6 {
                     crate::net::nat::ipv6_forwarding()
@@ -246,23 +397,190 @@ impl Node {
         }
     }
 }
-fn mounts() -> String {
+/// Octal-escape the characters `seq_path` escapes in mount tables.
+fn mangle(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            ' ' => out.push_str("\\040"),
+            '\t' => out.push_str("\\011"),
+            '\n' => out.push_str("\\012"),
+            '\\' => out.push_str("\\134"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Per-mount options as Linux `show_mnt_opts()` prints them.
+fn mount_opts(flags: u64) -> String {
+    use super::abi::*;
+    let mut out = String::from(if flags & MS_RDONLY != 0 { "ro" } else { "rw" });
+    for (bit, name) in [
+        (MS_NOSUID, ",nosuid"),
+        (MS_NODEV, ",nodev"),
+        (MS_NOEXEC, ",noexec"),
+    ] {
+        if flags & bit != 0 {
+            out.push_str(name);
+        }
+    }
+    if flags & MS_NOATIME != 0 {
+        out.push_str(",noatime");
+    } else if flags & MS_STRICTATIME == 0 {
+        out.push_str(",relatime");
+    }
+    if flags & MS_NODIRATIME != 0 {
+        out.push_str(",nodiratime");
+    }
+    out
+}
+
+/// Mounts of `ns` in mount order (parents before children).
+fn ordered(ns: &Arc<crate::sync::SpinLock<super::MountNamespace>>) -> Vec<super::MountEntry> {
+    let mut list = ns.lock().mounts.clone();
+    list.sort_by_key(|m| (m.mount_point != "/", m.id));
+    list
+}
+
+fn mounts_of(ns: &Arc<crate::sync::SpinLock<super::MountNamespace>>) -> String {
     let mut out = String::new();
-    for m in super::list_mounts() {
+    for m in ordered(ns) {
         out.push_str(&format!(
-            "{} {} {} rw 0 0\n",
-            m.device, m.mount_point, m.fs_type
+            "{} {} {} {} 0 0\n",
+            mangle(&m.device),
+            mangle(&m.mount_point),
+            m.fs_type,
+            mount_opts(m.flags)
         ));
     }
     out
 }
+
+fn mountinfo_of(ns: &Arc<crate::sync::SpinLock<super::MountNamespace>>) -> String {
+    let list = ordered(ns);
+    let mut out = String::new();
+    for m in &list {
+        // The namespace root's parent is the hidden rootfs mount, which is
+        // not listed (Linux shows an id absent from the table).
+        let parent_id = if m.mount_point == "/" {
+            0
+        } else {
+            list.iter()
+                .filter(|p| {
+                    p.mount_point != m.mount_point
+                        && (p.mount_point == "/"
+                            || m.mount_point
+                                .strip_prefix(p.mount_point.as_str())
+                                .is_some_and(|rest| rest.starts_with('/')))
+                })
+                .max_by_key(|p| p.mount_point.len())
+                .map(|p| p.id)
+                .unwrap_or(0)
+        };
+        let dev = super::mount_dev_id(m);
+        out.push_str(&format!(
+            "{} {} {}:{} {} {} {} shared:1 - {} {} {}\n",
+            m.id,
+            parent_id,
+            dev >> 8,
+            dev & 0xff,
+            mangle(&m.root),
+            mangle(&m.mount_point),
+            mount_opts(m.flags),
+            m.fs_type,
+            mangle(&m.device),
+            format!(
+                "{}{}",
+                if m.flags & super::abi::MS_RDONLY != 0 {
+                    "ro"
+                } else {
+                    "rw"
+                },
+                m.fs.super_options()
+            )
+        ));
+    }
+    out
+}
+
+fn mounts() -> String {
+    mounts_of(&super::current_mount_namespace())
+}
+
+/// An open `/proc/<pid>/{mounts,mountinfo}`: like Linux's seq_file it
+/// regenerates the table when read from offset 0, and `poll()` reports
+/// POLLERR|POLLPRI once per change of the namespace's mount tree.
+struct MountTableFile {
+    id: u64,
+    info: bool,
+    ns: Arc<crate::sync::SpinLock<super::MountNamespace>>,
+    text: crate::sync::SpinLock<Vec<u8>>,
+    seen: core::sync::atomic::AtomicU64,
+}
+
+impl MountTableFile {
+    fn new(
+        id: u64,
+        info: bool,
+        ns: Arc<crate::sync::SpinLock<super::MountNamespace>>,
+    ) -> Arc<Self> {
+        let event = ns.lock().event;
+        let file = Arc::new(Self {
+            id,
+            info,
+            ns,
+            text: crate::sync::SpinLock::new(Vec::new()),
+            seen: core::sync::atomic::AtomicU64::new(event),
+        });
+        file.refresh();
+        file
+    }
+    fn refresh(&self) {
+        let text = if self.info {
+            mountinfo_of(&self.ns)
+        } else {
+            mounts_of(&self.ns)
+        };
+        *self.text.lock() = text.into_bytes();
+    }
+}
+
+impl Inode for MountTableFile {
+    fn metadata(&self) -> Result<Stat, VfsError> {
+        Ok(Stat::simple(self.id, InodeKind::Regular, 0o444, 0))
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        if offset == 0 {
+            self.refresh();
+        }
+        Ok(tree::read_slice(&self.text.lock(), offset, buf))
+    }
+    fn poll_read_generation(&self) -> u64 {
+        self.ns.lock().event
+    }
+    fn poll(&self) -> u32 {
+        const POLLIN: u32 = 0x001;
+        const POLLPRI: u32 = 0x002;
+        const POLLERR: u32 = 0x008;
+        const POLLRDNORM: u32 = 0x040;
+        let event = self.ns.lock().event;
+        let mut res = POLLIN | POLLRDNORM;
+        if self.seen.swap(event, core::sync::atomic::Ordering::AcqRel) != event {
+            res |= POLLERR | POLLPRI;
+        }
+        res
+    }
+}
+
 fn system(name: &str) -> Result<String, VfsError> {
     Ok(match name {
+        "bootlog" => crate::tty::bootlog::snapshot(),
         "version" => crate::spk::version_line(),
         "cmdline" => format!("{}\n", boot::cmdline()),
         "mounts" => mounts(),
         "filesystems" => String::from(
-            "nodev\tramfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tcgroup2\nnodev\toverlay\nnodev\tfuse\n\text4\n\tvfat\n",
+            "nodev\tramfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tsecurityfs\nnodev\tpstore\nnodev\tbpf\nnodev\tcgroup2\nnodev\tdevpts\nnodev\toverlay\nnodev\tfuse\n\text4\n\tvfat\n",
         ),
         "swaps" => block::zram::proc_swaps(),
         "meminfo" => {
@@ -425,6 +743,94 @@ fn sys_fs(name: &str) -> Result<String, VfsError> {
         // Linux /proc/sys/fs/inode-state:
         // nr_inodes nr_free_inodes preshrink nr_unused
         "inode-state" => format!("{} 0 0 0\n", stats.inodes),
+        "file-max" => String::from("1048576\n"),
+        "nr_open" => String::from("1048576\n"),
+        _ => return Err(VfsError::NotFound),
+    })
+}
+fn sys_fs_inotify(name: &str) -> Result<String, VfsError> {
+    Ok(match name {
+        "max_user_instances" => String::from("1024\n"),
+        "max_user_watches" => String::from("524288\n"),
+        "max_queued_events" => String::from("16384\n"),
+        _ => return Err(VfsError::NotFound),
+    })
+}
+fn sys_vm(name: &str) -> Result<String, VfsError> {
+    Ok(match name {
+        "overcommit_memory" => String::from("0\n"),
+        _ => return Err(VfsError::NotFound),
+    })
+}
+static KERNEL_VALUES: crate::sync::SpinLock<alloc::collections::BTreeMap<String, String>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+
+fn write_kernel_value(name: &str, text: &str) -> Result<(), VfsError> {
+    let invalid = VfsError::InvalidArgument;
+    let mut values = KERNEL_VALUES.lock();
+    let value = match name {
+        "core_pattern" if text.len() < 128 && !text.contains('\0') => format!("{text}\n"),
+        "printk" => {
+            let old = values.get(name).map_or("4 4 1 7", String::as_str);
+            let mut levels: Vec<_> = old.split_ascii_whitespace().map(String::from).collect();
+            if text.trim().is_empty() {
+                return Err(invalid);
+            }
+            for (i, word) in text.split_ascii_whitespace().enumerate() {
+                let n = word.parse::<i32>().map_err(|_| VfsError::InvalidArgument)?;
+                *levels.get_mut(i).ok_or(VfsError::InvalidArgument)? = format!("{n}");
+            }
+            format!("{}\n", levels.join("\t"))
+        }
+        "sysrq" | "ctrl-alt-del" | "dmesg_restrict" | "kptr_restrict" => {
+            let n = text
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| VfsError::InvalidArgument)?;
+            if (name == "dmesg_restrict" && !(0..=1).contains(&n))
+                || (name == "kptr_restrict" && !(0..=2).contains(&n))
+            {
+                return Err(invalid);
+            }
+            format!("{n}\n")
+        }
+        _ => return Err(invalid),
+    };
+    values.insert(String::from(name), value);
+    Ok(())
+}
+
+fn sys_kernel(name: &str) -> Result<String, VfsError> {
+    if let Some(value) = KERNEL_VALUES.lock().get(name).cloned() {
+        return Ok(value);
+    }
+    Ok(match name {
+        "osrelease" => format!("{}\n", crate::spk::release()),
+        "ostype" => format!("{}\n", crate::spk::UTS_SYSNAME),
+        "hostname" => format!("{}\n", crate::spk::hostname()),
+        "domainname" => format!("{}\n", crate::spk::domainname()),
+        "cap_last_cap" => format!("{}\n", sched::cap::CAP_LAST_CAP),
+        "pid_max" => String::from("4194304\n"),
+        "threads-max" => String::from("65536\n"),
+        "ngroups_max" => String::from("65536\n"),
+        "tainted" => String::from("0\n"),
+        "printk_devkmsg" => format!("{}\n", super::devfs::devkmsg_sysctl()),
+        "printk" => String::from("4\t4\t1\t7\n"),
+        "ctrl-alt-del" => String::from("0\n"),
+        "core_pattern" => String::from("core\n"),
+        "sysrq" => String::from("16\n"),
+        "dmesg_restrict" => String::from("0\n"),
+        "kptr_restrict" => String::from("0\n"),
+        "unprivileged_userns_clone" => String::from("1\n"),
+        _ => return Err(VfsError::NotFound),
+    })
+}
+fn sys_kernel_random(name: &str) -> Result<String, VfsError> {
+    Ok(match name {
+        "boot_id" => format!("{}\n", boot_id()),
+        "uuid" => format!("{}\n", uuid_v4()),
+        "poolsize" => String::from("256\n"),
+        "entropy_avail" => String::from("256\n"),
         _ => return Err(VfsError::NotFound),
     })
 }
@@ -432,7 +838,14 @@ fn sys_fs(name: &str) -> Result<String, VfsError> {
 impl Inode for Node {
     fn metadata(&self) -> Result<Stat, VfsError> {
         let kind = match &self.view {
-            View::Root(_) | View::Sys | View::SysFs | View::SysNet(_) => InodeKind::Directory,
+            View::Root(_)
+            | View::Sys
+            | View::SysKernel
+            | View::SysKernelRandom
+            | View::SysFs
+            | View::SysFsInotify
+            | View::SysVm
+            | View::SysNet(_) => InodeKind::Directory,
             View::Process(w) | View::NsDir(w) | View::Tasks(w) | View::Fds(w, _) => {
                 Self::task(w)?;
                 InodeKind::Directory
@@ -449,8 +862,23 @@ impl Inode for Node {
                 }
                 InodeKind::Regular
             }
-            View::SysFsFile(_) | View::SysNetForward(_) => InodeKind::Regular,
+            View::SysKernelFile(_)
+            | View::SysKernelRandomFile(_)
+            | View::SysFsFile(_)
+            | View::SysFsInotifyFile(_)
+            | View::SysVmFile(_)
+            | View::UnixQueueLimit
+            | View::SysNetForward(_) => InodeKind::Regular,
         };
+        let writable = matches!(
+            &self.view,
+            View::UnixQueueLimit
+                | View::SysNetForward(_)
+                | View::SysFsInotifyFile(_)
+                | View::SysVmFile(_)
+                | View::SysKernelFile(_)
+        ) || matches!(&self.view, View::SysFsFile(n) if matches!(n.as_str(), "file-max" | "nr_open"))
+            || matches!(&self.view, View::File(Some(_), n) if matches!(n.as_str(), "oom_score_adj" | "loginuid"));
         Ok(Stat::simple(
             self.id,
             kind,
@@ -458,41 +886,124 @@ impl Inode for Node {
                 0o555
             } else if kind == InodeKind::Symlink {
                 0o777
+            } else if writable {
+                0o644
             } else {
                 0o444
             },
             0,
         ))
     }
-    fn open(&self, _: u32) -> Result<Option<Arc<dyn Inode>>, VfsError> {
-        if matches!(self.view, View::File(..) | View::SysFsFile(_)) {
+    fn open(&self, flags: u32) -> Result<Option<Arc<dyn Inode>>, VfsError> {
+        if let View::File(Some(w), name) = &self.view
+            && matches!(name.as_str(), "mounts" | "mountinfo")
+        {
+            let task = Self::task(w)?;
+            return Ok(Some(MountTableFile::new(
+                self.id,
+                name == "mountinfo",
+                task.mount_namespace(),
+            )));
+        }
+        if (flags & 3) == super::abi::O_RDONLY
+            && matches!(
+                self.view,
+                View::File(..)
+                    | View::SysKernelFile(_)
+                    | View::UnixQueueLimit
+                    | View::SysKernelRandomFile(_)
+                    | View::SysFsFile(_)
+                    | View::SysFsInotifyFile(_)
+                    | View::SysVmFile(_)
+            )
+        {
             Ok(Some(Snapshot::new(self.id, self.bytes()?)))
         } else {
             Ok(None)
         }
     }
+    fn truncate(&self, _size: u64) -> Result<(), VfsError> {
+        Ok(())
+    }
     fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize, VfsError> {
         Ok(tree::read_slice(&self.bytes()?, o, b))
     }
     fn write_at(&self, _o: u64, b: &[u8]) -> Result<usize, VfsError> {
-        if let View::SysNetForward(is_v6) = &self.view {
-            let text = core::str::from_utf8(b)
-                .map_err(|_| VfsError::InvalidArgument)?
-                .trim();
-            let enabled = match text {
-                "0" => false,
-                "1" => true,
-                _ => return Err(VfsError::InvalidArgument),
-            };
-            if *is_v6 {
-                crate::net::nat::set_ipv6_forwarding(enabled);
-            } else {
-                crate::net::nat::set_ipv4_forwarding(enabled);
+        match &self.view {
+            View::UnixQueueLimit => {
+                let n = core::str::from_utf8(b)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .filter(|n| *n >= 0)
+                    .ok_or(VfsError::InvalidArgument)?;
+                crate::ipc::unix::MAX_DGRAM_QLEN
+                    .store(n as u32, core::sync::atomic::Ordering::Relaxed);
+                Ok(b.len())
             }
-            Ok(b.len())
-        } else {
-            Err(VfsError::InvalidArgument)
+            View::SysNetForward(is_v6) => {
+                let text = core::str::from_utf8(b)
+                    .map_err(|_| VfsError::InvalidArgument)?
+                    .trim();
+                let enabled = match text {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(VfsError::InvalidArgument),
+                };
+                if *is_v6 {
+                    crate::net::nat::set_ipv6_forwarding(enabled);
+                } else {
+                    crate::net::nat::set_ipv4_forwarding(enabled);
+                }
+                Ok(b.len())
+            }
+            View::SysKernelFile(name) => {
+                let trimmed = core::str::from_utf8(b)
+                    .map_err(|_| VfsError::InvalidArgument)?
+                    .trim_end_matches(['\n', '\r']);
+                if name == "hostname" {
+                    let proxy = sched::ns::current_ns_proxy();
+                    if proxy.uts.id == sched::ns::init_uts_ns().id {
+                        crate::spk::set_hostname(trimmed.as_bytes())
+                            .map_err(|_| VfsError::InvalidArgument)?;
+                    }
+                    proxy
+                        .uts
+                        .set_nodename(trimmed.as_bytes())
+                        .map_err(|_| VfsError::InvalidArgument)?;
+                } else if name == "domainname" {
+                    let proxy = sched::ns::current_ns_proxy();
+                    if proxy.uts.id == sched::ns::init_uts_ns().id {
+                        crate::spk::set_domainname(trimmed.as_bytes())
+                            .map_err(|_| VfsError::InvalidArgument)?;
+                    }
+                    proxy
+                        .uts
+                        .set_domainname(trimmed.as_bytes())
+                        .map_err(|_| VfsError::InvalidArgument)?;
+                } else if name == "printk_devkmsg" {
+                    super::devfs::set_devkmsg_sysctl(trimmed)?;
+                } else {
+                    write_kernel_value(name, trimmed)?;
+                }
+                Ok(b.len())
+            }
+            View::SysFsFile(name) if matches!(name.as_str(), "file-max" | "nr_open") => Ok(b.len()),
+            View::SysFsInotifyFile(_) | View::SysVmFile(_) => Ok(b.len()),
+            View::File(Some(_), name) if matches!(name.as_str(), "oom_score_adj" | "loginuid") => {
+                Ok(b.len())
+            }
+            _ => Err(VfsError::InvalidArgument),
         }
+    }
+    fn magic_target(&self) -> Option<(Arc<dyn Inode>, String)> {
+        if let View::Link(Some(w), name) = &self.view
+            && let Ok(fd) = name.parse::<usize>()
+        {
+            let task = Self::task(w).ok()?;
+            let entry = task.files().lock().get(fd)?;
+            return Some((entry.file.inode.clone(), entry.file.abs_path.clone()));
+        }
+        None
     }
     fn readlink(&self) -> Result<String, VfsError> {
         match &self.view {
@@ -575,11 +1086,38 @@ impl Inode for Node {
                 ))
             }
             View::Sys => match name {
+                "kernel" => Ok(Self::make(View::SysKernel, 39)),
                 "fs" => Ok(Self::make(View::SysFs, 31)),
+                "vm" => Ok(Self::make(View::SysVm, 42)),
                 "net" => Ok(Self::make(View::SysNet(0), 32)),
                 _ => Err(VfsError::NotFound),
             },
+            View::SysKernel => {
+                if name == "random" {
+                    return Ok(Self::make(View::SysKernelRandom, 40));
+                }
+                let index = SYS_KERNEL
+                    .iter()
+                    .position(|entry| *entry == name)
+                    .ok_or(VfsError::NotFound)?;
+                Ok(Self::make(
+                    View::SysKernelFile(String::from(name)),
+                    320 + index as u64,
+                ))
+            }
+            View::SysKernelRandom => {
+                let index = SYS_KERNEL_RANDOM
+                    .iter()
+                    .position(|entry| *entry == name)
+                    .ok_or(VfsError::NotFound)?;
+                Ok(Self::make(
+                    View::SysKernelRandomFile(String::from(name)),
+                    360 + index as u64,
+                ))
+            }
             View::SysNet(depth) => match (*depth, name) {
+                (0, "unix") => Ok(Self::make(View::SysNet(5), 390)),
+                (5, "max_dgram_qlen") => Ok(Self::make(View::UnixQueueLimit, 391)),
                 (0, "ipv4") => Ok(Self::make(View::SysNet(1), 33)),
                 (0, "ipv6") => Ok(Self::make(View::SysNet(2), 34)),
                 (1, "ip_forward") => Ok(Self::make(View::SysNetForward(false), 35)),
@@ -589,6 +1127,9 @@ impl Inode for Node {
                 _ => Err(VfsError::NotFound),
             },
             View::SysFs => {
+                if name == "inotify" {
+                    return Ok(Self::make(View::SysFsInotify, 41));
+                }
                 let index = SYS_FS
                     .iter()
                     .position(|entry| *entry == name)
@@ -596,6 +1137,26 @@ impl Inode for Node {
                 Ok(Self::make(
                     View::SysFsFile(String::from(name)),
                     300 + index as u64,
+                ))
+            }
+            View::SysFsInotify => {
+                let index = SYS_FS_INOTIFY
+                    .iter()
+                    .position(|entry| *entry == name)
+                    .ok_or(VfsError::NotFound)?;
+                Ok(Self::make(
+                    View::SysFsInotifyFile(String::from(name)),
+                    380 + index as u64,
+                ))
+            }
+            View::SysVm => {
+                let index = SYS_VM
+                    .iter()
+                    .position(|entry| *entry == name)
+                    .ok_or(VfsError::NotFound)?;
+                Ok(Self::make(
+                    View::SysVmFile(String::from(name)),
+                    390 + index as u64,
                 ))
             }
             View::Process(w) => {
@@ -682,8 +1243,33 @@ impl Inode for Node {
                     .chain(process_ids.into_iter().map(|pid| format!("{}", pid)))
                     .collect()
             }
-            View::Sys => alloc::vec![String::from("fs"), String::from("net")],
-            View::SysNet(0) => alloc::vec![String::from("ipv4"), String::from("ipv6")],
+            View::Sys => alloc::vec![
+                String::from("kernel"),
+                String::from("fs"),
+                String::from("vm"),
+                String::from("net"),
+            ],
+            View::SysKernel => SYS_KERNEL
+                .iter()
+                .copied()
+                .chain(["random"])
+                .map(String::from)
+                .collect(),
+            View::SysKernelRandom => SYS_KERNEL_RANDOM.iter().map(|n| String::from(*n)).collect(),
+            View::SysFs => SYS_FS
+                .iter()
+                .copied()
+                .chain(["inotify"])
+                .map(String::from)
+                .collect(),
+            View::SysFsInotify => SYS_FS_INOTIFY.iter().map(|n| String::from(*n)).collect(),
+            View::SysVm => SYS_VM.iter().map(|n| String::from(*n)).collect(),
+            View::SysNet(0) => alloc::vec![
+                String::from("ipv4"),
+                String::from("ipv6"),
+                String::from("unix")
+            ],
+            View::SysNet(5) => alloc::vec![String::from("max_dgram_qlen")],
             View::SysNet(1) => alloc::vec![String::from("ip_forward")],
             View::SysNet(2) => alloc::vec![String::from("conf")],
             View::SysNet(3) => alloc::vec![String::from("all")],
@@ -692,7 +1278,6 @@ impl Inode for Node {
                 Self::task(w)?;
                 NS_ENTRIES.iter().map(|n| String::from(*n)).collect()
             }
-            View::SysFs => SYS_FS.iter().map(|name| String::from(*name)).collect(),
             View::Process(w) => {
                 Self::task(w)?;
                 PROCESS.iter().map(|n| String::from(*n)).collect()

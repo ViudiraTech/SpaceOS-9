@@ -59,7 +59,7 @@ riscv64)
     ;;
 esac
 
-VERMAGIC="3.0-spk $ARCH SMP"
+VERMAGIC="6.0-spk $ARCH SMP"
 
 COMMON_FLAGS="-ffreestanding -fno-builtin -fno-pic -fno-pie -fno-common \
  -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \

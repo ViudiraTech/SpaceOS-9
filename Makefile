@@ -259,7 +259,7 @@ iso: $(if $(filter 1,$(ISO_NO_KERNEL)),limine,kernel limine) $(if $(and $(filter
 	$(if $(filter x86_64,$(ARCH)),$(LIMINE_DIR)/limine bios-install $(ISO),true)
 	@printf 'ISO ready: %s\n' '$(ISO)'
 
-DESKTOP_CMDLINE ?= console=tty0 console=ttyS0 root=/dev/nvme0n1 init=/sbin/systemg
+DESKTOP_CMDLINE ?= console=tty0 console=ttyS0 root=/dev/nvme0n1 init=/usr/lib/systemd/systemd systemd.show_status=true systemd.log_target=console systemd.log_level=info splash
 AUDIO_BACKEND ?= alsa
 AUDIO_CARD ?= 1
 AUDIO_CONFIG := $(OUT)/qemu-asound.conf
@@ -309,7 +309,7 @@ $(AUDIO_CONFIG):
 	@printf 'pcm.!default {\n    type hw\n    card $(AUDIO_CARD)\n    device 0\n}\nctl.!default {\n    type hw\n    card $(AUDIO_CARD)\n}\n' > $@
 
 desktop-run: release-try $(AUDIO_CONFIG)
-	ALSA_CONFIG_PATH=$(AUDIO_CONFIG) qemu-system-x86_64 -enable-kvm -cpu host -machine q35 -m 4096 -smp $(CPUS) -serial stdio -monitor none -no-reboot -vga none -display $(DESKTOP_DISPLAY) -device $(DESKTOP_GPU) -device virtio-tablet-pci -device virtio-keyboard-pci -nic $(or $(QEMU_NIC),user,model=e1000e) -drive file=$(DESKTOP_IMAGE),if=none,id=root,format=raw -device nvme,serial=SPROOT,drive=root -drive if=pflash,format=raw,readonly=on,file=$(FIRMWARE) -audiodev $(AUDIO_BACKEND),id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 -device sb16,audiodev=snd0 -cdrom $(ISO)
+	ALSA_CONFIG_PATH=$(AUDIO_CONFIG) qemu-system-x86_64 -enable-kvm -cpu host -machine q35 -m 4096 -smp $(CPUS) -serial stdio -monitor none -no-reboot -vga none -display $(DESKTOP_DISPLAY) -device $(DESKTOP_GPU) -device virtio-tablet-pci -device virtio-keyboard-pci -nic $(or $(QEMU_NIC),user,model=e1000e) -drive file=$(DESKTOP_IMAGE),if=none,id=root,format=raw -device nvme,serial=SPROOT,drive=root -drive if=pflash,format=raw,readonly=on,file=$(FIRMWARE) -audiodev $(AUDIO_BACKEND),id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 -device sb16,audiodev=snd0 -cdrom $(RELEASE_TRY)
 
 # Reproducible release candidate requested by the release checklist.  The ISO
 # boots the release kernel; the matching desktop rootfs is build/rootfs/ext4.img.

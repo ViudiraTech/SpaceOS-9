@@ -787,6 +787,7 @@ impl Task {
         }
         let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
         let start_ns = crate::time::uptime_micros().saturating_mul(1000);
+        spec.cgroup.register_tgid(spec.tgid);
         let result = TaskRef(Arc::new(SpinLock::new(Self {
             tid,
             tgid: spec.tgid,

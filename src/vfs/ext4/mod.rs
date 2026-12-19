@@ -122,6 +122,7 @@ struct State {
 }
 
 pub struct Ext4Fs {
+    st_dev: u64,
     dev_id: u64,
     read_only: bool,
     state: Mutex<State>,
@@ -151,6 +152,55 @@ impl page_cache::PageWriteback for Ext4PageWriteback {
             return Ok(());
         };
         fs.write_page_raw(self.ino, index, data)
+    }
+}
+
+// Hold both the inode and a cache pin for the lifetime of a shared PTE.
+// Cloning a mapping on fork clones the Arc, so the last unmap releases it.
+struct SharedPage {
+    inode: Arc<Ext4Inode>,
+    page: page_cache::CachedPage,
+}
+impl Drop for SharedPage {
+    fn drop(&mut self) {
+        page_cache::unpin_page(self.page.key());
+    }
+}
+impl Inode for SharedPage {
+    fn metadata(&self) -> Result<Stat, VfsError> {
+        self.inode.metadata()
+    }
+}
+
+impl Ext4Inode {
+    /// Called before reacquiring the address space lock; disk I/O can sleep.
+    pub(crate) fn shared_read_page(
+        self: &Arc<Self>,
+        offset: u64,
+    ) -> Result<(u64, Arc<dyn Inode>), VfsError> {
+        if offset >= self.metadata()?.size {
+            return Err(VfsError::Fault);
+        }
+        let index = offset / page_cache::PAGE_SIZE as u64;
+        let key = page_cache::PageKey::new(self.fs.device_id(), self.ino.into(), index);
+        loop {
+            let page = page_cache::get_or_load_retained(key, |buf| {
+                self.fs.read_page_raw(self.ino, index, buf)
+            })?;
+            if !page_cache::pin_page(key) {
+                continue;
+            }
+            if page_cache::lookup(key) == Some(page.phys()) {
+                return Ok((
+                    page.phys(),
+                    Arc::new(SharedPage {
+                        inode: self.clone(),
+                        page,
+                    }),
+                ));
+            }
+            page_cache::unpin_page(key);
+        }
     }
 }
 
@@ -3032,6 +3082,11 @@ impl Ext4Fs {
         let frames = crate::mm::pmm::stats().free as usize;
         let limit = (frames / 4).clamp(1024, 256 * 1024 * 1024 / geometry.block_size);
         let dev_id = NEXT_EXT4_DEV_ID.fetch_add(1, Ordering::Relaxed);
+        // Keep page cache identities separate from exported Linux dev_t.
+        let st_dev = crate::block::devices_with_ids()
+            .into_iter()
+            .find(|(_, d)| Arc::ptr_eq(d, &device))
+            .map_or(dev_id, |(id, _)| crate::vfs::abi::makedev(8, id as u64));
         let mut state = State {
             dev_id,
             device,
@@ -3087,6 +3142,7 @@ impl Ext4Fs {
             if read_only { "ro" } else { "rw" }
         );
         let filesystem = Arc::new(Self {
+            st_dev,
             dev_id,
             read_only,
             state: Mutex::new(state),
@@ -3467,9 +3523,28 @@ impl State {
 }
 
 impl Inode for Ext4Inode {
+    fn mmap(
+        &self,
+        space: &mut crate::user::UserAddressSpace,
+        address: u64,
+        length: u64,
+        offset: u64,
+        prot: u32,
+    ) -> Result<(), VfsError> {
+        if self.kind != InodeKind::Regular || prot & crate::user::address_space::PROT_WRITE != 0 {
+            return Err(VfsError::NoDevice);
+        }
+        let owner = self.fs.handle(self.ino, self.kind);
+        space.map_lazy(address, length, prot, 5, Some(owner), offset, true)
+    }
+
     fn metadata(&self) -> Result<Stat, VfsError> {
         let mut state = self.fs.state.lock();
-        state.stat(self.ino, self.fs.device_id())
+        state.stat(self.ino, self.fs.st_dev)
+    }
+
+    fn device_special(&self) -> bool {
+        matches!(self.kind, InodeKind::CharDevice | InodeKind::BlockDevice)
     }
 
     fn chmod(&self, mode: u32) -> Result<(), VfsError> {
@@ -4036,7 +4111,9 @@ impl Ext4Fs {
         page_idx: u64,
         out: &mut [u8; 4096],
     ) -> Result<usize, VfsError> {
-        let offset = page_idx.checked_mul(4096).ok_or(VfsError::InvalidArgument)?;
+        let offset = page_idx
+            .checked_mul(4096)
+            .ok_or(VfsError::InvalidArgument)?;
         out.fill(0);
         let mut state = self.state.lock();
         state.read_file(ino, offset, out)
@@ -4049,7 +4126,9 @@ impl Ext4Fs {
         page_idx: u64,
         data: &[u8; 4096],
     ) -> Result<(), VfsError> {
-        let offset = page_idx.checked_mul(4096).ok_or(VfsError::InvalidArgument)?;
+        let offset = page_idx
+            .checked_mul(4096)
+            .ok_or(VfsError::InvalidArgument)?;
         let mut state = self.begin()?;
         let file_size = State::inode_size(state.inode_raw(ino)?);
         if offset >= file_size {
@@ -4151,7 +4230,10 @@ pub fn test_htree_and_xattr() {
         sb_flags,
     };
 
-    let disk = RamDisk::new("ext4_htree_xattr", (TOTAL_BLOCKS as usize) * (BLOCK_SIZE / SECTOR_SIZE));
+    let disk = RamDisk::new(
+        "ext4_htree_xattr",
+        (TOTAL_BLOCKS as usize) * (BLOCK_SIZE / SECTOR_SIZE),
+    );
     let write_blk = |blk: u64, data: &[u8]| {
         let per = BLOCK_SIZE / SECTOR_SIZE;
         disk.write_blocks(blk * per as u64, per, data)
@@ -4265,7 +4347,14 @@ pub fn test_htree_and_xattr() {
 
     // Blocks 4..8: Inode table (16 inodes per 4 KiB block).
     let mut itab0 = vec![0u8; BLOCK_SIZE];
-    let ino2 = make_inode(2, S_IFDIR | 0o755, 3, BLOCK_SIZE as u64, FL_EXTENTS, Some((0, 8, 1)));
+    let ino2 = make_inode(
+        2,
+        S_IFDIR | 0o755,
+        3,
+        BLOCK_SIZE as u64,
+        FL_EXTENTS,
+        Some((0, 8, 1)),
+    );
     let ino12 = make_inode(
         12,
         S_IFDIR | 0o755,
@@ -4302,7 +4391,11 @@ pub fn test_htree_and_xattr() {
     root_blk[31] = FT_DIR;
     root_blk[32..32 + hdir_name.len()].copy_from_slice(hdir_name);
     dirblock_tail_init(&mut root_blk);
-    dirblock_checksum_set(&geometry, inode_seed(&geometry, 2, 2 * 17 + 1), &mut root_blk);
+    dirblock_checksum_set(
+        &geometry,
+        inode_seed(&geometry, 2, 2 * 17 + 1),
+        &mut root_blk,
+    );
     write_blk(8, &root_blk);
 
     // Build 2-level htree for `htree_dir` (ino 12):
@@ -4312,9 +4405,15 @@ pub fn test_htree_and_xattr() {
     // logical 3 (phys 12) = leaf with higher-hash entry
     let ((first_name, first_ino, first_hash), (second_name, second_ino, second_hash)) =
         if h_alpha <= h_beta {
-            ((b"alpha".as_slice(), 13u32, h_alpha), (b"beta".as_slice(), 14u32, h_beta))
+            (
+                (b"alpha".as_slice(), 13u32, h_alpha),
+                (b"beta".as_slice(), 14u32, h_beta),
+            )
         } else {
-            ((b"beta".as_slice(), 14u32, h_beta), (b"alpha".as_slice(), 13u32, h_alpha))
+            (
+                (b"beta".as_slice(), 14u32, h_beta),
+                (b"alpha".as_slice(), 13u32, h_alpha),
+            )
         };
     let split_hash = if first_hash == second_hash {
         second_hash | 1
@@ -4373,8 +4472,22 @@ pub fn test_htree_and_xattr() {
     assert_eq!(fs.geometry.def_hash_version, DX_HASH_HALF_MD4);
     let root = fs.root_inode();
     let hdir = root.lookup("htree_dir").expect("lookup htree_dir");
-    assert_eq!(hdir.lookup("alpha").expect("dx alpha").metadata().unwrap().ino, 13);
-    assert_eq!(hdir.lookup("beta").expect("dx beta").metadata().unwrap().ino, 14);
+    assert_eq!(
+        hdir.lookup("alpha")
+            .expect("dx alpha")
+            .metadata()
+            .unwrap()
+            .ino,
+        13
+    );
+    assert_eq!(
+        hdir.lookup("beta")
+            .expect("dx beta")
+            .metadata()
+            .unwrap()
+            .ino,
+        14
+    );
     assert_eq!(hdir.lookup("missing").err(), Some(VfsError::NotFound));
 
     // 2. Mutate htree directory -> converts 2-level htree to clean linear dir.
@@ -4386,7 +4499,14 @@ pub fn test_htree_and_xattr() {
         let mut st = fs.state.lock();
         assert_eq!(le32(st.inode_raw(12).unwrap(), 0x20) & FL_INDEX, 0);
     }
-    assert_eq!(hdir.lookup("alpha").expect("alpha after convert").metadata().unwrap().ino, 13);
+    assert_eq!(
+        hdir.lookup("alpha")
+            .expect("alpha after convert")
+            .metadata()
+            .unwrap()
+            .ino,
+        13
+    );
     let beta = hdir.lookup("beta").expect("beta after convert");
     assert_eq!(beta.metadata().unwrap().ino, 14);
     hdir.unlink("alpha").expect("unlink alpha in converted dir");
@@ -4398,7 +4518,10 @@ pub fn test_htree_and_xattr() {
 
     // 3. Test xattr validation, in-inode xattrs, and external-block xattrs.
     assert_eq!(beta.setxattr("", b"v", 0), Err(VfsError::InvalidArgument));
-    assert_eq!(beta.setxattr("unknown.key", b"v", 0), Err(VfsError::NotSupported));
+    assert_eq!(
+        beta.setxattr("unknown.key", b"v", 0),
+        Err(VfsError::NotSupported)
+    );
     beta.setxattr("user.greeting", b"hello-ext4", XATTR_CREATE)
         .expect("setxattr user.greeting");
     assert_eq!(
@@ -4434,7 +4557,10 @@ pub fn test_htree_and_xattr() {
     page_in[4088..4096].copy_from_slice(b"EXT4RAW!");
     assert_eq!(beta.write_at(0, &page_in).expect("ext4 cached write"), 4096);
     let mut page_out = [0x55u8; 4096];
-    assert_eq!(beta.read_at(0, &mut page_out).expect("ext4 cached read"), 4096);
+    assert_eq!(
+        beta.read_at(0, &mut page_out).expect("ext4 cached read"),
+        4096
+    );
     assert_eq!(page_out, page_in);
 
     // 5. Sync, drop, remount on the same RamDisk, and verify persistence.

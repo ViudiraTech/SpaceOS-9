@@ -602,6 +602,9 @@ pub const SYS_STATX: u64 = 332;
 #[cfg(not(target_arch = "x86_64"))]
 pub const SYS_STATX: u64 = 291;
 
+pub const SYS_PIDFD_SEND_SIGNAL: u64 = 424;
+pub const SYS_PIDFD_OPEN: u64 = 434;
+
 #[cfg(target_arch = "x86_64")]
 pub const SYS_PRCTL: u64 = 157;
 #[cfg(not(target_arch = "x86_64"))]
@@ -983,3 +986,53 @@ pub const SYS_SWAPOFF: u64 = 225;
 pub const SYS_IO_URING_SETUP: u64 = 425;
 pub const SYS_IO_URING_ENTER: u64 = 426;
 pub const SYS_IO_URING_REGISTER: u64 = 427;
+
+// Arch-specific numbers for file-handle, copy and process-group calls.
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETPGRP: u64 = 111;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_NAME_TO_HANDLE_AT: u64 = 303;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_NAME_TO_HANDLE_AT: u64 = 264;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_COPY_FILE_RANGE: u64 = 326;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_COPY_FILE_RANGE: u64 = 285;
+
+// The file-descriptor mount API shares one numbering on every architecture.
+pub const SYS_OPEN_TREE: u64 = 428;
+pub const SYS_MOVE_MOUNT: u64 = 429;
+pub const SYS_FSOPEN: u64 = 430;
+pub const SYS_FSCONFIG: u64 = 431;
+pub const SYS_FSMOUNT: u64 = 432;
+pub const SYS_FSPICK: u64 = 433;
+pub const SYS_MOUNT_SETATTR: u64 = 442;
+
+pub const SYS_SETXATTRAT: u64 = 463;
+
+pub const SYS_GETXATTRAT: u64 = 464;
+
+pub const SYS_LISTXATTRAT: u64 = 465;
+
+pub const SYS_REMOVEXATTRAT: u64 = 466;
+
+pub const SYS_FCHMODAT2: u64 = 452;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_RT_SIGQUEUEINFO: u64 = 129;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_RT_SIGQUEUEINFO: u64 = 138;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SENDMMSG: u64 = 307;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_SENDMMSG: u64 = 269;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_KEYCTL: u64 = 250;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_KEYCTL: u64 = 219;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_BPF: u64 = 321;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_BPF: u64 = 280;

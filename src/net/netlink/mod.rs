@@ -22,6 +22,7 @@
 //! Lock order: `TABLE` -> socket `state`. Neither is held while a protocol
 //! handler, a dump callback or a bind hook runs.
 
+mod filter;
 pub mod genl;
 pub mod msg;
 pub mod netfilter;
@@ -73,6 +74,8 @@ const SO_ERROR: u64 = 4;
 const SO_SNDBUF: u64 = 7;
 const SO_RCVBUF: u64 = 8;
 const SO_PASSCRED: u64 = 16;
+const SO_TIMESTAMP: u64 = 29;
+const SO_TIMESTAMPNS: u64 = 35;
 const SO_PROTOCOL: u64 = 38;
 const SO_DOMAIN: u64 = 39;
 const SO_ATTACH_FILTER: u64 = 26;
@@ -96,6 +99,9 @@ const F_NO_ENOBUFS: u32 = 4;
 const F_CAP_ACK: u32 = 8;
 const F_EXT_ACK: u32 = 16;
 const F_STRICT_CHK: u32 = 32;
+const F_PASSCRED: u32 = 128;
+const F_REUSEADDR: u32 = 64;
+const SO_REUSEADDR: u64 = 2;
 
 /// `sysctl net.core.{r,w}mem_{default,max}`.
 const DEFAULT_BUFFER: usize = 212_992;
@@ -246,6 +252,7 @@ pub fn init() {
 // ---- Socket -----------------------------------------------------------------
 
 struct Datagram {
+    credentials: crate::ipc::unix::Credentials,
     sender: u32,
     /// Multicast group number (1-based) or 0 for unicast.
     dst_group: u32,
@@ -309,6 +316,7 @@ struct State {
     bound: bool,
     /// Multicast membership bitmap, bit `n-1` for group `n`.
     groups: Vec<u32>,
+    filter: Option<filter::Filter>,
     queue: VecDeque<Datagram>,
     rmem: usize,
     rcvbuf: usize,
@@ -346,7 +354,7 @@ impl NetlinkSocket {
     /// `netlink_create`.
     pub fn create(protocol: u32, nonblock: bool) -> Result<Arc<Self>, VfsError> {
         if config(protocol).is_none() {
-            return Err(VfsError::ProtocolType);
+            return Err(VfsError::ProtocolNotSupported);
         }
         Ok(Arc::new_cyclic(|me| Self {
             protocol,
@@ -355,6 +363,7 @@ impl NetlinkSocket {
                 portid: 0,
                 bound: false,
                 groups: Vec::new(),
+                filter: None,
                 queue: VecDeque::new(),
                 rmem: 0,
                 rcvbuf: DEFAULT_BUFFER,
@@ -541,7 +550,7 @@ impl NetlinkSocket {
         // Linux broadcasts to the lowest set group only (`ffs(nl_groups)`).
         if dst_mask != 0 {
             let group = dst_mask.trailing_zeros() + 1;
-            broadcast(self.protocol, sender, group, payload);
+            multicast(self.protocol, sender, sender, group, payload);
         }
         if dst_portid != 0 {
             let target = lookup(self.protocol, dst_portid).ok_or(VfsError::ConnectionRefused)?;
@@ -579,6 +588,15 @@ impl NetlinkSocket {
         dontwait: bool,
         peek: bool,
     ) -> Result<(u32, u32, Vec<u8>), VfsError> {
+        self.receive_message(dontwait, peek)
+            .map(|(pid, group, bytes, _)| (pid, group, bytes))
+    }
+
+    pub fn receive_message(
+        &self,
+        dontwait: bool,
+        peek: bool,
+    ) -> Result<(u32, u32, Vec<u8>, Option<crate::ipc::unix::Credentials>), VfsError> {
         loop {
             let seen = self.events.load(core::sync::atomic::Ordering::Acquire);
             let resume = {
@@ -596,6 +614,7 @@ impl NetlinkSocket {
                             datagram.sender,
                             group_mask(datagram.dst_group),
                             datagram.payload.clone(),
+                            (state.flags & F_PASSCRED != 0).then_some(datagram.credentials),
                         ));
                     }
                 } else if let Some(datagram) = state.queue.pop_front() {
@@ -604,6 +623,7 @@ impl NetlinkSocket {
                         datagram.sender,
                         group_mask(datagram.dst_group),
                         datagram.payload,
+                        (state.flags & F_PASSCRED != 0).then_some(datagram.credentials),
                     ));
                 }
                 state.dump.is_some() && !state.dumping
@@ -705,6 +725,7 @@ impl NetlinkSocket {
             ))
         };
         match (level, name) {
+            (SOL_SOCKET, SO_REUSEADDR) => self.set_flag(F_REUSEADDR, int()? != 0),
             (SOL_SOCKET, SO_RCVBUF | SO_SNDBUF) => {
                 let size = (int()? as usize).min(DEFAULT_BUFFER).saturating_mul(2);
                 self.set_buffer(name == SO_RCVBUF, size.max(MIN_BUFFER));
@@ -718,7 +739,20 @@ impl NetlinkSocket {
                 self.set_buffer(name == SO_RCVBUFFORCE, size);
                 Ok(())
             }
-            (SOL_SOCKET, SO_PASSCRED | SO_ATTACH_FILTER | SO_DETACH_FILTER) => Ok(()),
+            (SOL_SOCKET, SO_PASSCRED) => self.set_flag(F_PASSCRED, int()? != 0),
+            (SOL_SOCKET, SO_ATTACH_FILTER) => {
+                let program = filter::Filter::load(value)?;
+                self.state.lock().filter = Some(program);
+                Ok(())
+            }
+            (SOL_SOCKET, SO_DETACH_FILTER) => self
+                .state
+                .lock()
+                .filter
+                .take()
+                .map(|_| ())
+                .ok_or(VfsError::NotFound),
+            (SOL_SOCKET, SO_TIMESTAMP | SO_TIMESTAMPNS) => Ok(()),
             (SOL_NETLINK, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) => {
                 if !self.may_join() {
                     return Err(VfsError::NotPermitted);
@@ -767,11 +801,14 @@ impl NetlinkSocket {
         let int = |value: u32| Ok(value.to_le_bytes().to_vec());
         let flag = |bit: u32| int((state.flags & bit != 0) as u32);
         match (level, name) {
+            (SOL_SOCKET, SO_PASSCRED) => flag(F_PASSCRED),
+            (SOL_SOCKET, SO_REUSEADDR) => flag(F_REUSEADDR),
             (SOL_SOCKET, SO_TYPE) => int(3),
             (SOL_SOCKET, SO_DOMAIN) => int(AF_NETLINK as u32),
             (SOL_SOCKET, SO_PROTOCOL) => int(self.protocol),
             (SOL_SOCKET, SO_SNDBUF) => int(state.sndbuf as u32),
             (SOL_SOCKET, SO_RCVBUF) => int(state.rcvbuf as u32),
+            (SOL_SOCKET, SO_TIMESTAMP | SO_TIMESTAMPNS) => int(0),
             (SOL_SOCKET, SO_ERROR) => {
                 drop(state);
                 let error = self.state.lock().error.take().unwrap_or(0);
@@ -878,14 +915,30 @@ fn enqueue(
     payload: Vec<u8>,
     force: bool,
 ) -> Result<(), VfsError> {
-    let datagram = Datagram {
+    let mut datagram = Datagram {
+        credentials: if sender == 0 {
+            crate::ipc::unix::Credentials {
+                pid: 0,
+                uid: 0,
+                gid: 0,
+            }
+        } else {
+            crate::ipc::unix::current_credentials()
+        },
         sender,
         dst_group,
         payload,
     };
-    let charge = datagram.charge();
     {
         let mut state = socket.state.lock();
+        if let Some(filter) = &state.filter {
+            let len = filter.snaplen(&datagram.payload);
+            if len == 0 {
+                return Ok(());
+            }
+            datagram.payload.truncate(len);
+        }
+        let charge = datagram.charge();
         if !force && state.rmem + charge > state.rcvbuf {
             if state.flags & F_NO_ENOBUFS == 0 {
                 state.error = Some(ENOBUFS_ERRNO);
@@ -911,6 +964,10 @@ pub fn unicast(protocol: u32, portid: u32, payload: Vec<u8>) -> Result<(), VfsEr
 /// bound to `exclude_portid`. Returns how many sockets received it. A
 /// receiver whose queue is full gets `ENOBUFS` and the others are unaffected.
 pub fn broadcast(protocol: u32, exclude_portid: u32, group: u32, payload: &[u8]) -> usize {
+    multicast(protocol, exclude_portid, 0, group, payload)
+}
+
+fn multicast(protocol: u32, exclude_portid: u32, sender: u32, group: u32, payload: &[u8]) -> usize {
     if group == 0 || protocol as usize >= MAX_LINKS {
         return 0;
     }
@@ -932,7 +989,7 @@ pub fn broadcast(protocol: u32, exclude_portid: u32, group: u32, payload: &[u8])
                 continue;
             }
         }
-        if enqueue(&socket, 0, group, payload.to_vec(), false).is_ok() {
+        if enqueue(&socket, sender, group, payload.to_vec(), false).is_ok() {
             delivered += 1;
         }
     }

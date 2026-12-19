@@ -12,6 +12,7 @@
 mod ansi;
 mod render;
 mod simd;
+pub mod splash;
 mod state;
 mod terminal;
 
@@ -20,13 +21,13 @@ use limine::framebuffer::{FRAMEBUFFER_RGB, Framebuffer};
 use state::{Cell, Escape, Terminal};
 
 pub const VT_COUNT: usize = 8;
-const GLYPH_WIDTH: usize = 8;
-const GLYPH_HEIGHT: usize = 16;
+const GLYPH_WIDTH: usize = 10;
+const GLYPH_HEIGHT: usize = 20;
 const MAX_COLUMNS: usize = 256;
 const MAX_ROWS: usize = 128;
 const HISTORY_ROWS: usize = 256;
 const DEFAULT_FOREGROUND: u32 = 0xd8dee9;
-const DEFAULT_BACKGROUND: u32 = 0x111827;
+const DEFAULT_BACKGROUND: u32 = 0x101620;
 const PALETTE: [u32; 16] = [
     0x1b1f2a, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xd8dee9, 0x4c566a,
     0xd08770, 0xb7d99a, 0xf0d68a, 0x8fb9dd, 0xc5a0d2, 0x9bd6dc, 0xeceff4,
@@ -48,9 +49,15 @@ pub struct FbConsole {
     blue_size: u8,
     columns: usize,
     rows: usize,
+    inset: usize,
+    header: usize,
     active: usize,
     terminals: Vec<Terminal>,
     fpu_scratch: Option<crate::fpu::State>,
+    /// Log generation the splash panel last showed (`u64::MAX`: none).
+    splash_painted: u64,
+    /// Step generation the splash grid last showed (0: none).
+    splash_steps_painted: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,8 +144,10 @@ impl FbConsole {
                 return Err(FbError::UnsupportedFormat);
             }
         }
-        let columns = width / GLYPH_WIDTH;
-        let rows = height / GLYPH_HEIGHT;
+        let inset = if width >= 480 { 24 } else { 0 };
+        let header = if width >= 480 && height >= 300 { 92 } else { 0 };
+        let columns = (width - 2 * inset) / GLYPH_WIDTH;
+        let rows = (height - header) / GLYPH_HEIGHT;
         if columns == 0
             || rows == 0
             || columns > MAX_COLUMNS
@@ -170,12 +179,37 @@ impl FbConsole {
             blue_size: spec.blue_mask_size,
             columns,
             rows,
+            header,
+            inset,
             active: 0,
             terminals,
             fpu_scratch,
+            splash_painted: u64::MAX,
+            splash_steps_painted: 0,
         };
-        result.clear_screen();
+        result.redraw();
         Ok(result)
+    }
+
+    /// Paint the next splash animation frame (and the panel if it changed).
+    pub fn splash_frame(&mut self) {
+        if splash::active() {
+            self.paint_splash(false);
+        }
+    }
+
+    /// Repaint the whole splash (after a display server released the screen).
+    pub fn redraw_splash(&mut self) {
+        if splash::active() {
+            self.paint_splash(true);
+        }
+    }
+
+    /// Replace the splash with the active terminal's text.
+    pub fn end_splash(&mut self) {
+        if splash::finish() && !crate::tty::vt::graphics_active() {
+            self.redraw();
+        }
     }
 
     pub fn dimensions(&self) -> (usize, usize) {
@@ -224,6 +258,11 @@ impl FbConsole {
         };
         if index >= VT_COUNT {
             return false;
+        }
+        // The splash panel follows what the foreground console receives;
+        // the terminal itself keeps every byte for when the splash ends.
+        if index == self.active && splash::active() {
+            splash::record(bytes);
         }
         for &byte in bytes {
             self.feed(index, byte);

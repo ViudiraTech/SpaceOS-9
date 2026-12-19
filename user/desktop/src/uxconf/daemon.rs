@@ -14,7 +14,7 @@
 
 use crate::protocol::{encode_event, Request, MAX_LINE_BYTES};
 use crate::storage::ConfigStore;
-use crate::{ChangeEvent, ConfError};
+use crate::{ChangeEvent, ConfError, Value};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -352,7 +352,13 @@ impl Server {
                 channel,
                 property,
                 value,
-            } => match self.store.set(&channel, &property, value) {
+            } => {
+                if super::system::is_system_property(&channel, &property) {
+                    if let Err(err) = self.apply_system(client_idx, &channel, &property, &value) {
+                        return format_err(&err);
+                    }
+                }
+                match self.store.set(&channel, &property, value) {
                 Ok(maybe_change) => {
                     if let Some(ev) = maybe_change {
                         broadcasts.push(ev);
@@ -360,7 +366,8 @@ impl Server {
                     "OK\n".to_string()
                 }
                 Err(err) => format_err(&err),
-            },
+                }
+            }
             Request::Reset {
                 channel,
                 property,
@@ -383,6 +390,44 @@ impl Server {
             }
         }
     }
+    /// Apply a system setting through systemd before storing it. Only a
+    /// root uxconfd (the system service) touches the system, and only for
+    /// root or `wheel` peers, which is what polkit would require.
+    fn apply_system(
+        &self,
+        client_idx: usize,
+        channel: &str,
+        property: &str,
+        value: &Value,
+    ) -> Result<(), ConfError> {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return Ok(());
+        }
+        if self.store.get(channel, property).ok().as_ref() == Some(value) {
+            return Ok(());
+        }
+        let fd = self.clients[client_idx].stream.as_raw_fd();
+        let uid = socket_peer_uid(fd)
+            .map_err(|error| ConfError::Io(format!("cannot read peer credentials: {error}")))?;
+        if uid != 0 && !wheel_member(uid) {
+            return Err(ConfError::Io(format!(
+                "{channel}{property} is a system setting; it requires a wheel administrator"
+            )));
+        }
+        super::system::apply(channel, property, value).map_err(ConfError::Io)
+    }
+
+    /// Take over the system's own values of the system settings (a change
+    /// made with timedatectl wins over what uxconf stored before).
+    pub fn adopt_system_settings(&mut self) {
+        for (channel, property, value) in super::system::current() {
+            if let Err(error) = self.store.set(channel, property, value) {
+                eprintln!("uxconfd: cannot adopt {channel}{property}: {error}");
+            }
+        }
+    }
+
     fn request_factory_reset(&self, client_idx: usize) -> String {
         let fd = self.clients[client_idx].stream.as_raw_fd();
         let uid = match socket_peer_uid(fd) {

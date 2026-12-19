@@ -410,8 +410,10 @@ pub fn pre_syscall(nr: u64, args: [u64; 6]) -> Option<i64> {
             );
             Some(-(crate::signal::SIGSYS as i64))
         }
-        Action::KillThread => crate::sched::exit(-(crate::signal::SIGSYS as i32)),
-        Action::KillProcess => crate::sched::exit_group(-(crate::signal::SIGSYS as i32)),
+        // Linux: do_exit(SIGSYS) for just this thread.
+        Action::KillThread => crate::sched::exit(crate::signal::SIGSYS as i32),
+        // Linux: do_group_exit(SIGSYS), so wait(2) reports "killed by SIGSYS".
+        Action::KillProcess => crate::sched::exit_group(crate::signal::SIGSYS as i32),
     }
 }
 

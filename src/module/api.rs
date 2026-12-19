@@ -29,7 +29,7 @@ const ALLOC_MAGIC: u64 = 0x5350_4b4d_414c_4c4f; // "SPKMALLO"
 const MAX_ALLOC: usize = 256 * 1024 * 1024;
 
 static CURRENT_NAME: SpinLock<[u8; 64]> = SpinLock::new([0; 64]);
-static RELEASE_C: [u8; 8] = *b"3.0-spk\0";
+static RELEASE_C: [u8; 8] = *b"6.0-spk\0";
 
 pub struct Export {
     pub name: &'static str,

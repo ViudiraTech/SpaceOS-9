@@ -47,8 +47,8 @@ SCREEN = (1280, 800)
 
 def iso_path() -> pathlib.Path:
     for candidate in (
-        ROOT / "build" / "spacekernel-release-try.iso",
         ROOT / "build" / "x86_64" / "release" / "SpaceKernel-x86_64.iso",
+        ROOT / "build" / "spacekernel-release-try.iso",
         ROOT / "build" / "x86_64" / "debug" / "SpaceKernel-x86_64.iso",
     ):
         if candidate.exists():

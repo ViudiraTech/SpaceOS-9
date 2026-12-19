@@ -92,7 +92,13 @@ impl Inotify {
     }
 
     pub fn add_watch(&self, path: &str, mask: u32) -> Result<i32, VfsError> {
-        if mask & (IN_ALL_EVENTS | WATCH_FLAGS) != mask || mask & IN_ALL_EVENTS == 0 {
+        // Linux inotify_add_watch(): only a mask with no ALL_INOTIFY_BITS bit
+        // is invalid; event-type bits such as IN_ISDIR are accepted and
+        // filtered out of the watch mask (inotify_arg_to_mask()).
+        const IN_UNMOUNT: u32 = 0x0000_2000;
+        const ALL_INOTIFY_BITS: u32 =
+            IN_ALL_EVENTS | IN_UNMOUNT | IN_Q_OVERFLOW | IN_IGNORED | IN_ISDIR | WATCH_FLAGS;
+        if mask & ALL_INOTIFY_BITS == 0 {
             return Err(VfsError::InvalidArgument);
         }
         if mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0 {
@@ -102,7 +108,7 @@ impl Inotify {
         if mask & IN_ONLYDIR != 0 && inode.metadata()?.kind != InodeKind::Directory {
             return Err(VfsError::NotADirectory);
         }
-        let events = mask & !WATCH_FLAGS | (mask & IN_ONESHOT);
+        let events = (mask & IN_ALL_EVENTS) | (mask & IN_ONESHOT);
         let mut state = self.state.lock();
         if let Some((&wd, watch)) = state
             .watches

@@ -3265,7 +3265,7 @@ impl NetworkManagerServer {
     pub fn run(&mut self, stop: &AtomicBool) -> Result<(), String> {
         self.ensure_loopback_up();
 
-        // Wait briefly if `systemg` is finishing PCI NIC `.ko` probe in parallel.
+        // Wait briefly if `systemd` is finishing PCI NIC `.ko` probe in parallel.
         for _ in 0..20 {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());

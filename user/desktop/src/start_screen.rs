@@ -3044,7 +3044,7 @@ impl StartScreenState {
         );
         text.draw(
             canvas,
-            "将通过 systemg PID 1 依次停止服务、清理挂载并安全断电。",
+            "将通过 systemd PID 1 依次停止服务、清理挂载并安全断电。",
             (card.x + 24) as f32,
             (card.y + title_y + 28) as f32,
             11.5,

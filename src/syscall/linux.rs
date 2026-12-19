@@ -292,6 +292,52 @@ pub fn drop_limits(tgid: u64) {
     LIMITS.lock().remove(&tgid);
 }
 
+/// Format Linux `/proc/<pid>/limits` table for `tgid`.
+pub fn format_proc_limits(tgid: u64) -> String {
+    use alloc::format;
+    let table = LIMITS
+        .lock()
+        .get(&tgid)
+        .copied()
+        .unwrap_or_else(default_limits);
+    let names = [
+        ("Max cpu time", "seconds"),
+        ("Max file size", "bytes"),
+        ("Max data size", "bytes"),
+        ("Max stack size", "bytes"),
+        ("Max core file size", "bytes"),
+        ("Max resident set", "bytes"),
+        ("Max processes", "processes"),
+        ("Max open files", "files"),
+        ("Max locked memory", "bytes"),
+        ("Max address space", "bytes"),
+        ("Max file locks", "locks"),
+        ("Max pending signals", "signals"),
+        ("Max msgqueue size", "bytes"),
+        ("Max nice priority", ""),
+        ("Max realtime priority", ""),
+        ("Max realtime timeout", "us"),
+    ];
+    let mut out = String::from(
+        "Limit                     Soft Limit           Hard Limit           Units     \n",
+    );
+    for (i, (label, unit)) in names.iter().enumerate() {
+        let [soft, hard] = table[i];
+        let s = if soft == RLIM_INFINITY {
+            String::from("unlimited")
+        } else {
+            format!("{soft}")
+        };
+        let h = if hard == RLIM_INFINITY {
+            String::from("unlimited")
+        } else {
+            format!("{hard}")
+        };
+        out.push_str(&format!("{label:<26}{s:<21}{h:<21}{unit}\n"));
+    }
+    out
+}
+
 pub fn prlimit64(pid: u64, resource: u32, new_limit: u64, old_limit: u64) -> i64 {
     let resource = resource as usize;
     if resource >= RLIM_NLIMITS {
@@ -563,8 +609,13 @@ pub fn utimensat(dirfd: i32, pointer: u64, times: u64, flags: u32) -> i64 {
         let inode = if pointer == 0 {
             super::get_open_file(dirfd)?.file.inode.clone()
         } else {
-            let path = path_at(dirfd, pointer)?;
-            vfs::lookup_abs(&path, flags & abi::AT_SYMLINK_NOFOLLOW == 0)?.0
+            super::fsops::resolve(
+                dirfd,
+                pointer,
+                flags & abi::AT_EMPTY_PATH != 0,
+                flags & abi::AT_SYMLINK_NOFOLLOW == 0,
+            )?
+            .0
         };
         inode.set_times(atime, mtime)
     })())
@@ -729,6 +780,15 @@ pub fn flock(fd: i32, operation: u32) -> i64 {
 
 /// Called when an open file description holding a lock is destroyed.
 pub fn flock_release(key: (u64, u64), owner: u64) {
+    {
+        let mut table = RECORD_LOCKS.lock();
+        if let Some(locks) = table.get_mut(&key) {
+            locks.retain(|l| l.owner != owner);
+            if locks.is_empty() {
+                table.remove(&key);
+            }
+        }
+    }
     let mut locks = FLOCKS.lock();
     if let Some(state) = locks.get_mut(&key) {
         if state.exclusive == Some(owner) {
@@ -908,22 +968,54 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, length: i64) -> i64 {
 pub fn statx(dirfd: i32, pointer: u64, flags: u32, _mask: u32, buffer: u64) -> i64 {
     const AT_EMPTY_PATH: u32 = 0x1000;
     const STATX_BASIC_STATS: u32 = 0x7FF;
+    const STATX_MNT_ID: u32 = 0x1000;
+    const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+    const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
     status((|| {
-        let path = uaccess::string(pointer, 4096)?;
-        let inode = if path.is_empty() {
+        let path = if pointer == 0 {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(VfsError::Fault);
+            }
+            String::new()
+        } else {
+            uaccess::string(pointer, 4096)?
+        };
+        let (inode, abs_path) = if path.is_empty() {
             if flags & AT_EMPTY_PATH == 0 {
                 return Err(VfsError::NotFound);
             }
-            super::get_open_file(dirfd)?.file.inode.clone()
+            let entry = super::get_open_file(dirfd)?;
+            (entry.file.inode.clone(), entry.file.abs_path.clone())
         } else {
             let full = vfs::resolve_at_path(&vfs::current_fd_table().lock(), dirfd, &path)?;
-            vfs::lookup_abs(&full, flags & abi::AT_SYMLINK_NOFOLLOW == 0)?.0
+            vfs::lookup_abs(&full, flags & abi::AT_SYMLINK_NOFOLLOW == 0)?
         };
-        let meta = inode.metadata()?;
+        let mut meta = inode.metadata()?;
+        let mount_info = vfs::find_mount(&abs_path).ok();
+        let (mnt_id, is_mount_root) = if let Some((mount, subpath)) = &mount_info {
+            if meta.dev == 1 {
+                meta.dev = vfs::mount_dev_id(mount);
+            }
+            (mount.id, subpath.is_empty())
+        } else {
+            (0, false)
+        };
         let stat = abi::LinuxStat::from(meta);
         let mut raw = [0u8; 256];
-        raw[0..4].copy_from_slice(&STATX_BASIC_STATS.to_le_bytes());
+        let stx_mask = STATX_BASIC_STATS
+            | if mnt_id != 0 {
+                STATX_MNT_ID | STATX_MNT_ID_UNIQUE
+            } else {
+                0
+            };
+        raw[0..4].copy_from_slice(&stx_mask.to_le_bytes());
         raw[4..8].copy_from_slice(&(meta.blksize as u32).to_le_bytes());
+        let attrs = if is_mount_root {
+            STATX_ATTR_MOUNT_ROOT
+        } else {
+            0
+        };
+        raw[8..16].copy_from_slice(&attrs.to_le_bytes());
         raw[16..20].copy_from_slice(&meta.nlink.max(1).to_le_bytes());
         raw[20..24].copy_from_slice(&meta.uid.to_le_bytes());
         raw[24..28].copy_from_slice(&meta.gid.to_le_bytes());
@@ -931,6 +1023,7 @@ pub fn statx(dirfd: i32, pointer: u64, flags: u32, _mask: u32, buffer: u64) -> i
         raw[32..40].copy_from_slice(&meta.ino.to_le_bytes());
         raw[40..48].copy_from_slice(&meta.size.to_le_bytes());
         raw[48..56].copy_from_slice(&meta.blocks.to_le_bytes());
+        raw[56..64].copy_from_slice(&STATX_ATTR_MOUNT_ROOT.to_le_bytes());
         let mut put_time = |offset: usize, seconds: i64, nanos: i64| {
             raw[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
             raw[offset + 8..offset + 12].copy_from_slice(&(nanos as u32).to_le_bytes());
@@ -942,6 +1035,7 @@ pub fn statx(dirfd: i32, pointer: u64, flags: u32, _mask: u32, buffer: u64) -> i
         raw[132..136].copy_from_slice(&(abi::minor(meta.rdev) as u32).to_le_bytes());
         raw[136..140].copy_from_slice(&(abi::major(meta.dev) as u32).to_le_bytes());
         raw[140..144].copy_from_slice(&(abi::minor(meta.dev) as u32).to_le_bytes());
+        raw[144..152].copy_from_slice(&mnt_id.to_le_bytes());
         uaccess::write(buffer, &raw)
     })())
 }
@@ -1010,7 +1104,10 @@ pub fn membarrier(command: u32, _flags: u32) -> i64 {
 
 // ------------------------------------------------------------------- xattrs
 
-fn lookup_xattr_inode(path_ptr: u64, follow: bool) -> Result<alloc::sync::Arc<dyn vfs::Inode>, VfsError> {
+fn lookup_xattr_inode(
+    path_ptr: u64,
+    follow: bool,
+) -> Result<alloc::sync::Arc<dyn vfs::Inode>, VfsError> {
     let path = uaccess::string(path_ptr, 4096)?;
     let full = vfs::resolve_at_path(&vfs::current_fd_table().lock(), abi::AT_FDCWD, &path)?;
     Ok(vfs::lookup_abs(&full, follow)?.0)
@@ -1404,5 +1501,212 @@ pub fn reboot(magic1: u32, magic2: u32, command: u32) -> i64 {
             crate::arch::system_reset(command == CMD_RESTART)
         }
         _ => -abi::EINVAL,
+    }
+}
+
+/// Linux *xattrat(2). Only get/set take an extensible struct xattr_args.
+pub fn xattrat(nr: u64, args: [u64; 6]) -> i64 {
+    use super::numbers::{SYS_LISTXATTRAT, SYS_REMOVEXATTRAT, SYS_SETXATTRAT};
+    let [fd, path, flags, name, ptr, len] = args;
+    let result = (|| -> Result<usize, VfsError> {
+        let flags = flags as u32;
+        if flags & !(abi::AT_EMPTY_PATH | abi::AT_SYMLINK_NOFOLLOW) != 0 {
+            return Err(VfsError::InvalidArgument);
+        }
+        let (inode, _) = super::fsops::resolve(
+            fd as i32,
+            path,
+            flags & abi::AT_EMPTY_PATH != 0,
+            flags & abi::AT_SYMLINK_NOFOLLOW == 0,
+        )?;
+        if nr == SYS_LISTXATTRAT {
+            return listxattr_on_inode(&inode, name, ptr);
+        }
+        if nr == SYS_REMOVEXATTRAT {
+            return removexattr_on_inode(&inode, name).map(|_| 0);
+        }
+        if len < 16 {
+            return Err(VfsError::InvalidArgument);
+        }
+        if len > 4096 {
+            return Err(VfsError::TooBig);
+        }
+        let bytes = uaccess::read_vec(ptr, len as usize, 4096)?;
+        if bytes[16..].iter().any(|b| *b != 0) {
+            return Err(VfsError::TooBig);
+        }
+        let value = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        let size = u32::from_ne_bytes(bytes[8..12].try_into().unwrap()) as u64;
+        let mode = u32::from_ne_bytes(bytes[12..16].try_into().unwrap());
+        if nr == SYS_SETXATTRAT {
+            if mode & !3 != 0 {
+                return Err(VfsError::InvalidArgument);
+            }
+            setxattr_on_inode(&inode, name, value, size, mode).map(|_| 0)
+        } else if mode != 0 {
+            Err(VfsError::InvalidArgument)
+        } else {
+            getxattr_on_inode(&inode, name, value, size)
+        }
+    })();
+    result.map_or_else(|e| e.to_errno(), |n| n as i64)
+}
+
+// Linux F_OFD_* byte range locks. The owner is the open description, so
+// dup and fork share it. flock(2) locks use a separate conflict domain.
+#[derive(Clone, Copy)]
+struct RangeLock {
+    owner: u64,
+    start: u64,
+    end: u64, // exclusive, u64::MAX denotes through EOF
+    write: bool,
+}
+
+static RECORD_LOCKS: SpinLock<BTreeMap<(u64, u64), Vec<RangeLock>>> =
+    SpinLock::new(BTreeMap::new());
+
+pub fn record_lock(entry: &FdEntry, cmd: u32, arg: u64) -> i64 {
+    let process = cmd < 36;
+    let cmd = if process { cmd + 31 } else { cmd };
+    status((|| {
+        let mut data = uaccess::read_vec(arg, 32, 32)?;
+        let kind = u16::from_ne_bytes(data[0..2].try_into().unwrap());
+        let whence = u16::from_ne_bytes(data[2..4].try_into().unwrap());
+        let start = i64::from_ne_bytes(data[8..16].try_into().unwrap());
+        let len = i64::from_ne_bytes(data[16..24].try_into().unwrap());
+        if (!process && data[24..28] != [0; 4]) || kind > 2 || (cmd == 36 && kind == 2) {
+            return Err(VfsError::InvalidArgument);
+        }
+        let file = &entry.file;
+        if cmd != 36 && ((kind == 0 && !file.can_read()) || (kind == 1 && !file.can_write())) {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        let meta = file.inode.metadata()?;
+        let base = match whence {
+            0 => 0,
+            1 => file.offset(),
+            2 => meta.size,
+            _ => return Err(VfsError::InvalidArgument),
+        };
+        let left = i128::from(base) + i128::from(start);
+        let right = left + i128::from(len);
+        if left.min(right) < 0 {
+            return Err(VfsError::InvalidArgument);
+        }
+        if left.max(right) > i128::from(i64::MAX) + 1 {
+            return Err(VfsError::Overflow);
+        }
+        let start = left.min(right) as u64;
+        let end = if len == 0 {
+            u64::MAX
+        } else {
+            left.max(right) as u64
+        };
+        // OpenFile pointers are aligned. Odd keys identify process owners.
+        let owner = if process {
+            (u64::from(crate::signal::current_pid()) << 1) | 1
+        } else {
+            alloc::sync::Arc::as_ptr(file) as u64
+        };
+        let key = (meta.dev, meta.ino);
+        let overlaps = |l: &RangeLock| l.start < end && start < l.end;
+        loop {
+            let seen = FLOCK_GENERATION.load(core::sync::atomic::Ordering::Acquire);
+            let mut table = RECORD_LOCKS.lock();
+            let conflict = table.get(&key).and_then(|locks| {
+                locks
+                    .iter()
+                    .find(|l| l.owner != owner && overlaps(l) && (kind == 1 || l.write))
+                    .copied()
+            });
+            if cmd == 36 {
+                drop(table);
+                if let Some(lock) = conflict {
+                    data[..2].copy_from_slice(&(lock.write as u16).to_ne_bytes());
+                    data[2..4].fill(0);
+                    data[8..16].copy_from_slice(&lock.start.to_ne_bytes());
+                    let size = if lock.end == u64::MAX {
+                        0
+                    } else {
+                        lock.end - lock.start
+                    };
+                    data[16..24].copy_from_slice(&size.to_ne_bytes());
+                    let pid = if lock.owner & 1 != 0 {
+                        (lock.owner >> 1) as i32
+                    } else {
+                        -1
+                    };
+                    data[24..28].copy_from_slice(&pid.to_ne_bytes());
+                } else {
+                    data[..2].copy_from_slice(&2u16.to_ne_bytes());
+                }
+                return uaccess::write(arg, &data);
+            }
+            if kind == 2 || conflict.is_none() {
+                let locks = table.entry(key).or_default();
+                let mut next = Vec::new();
+                for l in locks.drain(..) {
+                    if l.owner != owner || !overlaps(&l) {
+                        next.push(l);
+                        continue;
+                    }
+                    if l.start < start {
+                        next.push(RangeLock { end: start, ..l });
+                    }
+                    if l.end > end {
+                        next.push(RangeLock { start: end, ..l });
+                    }
+                }
+                if kind != 2 {
+                    next.push(RangeLock {
+                        owner,
+                        start,
+                        end,
+                        write: kind == 1,
+                    });
+                    if !process {
+                        file.track_flock(key);
+                    }
+                }
+                next.sort_unstable_by_key(|l| l.start);
+                if next.is_empty() {
+                    table.remove(&key);
+                } else {
+                    *locks = next;
+                }
+                drop(table);
+                flock_changed();
+                return Ok(());
+            }
+            drop(table);
+            if cmd == 37 {
+                return Err(VfsError::WouldBlock);
+            }
+            if FLOCK_WAIT.wait_interruptible(|| {
+                FLOCK_GENERATION.load(core::sync::atomic::Ordering::Acquire) != seen
+            }) == sched::WaitResult::Interrupted
+            {
+                return Err(VfsError::Interrupted);
+            }
+        }
+    })())
+}
+
+pub fn has_record_locks() -> bool {
+    !RECORD_LOCKS.lock().is_empty()
+}
+
+pub fn release_process_locks(pid: u64, key: Option<(u64, u64)>) {
+    let mut changed = false;
+    RECORD_LOCKS.lock().retain(|k, locks| {
+        if key.is_none_or(|key| key == *k) {
+            let n = locks.len();
+            locks.retain(|l| l.owner != ((pid << 1) | 1));
+            changed |= locks.len() != n;
+        }
+        !locks.is_empty()
+    });
+    if changed {
+        flock_changed();
     }
 }
