@@ -328,6 +328,47 @@ anchor = "center"
 x = 0
 y = 48
 
+[ddm]
+show_wallpaper = true
+backdrop_scrim = "#2c0920"
+backdrop_scrim_alpha = 0.34
+blur_backdrop = true
+blur_radius = 16
+topbar_height = 32
+topbar_bg = "linear-gradient(to bottom, #57554d 0%, #45443e 45%, #373632 100%)"
+topbar_border_bottom = "1px solid #262522"
+topbar_text = "#eae6dd"
+topbar_muted = "#b1ada4"
+card_radius = 10
+card_blur = true
+card_tint = "#f4f3f1"
+card_tint_alpha = 0.88
+card_bg = "linear-gradient(180deg, rgba(248, 247, 245, 0.90) 0%, rgba(238, 236, 232, 0.88) 100%)"
+card_border = "1px solid #4b4943"
+card_box_shadow = "inset 0 1px #ffffff"
+card_header_height = 30
+card_header_bg = "linear-gradient(to bottom, #5e5c54 0%, #4b4a44 48%, #3c3b37 100%)"
+card_header_text = "#dfdbd2"
+card_header_shadow = "#262522"
+card_sidebar_bg = "linear-gradient(180deg, rgba(232, 229, 224, 0.78) 0%, rgba(222, 218, 212, 0.82) 100%)"
+card_sidebar_border_right = "1px solid #ccc8c2"
+clock_color = "#f7f5f2"
+clock_muted = "#e2cfdc"
+clock_shadow = "#1e0516"
+avatar_ring = "#dd4814"
+avatar_bg = "#dd4814"
+avatar_text = "#ffffff"
+welcome_title = "SpaceOS 9"
+welcome_subtitle = "选择账户并输入密码登录桌面"
+
+[[ddm.backdrop_layers]]
+anchor = "top_left"
+x = 0
+y = 32
+w = "100%"
+h = 2
+bg = "linear-gradient(to right, #772953 0%, #dd4814 50%, #772953 100%)"
+
 # ==============================================================================
 # Variant 1: Radiance Light Chrome
 # Activated when user selects Amber (#f59e0b) or Slate (#64748b).
@@ -409,6 +450,18 @@ w = "100%"
 h = 3
 bg = "linear-gradient(to right, #dfdbd3 0%, #dd4814 50%, #dfdbd3 100%)"
 
+[accents.radiance.ddm]
+backdrop_scrim = "#332a24"
+backdrop_scrim_alpha = 0.20
+topbar_bg = "linear-gradient(to bottom, #f6f5f2 0%, #e7e4de 60%, #d9d5ce 100%)"
+topbar_border_bottom = "1px solid #bcb8b0"
+topbar_text = "#3c3c3c"
+topbar_muted = "#6e6b64"
+card_border = "1px solid #bcb8b0"
+card_header_bg = "linear-gradient(to bottom, #f4f2ef 0%, #e7e4de 55%, #d9d5ce 100%)"
+card_header_text = "#3c3c3c"
+card_header_shadow = "#ffffff"
+
 # ==============================================================================
 # Variant 2: MATE Green Accent
 # Activated when user selects Emerald (#10b981).
@@ -478,6 +531,19 @@ x = 0
 y = 0
 w = "100%"
 h = 3
+bg = "linear-gradient(to right, #3c4d30 0%, #87a556 50%, #3c4d30 100%)"
+
+[accents.mate.ddm]
+backdrop_scrim = "#1a2415"
+avatar_ring = "#87a556"
+avatar_bg = "#6f913d"
+
+[[accents.mate.ddm.backdrop_layers]]
+anchor = "top_left"
+x = 0
+y = 32
+w = "100%"
+h = 2
 bg = "linear-gradient(to right, #3c4d30 0%, #87a556 50%, #3c4d30 100%)"
 
 # ==============================================================================
@@ -644,3 +710,23 @@ y = 0
 w = "100%"
 h = 3
 bg = "linear-gradient(to right, #3e3c37 0%, #dd4814 50%, #3e3c37 100%)"
+
+[dark.ddm]
+backdrop_scrim = "#161412"
+backdrop_scrim_alpha = 0.44
+topbar_bg = "linear-gradient(to bottom, #484640 0%, #383732 50%, #2a2926 100%)"
+topbar_border_bottom = "1px solid #1e1d1b"
+topbar_text = "#eae6dd"
+topbar_muted = "#9c988f"
+card_tint = "#2c2b29"
+card_tint_alpha = 0.86
+card_bg = "linear-gradient(180deg, rgba(50, 49, 45, 0.88) 0%, rgba(38, 37, 34, 0.90) 100%)"
+card_border = "1px solid #595750"
+card_box_shadow = "inset 0 1px #5e5c54"
+card_header_bg = "linear-gradient(to bottom, #54524b 0%, #43423c 50%, #353430 100%)"
+card_header_text = "#eae6dd"
+card_header_shadow = "#191816"
+card_sidebar_bg = "linear-gradient(180deg, rgba(40, 39, 36, 0.84) 0%, rgba(32, 31, 28, 0.88) 100%)"
+card_sidebar_border_right = "1px solid #4a4843"
+avatar_ring = "#f07746"
+avatar_bg = "#dd4814"
