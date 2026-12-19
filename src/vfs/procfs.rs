@@ -182,6 +182,16 @@ impl Node {
                 let task = Self::task(w)?;
                 let stats = task.stats();
                 let files = task.files();
+                // Linux `signal->nr_threads`: live threads of the thread group.
+                let threads = crate::sched::tasks()
+                    .iter()
+                    .filter(|t| {
+                        let s = t.stats();
+                        s.tgid == stats.tgid
+                            && !matches!(s.state, TaskState::Zombie | TaskState::Dead)
+                    })
+                    .count()
+                    .max(1);
                 let space = task.address_space();
                 // Filesystem metadata may sleep, so collect it before locking.
                 let map_entries = match space.as_ref() {
@@ -238,8 +248,19 @@ impl Node {
                         } else {
                             2
                         };
+                        // Linux fs/proc/array.c task_sig(): thread-private and
+                        // shared pending sets, the blocked mask, and the
+                        // ignored/caught dispositions as 16-digit hex masks.
+                        let (sig_pending, sig_blocked) = {
+                            let thread = task.thread_signals();
+                            let thread = thread.lock();
+                            (thread.pending_mask(), thread.blocked)
+                        };
+                        let signals = task.signals();
+                        let shared_pending = signals.shared_pending_mask();
+                        let (sig_ignored, sig_caught) = signals.disposition_masks();
                         format!(
-                            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\nThreads:\t1\nVmSize:\t{} kB\nVmRSS:\t{} kB\n{}NoNewPrivs:\t{}\nSeccomp:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
+                            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n{}NoNewPrivs:\t{}\nSeccomp:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
                             taskname,
                             state,
                             stats.tgid,
@@ -256,6 +277,12 @@ impl Node {
                             groups_str,
                             pages * 4,
                             pages * 4,
+                            threads,
+                            sig_pending,
+                            shared_pending,
+                            sig_blocked,
+                            sig_ignored,
+                            sig_caught,
                             caps_str,
                             nnp,
                             seccomp,
@@ -265,7 +292,7 @@ impl Node {
                     }
                     "statm" => format!("{} {} 0 0 0 0 0\n", pages, pages),
                     "stat" => format!(
-                        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} {} 0 0 {} {} 1 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 {}\n",
+                        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} {} 0 0 {} {} {} 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 {}\n",
                         stats.tid,
                         taskname.replace(')', "_"),
                         state,
@@ -276,6 +303,7 @@ impl Node {
                         stats.system_ns / 10_000_000,
                         20 + stats.nice,
                         stats.nice,
+                        threads,
                         stats.start_ns / 10_000_000,
                         pages * 4096,
                         pages,

@@ -273,6 +273,31 @@ impl SignalState {
     pub fn set_action(&self, number: u32, action: SigAction) {
         self.actions.lock()[number as usize] = action;
     }
+
+    /// `(SigIgn, SigCgt)` for `/proc/<pid>/status`, built like Linux's
+    /// `collect_sigign_sigcatch()`: SIG_IGN dispositions go in the first mask,
+    /// every other non-default handler in the second.
+    pub fn disposition_masks(&self) -> (u64, u64) {
+        let actions = self.actions.lock();
+        let mut ignored = 0;
+        let mut caught = 0;
+        for number in 1..=SIGRTMAX {
+            match actions[number as usize].handler {
+                SIG_DFL => {}
+                SIG_IGN => ignored |= signal_bit(number),
+                _ => caught |= signal_bit(number),
+            }
+        }
+        (ignored, caught)
+    }
+
+    /// Mask of the process-wide pending queue (`ShdPnd`).
+    pub fn shared_pending_mask(&self) -> u64 {
+        self.shared
+            .lock()
+            .iter()
+            .fold(0, |mask, signal| mask | signal_bit(signal.number))
+    }
 }
 
 impl Default for SignalState {
@@ -1917,12 +1942,7 @@ pub fn rt_sigpending(set: u64, sigsetsize: u64) -> i64 {
     let Some(task) = sched::current() else {
         return -abi::ESRCH;
     };
-    let mask = task.thread_signals().lock().pending_mask()
-        | task
-            .signals()
-            .shared_pending()
-            .iter()
-            .fold(0, |mask, signal| mask | signal_bit(signal.number));
+    let mask = task.thread_signals().lock().pending_mask() | task.signals().shared_pending_mask();
     match uaccess::write_value(set, &mask) {
         Ok(()) => 0,
         Err(error) => error.to_errno(),
