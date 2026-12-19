@@ -30,6 +30,7 @@ const KDGKBMETA: u64 = 0x4B62;
 const KDSKBMETA: u64 = 0x4B63;
 const KDGKBLED: u64 = 0x4B64;
 const KDSKBLED: u64 = 0x4B65;
+const KDSIGACCEPT: u64 = 0x4B4E;
 const VT_OPENQRY: u64 = 0x5600;
 const VT_GETMODE: u64 = 0x5601;
 const VT_SETMODE: u64 = 0x5602;
@@ -142,6 +143,31 @@ fn send_signal(owner: u64, signal: i16) {
     }
 }
 
+/// Linux `vt_spawn_con`: the process `KDSIGACCEPT` registered to receive a
+/// signal on a keyboard request, as `(tgid, signal)`.
+static SPAWN_CONSOLE: SpinLock<Option<(u64, u32)>> = SpinLock::new(None);
+
+/// Linux `fn_spawn_con()`: deliver the keyboard-request signal to the
+/// registered process, forgetting it if it no longer exists. Called for the
+/// `KeyboardSignal` (K_SPAWNCONSOLE) keysym; like Linux's default keymap,
+/// SpaceKernel binds no key to it until a keymap does.
+pub fn spawn_console() {
+    let mut registered = SPAWN_CONSOLE.lock();
+    if let Some((tgid, signal)) = *registered
+        && !crate::signal::send_to_process(tgid, crate::signal::Signal::kernel(signal))
+    {
+        *registered = None;
+    }
+}
+
+/// Linux `vt_k_ioctl()` permission: the caller's session owns this terminal,
+/// or it has CAP_SYS_TTY_CONFIG.
+fn tty_permission() -> bool {
+    let session = crate::sched::current().map_or(0, |task| task.stats().sid);
+    (session != 0 && crate::tty::controlling_session() == session)
+        || crate::sched::cap::current_capable(crate::sched::cap::CAP_SYS_TTY_CONFIG)
+}
+
 /// Finish switching to `target` and notify a `VT_PROCESS` owner.
 /// VT_WAITACTIVE callers sleep here until the active console changes.
 static SWITCH_WAIT: crate::sched::WaitQueueHead = crate::sched::WaitQueueHead::new();
@@ -195,6 +221,27 @@ pub fn ioctl(vt: usize, command: u64, arg: u64) -> Option<Result<u64, VfsError>>
         KDSETLED | KDSKBLED => {
             STATE.lock().leds = arg as u8 & 7;
             Ok(0)
+        }
+        KDSIGACCEPT => {
+            // drivers/tty/vt/vt_ioctl.c: needs terminal permission and
+            // CAP_KILL; any valid signal except SIGKILL.
+            if !tty_permission() || !crate::sched::cap::current_capable(crate::sched::cap::CAP_KILL)
+            {
+                Err(VfsError::NotPermitted)
+            } else if arg < 1
+                || arg > crate::signal::SIGRTMAX as u64
+                || arg == crate::signal::SIGKILL as u64
+            {
+                Err(VfsError::InvalidArgument)
+            } else {
+                match crate::sched::current() {
+                    Some(task) => {
+                        *SPAWN_CONSOLE.lock() = Some((task.stats().tgid, arg as u32));
+                        Ok(0)
+                    }
+                    None => Err(VfsError::NoSuchProcess),
+                }
+            }
         }
         KDGKBMETA => uaccess::write_value(arg, &0x03u32).map(|()| 0),
         KDSKBMETA => Ok(0),
