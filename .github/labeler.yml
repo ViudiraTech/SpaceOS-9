@@ -1,0 +1,34 @@
+"area: mm":
+  - changed-files: [{any-glob-to-any-file: ["src/mm/**"]}]
+"area: sched":
+  - changed-files: [{any-glob-to-any-file: ["src/sched/**", "src/smp.rs"]}]
+"area: fs":
+  - changed-files: [{any-glob-to-any-file: ["src/vfs/**", "src/block/**"]}]
+"area: net":
+  - changed-files: [{any-glob-to-any-file: ["src/net/**", "modules/e1000/**", "modules/e1000e/**", "modules/igc/**", "modules/r8169/**"]}]
+"area: drm":
+  - changed-files: [{any-glob-to-any-file: ["src/drm/**", "modules/xjgpu/**", "modules/simplefb/**"]}]
+"area: sound":
+  - changed-files: [{any-glob-to-any-file: ["src/sound/**", "modules/hda/**", "modules/sb16/**"]}]
+"area: drivers":
+  - changed-files: [{any-glob-to-any-file: ["modules/**", "src/pci/**", "src/input/**", "src/tty/**"]}]
+"area: syscall":
+  - changed-files: [{any-glob-to-any-file: ["src/syscall/**", "src/signal/**", "src/seccomp.rs"]}]
+"area: hal":
+  - changed-files: [{any-glob-to-any-file: ["src/hal/**", "src/hardware/**", "src/irq/**"]}]
+"area: boot":
+  - changed-files: [{any-glob-to-any-file: ["boot/**", "src/boot.rs"]}]
+"area: desktop":
+  - changed-files: [{any-glob-to-any-file: ["user/**"]}]
+"area: packages":
+  - changed-files: [{any-glob-to-any-file: ["packages/**"]}]
+"arch: x86_64":
+  - changed-files: [{any-glob-to-any-file: ["arch/x86_64/**", "src/arch/x86_64/**"]}]
+"arch: aarch64":
+  - changed-files: [{any-glob-to-any-file: ["arch/aarch64/**", "src/arch/aarch64/**"]}]
+"arch: riscv64":
+  - changed-files: [{any-glob-to-any-file: ["arch/riscv64/**", "src/arch/riscv64/**"]}]
+"type: ci":
+  - changed-files: [{any-glob-to-any-file: [".github/**", "Makefile", "Kconfig", "build.rs", "tools/**", "Cargo.toml", "rust-toolchain.toml"]}]
+"documentation":
+  - changed-files: [{any-glob-to-any-file: ["docs/**", "**/*.md"]}]
