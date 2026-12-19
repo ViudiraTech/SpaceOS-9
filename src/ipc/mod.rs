@@ -355,7 +355,8 @@ fn netlink_receive(
     source: u64,
     source_length: u64,
 ) -> Result<(usize, usize), VfsError> {
-    let (pid, groups, payload) = socket.receive(flags & MSG_DONTWAIT != 0)?;
+    let (pid, groups, payload) =
+        socket.receive_flags(flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
     let copied = capacity.min(payload.len());
     uaccess::write(buffer, &payload[..copied])?;
     if source != 0 {
@@ -1021,10 +1022,18 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
         const MSG_TRUNC_OUT: u32 = 0x20;
         let result = (|| -> Result<usize, VfsError> {
             let header = read_msghdr(message)?;
-            let vector = uaccess::read_value::<abi::IoVec>(header.iov)?;
-            let (pid, groups, payload) = socket.receive(flags & MSG_DONTWAIT != 0)?;
-            let copied = (vector.iov_len as usize).min(payload.len());
-            uaccess::write(vector.iov_base as u64, &payload[..copied])?;
+            let iovecs = read_iovecs(header.iov, header.iovlen)?;
+            let (pid, groups, payload) =
+                socket.receive_flags(flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
+            let mut copied = 0usize;
+            for (base, length) in iovecs {
+                if copied >= payload.len() {
+                    break;
+                }
+                let take = length.min(payload.len() - copied);
+                uaccess::write(base, &payload[copied..copied + take])?;
+                copied += take;
+            }
             if header.name != 0 {
                 let raw = netlink::encoded_source(pid, groups);
                 let room = (header.namelen as usize).min(raw.len());

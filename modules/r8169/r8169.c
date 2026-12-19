@@ -17,7 +17,9 @@
 #define RTL_BUF_SIZE 2048u
 #define RTL_ETH_ZLEN 60u
 #define RTL_ETH_DATA_LEN 1500u
-#define RTL_RX_MAX_SIZE 0x3fffu /* 16 KiB - 1 */
+#define RTL_RX_MAX_SIZE RTL_BUF_SIZE
+#define RTL_MTPS_EARLY_SIZE 0x27u
+#define RTL_MTPS_TX_PACKET_MAX (8064u >> 7)
 
 #define IFF_PROMISC 0x100u
 #define IFF_ALLMULTI 0x200u
@@ -31,6 +33,7 @@
 #define RTL_TNPDS_HI 0x24u
 #define RTL_THPDS_LO 0x28u
 #define RTL_THPDS_HI 0x2cu
+#define RTL_INT_CFG0_8125 0x34u
 #define RTL_CMD 0x37u
 #define RTL_TPPOLL 0x38u
 #define RTL_IMR_8125 0x38u
@@ -40,14 +43,45 @@
 #define RTL_TXCONFIG 0x40u
 #define RTL_RXCONFIG 0x44u
 #define RTL_CFG9346 0x50u
+#define RTL_CONFIG3 0x54u
 #define RTL_PHYSTATUS 0x6cu
+#define RTL_ERIDR 0x70u
+#define RTL_ERIAR 0x74u
+#define RTL_EPHYAR 0x80u
 #define RTL_TPPOLL_8125 0x90u
+#define RTL_OCPDR 0xb0u
+#define RTL_DLLPR 0xd0u
 #define RTL_RXMAXSIZE 0xdau
 #define RTL_CPLUSCMD 0xe0u
 #define RTL_INTRMITIGATE 0xe2u
 #define RTL_RDSAR_LO 0xe4u
 #define RTL_RDSAR_HI 0xe8u
 #define RTL_MTPS 0xecu
+#define RTL_MISC 0xf0u
+#define RTL_MISC_1 0xf2u
+#define RTL_RSS_CTRL_8125 0x4500u
+#define RTL_Q_NUM_CTRL_8125 0x4800u
+
+/* ERI / OCP / EPHY helpers */
+#define RTL_ERIAR_FLAG 0x80000000u
+#define RTL_ERIAR_WRITE_CMD 0x80000000u
+#define RTL_ERIAR_READ_CMD 0x00000000u
+#define RTL_ERIAR_MASK_0001 (0x1u << 12)
+#define RTL_ERIAR_MASK_0011 (0x3u << 12)
+#define RTL_ERIAR_MASK_1111 (0xfu << 12)
+#define RTL_OCPAR_FLAG 0x80000000u
+#define RTL_EPHYAR_FLAG 0x80000000u
+#define RTL_EPHYAR_WRITE_CMD 0x80000000u
+#define RTL_EPHYAR_REG_SHIFT 16
+#define RTL_EPHYAR_REG_MASK 0x1fu
+#define RTL_EPHYAR_DATA_MASK 0xffffu
+
+/* MISC / MISC_1 / DLLPR / Config3 bits */
+#define RTL_MISC_RXDV_GATED_EN (1u << 19)
+#define RTL_MISC1_PFM_D3COLD_EN (1u << 6)
+#define RTL_DLLPR_PFM_EN (1u << 6)
+#define RTL_DLLPR_TX_10M_PS_EN (1u << 7)
+#define RTL_CFG3_RDY_TO_L23 (1u << 1)
 
 /* Command register bits */
 #define RTL_CMD_TX_EN 0x04u
@@ -66,6 +100,7 @@
 #define RTL_PHYSTAT_LINK 0x02u
 
 /* TxConfig bits */
+#define RTL_TXCFG_AUTO_FIFO (1u << 7)
 #define RTL_TX_DMA_BURST (7u << 8)
 #define RTL_TX_IFG_NORMAL (3u << 24)
 
@@ -74,8 +109,14 @@
 #define RTL_RX_ACCEPT_MY_PHYS 0x02u
 #define RTL_RX_ACCEPT_MULTICAST 0x04u
 #define RTL_RX_ACCEPT_BROADCAST 0x08u
+#define RTL_RX_ACCEPT_OK_MASK 0x0fu
 #define RTL_RX_DMA_BURST (7u << 8)
+#define RTL_RX_EARLY_OFF (1u << 11)
+#define RTL_RX_PAUSE_SLOT_ON (1u << 11)
 #define RTL_RX_FIFO_THRESH (7u << 13)
+#define RTL_RX_MULTI_EN (1u << 14)
+#define RTL_RX_128_INT_EN (1u << 15)
+#define RTL_RX_FETCH_DFLT_8125 (8u << 27)
 
 /* CPlusCmd bits */
 #define RTL_CPLUS_PCI_MULRW 0x0008u
@@ -117,6 +158,9 @@ struct rtl_adapter {
     void *mmio;
     unsigned long mmio_len;
     unsigned int device_id;
+    unsigned int xid;
+    unsigned int is_8168h;
+    unsigned int is_8168_pcie;
     unsigned int is_8125;
     unsigned char mac[6];
     struct rtl_desc *tx_ring;
@@ -211,17 +255,174 @@ static void rtl_ring_tx_doorbell(struct rtl_adapter *adapter)
         rtl_w8(adapter, RTL_TPPOLL, RTL_TPPOLL_NPQ);
 }
 
+static unsigned int rtl_desc_read_opts1(const struct rtl_desc *desc)
+{
+    return *(const volatile unsigned int *)&desc->opts1;
+}
+
+static void rtl_desc_write_opts1(struct rtl_desc *desc, unsigned int value)
+{
+    *(volatile unsigned int *)&desc->opts1 = value;
+}
+
 static int rtl_reset_hw(struct rtl_adapter *adapter)
 {
     int timeout;
     rtl_irq_mask_all(adapter);
     rtl_w8(adapter, RTL_CMD, RTL_CMD_RESET);
-    for (timeout = 0; timeout < 1000; timeout++) {
+    for (timeout = 0; timeout < 100; timeout++) {
         if ((rtl_r8(adapter, RTL_CMD) & RTL_CMD_RESET) == 0u)
             return 0;
-        spk_udelay(10);
+        spk_msleep(1);
     }
     return -5;
+}
+
+static void rtl_eri_write(struct rtl_adapter *adapter, unsigned int addr,
+                          unsigned int mask, unsigned int val)
+{
+    int i;
+    rtl_w32(adapter, RTL_ERIDR, val);
+    rtl_w32(adapter, RTL_ERIAR, RTL_ERIAR_WRITE_CMD | mask | addr);
+    for (i = 0; i < 100; i++) {
+        if ((rtl_r32(adapter, RTL_ERIAR) & RTL_ERIAR_FLAG) == 0u)
+            return;
+        spk_udelay(100);
+    }
+}
+
+static unsigned int rtl_eri_read(struct rtl_adapter *adapter, unsigned int addr)
+{
+    int i;
+    rtl_w32(adapter, RTL_ERIAR, RTL_ERIAR_READ_CMD | RTL_ERIAR_MASK_1111 | addr);
+    for (i = 0; i < 100; i++) {
+        if ((rtl_r32(adapter, RTL_ERIAR) & RTL_ERIAR_FLAG) != 0u)
+            return rtl_r32(adapter, RTL_ERIDR);
+        spk_udelay(100);
+    }
+    return 0xffffffffu;
+}
+
+static void rtl_eri_set_bits(struct rtl_adapter *adapter, unsigned int addr,
+                             unsigned int bits)
+{
+    unsigned int val = rtl_eri_read(adapter, addr);
+    rtl_eri_write(adapter, addr, RTL_ERIAR_MASK_1111, val | bits);
+}
+
+static void rtl_eri_clear_bits(struct rtl_adapter *adapter, unsigned int addr,
+                               unsigned int bits)
+{
+    unsigned int val = rtl_eri_read(adapter, addr);
+    rtl_eri_write(adapter, addr, RTL_ERIAR_MASK_1111, val & ~bits);
+}
+
+static void rtl_ephy_write(struct rtl_adapter *adapter, unsigned int reg,
+                           unsigned int value)
+{
+    int i;
+    rtl_w32(adapter, RTL_EPHYAR,
+            RTL_EPHYAR_WRITE_CMD | (value & RTL_EPHYAR_DATA_MASK) |
+                ((reg & RTL_EPHYAR_REG_MASK) << RTL_EPHYAR_REG_SHIFT));
+    for (i = 0; i < 100; i++) {
+        if ((rtl_r32(adapter, RTL_EPHYAR) & RTL_EPHYAR_FLAG) == 0u)
+            break;
+        spk_udelay(10);
+    }
+    spk_udelay(10);
+}
+
+static unsigned short rtl_ephy_read(struct rtl_adapter *adapter, unsigned int reg)
+{
+    int i;
+    rtl_w32(adapter, RTL_EPHYAR,
+            (reg & RTL_EPHYAR_REG_MASK) << RTL_EPHYAR_REG_SHIFT);
+    for (i = 0; i < 100; i++) {
+        unsigned int val = rtl_r32(adapter, RTL_EPHYAR);
+        if ((val & RTL_EPHYAR_FLAG) != 0u)
+            return (unsigned short)(val & RTL_EPHYAR_DATA_MASK);
+        spk_udelay(10);
+    }
+    return 0xffffu;
+}
+
+static void rtl_mac_ocp_write(struct rtl_adapter *adapter, unsigned int reg,
+                              unsigned int data)
+{
+    rtl_w32(adapter, RTL_OCPDR, RTL_OCPAR_FLAG | (reg << 15) | (data & 0xffffu));
+}
+
+static unsigned short rtl_mac_ocp_read(struct rtl_adapter *adapter,
+                                       unsigned int reg)
+{
+    rtl_w32(adapter, RTL_OCPDR, reg << 15);
+    return (unsigned short)(rtl_r32(adapter, RTL_OCPDR) & 0xffffu);
+}
+
+static void rtl_mac_ocp_modify(struct rtl_adapter *adapter, unsigned int reg,
+                               unsigned short mask, unsigned short set)
+{
+    unsigned short data = rtl_mac_ocp_read(adapter, reg);
+    rtl_mac_ocp_write(adapter, reg, (unsigned int)((data & ~mask) | set));
+}
+
+static void rtl_hw_start_8168h_1(struct rtl_adapter *adapter)
+{
+    static const struct {
+        unsigned char reg;
+        unsigned short mask;
+        unsigned short set;
+    } ephy[] = {
+        { 0x1eu, 0x0800u, 0x0001u },
+        { 0x1du, 0x0000u, 0x0800u },
+        { 0x05u, 0xffffu, 0x2089u },
+        { 0x06u, 0xffffu, 0x5881u },
+        { 0x04u, 0xffffu, 0x854au },
+        { 0x01u, 0xffffu, 0x068bu },
+    };
+    unsigned int i;
+
+    for (i = 0; i < sizeof(ephy) / sizeof(ephy[0]); i++) {
+        unsigned short val = rtl_ephy_read(adapter, ephy[i].reg);
+        rtl_ephy_write(adapter, ephy[i].reg,
+                       (unsigned int)((val & ~ephy[i].mask) | ephy[i].set));
+    }
+
+    /* FIFO sizes (rx_stat=0x08, tx_stat=0x10, rx_dyn=0x02, tx_dyn=0x06) */
+    rtl_eri_write(adapter, 0xc8u, RTL_ERIAR_MASK_1111, (0x08u << 16) | 0x02u);
+    rtl_eri_write(adapter, 0xe8u, RTL_ERIAR_MASK_1111, (0x10u << 16) | 0x06u);
+    /* Pause flow-control thresholds (0x38, 0x48) */
+    rtl_eri_write(adapter, 0xccu, RTL_ERIAR_MASK_0001, 0x38u);
+    rtl_eri_write(adapter, 0xd0u, RTL_ERIAR_MASK_0001, 0x48u);
+
+    /* Reset packet filter and program EXGMAC defaults */
+    rtl_eri_clear_bits(adapter, 0xdcu, 1u);
+    rtl_eri_set_bits(adapter, 0xdcu, 1u | 0x001cu);
+    rtl_eri_write(adapter, 0x5f0u, RTL_ERIAR_MASK_0011, 0x4f87u);
+
+    /* Crucial on real RTL8168H: ungate RX data-valid after UEFI/BIOS boot */
+    rtl_w32(adapter, RTL_MISC, rtl_r32(adapter, RTL_MISC) & ~RTL_MISC_RXDV_GATED_EN);
+
+    rtl_eri_write(adapter, 0xc0u, RTL_ERIAR_MASK_0011, 0x0000u);
+    rtl_eri_write(adapter, 0xb8u, RTL_ERIAR_MASK_0011, 0x0000u);
+
+    rtl_w8(adapter, RTL_DLLPR,
+           (unsigned char)(rtl_r8(adapter, RTL_DLLPR) &
+                           ~(RTL_DLLPR_PFM_EN | RTL_DLLPR_TX_10M_PS_EN)));
+    rtl_w8(adapter, RTL_MISC_1,
+           (unsigned char)(rtl_r8(adapter, RTL_MISC_1) & ~RTL_MISC1_PFM_D3COLD_EN));
+    rtl_eri_clear_bits(adapter, 0x1b0u, 1u << 12);
+    rtl_w8(adapter, RTL_CONFIG3,
+           (unsigned char)(rtl_r8(adapter, RTL_CONFIG3) & ~RTL_CFG3_RDY_TO_L23));
+
+    rtl_mac_ocp_modify(adapter, 0xe056u, 0x00f0u, 0x0000u);
+    rtl_mac_ocp_modify(adapter, 0xe052u, 0x6000u, 0x8008u);
+    rtl_mac_ocp_modify(adapter, 0xe0d6u, 0x01ffu, 0x017fu);
+    rtl_mac_ocp_modify(adapter, 0xd420u, 0x0fffu, 0x047fu);
+    rtl_mac_ocp_write(adapter, 0xe63eu, 0x0001u);
+    rtl_mac_ocp_write(adapter, 0xe63eu, 0x0000u);
+    rtl_mac_ocp_write(adapter, 0xc094u, 0x0000u);
+    rtl_mac_ocp_write(adapter, 0xc09eu, 0x0000u);
 }
 
 static void rtl_read_mac(struct rtl_adapter *adapter, unsigned int slot)
@@ -336,9 +537,9 @@ static void rtl_clean_tx(struct rtl_adapter *adapter)
     unsigned int freed = 0u;
     while (adapter->tx_tail != adapter->tx_head) {
         struct rtl_desc *desc = &adapter->tx_ring[adapter->tx_tail];
-        if ((desc->opts1 & RTL_DESC_OWN) != 0u)
+        if ((rtl_desc_read_opts1(desc) & RTL_DESC_OWN) != 0u)
             break;
-        desc->opts1 = 0u;
+        rtl_desc_write_opts1(desc, 0u);
         desc->opts2 = 0u;
         adapter->tx_tail = (adapter->tx_tail + 1u) % RTL_RING_COUNT;
         freed++;
@@ -353,7 +554,7 @@ static int rtl_clean_rx(struct rtl_adapter *adapter, int budget)
     while (processed < budget) {
         unsigned int idx = adapter->rx_clean;
         struct rtl_desc *desc = &adapter->rx_ring[idx];
-        unsigned int opts1 = desc->opts1;
+        unsigned int opts1 = rtl_desc_read_opts1(desc);
         unsigned int eor = (idx == RTL_RING_COUNT - 1u) ? RTL_DESC_EOR : 0u;
 
         if ((opts1 & RTL_DESC_OWN) != 0u)
@@ -387,7 +588,7 @@ static int rtl_clean_rx(struct rtl_adapter *adapter, int budget)
         desc->addr = adapter->rx_buffers_dma + (unsigned long long)idx * RTL_BUF_SIZE;
         desc->opts2 = 0u;
         spk_mb();
-        desc->opts1 = RTL_DESC_OWN | eor | RTL_BUF_SIZE;
+        rtl_desc_write_opts1(desc, RTL_DESC_OWN | eor | RTL_BUF_SIZE);
 
         adapter->rx_clean = (idx + 1u) % RTL_RING_COUNT;
         processed++;
@@ -469,29 +670,45 @@ static void rtl_release_irq(struct rtl_adapter *adapter)
     adapter->irq_mode = 0u;
 }
 
+static void rtl_init_rxcfg(struct rtl_adapter *adapter)
+{
+    unsigned int rcr;
+    if (adapter->is_8125)
+        rcr = RTL_RX_FETCH_DFLT_8125 | RTL_RX_DMA_BURST | RTL_RX_PAUSE_SLOT_ON;
+    else if (adapter->is_8168h)
+        rcr = RTL_RX_128_INT_EN | RTL_RX_MULTI_EN | RTL_RX_DMA_BURST | RTL_RX_EARLY_OFF;
+    else if (adapter->is_8168_pcie)
+        rcr = RTL_RX_128_INT_EN | RTL_RX_MULTI_EN | RTL_RX_DMA_BURST;
+    else
+        rcr = RTL_RX_FIFO_THRESH | RTL_RX_DMA_BURST;
+    rtl_w32(adapter, RTL_RXCONFIG, rcr);
+}
+
 static void rtl_set_rx_mode(struct spk_netdev *netdev)
 {
     struct rtl_adapter *adapter = spk_netdev_priv(netdev);
     unsigned int flags = spk_netdev_get_flags(netdev);
-    unsigned int rcr = RTL_RX_ACCEPT_BROADCAST | RTL_RX_ACCEPT_MULTICAST |
-                       RTL_RX_ACCEPT_MY_PHYS | RTL_RX_DMA_BURST |
-                       RTL_RX_FIFO_THRESH;
+    unsigned int rx_mode = RTL_RX_ACCEPT_BROADCAST | RTL_RX_ACCEPT_MULTICAST |
+                           RTL_RX_ACCEPT_MY_PHYS;
     unsigned int mar = 0xffffffffu;
+    unsigned int rcr;
 
     if (flags & IFF_PROMISC) {
-        rcr |= RTL_RX_ACCEPT_ALL_PHYS;
+        rx_mode |= RTL_RX_ACCEPT_ALL_PHYS;
     } else if ((flags & IFF_ALLMULTI) == 0u) {
         mar = 0xffffffffu;
     }
     rtl_w32(adapter, RTL_MAR0, mar);
     rtl_w32(adapter, RTL_MAR4, mar);
-    rtl_w32(adapter, RTL_RXCONFIG, rcr);
+    rcr = rtl_r32(adapter, RTL_RXCONFIG);
+    rtl_w32(adapter, RTL_RXCONFIG, (rcr & ~RTL_RX_ACCEPT_OK_MASK) | rx_mode);
 }
 
 static int rtl_open(struct spk_netdev *netdev)
 {
     struct rtl_adapter *adapter = spk_netdev_priv(netdev);
     unsigned short cplus;
+    unsigned int txcfg;
 
     if (adapter->opened)
         return 0;
@@ -506,12 +723,29 @@ static int rtl_open(struct spk_netdev *netdev)
 
     cplus = rtl_r16(adapter, RTL_CPLUSCMD);
     cplus &= (unsigned short)~(RTL_CPLUS_RX_VLAN | RTL_CPLUS_RX_CSUM);
-    cplus |= RTL_CPLUS_PCI_MULRW;
+    if (!adapter->is_8168_pcie && !adapter->is_8125)
+        cplus |= RTL_CPLUS_PCI_MULRW;
     rtl_w16(adapter, RTL_CPLUSCMD, cplus);
     rtl_w16(adapter, RTL_INTRMITIGATE, 0u);
 
+    if (adapter->is_8125) {
+        rtl_w8(adapter, RTL_INT_CFG0_8125, 0x00u);
+        rtl_w32(adapter, RTL_RSS_CTRL_8125, 0x00u);
+        rtl_w16(adapter, RTL_Q_NUM_CTRL_8125, 0x00u);
+        rtl_w8(adapter, RTL_CONFIG3,
+               (unsigned char)(rtl_r8(adapter, RTL_CONFIG3) & ~RTL_CFG3_RDY_TO_L23));
+    } else if (adapter->is_8168h) {
+        rtl_w8(adapter, RTL_MTPS, RTL_MTPS_EARLY_SIZE);
+        rtl_hw_start_8168h_1(adapter);
+    } else {
+        rtl_w8(adapter, RTL_MTPS,
+               adapter->is_8168_pcie ? RTL_MTPS_EARLY_SIZE : RTL_MTPS_TX_PACKET_MAX);
+        if (adapter->is_8168_pcie)
+            rtl_w32(adapter, RTL_MISC,
+                    rtl_r32(adapter, RTL_MISC) & ~RTL_MISC_RXDV_GATED_EN);
+    }
+
     rtl_w16(adapter, RTL_RXMAXSIZE, RTL_RX_MAX_SIZE);
-    rtl_w8(adapter, RTL_MTPS, 0x3bu);
 
     /* Program descriptor ring DMA base addresses (high before low on 64-bit) */
     rtl_w32(adapter, RTL_THPDS_HI, 0u);
@@ -521,11 +755,17 @@ static int rtl_open(struct spk_netdev *netdev)
     rtl_w32(adapter, RTL_RDSAR_HI, (unsigned int)(adapter->rx_ring_dma >> 32));
     rtl_w32(adapter, RTL_RDSAR_LO, (unsigned int)adapter->rx_ring_dma);
 
-    /* Enable TX/RX engines before configuring TxConfig/RxConfig */
-    rtl_w8(adapter, RTL_CMD, RTL_CMD_TX_EN | RTL_CMD_RX_EN);
-    rtl_w32(adapter, RTL_TXCONFIG, RTL_TX_DMA_BURST | RTL_TX_IFG_NORMAL);
-    rtl_set_rx_mode(netdev);
     rtl_w8(adapter, RTL_CFG9346, RTL_CFG9346_LOCK);
+    (void)rtl_r8(adapter, RTL_CMD); /* PCI write commit */
+
+    /* Enable TX/RX engines, then init RxConfig / TxConfig / acceptance mask */
+    rtl_w8(adapter, RTL_CMD, RTL_CMD_TX_EN | RTL_CMD_RX_EN);
+    rtl_init_rxcfg(adapter);
+    txcfg = RTL_TX_DMA_BURST | RTL_TX_IFG_NORMAL;
+    if (adapter->is_8168h)
+        txcfg |= RTL_TXCFG_AUTO_FIFO;
+    rtl_w32(adapter, RTL_TXCONFIG, txcfg);
+    rtl_set_rx_mode(netdev);
 
     (void)rtl_irq_read_ack(adapter);
     adapter->opened = 1u;
@@ -595,7 +835,7 @@ static int rtl_start_xmit(struct spk_netdev *netdev, struct spk_skb *skb)
     desc->addr = adapter->tx_buffers_dma + (unsigned long long)next * RTL_BUF_SIZE;
     desc->opts2 = 0u;
     spk_mb();
-    desc->opts1 = RTL_DESC_OWN | RTL_DESC_FS | RTL_DESC_LS | eor | tx_len;
+    rtl_desc_write_opts1(desc, RTL_DESC_OWN | RTL_DESC_FS | RTL_DESC_LS | eor | tx_len);
     spk_mb();
 
     adapter->tx_head = (next + 1u) % RTL_RING_COUNT;
@@ -692,6 +932,12 @@ static int rtl_probe(struct spk_pci_device *pci)
         spk_pr_err(RTL_DRIVER_NAME ": hardware reset timeout\n");
         goto fail;
     }
+    adapter->xid = (rtl_r32(adapter, RTL_TXCONFIG) >> 20) & 0xfcfu;
+    adapter->is_8168h = (adapter->xid == 0x541u || adapter->xid == 0x6c0u);
+    adapter->is_8168_pcie = (adapter->device_id == 0x8168u ||
+                             adapter->device_id == 0x8161u ||
+                             adapter->device_id == 0x8162u ||
+                             adapter->device_id == 0x8136u);
     rtl_read_mac(adapter, slot);
 
     adapter->netdev =
@@ -704,8 +950,10 @@ static int rtl_probe(struct spk_pci_device *pci)
     if (spk_netdev_register(adapter->netdev) != 0)
         goto fail;
 
-    spk_printk(RTL_DRIVER_NAME ": attached Realtek 0x%04x MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
-               adapter->device_id, adapter->mac[0], adapter->mac[1],
+    spk_printk(RTL_DRIVER_NAME ": attached Realtek 0x%04x xid 0x%03x%s MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+               adapter->device_id, adapter->xid,
+               adapter->is_8168h ? " (8168H)" : (adapter->is_8125 ? " (8125)" : ""),
+               adapter->mac[0], adapter->mac[1],
                adapter->mac[2], adapter->mac[3], adapter->mac[4],
                adapter->mac[5]);
     return 0;

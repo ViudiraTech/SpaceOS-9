@@ -571,14 +571,34 @@ impl NetlinkSocket {
     }
 
     pub fn receive(&self, dontwait: bool) -> Result<(u32, u32, Vec<u8>), VfsError> {
+        self.receive_flags(dontwait, false)
+    }
+
+    pub fn receive_flags(
+        &self,
+        dontwait: bool,
+        peek: bool,
+    ) -> Result<(u32, u32, Vec<u8>), VfsError> {
         loop {
             let seen = self.events.load(core::sync::atomic::Ordering::Acquire);
             let resume = {
                 let mut state = self.state.lock();
-                if let Some(error) = state.error.take() {
+                if let Some(error) = if peek {
+                    state.error
+                } else {
+                    state.error.take()
+                } {
                     return Err(errno_to_error(error));
                 }
-                if let Some(datagram) = state.queue.pop_front() {
+                if peek {
+                    if let Some(datagram) = state.queue.front() {
+                        return Ok((
+                            datagram.sender,
+                            group_mask(datagram.dst_group),
+                            datagram.payload.clone(),
+                        ));
+                    }
+                } else if let Some(datagram) = state.queue.pop_front() {
                     state.rmem = state.rmem.saturating_sub(datagram.charge());
                     return Ok((
                         datagram.sender,
@@ -650,11 +670,21 @@ impl NetlinkSocket {
             Ok(false) => done = Some(0),
             Err(error) => done = Some(error),
         }
+        // Deliver NLMSG_DONE in its own datagram after a non-empty chunk,
+        // matching Linux `netlink_dump()` so callers that break early out of
+        // the message loop (e.g. fastfetch on metric 0) still see NLMSG_DONE
+        // on their next recv instead of blocking forever.
         if let Some(status) = done {
             let end = msg::build_done(&pending.request, status);
-            ctx.buffer.extend_from_slice(&end);
+            if ctx.buffer.is_empty() {
+                let _ = enqueue(&self.arc(), 0, 0, end, true);
+            } else {
+                let _ = enqueue(&self.arc(), 0, 0, ctx.buffer, true);
+                let _ = enqueue(&self.arc(), 0, 0, end, true);
+            }
+        } else {
+            let _ = enqueue(&self.arc(), 0, 0, ctx.buffer, true);
         }
-        let _ = enqueue(&self.arc(), 0, 0, ctx.buffer, true);
         let mut state = self.state.lock();
         state.dumping = false;
         if again {

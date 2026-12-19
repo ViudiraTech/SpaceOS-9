@@ -982,6 +982,74 @@ pub fn sync_all() -> Result<usize, VfsError> {
     }
 }
 
+/// Write back all dirty cached pages belonging to `dev_id` that have a
+/// registered [`PageWriteback`] hook. Returns the number of pages written back.
+pub fn sync_device(dev_id: u64) -> Result<usize, VfsError> {
+    let targets: Vec<(u64, Arc<dyn PageWriteback>)> = {
+        let cache = PAGE_CACHE.lock();
+        cache
+            .writebacks
+            .range((dev_id, 0)..=(dev_id, u64::MAX))
+            .map(|(&(_, ino), flusher)| (ino, flusher.clone()))
+            .collect()
+    };
+
+    let mut total = 0usize;
+    let mut first_err: Option<VfsError> = None;
+    for (ino, flusher) in targets {
+        match sync_inode(dev_id, ino, &mut |idx, data| flusher.write_page(idx, data)) {
+            Ok(n) => total += n,
+            Err(err) if first_err.is_none() => first_err = Some(err),
+            Err(_) => {}
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(total),
+    }
+}
+
+/// Drop all cached pages, readahead entries, and writeback hooks for `dev_id`.
+///
+/// Releases the underlying PMM frames outside the cache lock.
+pub fn invalidate_device(dev_id: u64) -> usize {
+    let frames: Vec<u64> = {
+        let mut cache = PAGE_CACHE.lock();
+        let lo = PageKey::new(dev_id, 0, 0);
+        let hi = PageKey::new(dev_id, u64::MAX, u64::MAX);
+        let keys: Vec<PageKey> = cache.pages.range(lo..=hi).map(|(&k, _)| k).collect();
+        let mut released = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(phys) = cache.remove_entry(key) {
+                released.push(phys);
+            }
+        }
+        let ra_keys: Vec<(u64, u64)> = cache
+            .readahead
+            .range((dev_id, 0)..=(dev_id, u64::MAX))
+            .map(|(&k, _)| k)
+            .collect();
+        for k in ra_keys {
+            cache.readahead.remove(&k);
+        }
+        let wb_keys: Vec<(u64, u64)> = cache
+            .writebacks
+            .range((dev_id, 0)..=(dev_id, u64::MAX))
+            .map(|(&k, _)| k)
+            .collect();
+        for k in wb_keys {
+            cache.writebacks.remove(&k);
+        }
+        released
+    };
+
+    let count = frames.len();
+    for phys in frames {
+        let _ = pmm::release(phys, 1);
+    }
+    count
+}
+
 /// Drop all cached pages for `(dev_id, ino)` and release their PMM frames.
 ///
 /// Returns the number of pages invalidated.

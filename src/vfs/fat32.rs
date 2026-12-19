@@ -18,9 +18,20 @@ use super::{
 };
 use crate::{
     block::{self, BlockDevice, SECTOR_SIZE},
+    mm::page_cache,
     sync::SpinLock,
 };
-use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::String,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NEXT_FAT_CACHE_DEV_ID: AtomicU64 = AtomicU64::new(0xFA32_0000_0000_0000);
 
 const FAT_EOC: u32 = 0x0FFF_FFF8;
 const FAT_MARK_EOC: u32 = 0x0FFF_FFFF;
@@ -128,6 +139,7 @@ pub fn format_fat32(dev: &Arc<dyn BlockDevice>, label: &str) -> Result<(), VfsEr
 
 struct Fat32Volume {
     dev_id: usize,
+    cache_dev_id: u64,
     dev: Arc<dyn BlockDevice>,
     sectors_per_cluster: u32,
     bytes_per_cluster: usize,
@@ -137,6 +149,27 @@ struct Fat32Volume {
     root_cluster: u32,
     first_data_sector: u32,
     total_clusters: u32,
+    nodes: SpinLock<BTreeMap<u64, Weak<Fat32NodeShared>>>,
+}
+
+impl Drop for Fat32Volume {
+    fn drop(&mut self) {
+        page_cache::invalidate_device(self.cache_dev_id);
+    }
+}
+
+struct Fat32PageWriteback {
+    vol: Weak<Fat32Volume>,
+    shared: Arc<Fat32NodeShared>,
+}
+
+impl page_cache::PageWriteback for Fat32PageWriteback {
+    fn write_page(&self, index: u64, data: &[u8; page_cache::PAGE_SIZE]) -> Result<(), VfsError> {
+        let Some(vol) = self.vol.upgrade() else {
+            return Ok(());
+        };
+        vol.write_page_raw(&self.shared, index, data)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -423,6 +456,125 @@ impl Fat32Volume {
         }
         Ok(())
     }
+
+    fn shared_node(&self, ino: u64, init: Fat32NodeMeta) -> Arc<Fat32NodeShared> {
+        let mut nodes = self.nodes.lock();
+        if let Some(existing) = nodes.get(&ino).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let shared = Arc::new(Fat32NodeShared {
+            meta: SpinLock::new(init),
+            chain: SpinLock::new(None),
+            wb_registered: AtomicBool::new(false),
+        });
+        nodes.insert(ino, Arc::downgrade(&shared));
+        shared
+    }
+
+    fn cached_chain(
+        &self,
+        shared: &Fat32NodeShared,
+        first_cluster: u32,
+    ) -> Result<Arc<Vec<u32>>, VfsError> {
+        let mut cache = shared.chain.lock();
+        if let Some(chain) = cache.as_ref() {
+            return Ok(chain.clone());
+        }
+        let chain = Arc::new(self.cluster_chain(first_cluster)?);
+        *cache = Some(chain.clone());
+        Ok(chain)
+    }
+
+    fn read_page_raw(
+        &self,
+        shared: &Fat32NodeShared,
+        page_idx: u64,
+        out: &mut [u8; page_cache::PAGE_SIZE],
+    ) -> Result<usize, VfsError> {
+        let offset = page_idx
+            .checked_mul(page_cache::PAGE_SIZE as u64)
+            .ok_or(VfsError::InvalidArgument)?;
+        out.fill(0);
+        let (file_size, first_cluster) = {
+            let m = shared.meta.lock();
+            (u64::from(m.size), m.first_cluster)
+        };
+        if offset >= file_size || first_cluster < 2 {
+            return Ok(0);
+        }
+        let to_read = (file_size - offset).min(page_cache::PAGE_SIZE as u64) as usize;
+        let chain = self.cached_chain(shared, first_cluster)?;
+        let bpc = self.bytes_per_cluster;
+        let mut cluster_buf = vec![0u8; bpc];
+        let mut done = 0usize;
+        while done < to_read {
+            let cur_off = (offset as usize) + done;
+            let clus_idx = cur_off / bpc;
+            let clus_off = cur_off % bpc;
+            if clus_idx >= chain.len() {
+                break;
+            }
+            self.read_cluster(chain[clus_idx], &mut cluster_buf)?;
+            let chunk = (bpc - clus_off).min(to_read - done);
+            out[done..done + chunk].copy_from_slice(&cluster_buf[clus_off..clus_off + chunk]);
+            done += chunk;
+        }
+        Ok(done)
+    }
+
+    fn write_page_raw(
+        &self,
+        shared: &Fat32NodeShared,
+        page_idx: u64,
+        data: &[u8; page_cache::PAGE_SIZE],
+    ) -> Result<(), VfsError> {
+        let offset = page_idx
+            .checked_mul(page_cache::PAGE_SIZE as u64)
+            .ok_or(VfsError::InvalidArgument)?;
+        let mut m = shared.meta.lock();
+        let file_size = u64::from(m.size);
+        if offset >= file_size {
+            return Ok(());
+        }
+        let write_len = (file_size - offset).min(page_cache::PAGE_SIZE as u64) as usize;
+        let end_pos = (offset as usize)
+            .checked_add(write_len)
+            .ok_or(VfsError::NoSpace)?;
+
+        let old_first = m.first_cluster;
+        if m.first_cluster < 2 {
+            m.first_cluster = self.alloc_cluster(None)?;
+        }
+        let bpc = self.bytes_per_cluster;
+        let needed_clusters = end_pos.div_ceil(bpc).max(1);
+        let mut chain = self.cluster_chain(m.first_cluster)?;
+        while chain.len() < needed_clusters {
+            let last = chain.last().copied();
+            let next = self.alloc_cluster(last)?;
+            chain.push(next);
+        }
+
+        let mut cluster_buf = vec![0u8; bpc];
+        let mut done = 0usize;
+        while done < write_len {
+            let cur_off = (offset as usize) + done;
+            let clus_idx = cur_off / bpc;
+            let clus_off = cur_off % bpc;
+            let chunk = (bpc - clus_off).min(write_len - done);
+            if clus_off != 0 || chunk != bpc {
+                self.read_cluster(chain[clus_idx], &mut cluster_buf)?;
+            }
+            cluster_buf[clus_off..clus_off + chunk].copy_from_slice(&data[done..done + chunk]);
+            self.write_cluster(chain[clus_idx], &cluster_buf)?;
+            done += chunk;
+        }
+
+        if m.dir_cluster >= 2 && (m.first_cluster != old_first || m.size > 0) {
+            self.update_dir_entry_meta(m.dir_cluster, m.dir_offset, m.first_cluster, m.size)?;
+        }
+        *shared.chain.lock() = None;
+        Ok(())
+    }
 }
 
 fn decode_short_name(raw_11: &[u8], nt_res: u8) -> String {
@@ -556,24 +708,32 @@ struct Fat32NodeMeta {
     dir_offset: usize,
 }
 
+struct Fat32NodeShared {
+    meta: SpinLock<Fat32NodeMeta>,
+    chain: SpinLock<Option<Arc<Vec<u32>>>>,
+    wb_registered: AtomicBool,
+}
+
 pub struct Fat32Inode {
     vol: Arc<Fat32Volume>,
     ino: u64,
     kind: InodeKind,
     attr: u8,
-    meta: SpinLock<Fat32NodeMeta>,
-    chain: SpinLock<Option<Arc<Vec<u32>>>>,
+    shared: Arc<Fat32NodeShared>,
 }
 
 impl Fat32Inode {
-    fn cached_chain(&self, first_cluster: u32) -> Result<Arc<Vec<u32>>, VfsError> {
-        let mut cache = self.chain.lock();
-        if let Some(chain) = cache.as_ref() {
-            return Ok(chain.clone());
+    fn ensure_writeback(&self) {
+        if !self.shared.wb_registered.swap(true, Ordering::AcqRel) {
+            page_cache::register_writeback(
+                self.vol.cache_dev_id,
+                self.ino,
+                Arc::new(Fat32PageWriteback {
+                    vol: Arc::downgrade(&self.vol),
+                    shared: self.shared.clone(),
+                }),
+            );
         }
-        let chain = Arc::new(self.vol.cluster_chain(first_cluster)?);
-        *cache = Some(chain.clone());
-        Ok(chain)
     }
 
     fn from_record(vol: Arc<Fat32Volume>, rec: &ParsedDirRecord) -> Arc<Self> {
@@ -582,26 +742,29 @@ impl Fat32Inode {
         } else {
             InodeKind::Regular
         };
-        let ino = ((u64::from(rec.dir_cluster)) << 16) | (rec.dir_offset as u64);
-        Arc::new(Self {
-            vol,
-            ino: ino.max(3),
-            kind,
-            attr: rec.attr,
-            meta: SpinLock::new(Fat32NodeMeta {
+        let ino = (((u64::from(rec.dir_cluster)) << 16) | (rec.dir_offset as u64)).max(3);
+        let shared = vol.shared_node(
+            ino,
+            Fat32NodeMeta {
                 first_cluster: rec.first_cluster,
                 size: rec.size,
                 dir_cluster: rec.dir_cluster,
                 dir_offset: rec.dir_offset,
-            }),
-            chain: SpinLock::new(None),
+            },
+        );
+        Arc::new(Self {
+            vol,
+            ino,
+            kind,
+            attr: rec.attr,
+            shared,
         })
     }
 }
 
 impl Inode for Fat32Inode {
     fn metadata(&self) -> Result<Stat, VfsError> {
-        let m = self.meta.lock();
+        let m = self.shared.meta.lock();
         let mode = if self.kind == InodeKind::Directory {
             0o755
         } else if (self.attr & ATTR_READ_ONLY) != 0 {
@@ -621,106 +784,95 @@ impl Inode for Fat32Inode {
         if self.kind == InodeKind::Directory {
             return Err(VfsError::IsADirectory);
         }
-        let (file_size, first_cluster) = {
-            let m = self.meta.lock();
-            (u64::from(m.size), m.first_cluster)
-        };
-        if offset >= file_size || buf.is_empty() || first_cluster < 2 {
-            return Ok(0);
-        }
-
-        let to_read = (file_size - offset).min(buf.len() as u64) as usize;
-        let chain = self.cached_chain(first_cluster)?;
-        let bpc = self.vol.bytes_per_cluster;
-        let mut cluster_buf = vec![0u8; bpc];
-        let mut done = 0usize;
-
-        while done < to_read {
-            let cur_off = (offset as usize) + done;
-            let clus_idx = cur_off / bpc;
-            let clus_off = cur_off % bpc;
-            if clus_idx >= chain.len() {
-                break;
-            }
-            self.vol.read_cluster(chain[clus_idx], &mut cluster_buf)?;
-            let chunk = (bpc - clus_off).min(to_read - done);
-            buf[done..done + chunk].copy_from_slice(&cluster_buf[clus_off..clus_off + chunk]);
-            done += chunk;
-        }
-        Ok(done)
+        let file_size = u64::from(self.shared.meta.lock().size);
+        page_cache::read_at(
+            self.vol.cache_dev_id,
+            self.ino,
+            file_size,
+            offset,
+            buf,
+            &mut |page_idx, out| self.vol.read_page_raw(&self.shared, page_idx, out),
+        )
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
         if self.kind == InodeKind::Directory {
             return Err(VfsError::IsADirectory);
         }
+        if self.vol.dev.info().read_only || (self.attr & ATTR_READ_ONLY) != 0 {
+            return Err(VfsError::ReadOnlyFs);
+        }
         if buf.is_empty() {
             return Ok(0);
         }
-
-        let mut m = self.meta.lock();
         let end_pos = (offset as usize)
             .checked_add(buf.len())
             .ok_or(VfsError::NoSpace)?;
         if end_pos > u32::MAX as usize {
             return Err(VfsError::NoSpace);
         }
-
-        if m.first_cluster < 2 {
-            m.first_cluster = self.vol.alloc_cluster(None)?;
-        }
-
-        let bpc = self.vol.bytes_per_cluster;
-        let needed_clusters = end_pos.div_ceil(bpc).max(1);
-        let mut chain = self.vol.cluster_chain(m.first_cluster)?;
-        while chain.len() < needed_clusters {
-            let last = chain.last().copied();
-            let next = self.vol.alloc_cluster(last)?;
-            chain.push(next);
-        }
-
-        let mut cluster_buf = vec![0u8; bpc];
-        let mut done = 0usize;
-        while done < buf.len() {
-            let cur_off = (offset as usize) + done;
-            let clus_idx = cur_off / bpc;
-            let clus_off = cur_off % bpc;
-            let chunk = (bpc - clus_off).min(buf.len() - done);
-
-            if clus_off != 0 || chunk != bpc {
-                self.vol.read_cluster(chain[clus_idx], &mut cluster_buf)?;
+        self.ensure_writeback();
+        let (old_size, extended) = {
+            let mut m = self.shared.meta.lock();
+            let old = m.size;
+            let ext = (end_pos as u32) > old;
+            if ext {
+                m.size = end_pos as u32;
             }
-            cluster_buf[clus_off..clus_off + chunk].copy_from_slice(&buf[done..done + chunk]);
-            self.vol.write_cluster(chain[clus_idx], &cluster_buf)?;
-            done += chunk;
+            (old, ext)
+        };
+        let res = page_cache::write_at(
+            self.vol.cache_dev_id,
+            self.ino,
+            offset,
+            buf,
+            &mut |page_idx, out| self.vol.read_page_raw(&self.shared, page_idx, out),
+            &mut |page_idx, data| self.vol.write_page_raw(&self.shared, page_idx, data),
+        );
+        let written = match res {
+            Ok(n) => n,
+            Err(err) => {
+                if extended {
+                    let mut m = self.shared.meta.lock();
+                    if m.size == end_pos as u32 {
+                        m.size = old_size;
+                    }
+                }
+                return Err(err);
+            }
+        };
+        if extended && written < buf.len() {
+            let actual = old_size.max((offset + written as u64) as u32);
+            let mut m = self.shared.meta.lock();
+            if m.size == end_pos as u32 {
+                m.size = actual;
+            }
         }
-
-        if end_pos as u32 > m.size {
-            m.size = end_pos as u32;
-        }
-        if m.dir_cluster >= 2 {
-            self.vol
-                .update_dir_entry_meta(m.dir_cluster, m.dir_offset, m.first_cluster, m.size)?;
-        }
-        *self.chain.lock() = None;
-        Ok(done)
+        Ok(written)
     }
 
     fn truncate(&self, size: u64) -> Result<(), VfsError> {
         if self.kind == InodeKind::Directory {
             return Err(VfsError::IsADirectory);
         }
-        let mut m = self.meta.lock();
-        if size == 0 && m.first_cluster >= 2 {
-            self.vol.free_chain(m.first_cluster)?;
-            m.first_cluster = 0;
+        let old_size = {
+            let mut m = self.shared.meta.lock();
+            let old = u64::from(m.size);
+            if size == 0 && m.first_cluster >= 2 {
+                self.vol.free_chain(m.first_cluster)?;
+                m.first_cluster = 0;
+            }
+            m.size = size as u32;
+            if m.dir_cluster >= 2 {
+                self.vol
+                    .update_dir_entry_meta(m.dir_cluster, m.dir_offset, m.first_cluster, m.size)?;
+            }
+            *self.shared.chain.lock() = None;
+            old
+        };
+        if size < old_size {
+            page_cache::truncate_inode(self.vol.cache_dev_id, self.ino, size);
         }
-        m.size = size as u32;
-        if m.dir_cluster >= 2 {
-            self.vol
-                .update_dir_entry_meta(m.dir_cluster, m.dir_offset, m.first_cluster, m.size)?;
-        }
-        *self.chain.lock() = None;
         Ok(())
     }
 
@@ -728,7 +880,7 @@ impl Inode for Fat32Inode {
         if self.kind != InodeKind::Directory {
             return Err(VfsError::NotADirectory);
         }
-        let dir_cluster = self.meta.lock().first_cluster;
+        let dir_cluster = self.shared.meta.lock().first_cluster;
         let records = self.vol.parse_directory(dir_cluster)?;
         for rec in &records {
             if rec.name.eq_ignore_ascii_case(name) {
@@ -745,7 +897,7 @@ impl Inode for Fat32Inode {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(VfsError::InvalidArgument);
         }
-        let dir_cluster = self.meta.lock().first_cluster;
+        let dir_cluster = self.shared.meta.lock().first_cluster;
         let records = self.vol.parse_directory(dir_cluster)?;
         if records.iter().any(|r| r.name.eq_ignore_ascii_case(name)) {
             return Err(VfsError::AlreadyExists);
@@ -801,7 +953,7 @@ impl Inode for Fat32Inode {
         if self.kind != InodeKind::Directory {
             return Err(VfsError::NotADirectory);
         }
-        let dir_cluster = self.meta.lock().first_cluster;
+        let dir_cluster = self.shared.meta.lock().first_cluster;
         let records = self.vol.parse_directory(dir_cluster)?;
         let rec = records
             .iter()
@@ -810,6 +962,10 @@ impl Inode for Fat32Inode {
         if (rec.attr & ATTR_DIRECTORY) != 0 {
             return Err(VfsError::IsADirectory);
         }
+        let ino = (((u64::from(rec.dir_cluster)) << 16) | (rec.dir_offset as u64)).max(3);
+        page_cache::unregister_writeback(self.vol.cache_dev_id, ino);
+        page_cache::invalidate_inode(self.vol.cache_dev_id, ino);
+        self.vol.nodes.lock().remove(&ino);
         if rec.first_cluster >= 2 {
             self.vol.free_chain(rec.first_cluster)?;
         }
@@ -820,7 +976,7 @@ impl Inode for Fat32Inode {
         if self.kind != InodeKind::Directory {
             return Err(VfsError::NotADirectory);
         }
-        let dir_cluster = self.meta.lock().first_cluster;
+        let dir_cluster = self.shared.meta.lock().first_cluster;
         let records = self.vol.parse_directory(dir_cluster)?;
         let rec = records
             .iter()
@@ -843,7 +999,7 @@ impl Inode for Fat32Inode {
         if self.kind != InodeKind::Directory {
             return Err(VfsError::NotADirectory);
         }
-        let dir_cluster = self.meta.lock().first_cluster;
+        let dir_cluster = self.shared.meta.lock().first_cluster;
         let records = self.vol.parse_directory(dir_cluster)?;
         let mut entries = Vec::new();
 
@@ -879,6 +1035,9 @@ impl Inode for Fat32Inode {
     }
 
     fn sync(&self) -> Result<(), VfsError> {
+        if self.kind == InodeKind::Regular {
+            page_cache::sync_inode_registered(self.vol.cache_dev_id, self.ino)?;
+        }
         block::cache::record_flush();
         self.vol.dev.flush().map_err(|_| VfsError::IoError)
     }
@@ -935,6 +1094,7 @@ impl Fat32Fs {
 
         let vol = Arc::new(Fat32Volume {
             dev_id,
+            cache_dev_id: NEXT_FAT_CACHE_DEV_ID.fetch_add(1, Ordering::Relaxed),
             dev,
             sectors_per_cluster,
             bytes_per_cluster: (sectors_per_cluster as usize) * SECTOR_SIZE,
@@ -944,20 +1104,24 @@ impl Fat32Fs {
             root_cluster,
             first_data_sector,
             total_clusters,
+            nodes: SpinLock::new(BTreeMap::new()),
         });
 
+        let root_shared = vol.shared_node(
+            2,
+            Fat32NodeMeta {
+                first_cluster: root_cluster,
+                size: 0,
+                dir_cluster: 0,
+                dir_offset: 0,
+            },
+        );
         let root = Arc::new(Fat32Inode {
             vol: vol.clone(),
             ino: 2,
             kind: InodeKind::Directory,
             attr: ATTR_DIRECTORY,
-            meta: SpinLock::new(Fat32NodeMeta {
-                first_cluster: root_cluster,
-                size: 0,
-                dir_cluster: 0,
-                dir_offset: 0,
-            }),
-            chain: SpinLock::new(None),
+            shared: root_shared,
         });
 
         Ok(Arc::new(Self { vol, root }))
@@ -987,6 +1151,7 @@ impl FileSystem for Fat32Fs {
     }
 
     fn sync(&self) -> Result<(), VfsError> {
+        page_cache::sync_device(self.vol.cache_dev_id)?;
         block::cache::record_flush();
         self.vol.dev.flush().map_err(|_| VfsError::IoError)
     }

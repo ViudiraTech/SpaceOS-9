@@ -187,9 +187,11 @@ pub fn run() {
         "dump {seen} items in {chunks} chunks"
     );
 
-    // Unicast between user sockets by portid.
+    // Unicast between user sockets by portid, including MSG_PEEK.
     let to_b = request(TYPE_ECHO, 0, 1, b"x");
     a.send(&sockaddr(b.portid(), 0), &to_b).unwrap();
+    let peeked = b.receive_flags(true, true).unwrap();
+    assert_eq!(peeked.2, to_b);
     let (sender, groups, payload) = b.receive(true).unwrap();
     assert_eq!((sender, groups, &payload), (1000, 0, &to_b));
     assert_eq!(

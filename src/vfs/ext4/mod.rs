@@ -35,6 +35,7 @@ use self::journal::{Journal, JournalMap};
 use crate::{
     block::{BlockDevice, SECTOR_SIZE},
     kinfo, kwarn,
+    mm::page_cache,
     sync::{Mutex, MutexGuard, SpinLock},
     vfs::{DirEntry, FileSystem, Inode, InodeKind, Stat, StatFs, VfsError},
 };
@@ -45,7 +46,9 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NEXT_EXT4_DEV_ID: AtomicU64 = AtomicU64::new(0xE400_0000_0000_0000);
 
 const EXT4_SUPER_MAGIC: u64 = 0xEF53;
 const READAHEAD_BLOCKS: u64 = 32;
@@ -89,6 +92,7 @@ struct MemInode {
 }
 
 struct State {
+    dev_id: u64,
     device: Arc<dyn BlockDevice>,
     geometry: Geometry,
     read_only: bool,
@@ -118,6 +122,8 @@ struct State {
 }
 
 pub struct Ext4Fs {
+    dev_id: u64,
+    read_only: bool,
     state: Mutex<State>,
     geometry: Geometry,
     handles: SpinLock<BTreeMap<u32, Weak<Ext4Inode>>>,
@@ -128,10 +134,31 @@ pub struct Ext4Fs {
     flusher_started: AtomicBool,
 }
 
+impl Drop for Ext4Fs {
+    fn drop(&mut self) {
+        page_cache::invalidate_device(self.dev_id);
+    }
+}
+
+struct Ext4PageWriteback {
+    fs: Weak<Ext4Fs>,
+    ino: u32,
+}
+
+impl page_cache::PageWriteback for Ext4PageWriteback {
+    fn write_page(&self, index: u64, data: &[u8; page_cache::PAGE_SIZE]) -> Result<(), VfsError> {
+        let Some(fs) = self.fs.upgrade() else {
+            return Ok(());
+        };
+        fs.write_page_raw(self.ino, index, data)
+    }
+}
+
 pub struct Ext4Inode {
     fs: Arc<Ext4Fs>,
     ino: u32,
     kind: InodeKind,
+    wb_registered: AtomicBool,
 }
 
 fn now_seconds() -> u64 {
@@ -2223,6 +2250,8 @@ impl State {
         self.inode_store(ino)?;
         self.free_inode_bit(ino, directory)?;
         self.inodes.remove(&ino);
+        page_cache::unregister_writeback(self.dev_id, u64::from(ino));
+        page_cache::invalidate_inode(self.dev_id, u64::from(ino));
         Ok(())
     }
 
@@ -2937,6 +2966,7 @@ impl Ext4Fs {
             fs: self.clone(),
             ino,
             kind,
+            wb_registered: AtomicBool::new(false),
         });
         handles.insert(ino, Arc::downgrade(&handle));
         handle
@@ -3001,7 +3031,9 @@ impl Ext4Fs {
 
         let frames = crate::mm::pmm::stats().free as usize;
         let limit = (frames / 4).clamp(1024, 256 * 1024 * 1024 / geometry.block_size);
+        let dev_id = NEXT_EXT4_DEV_ID.fetch_add(1, Ordering::Relaxed);
         let mut state = State {
+            dev_id,
             device,
             geometry: geometry.clone(),
             read_only,
@@ -3055,6 +3087,8 @@ impl Ext4Fs {
             if read_only { "ro" } else { "rw" }
         );
         let filesystem = Arc::new(Self {
+            dev_id,
+            read_only,
             state: Mutex::new(state),
             geometry,
             handles: SpinLock::new(BTreeMap::new()),
@@ -3076,6 +3110,9 @@ impl Ext4Fs {
             move || {
                 loop {
                     crate::sched::sleep_micros(COMMIT_INTERVAL_MICROS);
+                    if !filesystem.read_only {
+                        let _ = page_cache::sync_device(filesystem.dev_id);
+                    }
                     if let Ok(mut state) = filesystem.begin() {
                         let age =
                             crate::time::uptime_micros().saturating_sub(state.tx_started_micros);
@@ -3284,6 +3321,19 @@ impl Drop for Ext4Inode {
 }
 
 impl Ext4Inode {
+    fn ensure_writeback(&self) {
+        if !self.wb_registered.swap(true, Ordering::AcqRel) {
+            page_cache::register_writeback(
+                self.fs.device_id(),
+                u64::from(self.ino),
+                Arc::new(Ext4PageWriteback {
+                    fs: Arc::downgrade(&self.fs),
+                    ino: self.ino,
+                }),
+            );
+        }
+    }
+
     fn name_ok(name: &str) -> Result<(), VfsError> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(VfsError::InvalidArgument);
@@ -3489,29 +3539,118 @@ impl Inode for Ext4Inode {
         if self.kind == InodeKind::Directory {
             return Err(VfsError::IsADirectory);
         }
-        let mut state = self.fs.state.lock();
-        state.read_file(self.ino, offset, buffer)
+        if self.kind != InodeKind::Regular {
+            let mut state = self.fs.state.lock();
+            return state.read_file(self.ino, offset, buffer);
+        }
+        let file_size = {
+            let mut state = self.fs.state.lock();
+            State::inode_size(state.inode_raw(self.ino)?)
+        };
+        let ino = self.ino;
+        page_cache::read_at(
+            self.fs.device_id(),
+            u64::from(ino),
+            file_size,
+            offset,
+            buffer,
+            &mut |page_idx, out| self.fs.read_page_raw(ino, page_idx, out),
+        )
     }
 
     fn write_at(&self, offset: u64, buffer: &[u8]) -> Result<usize, VfsError> {
         if self.kind == InodeKind::Directory {
             return Err(VfsError::IsADirectory);
         }
-        let mut done = 0;
-        while done < buffer.len() {
-            let mut state = self.fs.begin()?;
-            let written = match state.write_file(self.ino, offset + done as u64, &buffer[done..]) {
-                Ok(written) => written,
-                Err(VfsError::NoSpace) if done > 0 => return Ok(done),
-                Err(error) => return Err(error),
-            };
-            state.operation_end()?;
-            if written == 0 {
-                break;
+        if self.kind != InodeKind::Regular {
+            let mut done = 0;
+            while done < buffer.len() {
+                let mut state = self.fs.begin()?;
+                let written =
+                    match state.write_file(self.ino, offset + done as u64, &buffer[done..]) {
+                        Ok(written) => written,
+                        Err(VfsError::NoSpace) if done > 0 => return Ok(done),
+                        Err(error) => return Err(error),
+                    };
+                state.operation_end()?;
+                if written == 0 {
+                    break;
+                }
+                done += written;
             }
-            done += written;
+            return Ok(done);
         }
-        Ok(done)
+        if self.fs.read_only {
+            return Err(VfsError::ReadOnlyFs);
+        }
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let end = offset
+            .checked_add(buffer.len() as u64)
+            .ok_or(VfsError::NoSpace)?;
+        let old_size = {
+            let mut state = self.fs.state.lock();
+            if state.read_only || state.aborted {
+                return Err(VfsError::ReadOnlyFs);
+            }
+            State::inode_size(state.inode_raw(self.ino)?)
+        };
+        self.ensure_writeback();
+        let extended = end > old_size;
+        if extended {
+            let mut state = self.fs.begin()?;
+            let cur = State::inode_size(state.inode_raw(self.ino)?);
+            if end > cur {
+                let now = now_seconds();
+                let memory = state.inode_mut(self.ino)?;
+                State::set_inode_size(&mut memory.raw, end);
+                State::set_times(&mut memory.raw, false, true, true, now);
+                state.inode_store(self.ino)?;
+                state.operation_end()?;
+            }
+        }
+        let dev_id = self.fs.device_id();
+        let ino = self.ino;
+        let res = page_cache::write_at(
+            dev_id,
+            u64::from(ino),
+            offset,
+            buffer,
+            &mut |page_idx, out| self.fs.read_page_raw(ino, page_idx, out),
+            &mut |page_idx, data| self.fs.write_page_raw(ino, page_idx, data),
+        );
+        let written = match res {
+            Ok(n) => n,
+            Err(err) => {
+                if extended
+                    && let Ok(mut state) = self.fs.begin()
+                    && state
+                        .inode_raw(ino)
+                        .is_ok_and(|raw| State::inode_size(raw) == end)
+                    && let Ok(memory) = state.inode_mut(ino)
+                {
+                    State::set_inode_size(&mut memory.raw, old_size);
+                    let _ = state.inode_store(ino);
+                    let _ = state.operation_end();
+                }
+                return Err(err);
+            }
+        };
+        if extended && written < buffer.len() {
+            let actual = old_size.max(offset + written as u64);
+            if let Ok(mut state) = self.fs.begin()
+                && state
+                    .inode_raw(ino)
+                    .is_ok_and(|raw| State::inode_size(raw) == end)
+                && let Ok(memory) = state.inode_mut(ino)
+            {
+                State::set_inode_size(&mut memory.raw, actual);
+                let _ = state.inode_store(ino);
+                let _ = state.operation_end();
+            }
+        }
+        Ok(written)
     }
 
     fn truncate(&self, size: u64) -> Result<(), VfsError> {
@@ -3519,8 +3658,14 @@ impl Inode for Ext4Inode {
             return Err(VfsError::IsADirectory);
         }
         let mut state = self.fs.begin()?;
+        let old_size = State::inode_size(state.inode_raw(self.ino)?);
         state.truncate_file(self.ino, size)?;
-        state.operation_end()
+        state.operation_end()?;
+        drop(state);
+        if self.kind == InodeKind::Regular && size < old_size {
+            page_cache::truncate_inode(self.fs.device_id(), u64::from(self.ino), size);
+        }
+        Ok(())
     }
 
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>, VfsError> {
@@ -3831,6 +3976,9 @@ impl Inode for Ext4Inode {
     }
 
     fn sync(&self) -> Result<(), VfsError> {
+        if self.kind == InodeKind::Regular {
+            page_cache::sync_inode_registered(self.fs.device_id(), u64::from(self.ino))?;
+        }
         let mut state = self.fs.begin()?;
         state.commit()
     }
@@ -3860,7 +4008,7 @@ impl Inode for Ext4Inode {
 
 impl Ext4Fs {
     fn device_id(&self) -> u64 {
-        0xE400
+        self.dev_id
     }
 
     /// Queue an unlinked inode for deletion when no handle remains open.
@@ -3904,11 +4052,10 @@ impl Ext4Fs {
         let offset = page_idx.checked_mul(4096).ok_or(VfsError::InvalidArgument)?;
         let mut state = self.begin()?;
         let file_size = State::inode_size(state.inode_raw(ino)?);
-        let write_len = if offset < file_size && file_size < offset + 4096 {
-            (file_size - offset) as usize
-        } else {
-            4096
-        };
+        if offset >= file_size {
+            return Ok(());
+        }
+        let write_len = (file_size - offset).min(4096) as usize;
         let mut done = 0usize;
         while done < write_len {
             let written = state.write_file(ino, offset + done as u64, &data[done..write_len])?;
@@ -3947,6 +4094,7 @@ impl FileSystem for Ext4Fs {
     }
 
     fn sync(&self) -> Result<(), VfsError> {
+        page_cache::sync_device(self.dev_id)?;
         let mut state = self.begin()?;
         state.sync_all()
     }
@@ -4280,13 +4428,13 @@ pub fn test_htree_and_xattr() {
     assert!(listed.iter().any(|k| k == "trusted.overlay.opaque"));
     assert!(listed.iter().any(|k| k == "user.big"));
 
-    // 4. Test page-cache raw helpers.
+    // 4. Test page-cache integration end-to-end (buffered write -> cached read -> sync -> remount).
     let mut page_in = [0u8; 4096];
     page_in[0..8].copy_from_slice(b"PAGECACH");
     page_in[4088..4096].copy_from_slice(b"EXT4RAW!");
-    fs.write_page_raw(14, 0, &page_in).expect("write_page_raw");
+    assert_eq!(beta.write_at(0, &page_in).expect("ext4 cached write"), 4096);
     let mut page_out = [0x55u8; 4096];
-    assert_eq!(fs.read_page_raw(14, 0, &mut page_out).expect("read_page_raw"), 4096);
+    assert_eq!(beta.read_at(0, &mut page_out).expect("ext4 cached read"), 4096);
     assert_eq!(page_out, page_in);
 
     // 5. Sync, drop, remount on the same RamDisk, and verify persistence.
@@ -4316,6 +4464,9 @@ pub fn test_htree_and_xattr() {
     let mut page_out2 = [0u8; 4096];
     assert_eq!(fs2.read_page_raw(14, 0, &mut page_out2).unwrap(), 4096);
     assert_eq!(page_out2, page_in);
+    let mut page_out3 = [0xAAu8; 4096];
+    assert_eq!(beta2.read_at(0, &mut page_out3).unwrap(), 4096);
+    assert_eq!(page_out3, page_in);
 
     kinfo!("ext4: htree + xattr self-test passed");
 }
