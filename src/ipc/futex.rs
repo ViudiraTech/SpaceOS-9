@@ -1,7 +1,7 @@
 /*
  *
  *       src/ipc/futex.rs
- *       Linux futex wait/wake/requeue subset for threads and shared memory
+ *       Linux futex wait/wake/requeue/wake-op subset for threads and shared memory
  *
  *       2026/10/25 By JiTianYu391
  *       Copyright (C) 2026 ViudiraTech.
@@ -15,6 +15,7 @@
 //! before it is published, so a wake that lands before it parks leaves a
 //! token and its `park` returns at once; later wakes unpark it directly.
 
+use super::futex_op;
 use crate::{sched, sync::SpinLock, user::uaccess, vfs::abi};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -172,22 +173,33 @@ pub fn wake_key(key: Key, bitset: u32, count: u32) -> u32 {
         return 0;
     }
     let mut tasks = Vec::new();
-    {
-        let mut waiters = WAITERS.lock();
-        let mut index = 0;
-        while index < waiters.len() && (tasks.len() as u32) < count {
-            if waiters[index].key == key && waiters[index].bitset & bitset != 0 {
-                let waiter = waiters.remove(index);
-                waiter.woken.store(true, Ordering::Release);
-                tasks.push(waiter.task);
-            } else {
-                index += 1;
-            }
-        }
-    }
-    let woken = tasks.len() as u32;
+    let woken = take_waiters(&mut WAITERS.lock(), key, bitset, count, &mut tasks);
     wake_tasks(tasks);
     woken
+}
+
+/// Move at most `count` waiters on `key` whose bitsets intersect `bitset`
+/// from `waiters` into `tasks`, marking them woken. Returns how many moved.
+fn take_waiters(
+    waiters: &mut Vec<Waiter>,
+    key: Key,
+    bitset: u32,
+    count: u32,
+    tasks: &mut Vec<sched::TaskRef>,
+) -> u32 {
+    let mut taken = 0;
+    let mut index = 0;
+    while index < waiters.len() && taken < count {
+        if waiters[index].key == key && waiters[index].bitset & bitset != 0 {
+            let waiter = waiters.remove(index);
+            waiter.woken.store(true, Ordering::Release);
+            tasks.push(waiter.task);
+            taken += 1;
+        } else {
+            index += 1;
+        }
+    }
+    taken
 }
 
 /// Called after CLONE_CHILD_CLEARTID publishes zero so `pthread_join` waiters
@@ -241,17 +253,7 @@ fn requeue(
         }
     }
     let mut tasks = Vec::new();
-    let mut index = 0;
-    while index < waiters.len() && (tasks.len() as u32) < count {
-        if waiters[index].key == key && waiters[index].bitset & bitset != 0 {
-            let waiter = waiters.remove(index);
-            waiter.woken.store(true, Ordering::Release);
-            tasks.push(waiter.task);
-        } else {
-            index += 1;
-        }
-    }
-    let woken = tasks.len() as u32;
+    let woken = take_waiters(&mut waiters, key, bitset, count, &mut tasks);
     let mut moved = 0;
     for waiter in waiters.iter_mut() {
         if moved >= requeue_count {
@@ -265,6 +267,45 @@ fn requeue(
     drop(waiters);
     wake_tasks(tasks);
     (woken + moved) as i64
+}
+
+/// `FUTEX_WAKE_OP`: atomically update `*address2`, wake up to `count` waiters
+/// on `address`, then, if the old value of `*address2` satisfies the encoded
+/// comparison, wake up to `count2` waiters on `address2`. glibc uses this for
+/// `pthread_cond_signal`/`broadcast` on older condvar implementations.
+fn wake_op(address: u64, count: u32, address2: u64, count2: u32, encoded: u32) -> i64 {
+    let Some(operation) = futex_op::decode(encoded) else {
+        return -abi::ENOSYS;
+    };
+    let key = match key_for(address) {
+        Ok(key) => key,
+        Err(error) => return error,
+    };
+    let key2 = match key_for(address2) {
+        Ok(key) => key,
+        Err(error) => return error,
+    };
+    // Fault the target page in (and break COW) before taking the spinlock.
+    if let Err(error) = uaccess::check(address2, 4, true) {
+        return error.to_errno();
+    }
+    let mut tasks = Vec::new();
+    let woken = {
+        // Holding the queue lock across the update orders it against a
+        // waiter's value re-check, so a waiter on address2 cannot miss it.
+        let mut waiters = WAITERS.lock();
+        let old = match uaccess::atomic_update_u32(address2, |old| operation.apply(old)) {
+            Ok(old) => old,
+            Err(error) => return error.to_errno(),
+        };
+        let mut woken = take_waiters(&mut waiters, key, !0, count, &mut tasks);
+        if operation.compare(old) {
+            woken += take_waiters(&mut waiters, key2, !0, count2, &mut tasks);
+        }
+        woken
+    };
+    wake_tasks(tasks);
+    woken as i64
 }
 
 pub fn futex(address: u64, op: u32, value: u32, timeout: u64, address2: u64, value3: u32) -> i64 {
@@ -284,7 +325,7 @@ pub fn futex(address: u64, op: u32, value: u32, timeout: u64, address2: u64, val
         FUTEX_WAKE_BITSET => wake(address, value, value3),
         FUTEX_REQUEUE => requeue(address, value, timeout as u32, address2, None, !0),
         FUTEX_CMP_REQUEUE => requeue(address, value, timeout as u32, address2, Some(value3), !0),
-        FUTEX_WAKE_OP => -abi::ENOSYS,
+        FUTEX_WAKE_OP => wake_op(address, value, address2, timeout as u32, value3),
         _ => -abi::ENOSYS,
     }
 }

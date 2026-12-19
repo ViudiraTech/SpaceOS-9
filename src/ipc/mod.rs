@@ -10,6 +10,7 @@
 
 pub mod epoll;
 pub mod futex;
+pub mod futex_op;
 pub mod inotify;
 pub mod io_uring;
 pub mod memfd;

@@ -258,6 +258,36 @@ pub fn write_value<T: UserPod>(address: u64, value: &T) -> Result<(), VfsError> 
     write(address, bytes)
 }
 
+/// Atomically apply `update` to the aligned `u32` at user `address` and
+/// return the previous value (the futex "fetch-and-op" primitive).
+pub fn atomic_update_u32(
+    address: u64,
+    mut update: impl FnMut(u32) -> u32,
+) -> Result<u32, VfsError> {
+    if address & 3 != 0 {
+        return Err(VfsError::InvalidArgument);
+    }
+    if kernel_test_access() {
+        check(address, 4, true)?;
+        // SAFETY: kernel_test_scope guarantees a live, aligned kernel word.
+        let word = unsafe { core::sync::atomic::AtomicU32::from_ptr(address as *mut u32) };
+        let mut old = word.load(core::sync::atomic::Ordering::Relaxed);
+        loop {
+            match word.compare_exchange_weak(
+                old,
+                update(old),
+                core::sync::atomic::Ordering::SeqCst,
+                core::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(previous) => return Ok(previous),
+                Err(current) => old = current,
+            }
+        }
+    }
+    prefault(address, 4, true)?;
+    current_space()?.lock().atomic_update_u32(address, update)
+}
+
 pub fn read_vec(address: u64, length: usize, limit: usize) -> Result<Vec<u8>, VfsError> {
     if length > limit {
         return Err(VfsError::InvalidArgument);
