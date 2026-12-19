@@ -248,7 +248,8 @@ void litehtml::render_item::calc_outlines(pixel_t parent_width)
 
 litehtml::pixel_t litehtml::render_item::calc_auto_margins(pixel_t parent_width)
 {
-    if((src_el()->css().get_display() == display_block || src_el()->css().get_display() == display_table) &&
+    if(is_one_of(src_el()->css().get_display(), display_block, display_table, display_flex, display_grid,
+                 display_list_item) &&
        src_el()->css().get_position() != element_position_absolute && src_el()->css().get_float() == float_none)
     {
         if(src_el()->css().get_margins().left.is_predefined() && src_el()->css().get_margins().right.is_predefined())
@@ -1225,32 +1226,66 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
 
     document::ptr doc = src_el()->get_document();
 
-    if(src_el()->css().get_overflow() > overflow_visible)
+    const overflow ox_mode    = src_el()->css().get_overflow_x();
+    const overflow oy_mode    = src_el()->css().get_overflow_y();
+    const bool     has_clip   = (ox_mode > overflow_visible || oy_mode > overflow_visible) &&
+                                src_el()->css().get_display() != display_inline;
+
+    if(has_clip)
     {
-        // TODO: Process overflow for inline elements
-        if(src_el()->css().get_display() != display_inline)
+        position clip_box    = m_pos;
+        clip_box.x          += x;
+        clip_box.y          += y;
+        clip_box            += m_padding;
+        position border_box  = clip_box;
+        border_box          += m_borders;
+
+        border_radiuses bdr_radius =
+            src_el()->css().get_borders().radius.calc_percents(border_box.width, border_box.height);
+
+        bdr_radius -= m_borders;
+
+        if(ox_mode == overflow_visible)
         {
-            position clip_box    = m_pos;
-            clip_box.x          += x;
-            clip_box.y          += y;
-            position border_box  = clip_box;
-            border_box          += m_padding;
-            border_box          += m_borders;
-
-            border_radiuses bdr_radius =
-                src_el()->css().get_borders().radius.calc_percents(border_box.width, border_box.height);
-
-            bdr_radius -= m_borders;
-            bdr_radius -= m_padding;
-
-            doc->container()->set_clip(clip_box, bdr_radius);
+            clip_box.x     = -100000_px;
+            clip_box.width = 200000_px;
         }
+        if(oy_mode == overflow_visible)
+        {
+            clip_box.y      = -100000_px;
+            clip_box.height = 200000_px;
+        }
+        doc->container()->set_clip(clip_box, bdr_radius);
     }
 
     for(const auto& el : m_children)
     {
         if(el->is_visible())
         {
+            const float el_op = el->src_el()->css().get_opacity();
+            if(el_op < 0.001f || el->src_el()->css().is_transform_hidden())
+            {
+                continue;
+            }
+            pixel_t tx = 0_px;
+            pixel_t ty = 0_px;
+            {
+                const auto& cx = el->src_el()->css().get_transform_x();
+                const auto& cy = el->src_el()->css().get_transform_y();
+                if(cx.val() != 0.0f || cy.val() != 0.0f)
+                {
+                    position eb = el->pos();
+                    eb         += el->get_paddings();
+                    eb         += el->get_borders();
+                    tx          = cx.calc_percent(eb.width);
+                    ty          = cy.calc_percent(eb.height);
+                }
+            }
+            const bool pushed_op = el_op < 0.999f;
+            if(pushed_op)
+            {
+                doc->container()->push_opacity(el_op);
+            }
             bool process = true;
             switch(flag)
             {
@@ -1260,12 +1295,33 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
                     if(el->src_el()->css().get_position() == element_position_fixed)
                     {
                         // Fixed elements position is always relative to the (0,0)
-                        el->src_el()->draw(hdc, 0_px, 0_px, clip, el);
-                        el->draw_stacking_context(hdc, 0_px, 0_px, clip, true);
+                        el->src_el()->draw(hdc, tx, ty, clip, el);
+                        el->draw_stacking_context(hdc, tx, ty, clip, true);
+                    } else if(el->src_el()->css().get_position() == element_position_sticky)
+                    {
+                        pixel_t     sticky_dy = 0_px;
+                        const auto& top_off   = el->src_el()->css().get_offsets().top;
+                        if(!top_off.is_predefined())
+                        {
+                            pixel_t nat_y      = pos.y + el->pos().y;
+                            pixel_t target_top = top_off.calc_percent(m_pos.height);
+                            if(nat_y < target_top)
+                            {
+                                sticky_dy = target_top - nat_y;
+                                if(!src_el()->is_root() && src_el()->tag() != _body_)
+                                {
+                                    pixel_t max_dy =
+                                        std::max(0_px, m_pos.height - (el->pos().y + el->pos().height));
+                                    sticky_dy = std::min(sticky_dy, max_dy);
+                                }
+                            }
+                        }
+                        el->src_el()->draw(hdc, pos.x + tx, pos.y + sticky_dy + ty, clip, el);
+                        el->draw_stacking_context(hdc, pos.x + tx, pos.y + sticky_dy + ty, clip, true);
                     } else
                     {
-                        el->src_el()->draw(hdc, pos.x, pos.y, clip, el);
-                        el->draw_stacking_context(hdc, pos.x, pos.y, clip, true);
+                        el->src_el()->draw(hdc, pos.x + tx, pos.y + ty, clip, el);
+                        el->draw_stacking_context(hdc, pos.x + tx, pos.y + ty, clip, true);
                     }
                     process = false;
                 }
@@ -1274,14 +1330,14 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
                 if(!el->src_el()->is_inline() && el->src_el()->css().get_float() == float_none &&
                    !el->src_el()->is_positioned())
                 {
-                    el->src_el()->draw(hdc, pos.x, pos.y, clip, el);
+                    el->src_el()->draw(hdc, pos.x + tx, pos.y + ty, clip, el);
                 }
                 break;
             case draw_floats:
                 if(el->src_el()->css().get_float() != float_none && !el->src_el()->is_positioned())
                 {
-                    el->src_el()->draw(hdc, pos.x, pos.y, clip, el);
-                    el->draw_stacking_context(hdc, pos.x, pos.y, clip, false);
+                    el->src_el()->draw(hdc, pos.x + tx, pos.y + ty, clip, el);
+                    el->draw_stacking_context(hdc, pos.x + tx, pos.y + ty, clip, false);
                     process = false;
                 }
                 break;
@@ -1289,12 +1345,12 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
                 if(el->src_el()->is_inline() && el->src_el()->css().get_float() == float_none &&
                    !el->src_el()->is_positioned())
                 {
-                    el->src_el()->draw(hdc, pos.x, pos.y, clip, el);
+                    el->src_el()->draw(hdc, pos.x + tx, pos.y + ty, clip, el);
                     if(el->src_el()->css().get_display() == display_inline_block ||
                        el->src_el()->css().get_display() == display_inline_flex ||
                        el->src_el()->css().get_display() == display_inline_grid)
                     {
-                        el->draw_stacking_context(hdc, pos.x, pos.y, clip, false);
+                        el->draw_stacking_context(hdc, pos.x + tx, pos.y + ty, clip, false);
                         process = false;
                     }
                 }
@@ -1320,10 +1376,14 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
                     }
                 }
             }
+            if(pushed_op)
+            {
+                doc->container()->pop_opacity();
+            }
         }
     }
 
-    if(src_el()->css().get_overflow() > overflow_visible)
+    if(has_clip)
     {
         doc->container()->del_clip();
     }
@@ -1333,12 +1393,15 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
     pixel_t x, pixel_t y, pixel_t client_x, pixel_t client_y, draw_flag flag, int zindex,
     const std::function<bool(const std::shared_ptr<render_item>&)>& check)
 {
-    if(src_el()->css().get_overflow() > overflow_visible)
+    const overflow ox_hit = src_el()->css().get_overflow_x();
+    const overflow oy_hit = src_el()->css().get_overflow_y();
+    if(ox_hit > overflow_visible && (x < m_pos.left() || x >= m_pos.right()))
     {
-        if(!m_pos.is_point_inside(x, y))
-        {
-            return nullptr;
-        }
+        return nullptr;
+    }
+    if(oy_hit > overflow_visible && (y < m_pos.top() || y >= m_pos.bottom()))
+    {
+        return nullptr;
     }
 
     if(flag != draw_positioned)
@@ -1378,10 +1441,40 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
             case draw_positioned:
                 if(el->src_el()->is_positioned() && el->src_el()->css().get_z_index() == zindex)
                 {
+                    const bool pe_ok = el->src_el()->css().get_pointer_events() != pointer_events_none;
                     if(el->src_el()->css().get_position() == element_position_fixed)
                     {
                         ret = el->get_element_by_point(client_x, client_y, client_x, client_y, check);
-                        if(!ret && el->is_point_inside(client_x, client_y))
+                        if(!ret && pe_ok && el->is_point_inside(client_x, client_y))
+                        {
+                            if(!check || check(el))
+                            {
+                                ret = el->src_el();
+                            }
+                        }
+                    } else if(el->src_el()->css().get_position() == element_position_sticky)
+                    {
+                        pixel_t     sticky_dy = 0_px;
+                        const auto& top_off   = el->src_el()->css().get_offsets().top;
+                        if(!top_off.is_predefined())
+                        {
+                            pixel_t parent_screen_y = client_y - el_pos.y;
+                            pixel_t nat_y           = parent_screen_y + el->pos().y;
+                            pixel_t target_top      = top_off.calc_percent(m_pos.height);
+                            if(nat_y < target_top)
+                            {
+                                sticky_dy = target_top - nat_y;
+                                if(!src_el()->is_root() && src_el()->tag() != _body_)
+                                {
+                                    pixel_t max_dy =
+                                        std::max(0_px, m_pos.height - (el->pos().y + el->pos().height));
+                                    sticky_dy = std::min(sticky_dy, max_dy);
+                                }
+                            }
+                        }
+                        pixel_t hit_y = el_pos.y - sticky_dy;
+                        ret           = el->get_element_by_point(el_pos.x, hit_y, client_x, client_y, check);
+                        if(!ret && pe_ok && el->is_point_inside(el_pos.x, hit_y))
                         {
                             if(!check || check(el))
                             {
@@ -1391,7 +1484,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
                     } else
                     {
                         ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, check);
-                        if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
+                        if(!ret && pe_ok && el->is_point_inside(el_pos.x, el_pos.y))
                         {
                             if(!check || check(el))
                             {
@@ -1408,7 +1501,8 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
                 {
                     ret = el->get_child_by_point(el_pos.x, el_pos.y, client_x, client_y, flag, zindex, check);
 
-                    if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
+                    if(!ret && el->src_el()->css().get_pointer_events() != pointer_events_none &&
+                       el->is_point_inside(el_pos.x, el_pos.y))
                     {
                         if(!check || check(el))
                         {
@@ -1423,7 +1517,8 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
                 {
                     ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, check);
 
-                    if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
+                    if(!ret && el->src_el()->css().get_pointer_events() != pointer_events_none &&
+                       el->is_point_inside(el_pos.x, el_pos.y))
                     {
                         ret = el->src_el();
                     }
@@ -1442,7 +1537,8 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
                         ret     = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, check);
                         process = false;
                     }
-                    if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
+                    if(!ret && el->src_el()->css().get_pointer_events() != pointer_events_none &&
+                       el->is_point_inside(el_pos.x, el_pos.y))
                     {
                         if(!check || check(el))
                         {
@@ -1600,22 +1696,25 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(
         }
     }
 
-    if(src_el()->css().get_position() == element_position_fixed)
+    if(src_el()->css().get_pointer_events() != pointer_events_none)
     {
-        if(is_point_inside(client_x, client_y))
+        if(src_el()->css().get_position() == element_position_fixed)
         {
-            if(!check || check(this->shared_from_this()))
+            if(is_point_inside(client_x, client_y))
             {
-                ret = src_el();
+                if(!check || check(this->shared_from_this()))
+                {
+                    ret = src_el();
+                }
             }
-        }
-    } else
-    {
-        if(is_point_inside(x, y))
+        } else
         {
-            if(!check || check(this->shared_from_this()))
+            if(is_point_inside(x, y))
             {
-                ret = src_el();
+                if(!check || check(this->shared_from_this()))
+                {
+                    ret = src_el();
+                }
             }
         }
     }

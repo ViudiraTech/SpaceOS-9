@@ -39,3 +39,31 @@ libc = "0.2"
 
 [build-dependencies]
 cc = "1.2"
+
+[profile.dev]
+incremental = true
+
+# Optimize heavy image/SVG/TLS/compression dependencies even in debug & test runs.
+[profile.dev.package.resvg]
+opt-level = 2
+[profile.dev.package.usvg]
+opt-level = 2
+[profile.dev.package.tiny-skia]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.brotli]
+opt-level = 2
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "abort"

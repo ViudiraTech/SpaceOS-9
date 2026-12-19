@@ -38,7 +38,7 @@ namespace litehtml
         _root_, _only_child_, _only_of_type_, _first_child_, _first_of_type_, _last_child_, _last_of_type_, _nth_child_,
         _nth_of_type_, _nth_last_child_, _nth_last_of_type_, _is_, _where_, _not_, _lang_,
 
-        _active_, _hover_, _checked_, _disabled_,
+        _active_, _hover_, _checked_, _disabled_, _focus_, _focus_visible_, _focus_within_, _invalid_, _valid_, _open_,
 
         // CSS property names
         // Side properties must go in this order: top, right, bottom, left (clockwise starting from the top).
@@ -109,7 +109,23 @@ namespace litehtml
         _grid_, _grid_template_, _grid_template_areas_, _grid_template_columns_, _grid_template_rows_,
         _grid_auto_columns_, _grid_auto_rows_, _grid_area_, _grid_column_, _grid_row_, _grid_column_start_,
         _grid_column_end_, _grid_row_start_, _grid_row_end_, _grid_auto_flow_, _gap_, _row_gap_, _column_gap_,
-        _grid_gap_, _grid_row_gap_, _grid_column_gap_, _justify_items_, _justify_self_, )
+        _grid_gap_, _grid_row_gap_, _grid_column_gap_, _justify_items_, _justify_self_,
+
+        // Modern CSS properties, logical properties & vendor aliases
+        _inset_, _inset_inline_, _inset_block_, _inset_inline_start_, _inset_inline_end_, _inset_block_start_,
+        _inset_block_end_, _margin_inline_, _margin_block_, _margin_inline_start_, _margin_inline_end_,
+        _margin_block_start_, _margin_block_end_, _padding_inline_, _padding_block_, _padding_inline_start_,
+        _padding_inline_end_, _padding_block_start_, _padding_block_end_, _border_inline_, _border_block_,
+        _border_inline_start_, _border_inline_end_, _border_block_start_, _border_block_end_, _inline_size_,
+        _block_size_, _min_inline_size_, _max_inline_size_, _min_block_size_, _max_block_size_, _place_items_,
+        _place_content_, _place_self_, _overflow_x_, _overflow_y_, _opacity_, _filter_, _transform_, _pointer_events_, _box_shadow_,
+        _outline_, _outline_width_, _outline_style_, _outline_color_, _outline_offset_, __webkit_background_clip_,
+        __webkit_text_fill_color_, _mask_, __webkit_mask_, _mask_composite_, __webkit_mask_composite_,
+        __space_mask_exclude_, _fill_, _stroke_, _stroke_width_, _stroke_linecap_, _stroke_linejoin_,
+
+        // Modern media features & keywords
+        _prefers_reduced_motion_, _reduce_, _no_preference_, _prefers_color_scheme_, _light_, _dark_, _pointer_,
+        _fine_, _coarse_, _any_hover_, _any_pointer_, )
 #undef STRING_ID
     extern const string_id empty_id; // _id("")
     extern const string_id star_id;  // _id("*")

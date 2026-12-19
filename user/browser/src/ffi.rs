@@ -1,10 +1,9 @@
 use crate::net::{
-    decode_image_sprite, parse_headers_json, resolve_url_ref,
-    serialize_headers_json, AsyncFetchRequest, FetchKind,
-    FetchPool, FetchResponse,
+    decode_image_sprite, is_svg_bytes, parse_headers_json, render_svg_sprite, resolve_url_ref,
+    serialize_headers_json, AsyncFetchRequest, FetchKind, FetchPool, FetchResponse,
 };
 use crate::storage::{origin_for_url, BrowserStorage};
-use spui_ui::draw::{blend_u8, mix, Canvas, Rect, Sprite};
+use spui_ui::draw::{blend_u8, mix, src_over_u8, Canvas, Rect, Sprite};
 use spui_ui::text::{Face, TextRenderer};
 use spui_ui::theme::Theme;
 use spui_ui::x11::CursorKind;
@@ -51,6 +50,17 @@ pub struct SpaceBorders {
     pub radius_br_y: c_int,
     pub radius_bl_x: c_int,
     pub radius_bl_y: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpaceBoxShadow {
+    pub offset_x: c_int,
+    pub offset_y: c_int,
+    pub blur_radius: c_int,
+    pub spread_radius: c_int,
+    pub argb: u32,
+    pub inset: c_int,
 }
 
 #[repr(C)]
@@ -210,6 +220,7 @@ pub struct SpaceHostCallbacks {
             pos_w: c_int,
             pos_h: c_int,
             repeat_mode: c_int,
+            opacity: f32,
         ),
     >,
 
@@ -300,6 +311,34 @@ pub struct SpaceHostCallbacks {
     pub cookies_set: Option<unsafe extern "C" fn(ud: *mut c_void, set_cookie_kv: *const c_char)>,
     pub now_ms: Option<unsafe extern "C" fn(ud: *mut c_void) -> f64>,
     pub prefetch_urls: Option<unsafe extern "C" fn(ud: *mut c_void, urls_nl: *const c_char)>,
+
+    pub draw_box_shadow: Option<
+        unsafe extern "C" fn(
+            ud: *mut c_void,
+            x: c_int,
+            y: c_int,
+            w: c_int,
+            h: c_int,
+            radii8: *const c_int,
+            shadows: *const SpaceBoxShadow,
+            shadow_count: c_int,
+            inset: c_int,
+        ),
+    >,
+    pub draw_svg: Option<
+        unsafe extern "C" fn(
+            ud: *mut c_void,
+            svg_xml: *const c_char,
+            svg_len: c_int,
+            x: c_int,
+            y: c_int,
+            w: c_int,
+            h: c_int,
+            opacity: f32,
+        ),
+    >,
+    pub on_scroll_to: Option<unsafe extern "C" fn(ud: *mut c_void, x: c_int, y: c_int)>,
+    pub on_clipboard_write: Option<unsafe extern "C" fn(ud: *mut c_void, text: *const c_char)>,
 }
 
 pub const SPACE_THEME_SPUI4: c_int = 0;
@@ -496,6 +535,62 @@ extern "C" {
         out_y: *mut c_int,
         out_h: *mut c_int,
     ) -> c_int;
+    pub fn space_page_has_viewport_fixed(page: *mut SpacePage) -> c_int;
+}
+
+const TEXT_WIDTH_CACHE_LEN: usize = 4096;
+const TEXT_WIDTH_CACHE_MASK: usize = TEXT_WIDTH_CACHE_LEN - 1;
+
+#[derive(Clone, Copy)]
+struct TextWidthSlot {
+    hash: u64,
+    face_id: u8,
+    has_renderer: bool,
+    size_px: i32,
+    len: u16,
+    width: i32,
+    sample: [u8; 32],
+}
+
+impl Default for TextWidthSlot {
+    fn default() -> Self {
+        Self {
+            hash: 0,
+            face_id: 255,
+            has_renderer: false,
+            size_px: 0,
+            len: 0,
+            width: 0,
+            sample: [0; 32],
+        }
+    }
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn face_to_id(face: Face) -> u8 {
+    match face {
+        Face::Ui => 0,
+        Face::Bold => 1,
+        Face::Italic => 2,
+        Face::BoldItalic => 3,
+        Face::Serif => 4,
+        Face::SerifBold => 5,
+        Face::SerifItalic => 6,
+        Face::SerifBoldItalic => 7,
+        Face::Mono => 8,
+        Face::CyberDisplay => 9,
+        Face::CyberMono => 10,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -510,7 +605,28 @@ struct FontEntry {
 enum ImageState {
     Loading,
     Ready(Sprite),
+    ReadySvg {
+        raw: Vec<u8>,
+        natural_w: u32,
+        natural_h: u32,
+    },
     Failed,
+}
+
+fn decode_image_state(bytes: &[u8], hint: &str) -> Option<ImageState> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if is_svg_bytes(bytes, hint) {
+        if let Some(sp) = render_svg_sprite(bytes, 0, 0) {
+            return Some(ImageState::ReadySvg {
+                raw: bytes.to_vec(),
+                natural_w: sp.width,
+                natural_h: sp.height,
+            });
+        }
+    }
+    decode_image_sprite(bytes, hint).map(ImageState::Ready)
 }
 
 #[derive(Clone, Debug)]
@@ -568,6 +684,8 @@ pub struct HostState {
     fonts: HashMap<u64, FontEntry>,
     images: HashMap<String, ImageState>,
     scaled_images: HashMap<(String, u32, u32), Sprite>,
+    svg_cache: HashMap<(u64, u32, u32), Sprite>,
+    text_width_cache: Vec<TextWidthSlot>,
     next_req_id: u64,
     active_image_reqs: HashMap<u64, String>,
 
@@ -578,9 +696,12 @@ pub struct HostState {
     pub pending_history_ops: Vec<HistoryCommand>,
     pub pending_select_popup: Option<SelectPopupRequest>,
     pub pending_alerts: Vec<AlertRequest>,
+    pub pending_scroll_to: Option<(i32, i32)>,
+    pub pending_clipboard: Option<String>,
     pub console_logs: Vec<ConsoleEntry>,
     pub dirty_relayout: bool,
     pub dirty_repaint: bool,
+    pub content_gen: u64,
     pub next_dialog_reply: Option<Option<String>>,
 }
 
@@ -630,6 +751,8 @@ impl HostState {
             fonts: HashMap::new(),
             images: HashMap::new(),
             scaled_images: HashMap::new(),
+            svg_cache: HashMap::new(),
+            text_width_cache: vec![TextWidthSlot::default(); TEXT_WIDTH_CACHE_LEN],
             next_req_id: 1,
             active_image_reqs: HashMap::new(),
             paint: None,
@@ -638,9 +761,12 @@ impl HostState {
             pending_history_ops: Vec::new(),
             pending_select_popup: None,
             pending_alerts: Vec::new(),
+            pending_scroll_to: None,
+            pending_clipboard: None,
             console_logs: Vec::new(),
             dirty_relayout: false,
             dirty_repaint: false,
+            content_gen: 1,
             next_dialog_reply: None,
         }
     }
@@ -684,25 +810,101 @@ impl HostState {
     }
 
     fn cached_scaled_sprite(&mut self, key: &str, w: u32, h: u32) -> Option<&Sprite> {
-        let src = match self.images.get(key) {
-            Some(ImageState::Ready(s)) => s,
+        enum Kind {
+            RasterExact,
+            RasterScale,
+            Svg { tw: u32, th: u32 },
+        }
+        let kind = match self.images.get(key) {
+            Some(ImageState::Ready(s)) => {
+                if w == 0 || h == 0 || (s.width == w && s.height == h) {
+                    Kind::RasterExact
+                } else {
+                    Kind::RasterScale
+                }
+            }
+            Some(ImageState::ReadySvg {
+                natural_w,
+                natural_h,
+                ..
+            }) => {
+                let tw = if w == 0 { *natural_w } else { w }.clamp(1, 2048);
+                let th = if h == 0 { *natural_h } else { h }.clamp(1, 2048);
+                Kind::Svg { tw, th }
+            }
             _ => return None,
         };
-        if w == 0 || h == 0 || (src.width == w && src.height == h) {
-            return Some(src);
-        }
-        let cache_key = (key.to_string(), w, h);
-        if !self.scaled_images.contains_key(&cache_key) {
-            if self.scaled_images.len() >= 64 {
-                self.scaled_images.clear();
+        match kind {
+            Kind::RasterExact => match self.images.get(key) {
+                Some(ImageState::Ready(s)) => Some(s),
+                _ => None,
+            },
+            Kind::RasterScale => {
+                let cache_key = (key.to_string(), w, h);
+                if !self.scaled_images.contains_key(&cache_key) {
+                    if self.scaled_images.len() >= 96 {
+                        self.scaled_images.clear();
+                    }
+                    let scaled = match self.images.get(key) {
+                        Some(ImageState::Ready(s)) => s.scale_bilinear(w, h),
+                        _ => return None,
+                    };
+                    self.scaled_images.insert(cache_key.clone(), scaled);
+                }
+                self.scaled_images.get(&cache_key)
             }
-            let scaled = src.scale_bilinear(w, h);
-            self.scaled_images.insert(cache_key.clone(), scaled);
+            Kind::Svg { tw, th } => {
+                let cache_key = (key.to_string(), tw, th);
+                if !self.scaled_images.contains_key(&cache_key) {
+                    if self.scaled_images.len() >= 96 {
+                        self.scaled_images.clear();
+                    }
+                    let rendered = match self.images.get(key) {
+                        Some(ImageState::ReadySvg { raw, .. }) => render_svg_sprite(raw, tw, th)?,
+                        _ => return None,
+                    };
+                    self.scaled_images.insert(cache_key.clone(), rendered);
+                }
+                self.scaled_images.get(&cache_key)
+            }
         }
-        self.scaled_images.get(&cache_key)
     }
 
     fn measure_string(&mut self, text: &str, font: FontEntry) -> i32 {
+        let bytes = text.as_bytes();
+        let has_renderer = !self.measure_text_ptr.is_null();
+        let face_id = face_to_id(font.face);
+        if bytes.len() <= 32 {
+            let h = fnv1a_64(bytes)
+                ^ ((font.size_px as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ ((face_id as u64) << 56)
+                ^ ((u64::from(has_renderer)) << 59);
+            let idx = (h as usize) & TEXT_WIDTH_CACHE_MASK;
+            let slot = &self.text_width_cache[idx];
+            if slot.len as usize == bytes.len()
+                && slot.hash == h
+                && slot.face_id == face_id
+                && slot.has_renderer == has_renderer
+                && slot.size_px == font.size_px
+                && &slot.sample[..bytes.len()] == bytes
+            {
+                return slot.width;
+            }
+            let width = self.measure_string_uncached(text, font);
+            let slot = &mut self.text_width_cache[idx];
+            slot.hash = h;
+            slot.face_id = face_id;
+            slot.has_renderer = has_renderer;
+            slot.size_px = font.size_px;
+            slot.len = bytes.len() as u16;
+            slot.width = width;
+            slot.sample[..bytes.len()].copy_from_slice(bytes);
+            return width;
+        }
+        self.measure_string_uncached(text, font)
+    }
+
+    fn measure_string_uncached(&mut self, text: &str, font: FontEntry) -> i32 {
         if !self.measure_text_ptr.is_null() {
             let tr = unsafe { &mut *self.measure_text_ptr };
             tr.measure(text, font.size_px as f32, font.face).ceil() as i32
@@ -831,17 +1033,36 @@ unsafe extern "C" fn cb_create_font(
     let host = host_mut(ud);
     let fam = read_c_str(family).to_ascii_lowercase();
     let sz = size_px.max(6);
-    let face = if fam.contains("mono")
+    let is_bold = weight >= 600;
+    let is_italic = _italic != 0;
+    let is_mono = fam.contains("mono")
         || fam.contains("courier")
         || fam.contains("consolas")
         || fam.contains("menlo")
-        || fam.contains("code")
-    {
+        || fam.contains("code");
+    let is_serif = !is_mono
+        && !fam.contains("sans-serif")
+        && (fam.contains("serif")
+            || fam.contains("georgia")
+            || fam.contains("times")
+            || fam.contains("songti")
+            || fam.contains("mincho"));
+    let face = if is_mono {
         Face::Mono
-    } else if weight >= 600 {
-        Face::Bold
+    } else if is_serif {
+        match (is_bold, is_italic) {
+            (true, true) => Face::SerifBoldItalic,
+            (true, false) => Face::SerifBold,
+            (false, true) => Face::SerifItalic,
+            (false, false) => Face::Serif,
+        }
     } else {
-        Face::Ui
+        match (is_bold, is_italic) {
+            (true, true) => Face::BoldItalic,
+            (true, false) => Face::Bold,
+            (false, true) => Face::Italic,
+            (false, false) => Face::Ui,
+        }
     };
     let ascent = ((sz as f32) * 0.80).round().max(4.0) as i32;
     let descent = ((sz as f32) * 0.24).round().max(2.0) as i32;
@@ -881,9 +1102,12 @@ unsafe extern "C" fn cb_delete_font(ud: *mut c_void, font_handle: u64) {
 }
 
 unsafe extern "C" fn cb_text_width(ud: *mut c_void, text: *const c_char, font_handle: u64) -> i32 {
+    if text.is_null() {
+        return 0;
+    }
     let host = host_mut(ud);
-    let s = read_c_str(text);
-    if s.is_empty() {
+    let cstr = CStr::from_ptr(text);
+    if cstr.to_bytes().is_empty() {
         return 0;
     }
     let entry = host.fonts.get(&font_handle).copied().unwrap_or(FontEntry {
@@ -892,7 +1116,13 @@ unsafe extern "C" fn cb_text_width(ud: *mut c_void, text: *const c_char, font_ha
         ascent: 13,
         height: 17,
     });
-    host.measure_string(&s, entry)
+    match cstr.to_str() {
+        Ok(s) => host.measure_string(s, entry),
+        Err(_) => {
+            let owned = cstr.to_string_lossy();
+            host.measure_string(&owned, entry)
+        }
+    }
 }
 
 unsafe extern "C" fn cb_draw_text(
@@ -932,6 +1162,10 @@ unsafe extern "C" fn cb_draw_text(
     let baseline = dy as f32 + entry.ascent as f32;
     let rgb = argb & 0x00FF_FFFF;
     let clip = *paint.clip_stack.last().unwrap();
+    let line_h = h.max(entry.height);
+    if dy + line_h + 6 <= clip.y || dy - 6 >= clip.bottom() {
+        return;
+    }
     let canvas = &mut *paint.canvas;
     let tr = &mut *paint.text;
 
@@ -1025,34 +1259,67 @@ unsafe extern "C" fn cb_draw_linear_gradient(
     let oy = paint.origin_y;
     let rect = Rect::new(ox + x, oy + y, w, h);
     let clip = *paint.clip_stack.last().unwrap();
-    let vis = rect.intersect(clip);
+    let canvas = &mut *paint.canvas;
+    let vis = rect.intersect(clip).intersect(canvas.bounds());
     if vis.is_empty() {
         return;
+    }
+    let mut lut = [(0u32, 0u8); 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = interpolate_stops(colors, stops, (i as f32) / 255.0);
     }
     let dx = x1 - x0;
     let dy = y1 - y0;
     let denom = dx * dx + dy * dy;
-    let canvas = &mut *paint.canvas;
-    canvas.with_clip(clip, |c| {
-        for py in vis.y..vis.bottom() {
-            let ly = (py - oy) as f32;
-            for px in vis.x..vis.right() {
-                let lx = (px - ox) as f32;
-                if has_radii && !point_inside_radii(lx, ly, x as f32, y as f32, w as f32, h as f32, &radii) {
-                    continue;
-                }
-                let t = if denom <= 1e-6 {
-                    0.0
-                } else {
-                    ((lx - x0) * dx + (ly - y0) * dy) / denom
-                };
-                let (rgb, a) = interpolate_stops(colors, stops, t);
-                if a > 0 {
-                    c.blend_pixel_u8(px, py, rgb, a);
-                }
+    let inv_denom = if denom <= 1e-6 { 0.0 } else { 1.0 / denom };
+    let dt_x = dx * inv_denom;
+    let tile_repeat = (dx.abs() < 0.5 && dy.abs() > 1.0 && dy.abs() < (h as f32) * 0.6)
+        || (dy.abs() < 0.5 && dx.abs() > 1.0 && dx.abs() < (w as f32) * 0.6);
+    let top_band = y + radii[1].max(radii[3]);
+    let bot_band = y + h - radii[5].max(radii[7]);
+    let cw = canvas.width;
+    let is_argb = canvas.argb;
+    let fb = canvas.pixels_mut();
+    let fx = x as f32;
+    let fy = y as f32;
+    let fw = w as f32;
+    let fh = h as f32;
+    let x_start_l = (vis.x - ox) as f32;
+
+    for py in vis.y..vis.bottom() {
+        let ly_i = py - oy;
+        let ly = ly_i as f32;
+        let row_needs_radii = has_radii && (ly_i < top_band || ly_i >= bot_band);
+        let row_off = (py as usize) * cw;
+        let mut t = ((x_start_l - x0) * dx + (ly - y0) * dy) * inv_denom;
+        for px in vis.x..vis.right() {
+            if row_needs_radii
+                && !point_inside_radii((px - ox) as f32, ly, fx, fy, fw, fh, &radii)
+            {
+                t += dt_x;
+                continue;
             }
+            let t_eff = if tile_repeat {
+                t.rem_euclid(1.0)
+            } else {
+                t.clamp(0.0, 1.0)
+            };
+            let idx = (t_eff * 255.0 + 0.5) as usize;
+            let (rgb, a) = lut[idx.min(255)];
+            if a == 255 {
+                fb[row_off + (px as usize)] = if is_argb { 0xff00_0000 | rgb } else { rgb };
+            } else if a > 0 {
+                let slot = &mut fb[row_off + (px as usize)];
+                *slot = if is_argb {
+                    src_over_u8(*slot, rgb, a)
+                } else {
+                    blend_u8(*slot, rgb, a)
+                };
+            }
+            t += dt_x;
         }
-    });
+    }
+    canvas.mark_dirty(vis);
 }
 
 unsafe extern "C" fn cb_draw_radial_gradient(
@@ -1088,31 +1355,64 @@ unsafe extern "C" fn cb_draw_radial_gradient(
     let oy = paint.origin_y;
     let rect = Rect::new(ox + x, oy + y, w, h);
     let clip = *paint.clip_stack.last().unwrap();
-    let vis = rect.intersect(clip);
+    let canvas = &mut *paint.canvas;
+    let vis = rect.intersect(clip).intersect(canvas.bounds());
     if vis.is_empty() {
         return;
     }
-    let rx = rx.max(1.0);
-    let ry = ry.max(1.0);
-    let canvas = &mut *paint.canvas;
-    canvas.with_clip(clip, |c| {
-        for py in vis.y..vis.bottom() {
-            let ly = (py - oy) as f32;
-            let ny = (ly - cy) / ry;
-            for px in vis.x..vis.right() {
-                let lx = (px - ox) as f32;
-                if has_radii && !point_inside_radii(lx, ly, x as f32, y as f32, w as f32, h as f32, &radii) {
-                    continue;
-                }
-                let nx = (lx - cx) / rx;
-                let t = (nx * nx + ny * ny).sqrt();
-                let (rgb, a) = interpolate_stops(colors, stops, t);
-                if a > 0 {
-                    c.blend_pixel_u8(px, py, rgb, a);
-                }
+    let mut lut = [(0u32, 0u8); 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = interpolate_stops(colors, stops, (i as f32) / 255.0);
+    }
+    let inv_rx = 1.0 / rx.max(1.0);
+    let inv_ry = 1.0 / ry.max(1.0);
+    let top_band = y + radii[1].max(radii[3]);
+    let bot_band = y + h - radii[5].max(radii[7]);
+    let cw = canvas.width;
+    let is_argb = canvas.argb;
+    let fb = canvas.pixels_mut();
+    let fx = x as f32;
+    let fy = y as f32;
+    let fw = w as f32;
+    let fh = h as f32;
+    let nx_start = ((vis.x - ox) as f32 - cx) * inv_rx;
+
+    for py in vis.y..vis.bottom() {
+        let ly_i = py - oy;
+        let ly = ly_i as f32;
+        let ny = (ly - cy) * inv_ry;
+        let ny_sq = ny * ny;
+        let row_needs_radii = has_radii && (ly_i < top_band || ly_i >= bot_band);
+        let row_off = (py as usize) * cw;
+        let mut nx = nx_start;
+        for px in vis.x..vis.right() {
+            if row_needs_radii
+                && !point_inside_radii((px - ox) as f32, ly, fx, fy, fw, fh, &radii)
+            {
+                nx += inv_rx;
+                continue;
             }
+            let d2 = nx * nx + ny_sq;
+            let idx = if d2 >= 1.0 {
+                255usize
+            } else {
+                (d2.sqrt() * 255.0 + 0.5) as usize
+            };
+            let (rgb, a) = lut[idx.min(255)];
+            if a == 255 {
+                fb[row_off + (px as usize)] = if is_argb { 0xff00_0000 | rgb } else { rgb };
+            } else if a > 0 {
+                let slot = &mut fb[row_off + (px as usize)];
+                *slot = if is_argb {
+                    src_over_u8(*slot, rgb, a)
+                } else {
+                    blend_u8(*slot, rgb, a)
+                };
+            }
+            nx += inv_rx;
         }
-    });
+    }
+    canvas.mark_dirty(vis);
 }
 
 fn draw_border_line(
@@ -1395,6 +1695,7 @@ unsafe extern "C" fn cb_draw_rgba_blit(
             let y0 = vis.y.max(0);
             let x1 = vis.right().min(cw);
             let y1 = vis.bottom().min(ch);
+            let is_argb = c.argb;
             let fb = c.pixels_mut();
             for py in y0..y1 {
                 let sy = (py - dy) as usize;
@@ -1404,10 +1705,16 @@ unsafe extern "C" fn cb_draw_rgba_blit(
                     let argb = buf[sy * sw + sx];
                     let a = ((argb >> 24) & 0xFF) as u8;
                     if a == 255 {
-                        fb[row_off + (px as usize)] = argb & 0x00FF_FFFF;
+                        let rgb = argb & 0x00FF_FFFF;
+                        fb[row_off + (px as usize)] = if is_argb { 0xff00_0000 | rgb } else { rgb };
                     } else if a > 0 {
                         let dst = fb[row_off + (px as usize)];
-                        fb[row_off + (px as usize)] = blend_u8(dst, argb & 0x00FF_FFFF, a);
+                        let rgb = argb & 0x00FF_FFFF;
+                        fb[row_off + (px as usize)] = if is_argb {
+                            src_over_u8(dst, rgb, a)
+                        } else {
+                            blend_u8(dst, rgb, a)
+                        };
                     }
                 }
             }
@@ -1462,8 +1769,9 @@ unsafe extern "C" fn cb_load_image(
             host.theme_colors,
         );
         if resp.status >= 200 && resp.status < 400 {
-            if let Some(sprite) = decode_image_sprite(&resp.body, &resolved) {
-                host.images.insert(resolved, ImageState::Ready(sprite));
+            if let Some(state) = decode_image_state(&resp.body, &resolved) {
+                host.images.insert(resolved, state);
+                host.content_gen = host.content_gen.wrapping_add(1);
                 if redraw_on_ready != 0 {
                     host.dirty_relayout = true;
                     host.dirty_repaint = true;
@@ -1517,6 +1825,11 @@ unsafe extern "C" fn cb_get_image_size(
     }
     let (w, h) = match host.images.get(&resolved) {
         Some(ImageState::Ready(s)) => (s.width as c_int, s.height as c_int),
+        Some(ImageState::ReadySvg {
+            natural_w,
+            natural_h,
+            ..
+        }) => (*natural_w as c_int, *natural_h as c_int),
         _ => (0, 0),
     };
     if !out_w.is_null() {
@@ -1544,10 +1857,12 @@ unsafe extern "C" fn cb_draw_image(
     _pos_w: c_int,
     _pos_h: c_int,
     repeat_mode: c_int,
+    opacity: f32,
 ) {
     let host = host_mut(ud);
     let src_s = read_c_str(src);
-    if src_s.is_empty() || orig_w <= 0 || orig_h <= 0 || clip_w <= 0 || clip_h <= 0 {
+    let opacity_u8 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if src_s.is_empty() || orig_w <= 0 || orig_h <= 0 || clip_w <= 0 || clip_h <= 0 || opacity_u8 == 0 {
         return;
     }
     let base_s = read_c_str(baseurl);
@@ -1596,7 +1911,7 @@ unsafe extern "C" fn cb_draw_image(
                 while y < img_clip.bottom() {
                     let mut x = start_x;
                     while x < img_clip.right() {
-                        c.blit_sprite(x, y, sprite);
+                        c.blit_sprite_opacity(x, y, sprite, opacity_u8);
                         x += tile_w;
                     }
                     y += tile_h;
@@ -1610,7 +1925,7 @@ unsafe extern "C" fn cb_draw_image(
                 }
                 let mut x = start_x;
                 while x < img_clip.right() {
-                    c.blit_sprite(x, dy0, sprite);
+                    c.blit_sprite_opacity(x, dy0, sprite, opacity_u8);
                     x += tile_w;
                 }
             }
@@ -1622,11 +1937,11 @@ unsafe extern "C" fn cb_draw_image(
                 }
                 let mut y = start_y;
                 while y < img_clip.bottom() {
-                    c.blit_sprite(dx0, y, sprite);
+                    c.blit_sprite_opacity(dx0, y, sprite, opacity_u8);
                     y += tile_h;
                 }
             }
-            _ => c.blit_sprite(dx0, dy0, sprite),
+            _ => c.blit_sprite_opacity(dx0, dy0, sprite, opacity_u8),
         }
     });
 }
@@ -1654,6 +1969,11 @@ unsafe extern "C" fn cb_fetch_sync(
     } else {
         &[]
     };
+    let fetch_kind = if !headers_json.is_null() {
+        FetchKind::Api
+    } else {
+        FetchKind::Subresource
+    };
     let resp = crate::net::sync_fetch_with_kind_themed(
         if m.is_empty() { "GET" } else { &m },
         &u,
@@ -1661,7 +1981,7 @@ unsafe extern "C" fn cb_fetch_sync(
         req_body,
         Some(&host.storage),
         host.theme_colors,
-        FetchKind::Subresource,
+        fetch_kind,
     );
     if !out_status.is_null() {
         *out_status = resp.status as c_int;
@@ -1867,6 +2187,9 @@ unsafe extern "C" fn cb_on_dirty(ud: *mut c_void, relayout: c_int, repaint: c_in
     if repaint != 0 {
         host.dirty_repaint = true;
     }
+    if relayout != 0 || repaint != 0 {
+        host.content_gen = host.content_gen.wrapping_add(1);
+    }
 }
 
 unsafe extern "C" fn cb_storage_get(
@@ -1955,7 +2278,7 @@ unsafe extern "C" fn cb_cookies_get(ud: *mut c_void) -> *mut c_char {
     let val = host
         .storage
         .lock()
-        .map(|s| s.cookies_for_url(&host.page_url))
+        .map(|s| s.js_cookies_for_url(&host.page_url))
         .unwrap_or_default();
     HostState::alloc_c_str(&val)
 }
@@ -1971,6 +2294,195 @@ unsafe extern "C" fn cb_cookies_set(ud: *mut c_void, set_cookie_kv: *const c_cha
 unsafe extern "C" fn cb_now_ms(ud: *mut c_void) -> f64 {
     let host = host_mut(ud);
     host.start_instant.elapsed().as_secs_f64() * 1000.0
+}
+
+unsafe extern "C" fn cb_draw_box_shadow(
+    ud: *mut c_void,
+    x: c_int,
+    y: c_int,
+    w: c_int,
+    h: c_int,
+    radii8: *const c_int,
+    shadows: *const SpaceBoxShadow,
+    shadow_count: c_int,
+    inset: c_int,
+) {
+    let host = host_mut(ud);
+    if w <= 0 || h <= 0 || shadows.is_null() || shadow_count <= 0 {
+        return;
+    }
+    let Some(paint) = host.paint.as_ref() else {
+        return;
+    };
+    if paint.canvas.is_null() {
+        return;
+    }
+    let slice = core::slice::from_raw_parts(shadows, shadow_count as usize);
+    let radii = read_radii8(radii8);
+    let max_r = max_radius(&radii);
+    let rect = Rect::new(paint.origin_x + x, paint.origin_y + y, w, h);
+    let clip = *paint.clip_stack.last().unwrap();
+    let canvas = &mut *paint.canvas;
+    canvas.with_clip(clip, |c| {
+        for sh in slice {
+            let alpha = ((sh.argb >> 24) & 0xFF) as f32 / 255.0;
+            if alpha <= 0.002 {
+                continue;
+            }
+            let rgb = sh.argb & 0x00FF_FFFF;
+            if inset != 0 {
+                // Inner shadow clipped to the element's border box (inset by corner radius to avoid whiskers)
+                let thickness = sh.spread_radius.max(1).min(8);
+                let rad_trim = max_r.min(rect.w / 2).max(0);
+                let vrad_trim = max_r.min(rect.h / 2).max(0);
+                c.with_clip(rect, |inner| {
+                    if sh.offset_y >= 0 {
+                        let bh = (sh.offset_y + thickness).min(rect.h);
+                        let hw = (rect.w - rad_trim * 2).max(1);
+                        if bh > 0 {
+                            inner.fill_u8(
+                                Rect::new(rect.x + rad_trim, rect.y, hw, bh),
+                                rgb,
+                                (alpha * 255.0) as u8,
+                            );
+                        }
+                    } else {
+                        let bh = (-sh.offset_y + thickness).min(rect.h);
+                        let hw = (rect.w - rad_trim * 2).max(1);
+                        if bh > 0 {
+                            inner.fill_u8(
+                                Rect::new(rect.x + rad_trim, rect.bottom() - bh, hw, bh),
+                                rgb,
+                                (alpha * 255.0) as u8,
+                            );
+                        }
+                    }
+                    if sh.offset_x > 0 {
+                        let bw = (sh.offset_x + thickness).min(rect.w);
+                        let vh = (rect.h - vrad_trim * 2).max(1);
+                        inner.fill_u8(
+                            Rect::new(rect.x, rect.y + vrad_trim, bw, vh),
+                            rgb,
+                            (alpha * 255.0) as u8,
+                        );
+                    } else if sh.offset_x < 0 {
+                        let bw = (-sh.offset_x + thickness).min(rect.w);
+                        let vh = (rect.h - vrad_trim * 2).max(1);
+                        inner.fill_u8(
+                            Rect::new(rect.right() - bw, rect.y + vrad_trim, bw, vh),
+                            rgb,
+                            (alpha * 255.0) as u8,
+                        );
+                    }
+                });
+                continue;
+            }
+            let spread = sh.spread_radius.clamp(-32, 32);
+            let base = Rect::new(
+                rect.x + sh.offset_x - spread,
+                rect.y + sh.offset_y - spread,
+                (rect.w + spread * 2).max(1),
+                (rect.h + spread * 2).max(1),
+            );
+            let base_r = (max_r + spread).max(0);
+            let blur = sh.blur_radius.clamp(0, 32);
+            if blur <= 1 {
+                if spread > 0 && sh.offset_x == 0 && sh.offset_y == 0 {
+                    c.rounded_border(base, base_r, rgb, alpha, spread.min(16));
+                } else if base_r > 0 {
+                    c.rounded_rect(base, base_r, rgb, alpha);
+                } else {
+                    c.fill_u8(base, rgb, (alpha * 255.0).round() as u8);
+                }
+            } else {
+                let s = blur.min(24);
+                let step = if s > 10 { 2 } else { 1 };
+                let mut ring = s;
+                while ring > 0 {
+                    let t = (ring as f32) / (s as f32);
+                    let ring_alpha = (alpha * (1.0 - t) * (1.0 - t) * 0.55).clamp(0.0, 1.0);
+                    let expand = Rect::new(
+                        base.x - ring,
+                        base.y - ring,
+                        base.w + ring * 2,
+                        base.h + ring * 2,
+                    );
+                    if ring_alpha > 0.002 {
+                        c.rounded_border(expand, base_r + ring, rgb, ring_alpha, step);
+                    }
+                    ring -= step;
+                }
+                if sh.offset_x != 0 || sh.offset_y != 0 {
+                    let core_alpha = (alpha * 0.65).clamp(0.0, 1.0);
+                    if base_r > 0 {
+                        c.rounded_rect(base, base_r, rgb, core_alpha);
+                    } else {
+                        c.fill_u8(base, rgb, (core_alpha * 255.0).round() as u8);
+                    }
+                }
+            }
+        }
+    });
+}
+
+unsafe extern "C" fn cb_draw_svg(
+    ud: *mut c_void,
+    svg_xml: *const c_char,
+    svg_len: c_int,
+    x: c_int,
+    y: c_int,
+    w: c_int,
+    h: c_int,
+    opacity: f32,
+) {
+    let host = host_mut(ud);
+    if svg_xml.is_null() || svg_len <= 0 || w <= 0 || h <= 0 || opacity <= 0.001 {
+        return;
+    }
+    let Some(paint) = host.paint.as_ref() else {
+        return;
+    };
+    if paint.canvas.is_null() {
+        return;
+    }
+    let dx = paint.origin_x + x;
+    let dy = paint.origin_y + y;
+    let clip = *paint.clip_stack.last().unwrap();
+    if Rect::new(dx, dy, w, h).intersect(clip).is_empty() {
+        return;
+    }
+    let canvas_ptr = paint.canvas;
+    let bytes = core::slice::from_raw_parts(svg_xml as *const u8, svg_len as usize);
+    let tw = (w as u32).clamp(1, 2048);
+    let th = (h as u32).clamp(1, 2048);
+    let key = (fnv1a_64(bytes), tw, th);
+    if !host.svg_cache.contains_key(&key) {
+        if host.svg_cache.len() >= 256 {
+            host.svg_cache.clear();
+        }
+        let Some(sprite) = render_svg_sprite(bytes, tw, th) else {
+            return;
+        };
+        host.svg_cache.insert(key, sprite);
+    }
+    let Some(sprite) = host.svg_cache.get(&key) else {
+        return;
+    };
+    let opacity_u8 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let canvas = &mut *canvas_ptr;
+    canvas.with_clip(clip, |c| {
+        c.blit_sprite_opacity(dx, dy, sprite, opacity_u8);
+    });
+}
+
+unsafe extern "C" fn cb_on_scroll_to(ud: *mut c_void, x: c_int, y: c_int) {
+    let host = host_mut(ud);
+    host.pending_scroll_to = Some((x.max(0), y.max(0)));
+}
+
+unsafe extern "C" fn cb_on_clipboard_write(ud: *mut c_void, text: *const c_char) {
+    let host = host_mut(ud);
+    host.pending_clipboard = Some(read_c_str(text));
 }
 
 pub struct SpacePageHandle {
@@ -2068,6 +2580,10 @@ impl SpacePageHandle {
             cookies_set: Some(cb_cookies_set),
             now_ms: Some(cb_now_ms),
             prefetch_urls: Some(cb_prefetch_urls),
+            draw_box_shadow: Some(cb_draw_box_shadow),
+            draw_svg: Some(cb_draw_svg),
+            on_scroll_to: Some(cb_on_scroll_to),
+            on_clipboard_write: Some(cb_on_clipboard_write),
         };
         let page = unsafe {
             space_page_create(
@@ -2111,6 +2627,7 @@ impl SpacePageHandle {
         self.host.is_win98 = theme_style == SPACE_THEME_WIN98;
         self.host.theme_style = theme_style;
         self.host.theme_colors = crate::pages::PageThemeColors::from_legacy(dark_mode, theme_style);
+        self.host.content_gen = self.host.content_gen.wrapping_add(1);
         let page = self.page;
         self.host.with_text(text, || unsafe {
             space_page_set_theme(page, i32::from(dark_mode), theme_style);
@@ -2127,6 +2644,7 @@ impl SpacePageHandle {
         self.host.is_win98 = palette.theme_style == SPACE_THEME_WIN98;
         self.host.theme_style = palette.theme_style;
         self.host.theme_colors = colors;
+        self.host.content_gen = self.host.content_gen.wrapping_add(1);
         let page = self.page;
         self.host.with_text(text, || unsafe {
             space_page_set_palette(page, &palette);
@@ -2145,8 +2663,10 @@ impl SpacePageHandle {
         self.host.pending_history_ops.clear();
         self.host.pending_select_popup = None;
         self.host.pending_alerts.clear();
+        self.host.pending_scroll_to = None;
         self.host.dirty_relayout = false;
         self.host.dirty_repaint = false;
+        self.host.content_gen = self.host.content_gen.wrapping_add(1);
 
         let url_c = CString::new(url.as_bytes()).unwrap_or_else(|_| CString::new("about:blank").unwrap());
         let page = self.page;
@@ -2162,10 +2682,19 @@ impl SpacePageHandle {
     }
 
     pub fn resize(&mut self, w: i32, h: i32, text: Option<&mut TextRenderer>) {
+        self.host.content_gen = self.host.content_gen.wrapping_add(1);
         let page = self.page;
         self.host.with_text(text, || unsafe {
             space_page_resize(page, w.max(64), h.max(64));
         });
+    }
+
+    pub fn content_gen(&self) -> u64 {
+        self.host.content_gen
+    }
+
+    pub fn has_viewport_fixed(&self) -> bool {
+        unsafe { space_page_has_viewport_fixed(self.page) != 0 }
     }
 
     pub fn relayout(&mut self, force: bool, text: Option<&mut TextRenderer>) -> bool {
@@ -2193,7 +2722,20 @@ impl SpacePageHandle {
         scroll_x: i32,
         scroll_y: i32,
     ) {
-        if viewport.w <= 0 || viewport.h <= 0 {
+        self.draw_clipped(canvas, text, viewport, viewport, scroll_x, scroll_y);
+    }
+
+    pub fn draw_clipped(
+        &mut self,
+        canvas: &mut Canvas,
+        text: Option<&mut TextRenderer>,
+        viewport: Rect,
+        clip_rect: Rect,
+        scroll_x: i32,
+        scroll_y: i32,
+    ) {
+        let eff_clip = viewport.intersect(clip_rect);
+        if viewport.w <= 0 || viewport.h <= 0 || eff_clip.is_empty() {
             return;
         }
         self.host.dirty_repaint = false;
@@ -2205,7 +2747,7 @@ impl SpacePageHandle {
             text: text_ptr,
             origin_x: viewport.x,
             origin_y: viewport.y,
-            clip_stack: vec![viewport],
+            clip_stack: vec![eff_clip],
         });
         unsafe {
             space_page_draw(self.page, scroll_x, scroll_y, viewport.w, viewport.h);
@@ -2302,10 +2844,11 @@ impl SpacePageHandle {
         if is_image {
             if let Some(url_key) = self.host.active_image_reqs.remove(&req_id) {
                 if resp.status >= 200 && resp.status < 400 {
-                    if let Some(sprite) = decode_image_sprite(&resp.body, &resp.final_url) {
-                        self.host.images.insert(url_key, ImageState::Ready(sprite));
+                    if let Some(state) = decode_image_state(&resp.body, &resp.final_url) {
+                        self.host.images.insert(url_key, state);
                         self.host.dirty_relayout = true;
                         self.host.dirty_repaint = true;
+                        self.host.content_gen = self.host.content_gen.wrapping_add(1);
                         return true;
                     }
                 }
@@ -2340,12 +2883,16 @@ impl SpacePageHandle {
         let force_relayout = self.host.dirty_relayout;
         self.host.dirty_relayout = false;
         let page = self.page;
-        self.host.with_text(text, || unsafe {
+        let ticked = self.host.with_text(text, || unsafe {
             if force_relayout {
                 space_page_relayout(page, 1);
             }
             space_page_tick(page, now) != 0
-        })
+        });
+        if force_relayout || ticked {
+            self.host.content_gen = self.host.content_gen.wrapping_add(1);
+        }
+        ticked
     }
 
     pub fn eval(&mut self, code: &str, text: Option<&mut TextRenderer>) -> String {

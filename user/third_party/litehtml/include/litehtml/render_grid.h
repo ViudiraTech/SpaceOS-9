@@ -28,9 +28,7 @@ namespace litehtml
         }
         std::shared_ptr<render_item> init() override
         {
-            auto result = render_item_flex::init();
-            src_el()->add_render(result);
-            return result;
+            return render_item_flex::init();
         }
         std::shared_ptr<render_item> clone() override
         {

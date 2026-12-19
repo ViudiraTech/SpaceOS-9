@@ -141,10 +141,23 @@ namespace litehtml
 
     const char* html_tag::get_attr(const char* name, const char* def) const
     {
+        if(!name)
+        {
+            return def;
+        }
         auto attr = m_attrs.find(name);
         if(attr != m_attrs.end())
         {
             return attr->second.c_str();
+        }
+        std::string lower = lowcase(name);
+        if(lower != name)
+        {
+            attr = m_attrs.find(lower);
+            if(attr != m_attrs.end())
+            {
+                return attr->second.c_str();
+            }
         }
         return def;
     }
@@ -798,6 +811,12 @@ namespace litehtml
                 return select_no_match;
             }
             break;
+        case _open_:
+            if(!(sel.name in m_pseudo_classes) && !get_attr("open"))
+            {
+                return select_no_match;
+            }
+            break;
         default:
             if(!(sel.name in m_pseudo_classes))
             {
@@ -1114,31 +1133,105 @@ namespace litehtml
                 pos.y         += v_offset;
                 pos.height    -= v_offset;
 
+                position draw_border_box = border_box;
+                draw_border_box.round();
+                border_radiuses box_radii =
+                    m_css.get_borders().radius.calc_percents(draw_border_box.width, draw_border_box.height);
+
+                const auto& shadows = m_css.get_box_shadows();
+                if(!shadows.empty())
+                {
+                    get_document()->container()->draw_box_shadow(hdc, draw_border_box, box_radii, shadows, false);
+                }
+
                 const background* bg = get_background();
                 if(bg)
                 {
-                    int num_layers = bg->get_layers_number();
-                    for(int i = num_layers - 1; i >= 0; i--)
+                    if(m_css.get_filter_blur_px() >= 16_px && !m_css.get_mask_exclude())
                     {
-                        background_layer layer;
-
-                        if(!bg->get_layer(i, pos, this, ri, layer))
+                        web_color glow_col;
+                        if(bg->get_representative_color(glow_col, 0.5f) && glow_col.alpha > 0)
                         {
-                            continue;
+                            pixel_t pad = std::min(m_css.get_filter_blur_px(), 96_px);
+                            position gbox = draw_border_box;
+                            gbox.x       -= pad;
+                            gbox.y       -= pad;
+                            gbox.width   += pad * 2_px;
+                            gbox.height  += pad * 2_px;
+                            background_layer glayer;
+                            glayer.border_box = gbox;
+                            glayer.clip_box   = gbox;
+                            glayer.origin_box = gbox;
+                            background_layer::radial_gradient rg;
+                            rg.position.x = gbox.x.value() + gbox.width.value() * 0.5f;
+                            rg.position.y = gbox.y.value() + gbox.height.value() * 0.5f;
+                            rg.radius.x   = std::max(1.0f, gbox.width.value() * 0.5f);
+                            rg.radius.y   = std::max(1.0f, gbox.height.value() * 0.5f);
+                            web_color c0  = glow_col;
+                            c0.alpha      = static_cast<byte>(std::round(glow_col.alpha * 0.55f));
+                            web_color c1  = glow_col;
+                            c1.alpha      = static_cast<byte>(std::round(glow_col.alpha * 0.30f));
+                            web_color c2  = glow_col;
+                            c2.alpha      = static_cast<byte>(std::round(glow_col.alpha * 0.11f));
+                            web_color c3  = glow_col;
+                            c3.alpha      = static_cast<byte>(std::round(glow_col.alpha * 0.025f));
+                            web_color c4  = glow_col;
+                            c4.alpha      = 0;
+                            rg.color_points.emplace_back(0.0f, c0);
+                            rg.color_points.emplace_back(0.28f, c1);
+                            rg.color_points.emplace_back(0.55f, c2);
+                            rg.color_points.emplace_back(0.78f, c3);
+                            rg.color_points.emplace_back(0.92f, c4);
+                            rg.color_points.emplace_back(1.0f, c4);
+                            get_document()->container()->draw_radial_gradient(hdc, glayer, rg);
                         }
-
-                        if(is_root() && (clip != nullptr))
+                    } else if(m_css.get_mask_exclude())
+                    {
+                        web_color ring_color;
+                        if(bg->get_representative_color(ring_color, 0.35f))
                         {
-                            layer.clip_box   = *clip;
-                            layer.border_box = *clip;
+                            pixel_t pw = std::max<pixel_t>(
+                                1_px, std::max({ri->get_paddings().left, ri->get_paddings().right,
+                                                ri->get_paddings().top, ri->get_paddings().bottom}));
+                            borders ring;
+                            ring.left   = border();
+                            ring.left.width = ring.right.width = ring.top.width = ring.bottom.width = pw;
+                            ring.left.style = ring.right.style = ring.top.style = ring.bottom.style =
+                                border_style_solid;
+                            ring.left.color = ring.right.color = ring.top.color = ring.bottom.color = ring_color;
+                            ring.radius = box_radii;
+                            get_document()->container()->draw_borders(hdc, ring, draw_border_box, false);
                         }
+                    } else
+                    {
+                        int num_layers = bg->get_layers_number();
+                        for(int i = num_layers - 1; i >= 0; i--)
+                        {
+                            background_layer layer;
 
-                        layer.border_box.round();
-                        layer.clip_box.round();
-                        layer.origin_box.round();
+                            if(!bg->get_layer(i, pos, this, ri, layer))
+                            {
+                                continue;
+                            }
 
-                        bg->draw_layer(hdc, i, layer, get_document()->container());
+                            if(is_root() && (clip != nullptr))
+                            {
+                                layer.clip_box   = *clip;
+                                layer.border_box = *clip;
+                            }
+
+                            layer.border_box.round();
+                            layer.clip_box.round();
+                            layer.origin_box.round();
+
+                            bg->draw_layer(hdc, i, layer, get_document()->container());
+                        }
                     }
+                }
+
+                if(!shadows.empty())
+                {
+                    get_document()->container()->draw_box_shadow(hdc, draw_border_box, box_radii, shadows, true);
                 }
 
                 borders bdr = m_css.get_borders();
@@ -1147,6 +1240,30 @@ namespace litehtml
                     border_box.round();
                     bdr.radius = m_css.get_borders().radius.calc_percents(border_box.width, border_box.height);
                     get_document()->container()->draw_borders(hdc, bdr, border_box, is_root());
+                }
+
+                const auto& ol = m_css.get_outline();
+                if(ol.style != border_style_none && ol.style != border_style_hidden && ol.width.val() > 0.0f)
+                {
+                    pixel_t ow  = pixel_t(ol.width.val());
+                    pixel_t off = pixel_t(m_css.get_outline_offset().val());
+                    pixel_t exp = ow + off;
+                    position ob = draw_border_box;
+                    ob.x       -= exp;
+                    ob.y       -= exp;
+                    ob.width   += exp * 2_px;
+                    ob.height  += exp * 2_px;
+                    borders obdr;
+                    obdr.left.width = obdr.right.width = obdr.top.width = obdr.bottom.width = ow;
+                    obdr.left.style = obdr.right.style = obdr.top.style = obdr.bottom.style = ol.style;
+                    obdr.left.color = obdr.right.color = obdr.top.color = obdr.bottom.color = ol.color;
+                    obdr.radius = box_radii;
+                    if(exp > 0_px)
+                    {
+                        margins mg{exp, exp, exp, exp};
+                        obdr.radius += mg;
+                    }
+                    get_document()->container()->draw_borders(hdc, obdr, ob, false);
                 }
             }
         }
@@ -1589,6 +1706,7 @@ namespace litehtml
     void litehtml::html_tag::clear_styles_for_reapply()
     {
         m_style.clear();
+        m_used_styles.clear();
         m_children.remove_if([](const element::ptr& child) {
             return child->tag() == __tag_before_ || child->tag() == __tag_after_;
         });
@@ -1663,6 +1781,14 @@ namespace litehtml
                 }
             }
         }
+
+        if(const char* st = get_attr("style"))
+        {
+            style inline_st;
+            inline_st.add(st, "", get_document()->container());
+            add_style(inline_st);
+        }
+        m_style.subst_vars(this);
     }
 
     const litehtml::background* litehtml::html_tag::get_background(bool own_only)

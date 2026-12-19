@@ -25,7 +25,33 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr& 
         static_cast<appearance>(el->get_property<int>(_appearance_, false, appearance_none, offset(m_appearance)));
     m_box_sizing = static_cast<box_sizing>(
         el->get_property<int>(_box_sizing_, false, box_sizing_content_box, offset(m_box_sizing)));
-    m_overflow = static_cast<overflow>(el->get_property<int>(_overflow_, false, overflow_visible, offset(m_overflow)));
+    m_overflow_x =
+        static_cast<overflow>(el->get_property<int>(_overflow_x_, false, overflow_visible, offset(m_overflow_x)));
+    m_overflow_y =
+        static_cast<overflow>(el->get_property<int>(_overflow_y_, false, overflow_visible, offset(m_overflow_y)));
+    m_overflow = m_overflow_y != overflow_visible ? m_overflow_y : m_overflow_x;
+    m_opacity     = el->get_property<float>(_opacity_, false, 1.0f, offset(m_opacity));
+    m_filter_blur = el->get_property<css_length>(_filter_, false, css_length(0), offset(m_filter_blur));
+    doc->cvt_units(m_filter_blur, m_font_metrics, 0_px);
+    {
+        auto tv = el->get_property<length_vector>(_transform_, false, {}, offset(m_transform_x));
+        if(tv.size() >= 3)
+        {
+            m_transform_x      = tv[0];
+            m_transform_y      = tv[1];
+            m_transform_hidden = tv[2].val() > 0.5f;
+            doc->cvt_units(m_transform_x, m_font_metrics, 0_px);
+            doc->cvt_units(m_transform_y, m_font_metrics, 0_px);
+        } else
+        {
+            m_transform_x      = css_length(0);
+            m_transform_y      = css_length(0);
+            m_transform_hidden = false;
+        }
+    }
+    m_pointer_events = static_cast<pointer_events_t>(
+        el->get_property<int>(_pointer_events_, true, pointer_events_auto, offset(m_pointer_events)));
+    m_mask_exclude = el->get_property<int>(__space_mask_exclude_, false, 0, offset(m_mask_exclude)) != 0;
     m_text_align =
         static_cast<text_align>(el->get_property<int>(_text_align_, true, text_align_left, offset(m_text_align)));
     m_vertical_align = static_cast<vertical_align>(
@@ -335,6 +361,41 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr& 
     }
 
     m_order = el->get_property<int>(_order_, false, 0, offset(m_order));
+
+    m_box_shadows = el->get_property<box_shadow_vector>(_box_shadow_, false, box_shadow_vector{}, offset(m_box_shadows));
+    for(auto& sh : m_box_shadows)
+    {
+        doc->cvt_units(sh.offset_x, m_font_metrics, 0_px);
+        doc->cvt_units(sh.offset_y, m_font_metrics, 0_px);
+        doc->cvt_units(sh.blur_radius, m_font_metrics, 0_px);
+        doc->cvt_units(sh.spread_radius, m_font_metrics, 0_px);
+        if(!sh.has_color || sh.color.is_current_color)
+        {
+            sh.color = m_color;
+        }
+    }
+
+    m_outline.style = static_cast<border_style>(
+        el->get_property<int>(_outline_style_, false, border_style_none, offset(m_outline.style)));
+    m_outline.width =
+        el->get_property<css_length>(_outline_width_, false, border_width_medium_value, offset(m_outline.width));
+    m_outline.color = get_color_property(el, _outline_color_, false, m_color, offset(m_outline.color));
+    if(m_outline.style == border_style_none || m_outline.style == border_style_hidden)
+    {
+        m_outline.width = 0;
+    } else
+    {
+        snap_border_width(m_outline.width, doc);
+    }
+    m_outline_offset = el->get_property<css_length>(_outline_offset_, false, 0.0, offset(m_outline_offset));
+    doc->cvt_units(m_outline_offset, m_font_metrics, 0_px);
+
+    m_svg_fill            = el->get_property<std::string>(_fill_, true, "", offset(m_svg_fill));
+    m_svg_stroke          = el->get_property<std::string>(_stroke_, true, "", offset(m_svg_stroke));
+    m_svg_stroke_width    = el->get_property<css_length>(_stroke_width_, true, 0.0, offset(m_svg_stroke_width));
+    doc->cvt_units(m_svg_stroke_width, m_font_metrics, 0_px);
+    m_svg_stroke_linecap  = el->get_property<std::string>(_stroke_linecap_, true, "", offset(m_svg_stroke_linecap));
+    m_svg_stroke_linejoin = el->get_property<std::string>(_stroke_linejoin_, true, "", offset(m_svg_stroke_linejoin));
 
     compute_background(el, doc);
     compute_flex(el, doc);

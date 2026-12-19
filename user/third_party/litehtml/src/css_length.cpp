@@ -141,6 +141,28 @@ namespace litehtml
         using expression = std::shared_ptr<const css_math_expression>;
         using math       = css_math_expression;
 
+        std::optional<int> parse_length_unit_index(const std::string& raw_unit)
+        {
+            const std::string u = lowcase(raw_unit);
+            if(u == "dvh" || u == "svh" || u == "lvh" || u == "vb" || u == "dvb" || u == "svb" || u == "lvb")
+            {
+                return static_cast<int>(css_units_vh);
+            }
+            if(u == "dvw" || u == "svw" || u == "lvw" || u == "vi" || u == "dvi" || u == "svi" || u == "lvi")
+            {
+                return static_cast<int>(css_units_vw);
+            }
+            if(u == "dvmin" || u == "svmin" || u == "lvmin")
+            {
+                return static_cast<int>(css_units_vmin);
+            }
+            if(u == "dvmax" || u == "svmax" || u == "lvmax")
+            {
+                return static_cast<int>(css_units_vmax);
+            }
+            return css_values(css_units_strings).value_index(u);
+        }
+
         class math_parser
         {
             const css_token_vector& tokens;
@@ -211,7 +233,7 @@ namespace litehtml
                         }
                     } else if(token.type == DIMENSION)
                     {
-                        const auto unit = css_values(css_units_strings).value_index(lowcase(token.unit()));
+                        const auto unit = parse_length_unit_index(token.unit());
                         if(!unit || *unit == css_units_none || *unit == css_units_percentage)
                         {
                             return nullptr;
@@ -516,7 +538,7 @@ namespace litehtml
     {
         if(token.type == CV_FUNCTION)
         {
-            if(!(options & f_length))
+            if(!(options & (f_length | f_percentage | f_number)))
             {
                 return false;
             }
@@ -569,7 +591,7 @@ namespace litehtml
                 return false;
             }
 
-            auto idx = css_values(css_units_strings).value_index(lowcase(token.unit()));
+            auto idx = parse_length_unit_index(token.unit());
             // note: 1none and 1\% are invalid
             if(!idx.has_value() || idx.value() == css_units_none || idx.value() == css_units_percentage)
             {

@@ -348,13 +348,14 @@ namespace litehtml
     // CSS Property: background-attachment
     // https://drafts.csswg.org/css-box-4/#typedef-visual-box
     // ==========================================================
-    inline constexpr auto background_box_strings = split_css_values<3>("border-box;padding-box;content-box");
+    inline constexpr auto background_box_strings = split_css_values<4>("border-box;padding-box;content-box;text");
 
     enum background_box
     {
         background_box_border,
         background_box_padding,
-        background_box_content
+        background_box_content,
+        background_box_text
     };
 
     // ==========================================================
@@ -375,7 +376,7 @@ namespace litehtml
     // ==========================================================
     // CSS Property: position
     // ==========================================================
-    inline constexpr auto element_position_strings = split_css_values<4>("static;relative;absolute;fixed");
+    inline constexpr auto element_position_strings = split_css_values<5>("static;relative;absolute;fixed;sticky");
 
     enum element_position
     {
@@ -383,6 +384,7 @@ namespace litehtml
         element_position_relative,
         element_position_absolute,
         element_position_fixed,
+        element_position_sticky,
     };
 
     // ==========================================================
@@ -428,7 +430,8 @@ namespace litehtml
     // ==========================================================
     // CSS Property: overflow
     // ==========================================================
-    inline constexpr auto overflow_strings = split_css_values<6>("visible;hidden;scroll;auto;no-display;no-content");
+    inline constexpr auto overflow_strings =
+        split_css_values<7>("visible;hidden;scroll;auto;no-display;no-content;clip");
 
     enum overflow
     {
@@ -437,7 +440,19 @@ namespace litehtml
         overflow_scroll,
         overflow_auto,
         overflow_no_display,
-        overflow_no_content
+        overflow_no_content,
+        overflow_clip
+    };
+
+    // ==========================================================
+    // CSS Property: pointer-events
+    // ==========================================================
+    inline constexpr auto pointer_events_strings = split_css_values<2>("auto;none");
+
+    enum pointer_events_t
+    {
+        pointer_events_auto,
+        pointer_events_none,
     };
 
     // ==========================================================

@@ -70,6 +70,15 @@ typedef struct SpaceBorders {
     int radius_bl_y;
 } SpaceBorders;
 
+typedef struct SpaceBoxShadow {
+    int offset_x;
+    int offset_y;
+    int blur_radius;
+    int spread_radius;
+    uint32_t argb;
+    int inset;
+} SpaceBoxShadow;
+
 typedef struct SpaceHostCallbacks {
     void* user_data;
 
@@ -103,7 +112,7 @@ typedef struct SpaceHostCallbacks {
                        int clip_x, int clip_y, int clip_w, int clip_h,
                        int orig_x, int orig_y, int orig_w, int orig_h,
                        int pos_x, int pos_y, int pos_w, int pos_h,
-                       int repeat_mode);
+                       int repeat_mode, float opacity);
 
     void (*fetch_sync)(void* ud, const char* method, const char* url,
                        const char* headers_json, const char* body, int body_len,
@@ -135,6 +144,13 @@ typedef struct SpaceHostCallbacks {
     void (*cookies_set)(void* ud, const char* set_cookie_kv);
     double (*now_ms)(void* ud);
     void (*prefetch_urls)(void* ud, const char* urls_nl);
+
+    void (*draw_box_shadow)(void* ud, int x, int y, int w, int h, const int* radii8,
+                            const SpaceBoxShadow* shadows, int shadow_count, int inset);
+    void (*draw_svg)(void* ud, const char* svg_xml, int svg_len, int x, int y, int w, int h,
+                     float opacity);
+    void (*on_scroll_to)(void* ud, int x, int y);
+    void (*on_clipboard_write)(void* ud, const char* text);
 } SpaceHostCallbacks;
 
 SpacePage* space_page_create(const SpaceHostCallbacks* cb, int viewport_w, int viewport_h,
@@ -165,6 +181,7 @@ void space_page_set_focused(SpacePage* page, int focused);
 void space_page_set_ime_preedit(SpacePage* page, const char* preedit);
 int space_page_ime_commit(SpacePage* page, const char* utf8_text);
 int space_page_ime_caret_info(SpacePage* page, int* out_x, int* out_y, int* out_h);
+int space_page_has_viewport_fixed(SpacePage* page);
 
 #ifdef __cplusplus
 }

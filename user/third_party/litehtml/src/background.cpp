@@ -83,6 +83,8 @@ namespace litehtml
         case background_box_content:
             layer.clip_box = content_box;
             break;
+        case background_box_text:
+            return false;
         default:
             layer.clip_box = border_box;
             break;
@@ -757,6 +759,65 @@ namespace litehtml
         default:
             break;
         }
+    }
+
+    bool litehtml::background::has_text_clip() const
+    {
+        for(int c : m_clip)
+        {
+            if(c == background_box_text)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool litehtml::background::get_representative_color(web_color& out, float t) const
+    {
+        if(t < 0.0f)
+            t = 0.0f;
+        if(t > 1.0f)
+            t = 1.0f;
+        for(const auto& img : m_image)
+        {
+            if(img.type == image::type_gradient && !img.m_gradient.m_colors.empty())
+            {
+                std::vector<web_color> cols;
+                for(const auto& cs : img.m_gradient.m_colors)
+                {
+                    if(cs.color.alpha > 0)
+                    {
+                        cols.push_back(cs.color);
+                    }
+                }
+                if(cols.empty())
+                {
+                    continue;
+                }
+                if(cols.size() == 1)
+                {
+                    out = cols[0];
+                    return true;
+                }
+                float  pos = t * static_cast<float>(cols.size() - 1);
+                size_t i0  = static_cast<size_t>(std::floor(pos));
+                size_t i1  = std::min(i0 + 1, cols.size() - 1);
+                float  f   = pos - static_cast<float>(i0);
+                auto   lerp = [f](byte a, byte b) -> byte {
+                    return static_cast<byte>(std::round(static_cast<float>(a) * (1.0f - f) + static_cast<float>(b) * f));
+                };
+                out = web_color(lerp(cols[i0].red, cols[i1].red), lerp(cols[i0].green, cols[i1].green),
+                                lerp(cols[i0].blue, cols[i1].blue), lerp(cols[i0].alpha, cols[i1].alpha));
+                return true;
+            }
+        }
+        if(m_color.alpha > 0)
+        {
+            out = m_color;
+            return true;
+        }
+        return false;
     }
 
     static void repeat_color_points(std::vector<litehtml::background_layer::color_point>& color_points)

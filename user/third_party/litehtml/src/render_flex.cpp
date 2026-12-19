@@ -181,6 +181,10 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
         {
             pixel_t height  = self_size.height.value;
             free_cross_size = height - sum_cross_size;
+        } else if(self_size.min_height.type != containing_block_context::cbc_value_type_none &&
+                  self_size.min_height.value > sum_cross_size)
+        {
+            free_cross_size = self_size.min_height.value - sum_cross_size;
         }
     } else
     {
@@ -536,6 +540,8 @@ std::shared_ptr<litehtml::render_item> litehtml::render_item_flex::init()
     }
     convert_inlines();
     children() = new_children;
+
+    src_el()->add_render(shared_from_this());
 
     return shared_from_this();
 }

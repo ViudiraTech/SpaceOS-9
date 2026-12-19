@@ -1,10 +1,13 @@
 #include "widgets.hpp"
+#include "container.hpp"
 #include "dom_bridge.hpp"
 #include "page_internal.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <sstream>
 
 namespace space {
 
@@ -231,7 +234,59 @@ void el_space_input::set_checked(bool c, bool handle_radio_group) {
     }
     checked_ = c;
     checked_dirty_ = true;
+    set_pseudo_class(litehtml::_checked_, c);
     if (page_) page_->mark_dirty(false, true);
+}
+
+void el_space_input::select_all() {
+    caret_ = value_.size();
+    all_selected_ = !value_.empty();
+    if (page_) page_->mark_dirty(false, true);
+}
+
+bool el_space_input::check_validity(std::string* out_message) const {
+    if (get_attr("disabled")) {
+        if (out_message) out_message->clear();
+        return true;
+    }
+    std::string t = input_type();
+    if (get_attr("required") != nullptr) {
+        if (is_checkable()) {
+            if (!checked_) {
+                if (out_message) *out_message = "Please check this box if you want to proceed.";
+                return false;
+            }
+        } else if (trim_ascii(value_).empty()) {
+            if (out_message) *out_message = "Please fill out this field.";
+            return false;
+        }
+    }
+    if (!value_.empty()) {
+        if (t == "email") {
+            size_t at = value_.find('@');
+            if (at == std::string::npos || at == 0 || at + 1 >= value_.size() ||
+                value_.find('.', at) == std::string::npos) {
+                if (out_message) *out_message = "Please enter a valid email address.";
+                return false;
+            }
+        }
+        if (const char* ml = get_attr("minlength")) {
+            int minl = std::atoi(ml);
+            if (minl > 0 && static_cast<int>(value_.size()) < minl) {
+                if (out_message) *out_message = "Please lengthen this text.";
+                return false;
+            }
+        }
+        if (const char* xl = get_attr("maxlength")) {
+            int maxl = std::atoi(xl);
+            if (maxl > 0 && static_cast<int>(value_.size()) > maxl) {
+                if (out_message) *out_message = "Please shorten this text.";
+                return false;
+            }
+        }
+    }
+    if (out_message) out_message->clear();
+    return true;
 }
 
 std::string el_space_input::display_text() const {
@@ -477,39 +532,58 @@ void el_space_input::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml:
     }
 
     // Text-like inputs
-    uint32_t bg = web_color_to_argb(css().get_bg().m_color);
-    if ((bg >> 24) == 0) {
-        bg = win98 ? 0xffffffffu
-                   : (vortex ? (dark ? 0xff16202eu : 0xffffffffu)
-                             : (use_pal ? pal.input_bg : (dark ? 0xff1e2430u : 0xffffffffu)));
+    const bool has_author_bg = (web_color_to_argb(css().get_bg().m_color) >> 24) != 0 ||
+                               !css().get_bg().m_image.empty();
+    const bool has_author_border = css().get_borders().is_visible();
+    const int css_rad = static_cast<int>(std::round(css().get_borders().radius.top_left_x.val()));
+    const int eff_rad = css_rad > 0 ? css_rad : inp_rad;
+    int eff_radii[8] = {eff_rad, eff_rad, eff_rad, eff_rad, eff_rad, eff_rad, eff_rad, eff_rad};
+    if (!has_author_bg) {
+        uint32_t bg = win98 ? 0xffffffffu
+                            : (vortex ? (dark ? 0xff16202eu : 0xffffffffu)
+                                      : (use_pal ? pal.input_bg : (dark ? 0xff1e2430u : 0xffffffffu)));
+        if (cb.fill_rect) cb.fill_rect(cb.user_data, px, py, pw, ph, bg, win98 ? nullptr : eff_radii);
     }
-    if (cb.fill_rect) cb.fill_rect(cb.user_data, px, py, pw, ph, bg, win98 ? nullptr : radii);
-    if (win98) {
-        draw_win98_bevel(cb, px, py, pw, ph, true);
-    } else if (vortex) {
-        uint32_t bcol = focused ? (dark ? 0xff52a6ebu : 0xff3d7badu) : (dark ? 0xff465a73u : 0xffabadb3u);
-        if (!css().get_borders().is_visible() || focused) {
-            draw_box_border_uniform(cb, px, py, pw, ph, bcol, focused ? 2 : 1, inp_rad);
-        }
-        if (cb.fill_rect && pw > 4) {
-            cb.fill_rect(cb.user_data, px + 2, py + 1, pw - 4, 1, dark ? 0x20000000u : 0x18000000u, nullptr);
-        }
-    } else {
-        uint32_t bcol = use_pal
-            ? (focused ? pal.input_focus_border : pal.input_border)
-            : (focused ? 0xff3b82f6u : (dark ? 0xff475569u : 0xffcbd5e1u));
-        if (!css().get_borders().is_visible() || focused) {
-            draw_box_border_uniform(cb, px, py, pw, ph, bcol, focused ? 2 : 1, inp_rad);
+    if (!has_author_border) {
+        if (win98) {
+            draw_win98_bevel(cb, px, py, pw, ph, true);
+        } else if (vortex) {
+            uint32_t bcol = focused ? (dark ? 0xff52a6ebu : 0xff3d7badu) : (dark ? 0xff465a73u : 0xffabadb3u);
+            draw_box_border_uniform(cb, px, py, pw, ph, bcol, focused ? 2 : 1, eff_rad);
+            if (cb.fill_rect && pw > 4) {
+                cb.fill_rect(cb.user_data, px + 2, py + 1, pw - 4, 1, dark ? 0x20000000u : 0x18000000u, nullptr);
+            }
+        } else {
+            uint32_t bcol = use_pal
+                ? (focused ? pal.input_focus_border : pal.input_border)
+                : (focused ? 0xff3b82f6u : (dark ? 0xff475569u : 0xffcbd5e1u));
+            draw_box_border_uniform(cb, px, py, pw, ph, bcol, focused ? 2 : 1, eff_rad);
         }
     }
 
-    std::string base_disp = display_text();
+    const bool is_pw = (input_type() == "password");
+    auto repeat_bullets = [](size_t count) -> std::string {
+        std::string out;
+        out.reserve(count * 3);
+        for (size_t i = 0; i < count; ++i) out += "\xE2\x80\xA2";
+        return out;
+    };
+    auto count_utf8_chars = [](const std::string& s, size_t byte_limit) -> size_t {
+        size_t n = 0;
+        size_t lim = std::min(byte_limit, s.size());
+        for (size_t i = 0; i < lim; ++i) {
+            if ((static_cast<unsigned char>(s[i]) & 0xC0u) != 0x80u) ++n;
+        }
+        return n;
+    };
+    std::string base_disp = is_pw ? repeat_bullets(count_utf8_chars(value_, value_.size())) : display_text();
     const bool active_ime =
-        focused && page_ && !page_->ime_preedit.empty() && input_type() != "password";
-    const size_t safe_caret = std::min(caret_, base_disp.size());
+        focused && page_ && !page_->ime_preedit.empty() && !is_pw;
+    const size_t safe_caret = std::min(caret_, value_.size());
     std::string disp;
     if (active_ime) {
-        disp = base_disp.substr(0, safe_caret) + page_->ime_preedit + base_disp.substr(safe_caret);
+        size_t disp_caret = std::min(caret_, base_disp.size());
+        disp = base_disp.substr(0, disp_caret) + page_->ime_preedit + base_disp.substr(disp_caret);
     } else {
         disp = base_disp;
     }
@@ -521,9 +595,11 @@ void el_space_input::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml:
     if (showing_placeholder) fg = use_pal ? pal.text_muted : (dark ? 0xff64748bu : 0xff94a3b8u);
     else if ((fg >> 24) == 0) fg = win98 ? 0xff000000u : (use_pal ? pal.input_text : (dark ? 0xfff1f5f9u : 0xff0f172au));
 
-    int pad_x = 6;
-    int inner_w = std::max(1, pw - pad_x * 2);
-    std::string before_caret = base_disp.substr(0, safe_caret);
+    int pad_x = ri->padding_left() > 0_px ? 0 : 6;
+    int pad_r = ri->padding_right() > 0_px ? 0 : 6;
+    int inner_w = std::max(1, pw - pad_x - pad_r);
+    std::string before_caret = is_pw ? repeat_bullets(count_utf8_chars(value_, safe_caret))
+                                     : base_disp.substr(0, std::min(safe_caret, base_disp.size()));
     int before_px = cb.text_width ? cb.text_width(cb.user_data, before_caret.c_str(), fh)
                                   : static_cast<int>(before_caret.size() * 8);
     int pre_px = 0;
@@ -537,8 +613,13 @@ void el_space_input::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml:
         scroll_text_x = caret_px - (inner_w - 4);
     }
 
-    if (cb.set_clip) cb.set_clip(cb.user_data, px + 3, py + 2, std::max(1, pw - 6), std::max(1, ph - 4), nullptr);
-    int ty = py + std::max(2, (ph - fh_px) / 2);
+    int clip_inset_x = ri->padding_left() > 0_px ? 0 : 3;
+    int clip_inset_y = ri->padding_top() > 0_px ? 0 : 2;
+    if (cb.set_clip) {
+        cb.set_clip(cb.user_data, px + clip_inset_x, py + clip_inset_y,
+                    std::max(1, pw - clip_inset_x * 2), std::max(1, ph - clip_inset_y * 2), nullptr);
+    }
+    int ty = py + std::max(0, (ph - fh_px) / 2);
     if (active_ime && cb.fill_rect && pre_px > 0) {
         int pre_draw_x = px + pad_x + before_px - scroll_text_x;
         cb.fill_rect(cb.user_data, pre_draw_x, py + 3, pre_px + 2, std::max(8, ph - 6), 0x263b82f6u, nullptr);
@@ -684,8 +765,19 @@ bool el_space_input::on_key(int key_code, const char* utf8_text, int mods) {
     if (!is_text_like()) return false;
 
     bool changed = false;
+    if ((mods & 4) != 0 && (key_code == 'a' || key_code == 'A' ||
+                            (utf8_text && (utf8_text[0] == 'a' || utf8_text[0] == 'A')))) {
+        select_all();
+        return true;
+    }
     if (key_code == 0xff08) { // BackSpace
-        if (caret_ > 0) {
+        if (all_selected_) {
+            value_.clear();
+            caret_ = 0;
+            all_selected_ = false;
+            value_dirty_ = true;
+            changed = true;
+        } else if (caret_ > 0) {
             size_t prev = prev_utf8_boundary(value_, caret_);
             value_.erase(prev, caret_ - prev);
             caret_ = prev;
@@ -693,34 +785,56 @@ bool el_space_input::on_key(int key_code, const char* utf8_text, int mods) {
             changed = true;
         }
     } else if (key_code == 0xffff) { // Delete
-        if (caret_ < value_.size()) {
+        if (all_selected_) {
+            value_.clear();
+            caret_ = 0;
+            all_selected_ = false;
+            value_dirty_ = true;
+            changed = true;
+        } else if (caret_ < value_.size()) {
             size_t nxt = next_utf8_boundary(value_, caret_);
             value_.erase(caret_, nxt - caret_);
             value_dirty_ = true;
             changed = true;
         }
     } else if (key_code == 0xff51) { // Left
+        all_selected_ = false;
         caret_ = prev_utf8_boundary(value_, caret_);
         if (page_) page_->mark_dirty(false, true);
         return true;
     } else if (key_code == 0xff53) { // Right
+        all_selected_ = false;
         caret_ = next_utf8_boundary(value_, caret_);
         if (page_) page_->mark_dirty(false, true);
         return true;
     } else if (key_code == 0xff50) { // Home
+        all_selected_ = false;
         caret_ = 0;
         if (page_) page_->mark_dirty(false, true);
         return true;
     } else if (key_code == 0xff57) { // End
+        all_selected_ = false;
         caret_ = value_.size();
         if (page_) page_->mark_dirty(false, true);
         return true;
     } else if (key_code == 0xff0d || key_code == 0xff8d) { // Enter
+        all_selected_ = false;
         if (page_) page_->submit_form_for(shared_from_this());
         return true;
     } else if ((mods & 4) == 0 && utf8_text && utf8_text[0] &&
                static_cast<unsigned char>(utf8_text[0]) >= 0x20 && utf8_text[0] != 0x7f) {
+        if (all_selected_) {
+            value_.clear();
+            caret_ = 0;
+            all_selected_ = false;
+        }
         size_t len = std::strlen(utf8_text);
+        if (const char* xl = get_attr("maxlength")) {
+            int maxl = std::atoi(xl);
+            if (maxl > 0 && static_cast<int>(value_.size() + len) > maxl) {
+                return true;
+            }
+        }
         value_.insert(caret_, utf8_text, len);
         caret_ += len;
         value_dirty_ = true;
@@ -782,6 +896,26 @@ void el_space_textarea::set_current_value(const std::string& v) {
     if (page_) page_->mark_dirty(false, true);
 }
 
+void el_space_textarea::select_all() {
+    caret_ = current_value().size();
+    all_selected_ = !value_.empty();
+    if (page_) page_->mark_dirty(false, true);
+}
+
+bool el_space_textarea::check_validity(std::string* out_message) const {
+    if (get_attr("disabled")) {
+        if (out_message) out_message->clear();
+        return true;
+    }
+    const std::string& v = current_value();
+    if (get_attr("required") != nullptr && trim_ascii(v).empty()) {
+        if (out_message) *out_message = "Please fill out this field.";
+        return false;
+    }
+    if (out_message) out_message->clear();
+    return true;
+}
+
 void el_space_textarea::get_content_size(litehtml::size& sz, litehtml::pixel_t /*max_width*/) {
     int cols = get_attr("cols") ? std::max(8, std::atoi(get_attr("cols"))) : 28;
     int rows = get_attr("rows") ? std::max(2, std::atoi(get_attr("rows"))) : 4;
@@ -816,34 +950,31 @@ void el_space_textarea::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteht
 
     uint32_t bg = web_color_to_argb(css().get_bg().m_color);
     const bool author_bg = (bg >> 24) != 0;
+    const bool author_border = css().get_borders().is_visible();
     if (!author_bg) {
         if (win98) bg = 0xffffffffu;
         else if (vortex) bg = dark ? 0xff16202eu : 0xffffffffu;
         else if (use_pal) bg = pal.input_bg;
         else bg = dark ? 0xff1e2430u : 0xffffffffu;
+        if (cb.fill_rect) cb.fill_rect(cb.user_data, px, py, pw, ph, bg, win98 ? nullptr : radii);
     }
-    if (cb.fill_rect) cb.fill_rect(cb.user_data, px, py, pw, ph, bg, win98 ? nullptr : radii);
-    if (win98) {
-        draw_win98_bevel(cb, px, py, pw, ph, true);
-    } else if (vortex && (!css().get_borders().is_visible() || focused)) {
-        if (!author_bg && cb.fill_rect && pw > 4 && ph > 4) {
-            int srad[8] = {std::max(0, rad - 1), std::max(0, rad - 1), 0, 0, 0, 0, 0, 0};
-            cb.fill_rect(cb.user_data, px + 1, py + 1, pw - 2, 2,
-                         dark ? 0x33000000u : 0x226888aau, srad);
+    if (!author_border) {
+        if (win98) {
+            draw_win98_bevel(cb, px, py, pw, ph, true);
+        } else if (vortex) {
+            if (!author_bg && cb.fill_rect && pw > 4 && ph > 4) {
+                int srad[8] = {std::max(0, rad - 1), std::max(0, rad - 1), 0, 0, 0, 0, 0, 0};
+                cb.fill_rect(cb.user_data, px + 1, py + 1, pw - 2, 2,
+                             dark ? 0x33000000u : 0x226888aau, srad);
+            }
+            uint32_t brd = focused ? 0xff3b94e6u : (dark ? 0xff49627eu : 0xff8ea6c2u);
+            draw_box_border_uniform(cb, px, py, pw, ph, brd, focused ? 2 : 1, rad);
+        } else {
+            uint32_t bcol = use_pal
+                ? (focused ? pal.input_focus_border : pal.input_border)
+                : (focused ? 0xff3b82f6u : (dark ? 0xff475569u : 0xffcbd5e1u));
+            draw_box_border_uniform(cb, px, py, pw, ph, bcol, focused ? 2 : 1, rad);
         }
-        uint32_t brd = focused ? 0xff3b94e6u : (dark ? 0xff49627eu : 0xff8ea6c2u);
-        draw_box_border_uniform(cb, px, py, pw, ph, brd, focused ? 2 : 1, rad);
-        if (pw > 4 && ph > 4) {
-            draw_box_border_uniform(cb, px + 1, py + 1, pw - 2, ph - 2,
-                                    focused ? (dark ? 0x555cb8ffu : 0x5570bfffu)
-                                            : (dark ? 0x2279a6d2u : 0x66ffffffu),
-                                    1, std::max(0, rad - 1));
-        }
-    } else if (!css().get_borders().is_visible() || focused) {
-        uint32_t bcol = use_pal
-            ? (focused ? pal.input_focus_border : pal.input_border)
-            : (focused ? 0xff3b82f6u : (dark ? 0xff475569u : 0xffcbd5e1u));
-        draw_box_border_uniform(cb, px, py, pw, ph, bcol, focused ? 2 : 1, rad);
     }
 
     int fh_px = 16;
@@ -1348,6 +1479,692 @@ void el_space_canvas::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml
 std::shared_ptr<litehtml::render_item> el_space_canvas::create_render_item(
     const std::shared_ptr<litehtml::render_item>& /*parent_ri*/) {
     return std::make_shared<litehtml::render_item_image>(shared_from_this());
+}
+
+// =========================================================================
+// Inline <svg> (with <symbol>/<use>, CSS styling, and resvg host rendering)
+// =========================================================================
+
+namespace {
+
+std::string svg_xml_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '"': out += "&quot;"; break;
+        default: out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+std::string format_hex_color(const litehtml::web_color& c) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", c.red, c.green, c.blue);
+    return std::string(buf);
+}
+
+std::string resolve_svg_paint(const std::string& raw, const std::string& cur_hex) {
+    std::string trimmed = trim_ascii(raw);
+    if (trimmed.empty()) return "";
+    std::string low = to_lower_ascii(trimmed);
+    if (low == "currentcolor") return cur_hex;
+    if (low == "inherit" || low == "initial" || low == "unset") return "";
+    return trimmed;
+}
+
+std::string fix_svg_tag_name(const std::string& raw) {
+    std::string l = to_lower_ascii(raw);
+    if (l == "lineargradient") return "linearGradient";
+    if (l == "radialgradient") return "radialGradient";
+    if (l == "clippath") return "clipPath";
+    if (l == "foreignobject") return "foreignObject";
+    if (l == "textpath") return "textPath";
+    if (l == "fegaussianblur") return "feGaussianBlur";
+    if (l == "fecolormatrix") return "feColorMatrix";
+    if (l == "feturbulence") return "feTurbulence";
+    if (l == "feblend") return "feBlend";
+    if (l == "fecomposite") return "feComposite";
+    if (l == "fedropshadow") return "feDropShadow";
+    if (l == "feflood") return "feFlood";
+    if (l == "feoffset") return "feOffset";
+    if (l == "femerge") return "feMerge";
+    if (l == "femergenode") return "feMergeNode";
+    return l;
+}
+
+std::string fix_svg_attr_name(const std::string& raw) {
+    std::string l = to_lower_ascii(raw);
+    if (l == "viewbox") return "viewBox";
+    if (l == "preserveaspectratio") return "preserveAspectRatio";
+    if (l == "gradientunits") return "gradientUnits";
+    if (l == "gradienttransform") return "gradientTransform";
+    if (l == "spreadmethod") return "spreadMethod";
+    if (l == "clippathunits") return "clipPathUnits";
+    if (l == "maskunits") return "maskUnits";
+    if (l == "maskcontentunits") return "maskContentUnits";
+    if (l == "patternunits") return "patternUnits";
+    if (l == "patterntransform") return "patternTransform";
+    if (l == "markerwidth") return "markerWidth";
+    if (l == "markerheight") return "markerHeight";
+    if (l == "markerunits") return "markerUnits";
+    if (l == "refx") return "refX";
+    if (l == "refy") return "refY";
+    if (l == "stddeviation") return "stdDeviation";
+    if (l == "basefrequency") return "baseFrequency";
+    if (l == "numoctaves") return "numOctaves";
+    if (l == "stitchtiles") return "stitchTiles";
+    if (l == "xlink:href") return "href";
+    if (l == "textlength") return "textLength";
+    if (l == "startoffset") return "startOffset";
+    if (l == "lengthadjust") return "lengthAdjust";
+    return l;
+}
+
+litehtml::element::ptr find_doc_element_by_id(const litehtml::element::ptr& root, const std::string& id) {
+    if (!root || id.empty()) return nullptr;
+    std::vector<litehtml::element::ptr> stk = {root};
+    while (!stk.empty()) {
+        auto cur = stk.back();
+        stk.pop_back();
+        if (!cur->is_text()) {
+            if (const char* cur_id = cur->get_attr("id")) {
+                if (id == cur_id) return cur;
+            }
+        }
+        for (auto it = cur->children().rbegin(); it != cur->children().rend(); ++it) {
+            stk.push_back(*it);
+        }
+    }
+    return nullptr;
+}
+
+bool parse_viewbox(const char* vb, float& out_w, float& out_h) {
+    if (!vb || !*vb) return false;
+    std::string s(vb);
+    for (char& ch : s) if (ch == ',') ch = ' ';
+    std::istringstream iss(s);
+    float x = 0, y = 0, w = 0, h = 0;
+    if ((iss >> x >> y >> w >> h) && w > 0.0f && h > 0.0f) {
+        out_w = w;
+        out_h = h;
+        return true;
+    }
+    return false;
+}
+
+void serialize_svg_child(const litehtml::element::ptr& el,
+                         const litehtml::element::ptr& doc_root,
+                         const std::string& inherited_hex,
+                         std::string& out,
+                         std::string& hoisted_viewbox,
+                         int depth) {
+    if (!el || depth > 12) return;
+    if (el->is_text()) {
+        std::string txt;
+        el->get_text(txt);
+        out += svg_xml_escape(txt);
+        return;
+    }
+    if (el->css().get_display() == litehtml::display_none &&
+        (!el->get_tagName() || to_lower_ascii(el->get_tagName()) != "defs")) {
+        return;
+    }
+    std::string tag = fix_svg_tag_name(el->get_tagName() ? el->get_tagName() : "");
+    if (tag.empty() || tag == "title" || tag == "desc" || tag == "metadata" || tag == "style") return;
+
+    std::string cur_hex = inherited_hex;
+    if (el->css().get_color().alpha > 0) {
+        cur_hex = format_hex_color(el->css().get_color());
+    }
+
+    auto* htag = dynamic_cast<const litehtml::html_tag*>(el.get());
+
+    // Inline <use href="#id"> against document <symbol>/<g>/shape definitions
+    if (tag == "use") {
+        const char* href = el->get_attr("href");
+        if (!href || !*href) href = el->get_attr("xlink:href");
+        if (href && href[0] == '#') {
+            std::string ref_id(href + 1);
+            if (auto target = find_doc_element_by_id(doc_root, ref_id)) {
+                std::string ttag = to_lower_ascii(target->get_tagName() ? target->get_tagName() : "");
+                const char* tvb = target->get_attr("viewbox");
+                const bool has_box_attrs = el->get_attr("x") || el->get_attr("y") ||
+                                           el->get_attr("width") || el->get_attr("height");
+                if (ttag == "symbol" && has_box_attrs) {
+                    // Positioned/sized nested <use x="" y="" width="" height=""/> -> emit nested <svg>!
+                    out += "<svg";
+                    if (tvb && *tvb) {
+                        out += " viewBox=\"" + svg_xml_escape(tvb) + "\"";
+                    }
+                    if (htag) {
+                        for (const auto& kv : htag->attrs()) {
+                            std::string ak = fix_svg_attr_name(kv.first);
+                            if (ak == "href" || ak == "id" || ak == "class" || ak == "viewBox") continue;
+                            std::string av = (ak == "fill" || ak == "stroke") ? resolve_svg_paint(kv.second, cur_hex) : kv.second;
+                            if (av.empty() && (ak == "fill" || ak == "stroke")) continue;
+                            out += " " + ak + "=\"" + svg_xml_escape(av) + "\"";
+                        }
+                    }
+                    out += ">";
+                    for (const auto& ch : target->children()) {
+                        serialize_svg_child(ch, doc_root, cur_hex, out, hoisted_viewbox, depth + 1);
+                    }
+                    out += "</svg>";
+                } else {
+                    if (hoisted_viewbox.empty() && tvb && *tvb) {
+                        hoisted_viewbox = tvb;
+                    }
+                    out += "<g";
+                    if (htag) {
+                        for (const auto& kv : htag->attrs()) {
+                            std::string ak = fix_svg_attr_name(kv.first);
+                            if (ak == "href" || ak == "id" || ak == "class" || ak == "width" || ak == "height") continue;
+                            std::string av = (ak == "fill" || ak == "stroke") ? resolve_svg_paint(kv.second, cur_hex) : kv.second;
+                            if (av.empty() && (ak == "fill" || ak == "stroke")) continue;
+                            out += " " + ak + "=\"" + svg_xml_escape(av) + "\"";
+                        }
+                    }
+                    out += ">";
+                    if (ttag == "symbol") {
+                        for (const auto& ch : target->children()) {
+                            serialize_svg_child(ch, doc_root, cur_hex, out, hoisted_viewbox, depth + 1);
+                        }
+                    } else {
+                        serialize_svg_child(target, doc_root, cur_hex, out, hoisted_viewbox, depth + 1);
+                    }
+                    out += "</g>";
+                }
+            }
+        }
+        return;
+    }
+
+    out += "<" + tag;
+    bool has_fill = false, has_stroke = false, has_sw = false, has_lc = false, has_lj = false;
+    if (htag) {
+        for (const auto& kv : htag->attrs()) {
+            std::string ak = fix_svg_attr_name(kv.first);
+            if (ak == "class" || ak == "style" || ak.rfind("aria-", 0) == 0 || ak.rfind("data-", 0) == 0) {
+                continue;
+            }
+            if (ak == "fill") has_fill = true;
+            else if (ak == "stroke") has_stroke = true;
+            else if (ak == "stroke-width") has_sw = true;
+            else if (ak == "stroke-linecap") has_lc = true;
+            else if (ak == "stroke-linejoin") has_lj = true;
+            std::string av = (ak == "fill" || ak == "stroke") ? resolve_svg_paint(kv.second, cur_hex) : kv.second;
+            if (av.empty() && (ak == "fill" || ak == "stroke")) continue;
+            out += " " + ak + "=\"" + svg_xml_escape(av) + "\"";
+        }
+    }
+    // Inject CSS-computed fill/stroke properties (e.g. .brand-mark .m1 { fill: var(--fg); })
+    if (!has_fill && !el->css().get_svg_fill().empty()) {
+        std::string f = resolve_svg_paint(el->css().get_svg_fill(), cur_hex);
+        if (!f.empty()) out += " fill=\"" + svg_xml_escape(f) + "\"";
+    }
+    if (!has_stroke && !el->css().get_svg_stroke().empty()) {
+        std::string s = resolve_svg_paint(el->css().get_svg_stroke(), cur_hex);
+        if (!s.empty()) out += " stroke=\"" + svg_xml_escape(s) + "\"";
+    }
+    if (!has_sw && el->css().get_svg_stroke_width().val() > 0.0f) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.3g", el->css().get_svg_stroke_width().val());
+        out += " stroke-width=\"";
+        out += buf;
+        out += "\"";
+    }
+    if (!has_lc && !el->css().get_svg_stroke_linecap().empty()) {
+        out += " stroke-linecap=\"" + svg_xml_escape(el->css().get_svg_stroke_linecap()) + "\"";
+    }
+    if (!has_lj && !el->css().get_svg_stroke_linejoin().empty()) {
+        out += " stroke-linejoin=\"" + svg_xml_escape(el->css().get_svg_stroke_linejoin()) + "\"";
+    }
+    if (el->css().get_opacity() < 0.999f) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.3g", el->css().get_opacity());
+        out += " opacity=\"";
+        out += buf;
+        out += "\"";
+    }
+
+    const bool is_leaf_shape = (tag == "path" || tag == "circle" || tag == "rect" || tag == "line" ||
+                                tag == "ellipse" || tag == "polygon" || tag == "polyline");
+    if (is_leaf_shape) {
+        // HTML5 innerHTML fragments can mis-nest sibling shapes (e.g. <circle/><path/> -> <circle><path/></circle>).
+        // Always self-close SVG leaf geometry first, then emit any nested children as siblings!
+        out += "/>";
+        for (const auto& ch : el->children()) {
+            if (!ch->is_text()) {
+                serialize_svg_child(ch, doc_root, cur_hex, out, hoisted_viewbox, depth + 1);
+            }
+        }
+    } else if (el->children().empty()) {
+        out += "/>";
+    } else {
+        out += ">";
+        for (const auto& ch : el->children()) {
+            serialize_svg_child(ch, doc_root, cur_hex, out, hoisted_viewbox, depth + 1);
+        }
+        out += "</" + tag + ">";
+    }
+}
+
+uint32_t parse_svg_color_argb(const std::string& raw, uint32_t fallback_argb) {
+    std::string s = to_lower_ascii(trim_ascii(raw));
+    if (s.empty() || s == "currentcolor" || s == "inherit") return fallback_argb;
+    if (s == "none" || s == "transparent") return 0u;
+    if (s == "white") return 0xffffffffu;
+    if (s == "black") return 0xff000000u;
+    if (s[0] == '#') {
+        unsigned r = 0, g = 0, b = 0, a = 255;
+        if (s.size() == 4) {
+            std::sscanf(s.c_str() + 1, "%1x%1x%1x", &r, &g, &b);
+            r *= 17; g *= 17; b *= 17;
+            return (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        if (s.size() == 7) {
+            std::sscanf(s.c_str() + 1, "%2x%2x%2x", &r, &g, &b);
+            return (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        if (s.size() == 9) {
+            std::sscanf(s.c_str() + 1, "%2x%2x%2x%2x", &r, &g, &b, &a);
+            return (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+    if (s.rfind("rgb(", 0) == 0 || s.rfind("rgba(", 0) == 0) {
+        size_t lp = s.find('(');
+        size_t rp = s.find(')');
+        if (lp != std::string::npos && rp != std::string::npos && rp > lp + 1) {
+            std::string inner = s.substr(lp + 1, rp - lp - 1);
+            for (char& ch : inner) if (ch == ',' || ch == '/') ch = ' ';
+            std::istringstream iss(inner);
+            float r = 0, g = 0, b = 0, a = 1.0f;
+            if (iss >> r >> g >> b) {
+                if (!(iss >> a)) a = 1.0f;
+                unsigned ri = static_cast<unsigned>(std::clamp(std::round(r), 0.0f, 255.0f));
+                unsigned gi = static_cast<unsigned>(std::clamp(std::round(g), 0.0f, 255.0f));
+                unsigned bi = static_cast<unsigned>(std::clamp(std::round(b), 0.0f, 255.0f));
+                unsigned ai = static_cast<unsigned>(std::clamp(std::round((a <= 1.0f ? a * 255.0f : a)), 0.0f, 255.0f));
+                return (ai << 24) | (ri << 16) | (gi << 8) | bi;
+            }
+        }
+    }
+    return fallback_argb;
+}
+
+void collect_plain_text(const litehtml::element::ptr& el, std::string& out) {
+    if (!el) return;
+    if (el->is_text()) {
+        std::string t;
+        el->get_text(t);
+        out += t;
+        return;
+    }
+    for (const auto& ch : el->children()) {
+        collect_plain_text(ch, out);
+    }
+}
+
+void draw_svg_text_nodes(const litehtml::element::ptr& el, SpacePage* page,
+                         int svg_x, int svg_y, float vb_x, float vb_y, float sx, float sy,
+                         uint32_t inherited_argb, float inherited_op, int depth) {
+    if (!el || !page || !page->cb.draw_text || !page->cb.create_font || depth > 10) return;
+    if (el->is_text()) return;
+    if (el->css().get_display() == litehtml::display_none) return;
+    float op = inherited_op * el->css().get_opacity();
+    if (op < 0.001f) return;
+
+    uint32_t cur_argb = inherited_argb;
+    if (el->css().get_color().alpha > 0) cur_argb = web_color_to_argb(el->css().get_color());
+    if (!el->css().get_svg_fill().empty()) {
+        cur_argb = parse_svg_color_argb(el->css().get_svg_fill(), cur_argb);
+    }
+    if (const char* fa = el->get_attr("fill")) {
+        cur_argb = parse_svg_color_argb(fa, cur_argb);
+    }
+
+    std::string tag = to_lower_ascii(el->get_tagName() ? el->get_tagName() : "");
+    if (tag == "text") {
+        std::string txt;
+        collect_plain_text(el, txt);
+        txt = trim_ascii(txt);
+        if (!txt.empty() && ((cur_argb >> 24) & 0xFFu) > 0) {
+            float tx = el->get_attr("x") ? static_cast<float>(std::atof(el->get_attr("x"))) : 0.0f;
+            float ty = el->get_attr("y") ? static_cast<float>(std::atof(el->get_attr("y"))) : 0.0f;
+            if (const char* dx = el->get_attr("dx")) tx += static_cast<float>(std::atof(dx));
+            if (const char* dy = el->get_attr("dy")) ty += static_cast<float>(std::atof(dy));
+
+            float fs = el->get_attr("font-size")
+                           ? static_cast<float>(std::atof(el->get_attr("font-size")))
+                           : std::max(12.0f, el->css().get_font_size().value());
+            if (fs <= 0.0f) fs = 16.0f;
+            int scaled_px = std::clamp(static_cast<int>(std::round(fs * std::min(sx, sy))), 7, 128);
+
+            int weight = 400;
+            if (const char* fw = el->get_attr("font-weight")) {
+                std::string fws = to_lower_ascii(fw);
+                if (fws == "bold" || fws == "bolder") weight = 700;
+                else {
+                    int parsed_w = std::atoi(fw);
+                    if (parsed_w > 0) weight = parsed_w;
+                }
+            }
+            const char* fam = el->get_attr("font-family");
+            if (!fam || !*fam) fam = "sans-serif";
+
+            int fh = scaled_px, asc = scaled_px, desc = 2, xh = scaled_px / 2;
+            uint64_t font_h = page->cb.create_font(page->cb.user_data, fam, scaled_px, weight, 0, 0,
+                                                   &fh, &asc, &desc, &xh);
+            int tw = page->cb.text_width ? page->cb.text_width(page->cb.user_data, txt.c_str(), font_h) : 0;
+            int draw_x = svg_x + static_cast<int>(std::round((tx - vb_x) * sx));
+            int draw_y = svg_y + static_cast<int>(std::round((ty - vb_y) * sy)) - asc;
+            if (const char* anchor = el->get_attr("text-anchor")) {
+                std::string a = to_lower_ascii(anchor);
+                if (a == "middle") draw_x -= tw / 2;
+                else if (a == "end") draw_x -= tw;
+            }
+            uint32_t final_argb = cur_argb;
+            if (op < 0.999f) {
+                unsigned a = static_cast<unsigned>(std::round(((final_argb >> 24) & 0xFFu) * op));
+                final_argb = (a << 24) | (final_argb & 0x00FFFFFFu);
+            }
+            page->cb.draw_text(page->cb.user_data, txt.c_str(), font_h, final_argb,
+                               draw_x, draw_y, tw, fh, 0);
+            if (page->cb.delete_font) page->cb.delete_font(page->cb.user_data, font_h);
+        }
+        return;
+    }
+    if (tag == "defs" || tag == "symbol" || tag == "title" || tag == "desc") return;
+    for (const auto& ch : el->children()) {
+        draw_svg_text_nodes(ch, page, svg_x, svg_y, vb_x, vb_y, sx, sy, cur_argb, op, depth + 1);
+    }
+}
+
+} // namespace
+
+el_space_svg::el_space_svg(const std::shared_ptr<litehtml::document>& doc, SpacePage* page)
+    : litehtml::html_tag(doc), page_(page) {}
+
+bool el_space_svg::is_sprite_only() const {
+    if (const char* cls = get_attr("class")) {
+        std::string c = " " + to_lower_ascii(cls) + " ";
+        if (c.find(" sprite ") != std::string::npos) return true;
+    }
+    if (const char* wa = get_attr("width")) {
+        if (std::strcmp(wa, "0") == 0) return true;
+    }
+    if (const char* ha = get_attr("height")) {
+        if (std::strcmp(ha, "0") == 0) return true;
+    }
+    bool has_drawable = false;
+    for (const auto& ch : static_cast<const litehtml::element*>(this)->children()) {
+        if (ch->is_text()) continue;
+        std::string t = to_lower_ascii(ch->get_tagName() ? ch->get_tagName() : "");
+        if (t != "defs" && t != "symbol" && t != "title" && t != "desc" && t != "metadata" && t != "style") {
+            has_drawable = true;
+            break;
+        }
+    }
+    return !has_drawable;
+}
+
+void el_space_svg::parse_attributes() {
+    html_tag::parse_attributes();
+    if (const char* w = get_attr("width")) {
+        map_to_dimension_property(litehtml::_width_, w);
+    }
+    if (const char* h = get_attr("height")) {
+        map_to_dimension_property(litehtml::_height_, h);
+    }
+}
+
+void el_space_svg::get_content_size(litehtml::size& sz, litehtml::pixel_t /*max_width*/) {
+    if (is_sprite_only()) {
+        sz.width = 0_px;
+        sz.height = 0_px;
+        return;
+    }
+    float w = 0.0f, h = 0.0f;
+    if (const char* wa = get_attr("width")) w = static_cast<float>(std::atof(wa));
+    if (const char* ha = get_attr("height")) h = static_cast<float>(std::atof(ha));
+    if (w <= 0.0f || h <= 0.0f) {
+        float vw = 0.0f, vh = 0.0f;
+        if (parse_viewbox(get_attr("viewbox"), vw, vh)) {
+            if (w <= 0.0f && h <= 0.0f) {
+                w = vw;
+                h = vh;
+            } else if (w <= 0.0f) {
+                w = h * (vw / vh);
+            } else {
+                h = w * (vh / vw);
+            }
+        }
+    }
+    if (w <= 0.0f) w = std::max(14.0f, css().get_font_size().value());
+    if (h <= 0.0f) h = w;
+    sz.width = w;
+    sz.height = h;
+}
+
+std::string el_space_svg::build_svg_xml(int target_w, int target_h) const {
+    auto doc = get_document();
+    litehtml::element::ptr doc_root = doc ? doc->root() : nullptr;
+    std::string cur_hex = format_hex_color(css().get_color());
+    std::string hoisted_vb;
+    std::string body;
+    for (const auto& ch : static_cast<const litehtml::element*>(this)->children()) {
+        serialize_svg_child(ch, doc_root, cur_hex, body, hoisted_vb, 0);
+    }
+    if (body.empty()) return "";
+
+    std::string vb = get_attr("viewbox") ? std::string(get_attr("viewbox")) : hoisted_vb;
+    if (vb.empty()) {
+        float w = get_attr("width") ? static_cast<float>(std::atof(get_attr("width"))) : 0.0f;
+        float h = get_attr("height") ? static_cast<float>(std::atof(get_attr("height"))) : 0.0f;
+        if (w > 0.0f && h > 0.0f) {
+            char vbuf[64];
+            std::snprintf(vbuf, sizeof(vbuf), "0 0 %.3g %.3g", w, h);
+            vb = vbuf;
+        } else {
+            vb = "0 0 24 24";
+        }
+    }
+
+    std::string xml = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + std::to_string(target_w) +
+                      "\" height=\"" + std::to_string(target_h) + "\" viewBox=\"" + svg_xml_escape(vb) +
+                      "\" color=\"" + cur_hex + "\"";
+    bool has_fill = false, has_stroke = false, has_sw = false, has_lc = false, has_lj = false;
+    for (const auto& kv : attrs()) {
+        std::string ak = fix_svg_attr_name(kv.first);
+        if (ak == "xmlns" || ak == "width" || ak == "height" || ak == "viewBox" || ak == "class" ||
+            ak == "style" || ak == "id" || ak.rfind("aria-", 0) == 0 || ak.rfind("data-", 0) == 0) {
+            continue;
+        }
+        if (ak == "fill") has_fill = true;
+        else if (ak == "stroke") has_stroke = true;
+        else if (ak == "stroke-width") has_sw = true;
+        else if (ak == "stroke-linecap") has_lc = true;
+        else if (ak == "stroke-linejoin") has_lj = true;
+        std::string av = (ak == "fill" || ak == "stroke") ? resolve_svg_paint(kv.second, cur_hex) : kv.second;
+        if (av.empty() && (ak == "fill" || ak == "stroke")) continue;
+        xml += " " + ak + "=\"" + svg_xml_escape(av) + "\"";
+    }
+    if (!has_fill && !css().get_svg_fill().empty()) {
+        std::string f = resolve_svg_paint(css().get_svg_fill(), cur_hex);
+        if (!f.empty()) xml += " fill=\"" + svg_xml_escape(f) + "\"";
+    }
+    if (!has_stroke && !css().get_svg_stroke().empty()) {
+        std::string s = resolve_svg_paint(css().get_svg_stroke(), cur_hex);
+        if (!s.empty()) xml += " stroke=\"" + svg_xml_escape(s) + "\"";
+    }
+    if (!has_sw && css().get_svg_stroke_width().val() > 0.0f) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.3g", css().get_svg_stroke_width().val());
+        xml += " stroke-width=\"";
+        xml += buf;
+        xml += "\"";
+    }
+    if (!has_lc && !css().get_svg_stroke_linecap().empty()) {
+        xml += " stroke-linecap=\"" + svg_xml_escape(css().get_svg_stroke_linecap()) + "\"";
+    }
+    if (!has_lj && !css().get_svg_stroke_linejoin().empty()) {
+        xml += " stroke-linejoin=\"" + svg_xml_escape(css().get_svg_stroke_linejoin()) + "\"";
+    }
+    xml += ">" + body + "</svg>";
+    return xml;
+}
+
+void el_space_svg::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
+                        const litehtml::position* clip,
+                        const std::shared_ptr<litehtml::render_item>& ri) {
+    if (is_sprite_only()) return;
+    html_tag::draw(hdc, x, y, clip, ri);
+    if (!page_ || !page_->cb.draw_svg) return;
+
+    litehtml::position pos = ri->pos();
+    pos.x += x;
+    pos.y += y;
+    int px = static_cast<int>(std::round(pos.x.value()));
+    int py = static_cast<int>(std::round(pos.y.value()));
+    int pw = static_cast<int>(std::round(pos.width.value()));
+    int ph = static_cast<int>(std::round(pos.height.value()));
+    if (pw <= 0 || ph <= 0) return;
+
+    std::string xml = build_svg_xml(pw, ph);
+    if (xml.empty()) return;
+    float op = page_->container ? page_->container->current_opacity() : 1.0f;
+    page_->cb.draw_svg(page_->cb.user_data, xml.c_str(), static_cast<int>(xml.size()), px, py, pw, ph, op);
+
+    // Overlay SVG <text> nodes using SpaceOS's native NotoSansCJK TextRenderer (zero extra crates!)
+    float vb_x = 0.0f, vb_y = 0.0f, vb_w = static_cast<float>(pw), vb_h = static_cast<float>(ph);
+    if (const char* vb = get_attr("viewbox")) {
+        std::string s(vb);
+        for (char& ch : s) if (ch == ',') ch = ' ';
+        std::istringstream iss(s);
+        float vx = 0, vy = 0, vw = 0, vh = 0;
+        if ((iss >> vx >> vy >> vw >> vh) && vw > 0.0f && vh > 0.0f) {
+            vb_x = vx; vb_y = vy; vb_w = vw; vb_h = vh;
+        }
+    }
+    float sx = static_cast<float>(pw) / std::max(1.0f, vb_w);
+    float sy = static_cast<float>(ph) / std::max(1.0f, vb_h);
+    uint32_t root_col = web_color_to_argb(css().get_color());
+    if ((root_col >> 24) == 0) root_col = 0xfff1f3f8u;
+    for (const auto& ch : static_cast<const litehtml::element*>(this)->children()) {
+        draw_svg_text_nodes(ch, page_, px, py, vb_x, vb_y, sx, sy, root_col, op, 0);
+    }
+}
+
+std::shared_ptr<litehtml::render_item> el_space_svg::create_render_item(
+    const std::shared_ptr<litehtml::render_item>& /*parent_ri*/) {
+    return std::make_shared<litehtml::render_item_image>(shared_from_this());
+}
+
+// =========================================================================
+// <details> & <summary>
+// =========================================================================
+
+el_space_details::el_space_details(const std::shared_ptr<litehtml::document>& doc, SpacePage* page)
+    : litehtml::html_tag(doc), page_(page) {}
+
+bool el_space_details::is_open() const {
+    return get_attr("open") != nullptr;
+}
+
+void el_space_details::set_open(bool open, bool fire_event) {
+    bool was_open = is_open();
+    if (open) set_attr("open", "");
+    else remove_attr("open");
+    set_pseudo_class(litehtml::_open_, open);
+    if (page_) {
+        page_->restyle_needed = true;
+        page_->mark_dirty(true, true);
+        if (fire_event && was_open != open && page_->dom) {
+            page_->dom->dispatch_ui_event(shared_from_this(), "toggle", false, false);
+        }
+    }
+}
+
+void el_space_details::compute_styles(bool recursive) {
+    set_pseudo_class(litehtml::_open_, is_open());
+    html_tag::compute_styles(recursive);
+    if (!is_open()) {
+        bool kept_summary = false;
+        for (const auto& ch : children()) {
+            if (!kept_summary && !ch->is_text() && ch->get_tagName() &&
+                to_lower_ascii(ch->get_tagName()) == "summary") {
+                kept_summary = true;
+                continue;
+            }
+            ch->css().set_display(litehtml::display_none);
+        }
+    }
+}
+
+el_space_summary::el_space_summary(const std::shared_ptr<litehtml::document>& doc, SpacePage* page)
+    : litehtml::html_tag(doc), page_(page) {}
+
+void el_space_summary::on_click() {
+    html_tag::on_click();
+    auto cur = parent();
+    while (cur) {
+        if (auto* det = dynamic_cast<el_space_details*>(cur.get())) {
+            det->set_open(!det->is_open(), true);
+            return;
+        }
+        cur = cur->parent();
+    }
+}
+
+// =========================================================================
+// <dialog>
+// =========================================================================
+
+el_space_dialog::el_space_dialog(const std::shared_ptr<litehtml::document>& doc, SpacePage* page)
+    : litehtml::html_tag(doc), page_(page) {}
+
+bool el_space_dialog::is_open() const {
+    return get_attr("open") != nullptr;
+}
+
+void el_space_dialog::show(bool modal) {
+    modal_ = modal;
+    set_attr("open", "");
+    set_pseudo_class(litehtml::_open_, true);
+    if (page_) {
+        page_->restyle_needed = true;
+        page_->mark_dirty(true, true);
+    }
+}
+
+void el_space_dialog::close(const std::string& rv, bool has_rv) {
+    bool was_open = is_open();
+    if (has_rv) return_value_ = rv;
+    modal_ = false;
+    remove_attr("open");
+    set_pseudo_class(litehtml::_open_, false);
+    if (page_) {
+        page_->restyle_needed = true;
+        page_->mark_dirty(true, true);
+        if (was_open && page_->dom) {
+            page_->dom->dispatch_ui_event(shared_from_this(), "close", false, false);
+        }
+    }
+}
+
+void el_space_dialog::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
+                           const litehtml::position* clip,
+                           const std::shared_ptr<litehtml::render_item>& ri) {
+    if (!is_open()) return;
+    if (modal_ && page_ && page_->cb.fill_rect) {
+        page_->cb.fill_rect(page_->cb.user_data, 0, 0, page_->viewport_w, page_->viewport_h, 0x8c000000u, nullptr);
+    }
+    html_tag::draw(hdc, x, y, clip, ri);
 }
 
 } // namespace space
