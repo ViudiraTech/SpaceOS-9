@@ -142,6 +142,7 @@ pub fn install(
             offline: report.offline,
             allow_unsigned: report.allow_unsigned,
             refresh: report.refresh,
+            sync_ttl: None,
         },
     )?;
     load_pinned_histories(paths, &mut repos, &specs)?;
@@ -214,6 +215,7 @@ pub fn upgrade(
             offline: report.offline,
             allow_unsigned: report.allow_unsigned,
             refresh: report.refresh,
+            sync_ttl: None,
         },
     )?;
     if !report.json {
@@ -290,6 +292,7 @@ pub fn downgrade(
             offline: report.offline,
             allow_unsigned: report.allow_unsigned,
             refresh: report.refresh,
+            sync_ttl: None,
         },
     )?;
     load_pinned_histories(paths, &mut repos, &specs)?;
@@ -363,6 +366,7 @@ pub fn reinstall(
             offline: report.offline,
             allow_unsigned: report.allow_unsigned,
             refresh: report.refresh,
+            sync_ttl: None,
         },
     )?;
     let names: BTreeSet<String> = targets.iter().cloned().collect();
@@ -834,6 +838,7 @@ pub fn verify(paths: &Paths, urls: &[String], report: ReportOptions, lang: Lang)
             offline: report.offline,
             allow_unsigned: report.allow_unsigned,
             refresh: report.refresh,
+            sync_ttl: None,
         },
     )?;
     if repos.is_empty() {
@@ -912,6 +917,7 @@ pub fn sync(paths: &Paths, urls: &[String], report: ReportOptions, lang: Lang) -
             // An explicit `spk sync` is the user asking for fresh data; the
             // freshness TTL only exists to keep ordinary commands quiet.
             refresh: true,
+            sync_ttl: None,
         },
     )?;
     if repos.is_empty() {
@@ -1138,6 +1144,7 @@ pub fn catalog(paths: &Paths, urls: &[String], report: ReportOptions, lang: Lang
             offline: report.offline,
             allow_unsigned: report.allow_unsigned,
             refresh: report.refresh,
+            sync_ttl: None,
         },
     )?;
     query::catalog(&state, &repos, &statuses, report.json, lang)
@@ -1159,6 +1166,7 @@ pub fn search(
             offline: report.offline,
             allow_unsigned: report.allow_unsigned,
             refresh: report.refresh,
+            sync_ttl: None,
         },
     )?;
     query::search(&state, &repos, terms, report.json, lang)
@@ -1194,6 +1202,7 @@ pub fn info_with_options(
             offline: report.offline,
             allow_unsigned: report.allow_unsigned,
             refresh: report.refresh,
+            sync_ttl: None,
         },
     )?;
     query::info_with_repos(&state, &repos, name, report.json, lang)

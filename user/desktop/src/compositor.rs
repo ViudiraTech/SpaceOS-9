@@ -810,11 +810,11 @@ pub fn capture_one_window(
         return None;
     }
     if cw.pixmap == 0 {
-        if let Ok(px) = x.name_window_pixmap(cw.window) {
+        match x.name_window_pixmap(cw.window) { Ok(px) => {
             cw.pixmap = px;
-        } else {
+        } _ => {
             return None;
-        }
+        }}
     }
     let target_w = if cw.pixmap_w > 0 { cw.pixmap_w } else { cw.pw };
     let target_h = if cw.pixmap_h > 0 { cw.pixmap_h } else { cw.ph };

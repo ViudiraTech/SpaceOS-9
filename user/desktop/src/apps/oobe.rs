@@ -1493,12 +1493,6 @@ fn keyboard_label(layout: &str) -> &'static str {
 }
 
 fn clock_string() -> (String, ()) {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64);
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&seconds, &mut tm);
-    }
-    (format!("{:02}:{:02}", tm.tm_hour, tm.tm_min), ())
+    let t = uxconf::localtime::now();
+    (format!("{:02}:{:02}", t.hour, t.minute), ())
 }

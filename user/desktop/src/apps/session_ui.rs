@@ -1421,29 +1421,23 @@ pub fn session_backdrop(
 }
 
 pub fn format_clock_for(config: &DesktopConfig) -> (String, String) {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64);
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&seconds, &mut tm);
-    }
+    let t = uxconf::localtime::now();
     let clock = if config.clock_24h {
         if config.clock_seconds {
-            format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+            format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
         } else {
-            format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+            format!("{:02}:{:02}", t.hour, t.minute)
         }
     } else {
-        let ampm = if tm.tm_hour >= 12 { "下午" } else { "上午" };
-        let h12 = match tm.tm_hour % 12 {
+        let ampm = if t.hour >= 12 { "下午" } else { "上午" };
+        let h12 = match t.hour % 12 {
             0 => 12,
             h => h,
         };
         if config.clock_seconds {
-            format!("{ampm} {h12}:{:02}:{:02}", tm.tm_min, tm.tm_sec)
+            format!("{ampm} {h12}:{:02}:{:02}", t.minute, t.second)
         } else {
-            format!("{ampm} {h12}:{:02}", tm.tm_min)
+            format!("{ampm} {h12}:{:02}", t.minute)
         }
     };
     let date = if config.clock_show_date {
@@ -1456,12 +1450,12 @@ pub fn format_clock_for(config: &DesktopConfig) -> (String, String) {
             "星期五",
             "星期六",
         ];
-        let weekday = weekdays.get(tm.tm_wday.clamp(0, 6) as usize).unwrap_or(&"");
+        let weekday = weekdays.get(t.weekday.clamp(0, 6) as usize).unwrap_or(&"");
         format!(
             "{}年{}月{}日 · {}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
+            t.year,
+            t.month,
+            t.day,
             weekday
         )
     } else {

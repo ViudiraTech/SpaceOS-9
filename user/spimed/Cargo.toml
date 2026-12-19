@@ -9,7 +9,7 @@
 [package]
 name = "spimed"
 version = "1.0.0"
-edition = "2021"
+edition = "2024"
 description = "SpaceOS-9 standalone SPIME Chinese Pinyin & Shuangpin IME daemon"
 license = "Apache-2.0"
 

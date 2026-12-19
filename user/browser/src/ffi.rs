@@ -438,7 +438,7 @@ impl SpaceThemePalette {
     }
 }
 
-extern "C" {
+unsafe extern "C" {
     pub fn space_page_create(
         cb: *const SpaceHostCallbacks,
         viewport_w: c_int,
@@ -929,16 +929,16 @@ impl HostState {
     }
 }
 
-unsafe fn host_mut<'a>(ud: *mut c_void) -> &'a mut HostState {
+unsafe fn host_mut<'a>(ud: *mut c_void) -> &'a mut HostState { unsafe {
     &mut *(ud as *mut HostState)
-}
+}}
 
-unsafe fn read_c_str(ptr: *const c_char) -> String {
+unsafe fn read_c_str(ptr: *const c_char) -> String { unsafe {
     if ptr.is_null() {
         return String::new();
     }
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
-}
+}}
 
 fn read_radii8(ptr: *const c_int) -> [i32; 8] {
     if ptr.is_null() {
@@ -1029,7 +1029,7 @@ unsafe extern "C" fn cb_create_font(
     out_ascent: *mut c_int,
     out_descent: *mut c_int,
     out_x_height: *mut c_int,
-) -> u64 {
+) -> u64 { unsafe {
     let host = host_mut(ud);
     let fam = read_c_str(family).to_ascii_lowercase();
     let sz = size_px.max(6);
@@ -1094,14 +1094,14 @@ unsafe extern "C" fn cb_create_font(
         },
     );
     id
-}
+}}
 
-unsafe extern "C" fn cb_delete_font(ud: *mut c_void, font_handle: u64) {
+unsafe extern "C" fn cb_delete_font(ud: *mut c_void, font_handle: u64) { unsafe {
     let host = host_mut(ud);
     host.fonts.remove(&font_handle);
-}
+}}
 
-unsafe extern "C" fn cb_text_width(ud: *mut c_void, text: *const c_char, font_handle: u64) -> i32 {
+unsafe extern "C" fn cb_text_width(ud: *mut c_void, text: *const c_char, font_handle: u64) -> i32 { unsafe {
     if text.is_null() {
         return 0;
     }
@@ -1123,7 +1123,7 @@ unsafe extern "C" fn cb_text_width(ud: *mut c_void, text: *const c_char, font_ha
             host.measure_string(&owned, entry)
         }
     }
-}
+}}
 
 unsafe extern "C" fn cb_draw_text(
     ud: *mut c_void,
@@ -1135,7 +1135,7 @@ unsafe extern "C" fn cb_draw_text(
     w: c_int,
     h: c_int,
     decoration: c_int,
-) {
+) { unsafe {
     let host = host_mut(ud);
     let alpha = ((argb >> 24) & 0xFF) as u8;
     if alpha == 0 {
@@ -1184,7 +1184,7 @@ unsafe extern "C" fn cb_draw_text(
             c.fill_u8(Rect::new(dx, dy + 1, line_w, 1), rgb, alpha);
         }
     });
-}
+}}
 
 unsafe extern "C" fn cb_fill_rect(
     ud: *mut c_void,
@@ -1194,7 +1194,7 @@ unsafe extern "C" fn cb_fill_rect(
     h: c_int,
     argb: u32,
     radii8: *const c_int,
-) {
+) { unsafe {
     let host = host_mut(ud);
     let alpha = ((argb >> 24) & 0xFF) as u8;
     if alpha == 0 || w <= 0 || h <= 0 {
@@ -1224,7 +1224,7 @@ unsafe extern "C" fn cb_fill_rect(
             c.fill_u8(r, rgb, alpha);
         }
     });
-}
+}}
 
 unsafe extern "C" fn cb_draw_linear_gradient(
     ud: *mut c_void,
@@ -1240,7 +1240,7 @@ unsafe extern "C" fn cb_draw_linear_gradient(
     stops: *const f32,
     stop_count: c_int,
     radii8: *const c_int,
-) {
+) { unsafe {
     let host = host_mut(ud);
     if w <= 0 || h <= 0 || colors.is_null() || stops.is_null() || stop_count <= 0 {
         return;
@@ -1320,7 +1320,7 @@ unsafe extern "C" fn cb_draw_linear_gradient(
         }
     }
     canvas.mark_dirty(vis);
-}
+}}
 
 unsafe extern "C" fn cb_draw_radial_gradient(
     ud: *mut c_void,
@@ -1336,7 +1336,7 @@ unsafe extern "C" fn cb_draw_radial_gradient(
     stops: *const f32,
     stop_count: c_int,
     radii8: *const c_int,
-) {
+) { unsafe {
     let host = host_mut(ud);
     if w <= 0 || h <= 0 || colors.is_null() || stops.is_null() || stop_count <= 0 {
         return;
@@ -1413,7 +1413,7 @@ unsafe extern "C" fn cb_draw_radial_gradient(
         }
     }
     canvas.mark_dirty(vis);
-}
+}}
 
 fn draw_border_line(
     c: &mut Canvas,
@@ -1484,7 +1484,7 @@ fn draw_border_line(
     }
 }
 
-unsafe extern "C" fn cb_draw_borders(ud: *mut c_void, borders_ptr: *const SpaceBorders) {
+unsafe extern "C" fn cb_draw_borders(ud: *mut c_void, borders_ptr: *const SpaceBorders) { unsafe {
     let host = host_mut(ud);
     if borders_ptr.is_null() {
         return;
@@ -1571,7 +1571,7 @@ unsafe extern "C" fn cb_draw_borders(ud: *mut c_void, borders_ptr: *const SpaceB
             );
         }
     });
-}
+}}
 
 unsafe extern "C" fn cb_draw_list_marker(
     ud: *mut c_void,
@@ -1582,7 +1582,7 @@ unsafe extern "C" fn cb_draw_list_marker(
     w: c_int,
     h: c_int,
     index: c_int,
-) {
+) { unsafe {
     let host = host_mut(ud);
     let alpha = ((argb >> 24) & 0xFF) as u8;
     if alpha == 0 {
@@ -1629,7 +1629,7 @@ unsafe extern "C" fn cb_draw_list_marker(
             }
         }
     });
-}
+}}
 
 unsafe extern "C" fn cb_set_clip(
     ud: *mut c_void,
@@ -1638,23 +1638,23 @@ unsafe extern "C" fn cb_set_clip(
     w: c_int,
     h: c_int,
     _radii8: *const c_int,
-) {
+) { unsafe {
     let host = host_mut(ud);
     if let Some(paint) = host.paint.as_mut() {
         let top = *paint.clip_stack.last().unwrap();
         let r = Rect::new(paint.origin_x + x, paint.origin_y + y, w.max(0), h.max(0));
         paint.clip_stack.push(top.intersect(r));
     }
-}
+}}
 
-unsafe extern "C" fn cb_del_clip(ud: *mut c_void) {
+unsafe extern "C" fn cb_del_clip(ud: *mut c_void) { unsafe {
     let host = host_mut(ud);
     if let Some(paint) = host.paint.as_mut() {
         if paint.clip_stack.len() > 1 {
             paint.clip_stack.pop();
         }
     }
-}
+}}
 
 unsafe extern "C" fn cb_draw_rgba_blit(
     ud: *mut c_void,
@@ -1665,7 +1665,7 @@ unsafe extern "C" fn cb_draw_rgba_blit(
     dst_y: c_int,
     dst_w: c_int,
     dst_h: c_int,
-) {
+) { unsafe {
     let host = host_mut(ud);
     if pixels_argb.is_null() || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
         return;
@@ -1732,14 +1732,14 @@ unsafe extern "C" fn cb_draw_rgba_blit(
             c.blit_sprite(dx, dy, &sprite);
         }
     });
-}
+}}
 
 unsafe extern "C" fn cb_load_image(
     ud: *mut c_void,
     src: *const c_char,
     baseurl: *const c_char,
     redraw_on_ready: c_int,
-) {
+) { unsafe {
     let host = host_mut(ud);
     let src_s = read_c_str(src);
     if src_s.is_empty() {
@@ -1783,7 +1783,7 @@ unsafe extern "C" fn cb_load_image(
         return;
     }
 
-    if let Some(pool) = host.fetch_pool.clone() {
+    match host.fetch_pool.clone() { Some(pool) => {
         host.images.insert(resolved.clone(), ImageState::Loading);
         let req_id = host.next_req_id;
         host.next_req_id += 1;
@@ -1799,10 +1799,10 @@ unsafe extern "C" fn cb_load_image(
             headers: Default::default(),
             body: Vec::new(),
         });
-    } else {
+    } _ => {
         host.images.insert(resolved, ImageState::Failed);
-    }
-}
+    }}
+}}
 
 unsafe extern "C" fn cb_get_image_size(
     ud: *mut c_void,
@@ -1810,7 +1810,7 @@ unsafe extern "C" fn cb_get_image_size(
     baseurl: *const c_char,
     out_w: *mut c_int,
     out_h: *mut c_int,
-) {
+) { unsafe {
     let host = host_mut(ud);
     let src_s = read_c_str(src);
     let base_s = read_c_str(baseurl);
@@ -1838,7 +1838,7 @@ unsafe extern "C" fn cb_get_image_size(
     if !out_h.is_null() {
         *out_h = h;
     }
-}
+}}
 
 unsafe extern "C" fn cb_draw_image(
     ud: *mut c_void,
@@ -1858,7 +1858,7 @@ unsafe extern "C" fn cb_draw_image(
     _pos_h: c_int,
     repeat_mode: c_int,
     opacity: f32,
-) {
+) { unsafe {
     let host = host_mut(ud);
     let src_s = read_c_str(src);
     let opacity_u8 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1944,7 +1944,7 @@ unsafe extern "C" fn cb_draw_image(
             _ => c.blit_sprite_opacity(dx0, dy0, sprite, opacity_u8),
         }
     });
-}
+}}
 
 unsafe extern "C" fn cb_fetch_sync(
     ud: *mut c_void,
@@ -1958,7 +1958,7 @@ unsafe extern "C" fn cb_fetch_sync(
     out_len: *mut c_int,
     out_resolved_url: *mut *mut c_char,
     out_headers_json: *mut *mut c_char,
-) {
+) { unsafe {
     let host = host_mut(ud);
     let m = read_c_str(method);
     let u = read_c_str(url);
@@ -1998,7 +1998,7 @@ unsafe extern "C" fn cb_fetch_sync(
     if !out_headers_json.is_null() {
         *out_headers_json = HostState::alloc_c_str(&serialize_headers_json(&resp.headers));
     }
-}
+}}
 
 unsafe extern "C" fn cb_fetch_async(
     ud: *mut c_void,
@@ -2007,7 +2007,7 @@ unsafe extern "C" fn cb_fetch_async(
     headers_json: *const c_char,
     body: *const c_char,
     body_len: c_int,
-) -> u64 {
+) -> u64 { unsafe {
     let host = host_mut(ud);
     let m = read_c_str(method);
     let u = read_c_str(url);
@@ -2034,9 +2034,9 @@ unsafe extern "C" fn cb_fetch_async(
         });
     }
     req_id
-}
+}}
 
-unsafe extern "C" fn cb_prefetch_urls(ud: *mut c_void, urls_nl: *const c_char) {
+unsafe extern "C" fn cb_prefetch_urls(ud: *mut c_void, urls_nl: *const c_char) { unsafe {
     let host = host_mut(ud);
     let raw = read_c_str(urls_nl);
     if raw.is_empty() {
@@ -2053,28 +2053,28 @@ unsafe extern "C" fn cb_prefetch_urls(ud: *mut c_void, urls_nl: *const c_char) {
         Some(&host.storage),
         host.theme_colors,
     );
-}
+}}
 
-unsafe extern "C" fn cb_free_host_buf(_ud: *mut c_void, ptr: *mut c_char) {
+unsafe extern "C" fn cb_free_host_buf(_ud: *mut c_void, ptr: *mut c_char) { unsafe {
     if !ptr.is_null() {
         libc::free(ptr as *mut c_void);
     }
-}
+}}
 
-unsafe extern "C" fn cb_set_title(ud: *mut c_void, title: *const c_char) {
+unsafe extern "C" fn cb_set_title(ud: *mut c_void, title: *const c_char) { unsafe {
     let host = host_mut(ud);
     host.title = read_c_str(title);
-}
+}}
 
-unsafe extern "C" fn cb_set_base_url(ud: *mut c_void, base_url: *const c_char) {
+unsafe extern "C" fn cb_set_base_url(ud: *mut c_void, base_url: *const c_char) { unsafe {
     let host = host_mut(ud);
     let b = read_c_str(base_url);
     if !b.is_empty() {
         host.base_url = b;
     }
-}
+}}
 
-unsafe extern "C" fn cb_set_cursor(ud: *mut c_void, cursor: *const c_char) {
+unsafe extern "C" fn cb_set_cursor(ud: *mut c_void, cursor: *const c_char) { unsafe {
     let host = host_mut(ud);
     let c = read_c_str(cursor);
     host.cursor = match c.as_str() {
@@ -2082,15 +2082,15 @@ unsafe extern "C" fn cb_set_cursor(ud: *mut c_void, cursor: *const c_char) {
         "text" => CursorKind::Text,
         _ => CursorKind::Default,
     };
-}
+}}
 
-unsafe extern "C" fn cb_on_navigate(ud: *mut c_void, url: *const c_char, replace: c_int) {
+unsafe extern "C" fn cb_on_navigate(ud: *mut c_void, url: *const c_char, replace: c_int) { unsafe {
     let host = host_mut(ud);
     let u = read_c_str(url);
     if !u.is_empty() {
         host.pending_navigations.push((u, replace != 0));
     }
-}
+}}
 
 unsafe extern "C" fn cb_on_history_op(
     ud: *mut c_void,
@@ -2098,7 +2098,7 @@ unsafe extern "C" fn cb_on_history_op(
     delta: c_int,
     url: *const c_char,
     title: *const c_char,
-) {
+) { unsafe {
     let host = host_mut(ud);
     let u = read_c_str(url);
     let t = read_c_str(title);
@@ -2108,16 +2108,16 @@ unsafe extern "C" fn cb_on_history_op(
         3 => host.pending_history_ops.push(HistoryCommand::Go(delta)),
         _ => {}
     }
-}
+}}
 
-unsafe extern "C" fn cb_on_console(ud: *mut c_void, level: c_int, msg: *const c_char) {
+unsafe extern "C" fn cb_on_console(ud: *mut c_void, level: c_int, msg: *const c_char) { unsafe {
     let host = host_mut(ud);
     let message = read_c_str(msg);
     if host.console_logs.len() >= 256 {
         host.console_logs.remove(0);
     }
     host.console_logs.push(ConsoleEntry { level, message });
-}
+}}
 
 unsafe extern "C" fn cb_on_alert(
     ud: *mut c_void,
@@ -2125,7 +2125,7 @@ unsafe extern "C" fn cb_on_alert(
     msg: *const c_char,
     def: *const c_char,
     out_reply: *mut *mut c_char,
-) {
+) { unsafe {
     let host = host_mut(ud);
     let message = read_c_str(msg);
     let default_value = read_c_str(def);
@@ -2152,7 +2152,7 @@ unsafe extern "C" fn cb_on_alert(
             _ => core::ptr::null_mut(),
         };
     }
-}
+}}
 
 unsafe extern "C" fn cb_on_select_popup(
     ud: *mut c_void,
@@ -2163,7 +2163,7 @@ unsafe extern "C" fn cb_on_select_popup(
     h: c_int,
     items_tsv: *const c_char,
     selected_idx: c_int,
-) {
+) { unsafe {
     let host = host_mut(ud);
     let raw = read_c_str(items_tsv);
     let items: Vec<String> = raw.split('\n').map(|s| s.to_string()).collect();
@@ -2177,9 +2177,9 @@ unsafe extern "C" fn cb_on_select_popup(
         items,
         selected_idx: idx,
     });
-}
+}}
 
-unsafe extern "C" fn cb_on_dirty(ud: *mut c_void, relayout: c_int, repaint: c_int) {
+unsafe extern "C" fn cb_on_dirty(ud: *mut c_void, relayout: c_int, repaint: c_int) { unsafe {
     let host = host_mut(ud);
     if relayout != 0 {
         host.dirty_relayout = true;
@@ -2190,13 +2190,13 @@ unsafe extern "C" fn cb_on_dirty(ud: *mut c_void, relayout: c_int, repaint: c_in
     if relayout != 0 || repaint != 0 {
         host.content_gen = host.content_gen.wrapping_add(1);
     }
-}
+}}
 
 unsafe extern "C" fn cb_storage_get(
     ud: *mut c_void,
     is_session: c_int,
     key: *const c_char,
-) -> *mut c_char {
+) -> *mut c_char { unsafe {
     let host = host_mut(ud);
     let k = read_c_str(key);
     let origin = host.effective_origin();
@@ -2209,14 +2209,14 @@ unsafe extern "C" fn cb_storage_get(
         Some(v) => HostState::alloc_c_str(&v),
         None => core::ptr::null_mut(),
     }
-}
+}}
 
 unsafe extern "C" fn cb_storage_set(
     ud: *mut c_void,
     is_session: c_int,
     key: *const c_char,
     val: *const c_char,
-) {
+) { unsafe {
     let host = host_mut(ud);
     let k = read_c_str(key);
     let v = read_c_str(val);
@@ -2224,39 +2224,39 @@ unsafe extern "C" fn cb_storage_set(
     if let Ok(mut s) = host.storage.lock() {
         s.kv_set(is_session != 0, &origin, &k, &v);
     }
-}
+}}
 
-unsafe extern "C" fn cb_storage_remove(ud: *mut c_void, is_session: c_int, key: *const c_char) {
+unsafe extern "C" fn cb_storage_remove(ud: *mut c_void, is_session: c_int, key: *const c_char) { unsafe {
     let host = host_mut(ud);
     let k = read_c_str(key);
     let origin = host.effective_origin();
     if let Ok(mut s) = host.storage.lock() {
         s.kv_remove(is_session != 0, &origin, &k);
     }
-}
+}}
 
-unsafe extern "C" fn cb_storage_clear(ud: *mut c_void, is_session: c_int) {
+unsafe extern "C" fn cb_storage_clear(ud: *mut c_void, is_session: c_int) { unsafe {
     let host = host_mut(ud);
     let origin = host.effective_origin();
     if let Ok(mut s) = host.storage.lock() {
         s.kv_clear(is_session != 0, &origin);
     }
-}
+}}
 
-unsafe extern "C" fn cb_storage_len(ud: *mut c_void, is_session: c_int) -> c_int {
+unsafe extern "C" fn cb_storage_len(ud: *mut c_void, is_session: c_int) -> c_int { unsafe {
     let host = host_mut(ud);
     let origin = host.effective_origin();
     host.storage
         .lock()
         .map(|s| s.kv_len(is_session != 0, &origin) as c_int)
         .unwrap_or(0)
-}
+}}
 
 unsafe extern "C" fn cb_storage_key(
     ud: *mut c_void,
     is_session: c_int,
     idx: c_int,
-) -> *mut c_char {
+) -> *mut c_char { unsafe {
     let host = host_mut(ud);
     if idx < 0 {
         return core::ptr::null_mut();
@@ -2271,9 +2271,9 @@ unsafe extern "C" fn cb_storage_key(
         Some(k) => HostState::alloc_c_str(&k),
         None => core::ptr::null_mut(),
     }
-}
+}}
 
-unsafe extern "C" fn cb_cookies_get(ud: *mut c_void) -> *mut c_char {
+unsafe extern "C" fn cb_cookies_get(ud: *mut c_void) -> *mut c_char { unsafe {
     let host = host_mut(ud);
     let val = host
         .storage
@@ -2281,20 +2281,20 @@ unsafe extern "C" fn cb_cookies_get(ud: *mut c_void) -> *mut c_char {
         .map(|s| s.js_cookies_for_url(&host.page_url))
         .unwrap_or_default();
     HostState::alloc_c_str(&val)
-}
+}}
 
-unsafe extern "C" fn cb_cookies_set(ud: *mut c_void, set_cookie_kv: *const c_char) {
+unsafe extern "C" fn cb_cookies_set(ud: *mut c_void, set_cookie_kv: *const c_char) { unsafe {
     let host = host_mut(ud);
     let kv = read_c_str(set_cookie_kv);
     if let Ok(mut s) = host.storage.lock() {
         s.set_cookie_from_str(&host.page_url, &kv);
     }
-}
+}}
 
-unsafe extern "C" fn cb_now_ms(ud: *mut c_void) -> f64 {
+unsafe extern "C" fn cb_now_ms(ud: *mut c_void) -> f64 { unsafe {
     let host = host_mut(ud);
     host.start_instant.elapsed().as_secs_f64() * 1000.0
-}
+}}
 
 unsafe extern "C" fn cb_draw_box_shadow(
     ud: *mut c_void,
@@ -2306,7 +2306,7 @@ unsafe extern "C" fn cb_draw_box_shadow(
     shadows: *const SpaceBoxShadow,
     shadow_count: c_int,
     inset: c_int,
-) {
+) { unsafe {
     let host = host_mut(ud);
     if w <= 0 || h <= 0 || shadows.is_null() || shadow_count <= 0 {
         return;
@@ -2423,7 +2423,7 @@ unsafe extern "C" fn cb_draw_box_shadow(
             }
         }
     });
-}
+}}
 
 unsafe extern "C" fn cb_draw_svg(
     ud: *mut c_void,
@@ -2434,7 +2434,7 @@ unsafe extern "C" fn cb_draw_svg(
     w: c_int,
     h: c_int,
     opacity: f32,
-) {
+) { unsafe {
     let host = host_mut(ud);
     if svg_xml.is_null() || svg_len <= 0 || w <= 0 || h <= 0 || opacity <= 0.001 {
         return;
@@ -2473,17 +2473,17 @@ unsafe extern "C" fn cb_draw_svg(
     canvas.with_clip(clip, |c| {
         c.blit_sprite_opacity(dx, dy, sprite, opacity_u8);
     });
-}
+}}
 
-unsafe extern "C" fn cb_on_scroll_to(ud: *mut c_void, x: c_int, y: c_int) {
+unsafe extern "C" fn cb_on_scroll_to(ud: *mut c_void, x: c_int, y: c_int) { unsafe {
     let host = host_mut(ud);
     host.pending_scroll_to = Some((x.max(0), y.max(0)));
-}
+}}
 
-unsafe extern "C" fn cb_on_clipboard_write(ud: *mut c_void, text: *const c_char) {
+unsafe extern "C" fn cb_on_clipboard_write(ud: *mut c_void, text: *const c_char) { unsafe {
     let host = host_mut(ud);
     host.pending_clipboard = Some(read_c_str(text));
-}
+}}
 
 pub struct SpacePageHandle {
     page: *mut SpacePage,

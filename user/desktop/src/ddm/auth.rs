@@ -40,7 +40,7 @@ struct Spwd {
     sp_flag: c_ulong,
 }
 
-extern "C" {
+unsafe extern "C" {
     fn crypt(key: *const c_char, salt: *const c_char) -> *mut c_char;
     fn getspnam_r(
         name: *const c_char,
@@ -601,12 +601,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     difference == 0
 }
 
-unsafe fn cstr(pointer: *const c_char) -> String {
+unsafe fn cstr(pointer: *const c_char) -> String { unsafe {
     if pointer.is_null() {
         return String::new();
     }
     CStr::from_ptr(pointer).to_string_lossy().into_owned()
-}
+}}
 
 #[cfg(test)]
 mod tests {

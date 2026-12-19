@@ -9,7 +9,7 @@
 [package]
 name = "spui_askpass"
 version = "1.0.0"
-edition = "2021"
+edition = "2024"
 description = "SpaceOS-9 graphical authentication helper (spui-askpass) for sudo -A and desktop apps"
 license = "Apache-2.0"
 

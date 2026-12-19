@@ -1071,10 +1071,22 @@ struct ExternalTheme {
     skin: Option<SkinRef>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests stage themes per thread instead of setting `SPUI_THEME_DIR`,
+    /// which would race with the other tests running in parallel.
+    static TEST_THEME_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn theme_root_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(dir) = std::env::var_os("SPUI_THEME_DIR") {
-        dirs.push(PathBuf::from(dir));
+    #[cfg(test)]
+    let override_dir = TEST_THEME_DIR.with(|dir| dir.borrow().clone());
+    #[cfg(not(test))]
+    let override_dir: Option<PathBuf> = None;
+    if let Some(dir) = override_dir.or_else(|| std::env::var_os("SPUI_THEME_DIR").map(PathBuf::from)) {
+        dirs.push(dir);
     }
     dirs.push(PathBuf::from(SYSTEM_THEME_DIR));
     if let Some(home) = std::env::var_os("HOME") {
@@ -4061,22 +4073,8 @@ mod tests {
             store.set(ch, prop, val).expect("apply win98 property");
         }
 
-        let prev_sys = std::env::var_os("UXCONF_SYSTEM_DIR");
-        let prev_usr = std::env::var_os("UXCONF_USER_DIR");
-        std::env::set_var("UXCONF_SYSTEM_DIR", &sys_dir);
-        std::env::set_var("UXCONF_USER_DIR", &usr_dir);
-
-        let loaded = uxconf::storage::load_desktop_config_readonly();
+        let loaded = uxconf::storage::load_desktop_config_from(&sys_dir, &usr_dir);
         let theme = Theme::from_config(&loaded);
-
-        match prev_sys {
-            Some(v) => std::env::set_var("UXCONF_SYSTEM_DIR", v),
-            None => std::env::remove_var("UXCONF_SYSTEM_DIR"),
-        }
-        match prev_usr {
-            Some(v) => std::env::set_var("UXCONF_USER_DIR", v),
-            None => std::env::remove_var("UXCONF_USER_DIR"),
-        }
         let _ = std::fs::remove_dir_all(&base);
 
         assert_eq!(ThemePreset::parse(&loaded.theme_id), ThemePreset::Win98);
@@ -4094,21 +4092,16 @@ mod tests {
         assert_eq!(theme.panel, 0xc0c0c0);
     }
 
-    static THEME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// Point this test thread's theme lookup at `base` until dropped.
     struct ThemeDirGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        previous: Option<std::ffi::OsString>,
+        previous: Option<PathBuf>,
         temp_base: PathBuf,
     }
 
     impl ThemeDirGuard {
         fn enter(base: PathBuf) -> Self {
-            let lock = THEME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let previous = std::env::var_os("SPUI_THEME_DIR");
-            std::env::set_var("SPUI_THEME_DIR", &base);
+            let previous = TEST_THEME_DIR.with(|dir| dir.replace(Some(base.clone())));
             Self {
-                _lock: lock,
                 previous,
                 temp_base: base,
             }
@@ -4117,10 +4110,7 @@ mod tests {
 
     impl Drop for ThemeDirGuard {
         fn drop(&mut self) {
-            match self.previous.take() {
-                Some(value) => std::env::set_var("SPUI_THEME_DIR", value),
-                None => std::env::remove_var("SPUI_THEME_DIR"),
-            }
+            TEST_THEME_DIR.with(|dir| *dir.borrow_mut() = self.previous.take());
             let _ = std::fs::remove_dir_all(&self.temp_base);
         }
     }

@@ -265,6 +265,13 @@ impl HttpClient {
         })
     }
 
+    /// Trust the CA certificates in `path` instead of `SPK_CA_BUNDLE` or the
+    /// system bundle.
+    pub fn with_ca_bundle(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ca_bundle = path.into();
+        self
+    }
+
     pub fn with_timeouts(connect: Duration, io: Duration) -> Result<Self> {
         Ok(Self {
             ca_bundle: std::env::var_os("SPK_CA_BUNDLE")

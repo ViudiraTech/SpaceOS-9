@@ -1507,7 +1507,7 @@ struct GpuTex {
     surf: Option<u32>,
     w: u32,
     h: u32,
-    gen: u64,
+    r#gen: u64,
 }
 
 struct ScanoutFb {
@@ -1595,7 +1595,7 @@ impl GpuCursor {
                 surf: None,
                 w: CURSOR_SIZE,
                 h: CURSOR_SIZE,
-                gen: 1,
+                r#gen: 1,
             },
             w,
             h,
@@ -2040,7 +2040,7 @@ impl DirectCompositor {
                         surf: Some(surf),
                         w: width,
                         h: height,
-                        gen: 0,
+                        r#gen: 0,
                     },
                     fb_id: fb_cmd.fb_id,
                 })
@@ -2079,7 +2079,7 @@ impl DirectCompositor {
                 surf: Some(surf),
                 w,
                 h,
-                gen: 0,
+                r#gen: 0,
             })
         };
         let half_a = make_fbo(hw, hh, &mut alloc_h, &mut cmd)?;
@@ -2107,7 +2107,7 @@ impl DirectCompositor {
                         surf: None,
                         w: rw,
                         h: rh,
-                        gen: 1,
+                        r#gen: 1,
                     },
                     true,
                 )
@@ -2135,7 +2135,7 @@ impl DirectCompositor {
                         surf: None,
                         w: rw,
                         h: rh,
-                        gen: 1,
+                        r#gen: 1,
                     },
                     true,
                 )
@@ -2324,7 +2324,7 @@ impl DirectCompositor {
             surf: None,
             w,
             h,
-            gen: 0,
+            r#gen: 0,
         })
     }
 
@@ -2395,7 +2395,7 @@ impl DirectCompositor {
         pixels: &[u32],
         w: usize,
         h: usize,
-        gen: u64,
+        r#gen: u64,
         dirty: Option<Rect>,
     ) {
         if w == 0 || h == 0 || pixels.len() < w * h {
@@ -2406,7 +2406,7 @@ impl DirectCompositor {
         let hu = h as u32;
         let unchanged = self.layers[idx]
             .as_ref()
-            .is_some_and(|t| t.w == wu && t.h == hu && t.gen == gen);
+            .is_some_and(|t| t.w == wu && t.h == hu && t.r#gen == r#gen);
         if unchanged {
             return;
         }
@@ -2442,7 +2442,7 @@ impl DirectCompositor {
                 rect.w as u32,
                 rect.h as u32,
             );
-            tex.gen = gen;
+            tex.r#gen = r#gen;
         }
         if matches!(layer, ShellLayer::Desktop) {
             self.desktop_blur_valid = false;
@@ -3058,11 +3058,7 @@ impl DirectCompositor {
                     let (tint_rgb, tint_a_u8) = scene.theme.glass_tint(w.active);
                     let tint_a = (f32::from(tint_a_u8) / 255.0).clamp(0.18, 0.72);
                     let sheen_op = if is_dark {
-                        if w.active {
-                            0.50
-                        } else {
-                            0.28
-                        }
+                        if w.active { 0.50 } else { 0.28 }
                     } else if w.active {
                         0.72
                     } else {

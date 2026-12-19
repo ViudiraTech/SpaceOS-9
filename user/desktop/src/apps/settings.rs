@@ -36,10 +36,6 @@ use uxconf::{
 };
 use x11rb::protocol::xproto::ConnectionExt;
 
-extern "C" {
-    fn tzset();
-}
-
 const SIDEBAR_W: i32 = 196;
 const HEADER_H: i32 = 52;
 const ROW_H: i32 = 56;
@@ -1063,31 +1059,14 @@ fn apply_local_timezone(tz: &str) {
     if tz.is_empty() || tz.contains("..") || tz.starts_with('/') {
         return;
     }
-    let posix_tz = uxconf::posix_tz_for_zone(tz);
-    std::env::set_var("TZ", &posix_tz);
-    // SAFETY: `tzset` refreshes libc timezone tables from `TZ` / `/etc/localtime` in this single-threaded process.
-    unsafe {
-        tzset();
-    }
+    // Evaluated in Rust: setting `TZ` would race with this process's threads.
+    uxconf::localtime::set_desktop_zone(tz);
 }
 
 fn format_datetime_preview(cfg: &DesktopConfig) -> (String, String) {
-    // SAFETY: `localtime_r` writes into stack-allocated zeroed `libc::tm` without touching shared static buffers.
-    let (year, mon, mday, hour, min, sec, wday) = unsafe {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&stamp, &mut tm);
-        (
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec,
-            tm.tm_wday,
-        )
+    let (year, mon, mday, hour, min, sec, wday) = {
+        let t = uxconf::localtime::now();
+        (t.year, t.month, t.day, t.hour, t.minute, t.second, t.weekday)
     };
     let time_str = if cfg.clock_24h {
         if cfg.clock_seconds {

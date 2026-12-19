@@ -9,7 +9,7 @@
 [package]
 name = "spui_ui"
 version = "4.0.0"
-edition = "2021"
+edition = "2024"
 description = "Shared SPUI windowing, Canvas, TTF text, SVG/PNG/JPEG, Theme and UI toolkit"
 license = "Apache-2.0"
 

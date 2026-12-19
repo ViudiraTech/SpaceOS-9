@@ -33,6 +33,11 @@ pub fn load_desktop_config_readonly() -> crate::DesktopConfig {
         Ok(val) if !val.is_empty() => PathBuf::from(val),
         _ => PathBuf::from(DEFAULT_USER_DIR),
     };
+    load_desktop_config_from(&sys_dir, &usr_dir)
+}
+
+/// The desktop configuration from explicit system and user directories.
+pub fn load_desktop_config_from(sys_dir: &Path, usr_dir: &Path) -> crate::DesktopConfig {
     let mut cfg = crate::DesktopConfig::default();
     for &ch in &BUILTIN_CHANNELS {
         let mut entries = BTreeMap::new();

@@ -269,10 +269,16 @@ struct Fixture {
     signature: Vec<u8>,
 }
 
+/// These tests assert exact request counts, so the sync TTL must never
+/// short-circuit a second sync.
+fn no_ttl() -> RemoteOptions {
+    RemoteOptions {
+        sync_ttl: Some(0),
+        ..RemoteOptions::default()
+    }
+}
+
 fn fixture() -> Fixture {
-    // These tests assert exact request counts, so the sync TTL must never
-    // short-circuit a second sync.
-    std::env::set_var("SPK_SYNC_TTL_SECONDS", "0");
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path()).unwrap();
     paths.ensure_state().unwrap();
@@ -320,7 +326,7 @@ fn routes(fixture: &Fixture) -> BTreeMap<String, Route> {
 fn sync_etag_and_cache() {
     let fixture = fixture();
     let server = Server::start(routes(&fixture));
-    let options = RemoteOptions::default();
+    let options = no_ttl();
     let first = remote::sync_repo(
         &fixture.paths,
         "remote",
@@ -360,7 +366,7 @@ fn bad_signature_is_fatal_and_bad_index_rejected() {
         &fixture_a.paths,
         "remote",
         &[server.base("/repo")],
-        RemoteOptions::default(),
+        no_ttl(),
         spk_ops::i18n::Lang::En,
     )
     .is_err());
@@ -375,7 +381,7 @@ fn bad_signature_is_fatal_and_bad_index_rejected() {
         &fixture_b.paths,
         "remote",
         &[server.base("/repo")],
-        RemoteOptions::default(),
+        no_ttl(),
         spk_ops::i18n::Lang::En,
     )
     .is_err());
@@ -391,7 +397,7 @@ fn sync_retries_500_and_uses_cache_when_server_disappears() {
         &fixture.paths,
         "remote",
         &[server.base("/repo")],
-        RemoteOptions::default(),
+        no_ttl(),
         spk_ops::i18n::Lang::En,
     )
     .unwrap();
@@ -402,7 +408,7 @@ fn sync_retries_500_and_uses_cache_when_server_disappears() {
         &fixture.paths,
         "remote",
         &["http://127.0.0.1:1/repo".to_string()],
-        RemoteOptions::default(),
+        no_ttl(),
         spk_ops::i18n::Lang::En,
     )
     .unwrap();
@@ -577,8 +583,9 @@ fn tls_uses_ca_bundle_and_rejects_unknown_ca() {
     let dir = tempfile::tempdir().unwrap();
     let ca = dir.path().join("ca.pem");
     std::fs::write(&ca, certified.cert.pem()).unwrap();
-    std::env::set_var("SPK_CA_BUNDLE", &ca);
-    let client = HttpClient::with_timeouts(Duration::from_secs(2), Duration::from_secs(2)).unwrap();
+    let client = HttpClient::with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
+        .unwrap()
+        .with_ca_bundle(&ca);
     let response = client
         .get(&format!("https://localhost:{port}/"), &[], 16)
         .unwrap();
@@ -588,12 +595,12 @@ fn tls_uses_ca_bundle_and_rejects_unknown_ca() {
     let other = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let wrong = dir.path().join("wrong.pem");
     std::fs::write(&wrong, other.cert.pem()).unwrap();
-    std::env::set_var("SPK_CA_BUNDLE", &wrong);
-    let client = HttpClient::with_timeouts(Duration::from_secs(2), Duration::from_secs(2)).unwrap();
+    let client = HttpClient::with_timeouts(Duration::from_secs(2), Duration::from_secs(2))
+        .unwrap()
+        .with_ca_bundle(&wrong);
     assert!(client
         .get(&format!("https://localhost:{port}/"), &[], 16)
         .is_err());
-    std::env::remove_var("SPK_CA_BUNDLE");
     stop.store(true, Ordering::Relaxed);
     let _ = thread.join();
 }
@@ -651,6 +658,7 @@ fn cli_install_sync_and_offline_over_http() {
     let spk = env!("CARGO_BIN_EXE_spk");
     let base = server.base("/repo");
     let output = Command::new(spk)
+        .env("SPK_SYNC_TTL_SECONDS", "0")
         .args([
             "--root",
             root.to_str().unwrap(),
@@ -666,6 +674,7 @@ fn cli_install_sync_and_offline_over_http() {
         .unwrap();
     assert!(output.status.success());
     let output = Command::new(spk)
+        .env("SPK_SYNC_TTL_SECONDS", "0")
         .args([
             "--root",
             root.to_str().unwrap(),
@@ -690,6 +699,7 @@ fn cli_install_sync_and_offline_over_http() {
     assert!(std::fs::metadata(root.join("var/cache/spk/repos")).is_ok());
 
     let output = Command::new(spk)
+        .env("SPK_SYNC_TTL_SECONDS", "0")
         .args([
             "--root",
             root.to_str().unwrap(),
@@ -704,6 +714,7 @@ fn cli_install_sync_and_offline_over_http() {
 
     drop(server);
     let output = Command::new(spk)
+        .env("SPK_SYNC_TTL_SECONDS", "0")
         .args([
             "--root",
             root.to_str().unwrap(),
@@ -749,7 +760,7 @@ fn signed_security_fields_and_rollback_floor() {
         &fixture.paths,
         "remote",
         &[server.base("/repo")],
-        RemoteOptions::default(),
+        no_ttl(),
         spk_ops::i18n::Lang::En,
     )
     .unwrap();
@@ -777,7 +788,7 @@ fn signed_security_fields_and_rollback_floor() {
         &fixture.paths,
         "remote",
         &[server.base("/repo")],
-        RemoteOptions::default(),
+        no_ttl(),
         spk_ops::i18n::Lang::En,
     )
     .is_err());
@@ -807,6 +818,7 @@ fn allow_unsigned_only_for_missing_signature() {
             offline: false,
             allow_unsigned: true,
             refresh: true,
+            sync_ttl: Some(0),
         },
         spk_ops::i18n::Lang::En,
     )
@@ -826,6 +838,7 @@ fn allow_unsigned_only_for_missing_signature() {
             offline: false,
             allow_unsigned: true,
             refresh: true,
+            sync_ttl: Some(0),
         },
         spk_ops::i18n::Lang::En,
     )
@@ -842,7 +855,7 @@ fn mirror_failover_for_index_and_package() {
         &fixture.paths,
         "remote",
         &[bad.clone(), good.clone()],
-        RemoteOptions::default(),
+        no_ttl(),
         spk_ops::i18n::Lang::En,
     )
     .unwrap();
@@ -885,7 +898,7 @@ fn dual_signature_verifies_with_either_trusted_key() {
         &fixture.paths,
         "remote",
         &[server.base("/repo")],
-        RemoteOptions::default(),
+        no_ttl(),
         spk_ops::i18n::Lang::En,
     )
     .unwrap();
@@ -952,7 +965,7 @@ fn package_index_mismatch_is_rejected_and_404_is_an_error() {
         &fixture.paths,
         "remote",
         &[server.base("/repo")],
-        RemoteOptions::default(),
+        no_ttl(),
         spk_ops::i18n::Lang::En,
     )
     .is_err());

@@ -59,8 +59,10 @@ fn print_usage() {
 }
 
 fn main() -> ExitCode {
-    // `uxconfd.service` is supervised by `systemd`; never spawn an unmanaged copy.
-    std::env::set_var("UXCONF_NO_AUTOSPAWN", "1");
+    // `uxconfd.service` is supervised by the init; never spawn an unmanaged copy.
+    // SAFETY: the first statement of `main`, before this process creates any
+    // thread, so nothing can read the environment concurrently.
+    unsafe { std::env::set_var("UXCONF_NO_AUTOSPAWN", "1") };
     let mut socket_override: Option<PathBuf> = None;
     let mut profiles_override: Option<PathBuf> = None;
 
