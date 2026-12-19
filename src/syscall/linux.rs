@@ -803,6 +803,79 @@ pub fn pwritev(fd: i32, pointer: u64, count: u64, offset: u64) -> i64 {
     }
 }
 
+const RWF_DSYNC: u32 = 0x02;
+const RWF_SYNC: u32 = 0x04;
+
+pub fn preadv2(fd: i32, pointer: u64, count: u64, offset: u64, _pos_h: u64, flags: u32) -> i64 {
+    if flags & !(RWF_DSYNC | RWF_SYNC) != 0 {
+        return -abi::EOPNOTSUPP;
+    }
+    if offset != u64::MAX {
+        return preadv(fd, pointer, count, offset);
+    }
+    let result = (|| -> Result<usize, VfsError> {
+        let entry = super::get_open_file(fd)?;
+        let mut total = 0usize;
+        for vector in read_iovec(pointer, count)? {
+            let length = vector.iov_len as usize;
+            if length == 0 {
+                continue;
+            }
+            let mut buffer = vec![0u8; length];
+            let read = entry.file.read(&mut buffer)?;
+            uaccess::write(vector.iov_base as u64, &buffer[..read])?;
+            total += read;
+            if read < length {
+                break;
+            }
+        }
+        Ok(total)
+    })();
+    match result {
+        Ok(total) => total as i64,
+        Err(error) => error.to_errno(),
+    }
+}
+
+pub fn pwritev2(fd: i32, pointer: u64, count: u64, offset: u64, _pos_h: u64, flags: u32) -> i64 {
+    if flags & !(RWF_DSYNC | RWF_SYNC) != 0 {
+        return -abi::EOPNOTSUPP;
+    }
+    let written = if offset != u64::MAX {
+        pwritev(fd, pointer, count, offset)
+    } else {
+        let result = (|| -> Result<usize, VfsError> {
+            let entry = super::get_open_file(fd)?;
+            let mut total = 0usize;
+            for vector in read_iovec(pointer, count)? {
+                let length = vector.iov_len as usize;
+                if length == 0 {
+                    continue;
+                }
+                let buffer = uaccess::read_vec(vector.iov_base as u64, length, usize::MAX)?;
+                let n = entry.file.write(&buffer)?;
+                total += n;
+                if n < length {
+                    break;
+                }
+            }
+            Ok(total)
+        })();
+        match result {
+            Ok(total) => total as i64,
+            Err(error) => error.to_errno(),
+        }
+    };
+    if written >= 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+        if let Ok(entry) = super::get_open_file(fd)
+            && let Err(error) = entry.file.inode.sync()
+        {
+            return error.to_errno();
+        }
+    }
+    written
+}
+
 /// Mode 0 preallocates by zero-writing any hole inside the range; punch and
 /// collapse modes are refused instead of silently keeping the old data.
 pub fn fallocate(fd: i32, mode: u32, offset: i64, length: i64) -> i64 {

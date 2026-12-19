@@ -847,6 +847,11 @@ EndSection
             module_names.append(ko.stem)
         write("/etc/modules", "".join(f"{name}\n" for name in module_names))
 
+    nv_fw_dir = ROOT / "build" / "firmware" / "nvidia"
+    if nv_fw_dir.is_dir():
+        for fw in sorted(nv_fw_dir.glob("*-570.190.bin")):
+            install_binary(fw, f"/lib/firmware/nvidia/{fw.name}", 0o644)
+
     for p in ("/bin/systemd-analyze", "/usr/bin/systemd-analyze"):
         dest = STAGE / p.lstrip("/")
         if dest.is_symlink() or dest.exists():

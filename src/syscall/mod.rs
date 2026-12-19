@@ -487,6 +487,8 @@ fn dispatch_inner(
         SYS_FLOCK => linux::flock(arg0 as i32, arg1 as u32),
         SYS_PREADV => linux::preadv(arg0 as i32, arg1, arg2, arg3),
         SYS_PWRITEV => linux::pwritev(arg0 as i32, arg1, arg2, arg3),
+        SYS_PREADV2 => linux::preadv2(arg0 as i32, arg1, arg2, arg3, arg4, arg5 as u32),
+        SYS_PWRITEV2 => linux::pwritev2(arg0 as i32, arg1, arg2, arg3, arg4, arg5 as u32),
         SYS_FALLOCATE => linux::fallocate(arg0 as i32, arg1 as u32, arg2 as i64, arg3 as i64),
         SYS_READAHEAD => 0,
         SYS_CLOSE_RANGE => linux::close_range(arg0 as u32, arg1 as u32, arg2 as u32),

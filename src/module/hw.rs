@@ -898,15 +898,23 @@ pub unsafe extern "C" fn spk_firmware_read(
     if buffer.is_null() {
         return -(crate::vfs::abi::EINVAL as isize);
     }
-    let data = match crate::vfs::read_file(path_str) {
-        Ok(data) => data,
+    // Stream straight into caller's buffer in 64 KiB chunks so large firmware
+    // images (e.g. 28.9 MiB NVIDIA GSP) avoid a duplicate heap allocation.
+    let file = match crate::vfs::open_abs(path_str, crate::vfs::abi::O_RDONLY, 0) {
+        Ok(file) => file,
         Err(err) => return err.to_errno() as isize,
     };
-    let copy_len = data.len().min(max_len);
-    unsafe {
-        core::ptr::copy_nonoverlapping(data.as_ptr(), buffer, copy_len);
+    let dst = unsafe { core::slice::from_raw_parts_mut(buffer, max_len) };
+    let mut filled = 0usize;
+    while filled < max_len {
+        let end = (filled + 64 * 1024).min(max_len);
+        match file.read(&mut dst[filled..end]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) => return err.to_errno() as isize,
+        }
     }
-    copy_len as isize
+    filled as isize
 }
 
 // ---- ISA port I/O and legacy interrupts ---------------------------------------
