@@ -1,7 +1,7 @@
 /*
  *
  *       src/tty/fbcon/splash.rs
- *       Boot splash: centered mark, animated status text and a log panel
+ *       Boot splash: SpaceOS-9 logo, animated status text and a log panel
  *
  *       2026/12/18 By JiTianYu391
  *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
@@ -9,11 +9,13 @@
  */
 
 //! Graphical boot, enabled by the `splash` kernel parameter (the word Linux
-//! distributions pass for Plymouth). The screen shows the SpaceKernel mark on
-//! a dark background with a softly sweeping "Starting..." line under it, and
-//! a bordered panel in the lower right corner that follows the console output
-//! (kernel messages and systemd's status lines) in the HariboteOS hankaku
-//! 8x16 font.
+//! distributions pass for Plymouth). The screen shows the SpaceOS-9 logo and
+//! wordmark on a dark background, with the kernel release in small type under
+//! them and a softly sweeping "Starting..." line below, and a bordered panel
+//! in the lower right corner that follows the console output (kernel messages
+//! and systemd's status lines) in the HariboteOS hankaku 8x16 font, keeping
+//! the SGR colors of the text (systemd's green "OK", yellow warnings, red
+//! "FAILED").
 //!
 //! In the upper left corner a grid of colored cells follows the boot steps
 //! (a cell is dim while pending, half bright once started, full when done
@@ -30,22 +32,27 @@
 //! screen (nothing is repainted then), or when a task reads from a virtual
 //! terminal (a getty or an emergency shell wants the keyboard and the text).
 
-use super::FbConsole;
+use super::{
+    FbConsole,
+    sgr::{Foreground, Params},
+};
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 const HANKAKU: &[u8; 256 * 16] = include_bytes!("assets/hankaku.bin");
-const MARK: &[u8; 88 * 88] = include_bytes!("assets/splash_mark.a8");
-const WORD: &[u8; 264 * 40] = include_bytes!("assets/splash_word.a8");
-const MARK_SIZE: usize = 88;
-const WORD_WIDTH: usize = 264;
+/// SpaceOS-9 mark from `docs/SpaceOS9.png` (tools/build_console_font.py):
+/// width, height, the source background RGB, then RGB888 rows.
+const OS_LOGO: &[u8] = include_bytes!("assets/splash_os_logo.rgb");
+const OS_WORD: &[u8; 232 * 40] = include_bytes!("assets/splash_os_word.a8");
+const MARK_WIDTH: usize = OS_LOGO[0] as usize;
+const MARK_SIZE: usize = OS_LOGO[1] as usize;
+const WORD_WIDTH: usize = 232;
 const WORD_HEIGHT: usize = 40;
-const GAP: usize = 20;
-const LOGO_WIDTH: usize = MARK_SIZE + GAP + WORD_WIDTH;
+const GAP: usize = 24;
+const LOGO_WIDTH: usize = MARK_WIDTH + GAP + WORD_WIDTH;
 
 const BACKGROUND: u32 = 0x0d1324;
-const MARK_COLOR: u32 = 0xa5e7dc;
 const WORD_COLOR: u32 = 0xf0f5fa;
 const VERSION_COLOR: u32 = 0x7f8ea3;
 
@@ -63,6 +70,11 @@ const PANEL_BACKGROUND: u32 = 0x121822;
 const PANEL_BORDER: u32 = 0x66bbd4;
 const PANEL_TEXT: u32 = 0xe8f4fa;
 const LOG_BYTES: usize = 2048;
+/// Panel colors for SGR 30-37 and 90-97, readable on `PANEL_BACKGROUND`.
+const PANEL_PALETTE: super::sgr::Palette = [
+    0x5c6370, 0xe5534b, 0x57c26a, 0xe0b341, 0x4c9aff, 0xc678dd, 0x56b6c2, 0xd8dee9, 0x7f8ea3,
+    0xff6b62, 0x7ee787, 0xf2cc60, 0x79b8ff, 0xd2a8ff, 0x76e3ea, 0xffffff,
+];
 
 const GRID_MARGIN: usize = 8;
 const GRID_CELL: usize = 14;
@@ -218,8 +230,8 @@ fn follow_line(line: &[u8]) {
         done(step);
     } else if line.windows(8).any(|w| w == b"[FAILED]") {
         // Mark the systemd step the failure happened under.
-        if let Some(index) = (KERNEL_STEPS..STEP_COUNT)
-            .find(|&i| STEPS[i].load(Ordering::Acquire) == PENDING)
+        if let Some(index) =
+            (KERNEL_STEPS..STEP_COUNT).find(|&i| STEPS[i].load(Ordering::Acquire) == PENDING)
         {
             set_step(ALL_STEPS[index], FAILED);
         }
@@ -282,6 +294,7 @@ pub fn begin_shutdown(mode: Mode) {
         let mut log = LOG.lock();
         log.bytes.clear();
         log.parse = Parse::Text;
+        log.foreground = Foreground::DEFAULT;
         log.line_len = 0;
         log.generation = log.generation.wrapping_add(1);
     }
@@ -297,16 +310,20 @@ static STARTED_AT: AtomicU64 = AtomicU64::new(0);
 enum Parse {
     Text,
     Esc,
-    Csi,
+    Csi(Params),
+    /// A CSI with private or intermediate bytes: skipped to its final byte.
+    IgnoreCsi,
     String(bool),
 }
 
 const LINE_BYTES: usize = 160;
 
-/// Plain-text tail of the console output shown in the panel.
+/// Tail of the console output shown in the panel: each kept byte with the
+/// foreground color it was written in.
 struct Log {
-    bytes: VecDeque<u8>,
+    bytes: VecDeque<(u8, u32)>,
     parse: Parse,
+    foreground: Foreground,
     generation: u64,
     /// The line being received, for following systemd's status lines.
     line: [u8; LINE_BYTES],
@@ -316,10 +333,43 @@ struct Log {
 static LOG: SpinLock<Log> = SpinLock::new(Log {
     bytes: VecDeque::new(),
     parse: Parse::Text,
+    foreground: Foreground::DEFAULT,
     generation: 0,
     line: [0; LINE_BYTES],
     line_len: 0,
 });
+
+/// The log panel outside the splash: drawn over the text console, and read by
+/// the desktop through `/sys/kernel/log_overlay` to draw its own copy. On
+/// unless the kernel command line says `log_overlay=0`; userspace switches it
+/// with the sysfs attribute.
+static OVERLAY: AtomicU8 = AtomicU8::new(OVERLAY_UNSET);
+const OVERLAY_UNSET: u8 = 2;
+
+pub fn overlay_enabled() -> bool {
+    match OVERLAY.load(Ordering::Acquire) {
+        OVERLAY_UNSET => {
+            let enabled = !crate::boot::cmdline()
+                .split_ascii_whitespace()
+                .any(|word| matches!(word, "log_overlay=0" | "log_overlay=off"));
+            let _ = OVERLAY.compare_exchange(
+                OVERLAY_UNSET,
+                u8::from(enabled),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            OVERLAY.load(Ordering::Acquire) == 1
+        }
+        value => value == 1,
+    }
+}
+
+/// Switch the overlay; returns whether the setting changed.
+pub fn set_overlay(enabled: bool) -> bool {
+    let previous = overlay_enabled();
+    OVERLAY.store(u8::from(enabled), Ordering::Release);
+    previous != enabled
+}
 
 pub fn enable() {
     STARTED_AT.store(crate::time::uptime_micros(), Ordering::Relaxed);
@@ -335,8 +385,9 @@ pub fn finish() -> bool {
     ACTIVE.swap(false, Ordering::AcqRel)
 }
 
-/// Keep the text the panel can show: escape sequences are dropped, UTF-8
-/// sequences (outside the hankaku ASCII range) become one '.'.
+/// Keep the text the panel can show: SGR sequences set the color of the
+/// following text, other escape sequences are dropped, and UTF-8 sequences
+/// (outside the hankaku ASCII range) become one '.'.
 pub fn record(bytes: &[u8]) {
     let mut log = LOG.lock();
     if log.bytes.capacity() == 0 {
@@ -356,13 +407,26 @@ pub fn record(bytes: &[u8]) {
             },
             Parse::Esc => {
                 log.parse = match b {
-                    b'[' => Parse::Csi,
+                    b'[' => Parse::Csi(Params::new()),
                     b']' | b'P' | b'^' | b'_' => Parse::String(false),
                     _ => Parse::Text,
                 };
                 None
             }
-            Parse::Csi => {
+            Parse::Csi(mut params) => {
+                if params.push(b) {
+                    log.parse = Parse::Csi(params);
+                } else if (0x40..=0x7e).contains(&b) {
+                    if b == b'm' {
+                        log.foreground.apply(params.values(), &PANEL_PALETTE);
+                    }
+                    log.parse = Parse::Text;
+                } else {
+                    log.parse = Parse::IgnoreCsi;
+                }
+                None
+            }
+            Parse::IgnoreCsi => {
                 if (0x40..=0x7e).contains(&b) {
                     log.parse = Parse::Text;
                 }
@@ -390,7 +454,8 @@ pub fn record(bytes: &[u8]) {
             if log.bytes.len() == LOG_BYTES {
                 log.bytes.pop_front();
             }
-            log.bytes.push_back(b);
+            let color = log.foreground.rgb(PANEL_TEXT, &PANEL_PALETTE);
+            log.bytes.push_back((b, color));
             changed = true;
         }
     }
@@ -445,8 +510,12 @@ impl FbConsole {
     }
 
     fn splash_panel(&self) -> Option<Panel> {
-        let available_width = self.width.checked_sub(2 * PANEL_MARGIN + 2 * PANEL_PADDING)?;
-        let available_height = self.height.checked_sub(2 * PANEL_MARGIN + 2 * PANEL_PADDING)?;
+        let available_width = self
+            .width
+            .checked_sub(2 * PANEL_MARGIN + 2 * PANEL_PADDING)?;
+        let available_height = self
+            .height
+            .checked_sub(2 * PANEL_MARGIN + 2 * PANEL_PADDING)?;
         let columns = (available_width / CHAR_WIDTH).min(PANEL_COLUMNS);
         let rows = (available_height / CHAR_HEIGHT).min(PANEL_ROWS);
         if columns == 0 || rows == 0 {
@@ -487,7 +556,8 @@ impl FbConsole {
             let color = match state.load(Ordering::Acquire) {
                 STARTED => {
                     // Half bright: the hue blended halfway into the background.
-                    let mix = |shift: u32| (((hue >> shift) & 255) + ((BACKGROUND >> shift) & 255)) / 2;
+                    let mix =
+                        |shift: u32| (((hue >> shift) & 255) + ((BACKGROUND >> shift) & 255)) / 2;
                     (mix(16) << 16) | (mix(8) << 8) | mix(0)
                 }
                 DONE => hue,
@@ -501,6 +571,30 @@ impl FbConsole {
         self.splash_fill(0, bar_y, filled, BAR_HEIGHT, BAR_FILL);
         self.splash_fill(filled, bar_y, self.width - filled, BAR_HEIGHT, BAR_TRACK);
         self.splash_steps_painted = generation;
+    }
+
+    /// Draw the full-color SpaceOS-9 mark. Each pixel's difference from the
+    /// source background is added to the splash background, which keeps the
+    /// antialiased edges without an alpha channel.
+    fn draw_os_logo(&self, x: usize, y: usize) {
+        let source = [OS_LOGO[2], OS_LOGO[3], OS_LOGO[4]];
+        let pixels = &OS_LOGO[5..];
+        let target = [
+            (BACKGROUND >> 16) as u8,
+            (BACKGROUND >> 8) as u8,
+            BACKGROUND as u8,
+        ];
+        for row in 0..MARK_SIZE.min(self.height.saturating_sub(y)) {
+            for column in 0..MARK_WIDTH.min(self.width.saturating_sub(x)) {
+                let pixel = &pixels[(row * MARK_WIDTH + column) * 3..][..3];
+                let channel = |i: usize| {
+                    (i32::from(target[i]) + i32::from(pixel[i]) - i32::from(source[i]))
+                        .clamp(0, 255) as u32
+                };
+                let rgb = (channel(0) << 16) | (channel(1) << 8) | channel(2);
+                self.draw_packed_pixel(x + column, y + row, self.pack(rgb));
+            }
+        }
     }
 
     fn splash_fill(&self, x: usize, y: usize, width: usize, height: usize, rgb: u32) {
@@ -537,18 +631,20 @@ impl FbConsole {
         if full {
             self.splash_fill(0, 0, self.width, self.height, BACKGROUND);
             if let Some((x, y)) = self.splash_logo_origin() {
-                self.draw_mask(x, y, MARK_SIZE, MARK, MARK_COLOR, BACKGROUND);
-                let word_x = x + MARK_SIZE + GAP;
-                self.draw_mask(word_x, y + 8, WORD_WIDTH, WORD, WORD_COLOR, BACKGROUND);
+                self.draw_os_logo(x, y);
+                let word_x = x + MARK_WIDTH + GAP;
+                let word_y = y + (MARK_SIZE - WORD_HEIGHT - CHAR_HEIGHT - 8) / 2;
+                self.draw_mask(word_x, word_y, WORD_WIDTH, OS_WORD, WORD_COLOR, BACKGROUND);
+                // The kernel underneath the product, in small type.
                 let version = alloc::format!(
-                    "{}-spk  /  {}",
+                    "SpaceKernel {}-spk / {}",
                     crate::spk::VERSION,
                     crate::spk::UTS_MACHINE
                 );
                 for (i, b) in version.bytes().enumerate() {
                     self.splash_glyph(
                         word_x + 4 + i * CHAR_WIDTH,
-                        y + 8 + WORD_HEIGHT + 12,
+                        word_y + WORD_HEIGHT + 8,
                         b,
                         VERSION_COLOR,
                     );
@@ -561,7 +657,8 @@ impl FbConsole {
         if mode == Mode::Boot {
             self.paint_splash_steps();
         }
-        let elapsed = crate::time::uptime_micros().saturating_sub(STARTED_AT.load(Ordering::Relaxed));
+        let elapsed =
+            crate::time::uptime_micros().saturating_sub(STARTED_AT.load(Ordering::Relaxed));
         let (x, y) = self.splash_text_origin();
         let text = mode.text();
         for (i, &b) in text.iter().enumerate() {
@@ -570,29 +667,40 @@ impl FbConsole {
         self.paint_splash_panel();
     }
 
+    /// Draw the log panel over the text console (the overlay outside the
+    /// splash). Terminal output and scrolling paint under it, so every call
+    /// repaints it.
+    pub(super) fn paint_log_overlay(&mut self) {
+        if active() || !overlay_enabled() || crate::tty::vt::graphics_active() {
+            return;
+        }
+        self.splash_painted = u64::MAX;
+        self.paint_splash_panel();
+    }
+
     fn paint_splash_panel(&mut self) {
         let Some(panel) = self.splash_panel() else {
             return;
         };
-        let mut lines = [[b' '; PANEL_COLUMNS]; PANEL_ROWS];
+        let mut lines = [[(b' ', PANEL_TEXT); PANEL_COLUMNS]; PANEL_ROWS];
         let generation = {
             let log = LOG.lock();
             if log.generation == self.splash_painted {
                 return;
             }
             let (mut line, mut column) = (0usize, 0usize);
-            let advance = |lines: &mut [[u8; PANEL_COLUMNS]; PANEL_ROWS],
-                               line: &mut usize,
-                               column: &mut usize| {
+            let advance = |lines: &mut [[(u8, u32); PANEL_COLUMNS]; PANEL_ROWS],
+                           line: &mut usize,
+                           column: &mut usize| {
                 if *line + 1 < panel.rows {
                     *line += 1;
                 } else {
                     lines.copy_within(1..panel.rows, 0);
-                    lines[panel.rows - 1] = [b' '; PANEL_COLUMNS];
+                    lines[panel.rows - 1] = [(b' ', PANEL_TEXT); PANEL_COLUMNS];
                 }
                 *column = 0;
             };
-            for &b in log.bytes.iter() {
+            for &(b, color) in log.bytes.iter() {
                 match b {
                     b'\n' => advance(&mut lines, &mut line, &mut column),
                     b'\r' => column = 0,
@@ -603,7 +711,7 @@ impl FbConsole {
                         }
                     }
                     _ => {
-                        lines[line][column] = b;
+                        lines[line][column] = (b, color);
                         column += 1;
                         if column == panel.columns {
                             advance(&mut lines, &mut line, &mut column);
@@ -613,19 +721,37 @@ impl FbConsole {
             }
             log.generation
         };
-        self.splash_fill(panel.x, panel.y, panel.width, panel.height, PANEL_BACKGROUND);
+        self.splash_fill(
+            panel.x,
+            panel.y,
+            panel.width,
+            panel.height,
+            PANEL_BACKGROUND,
+        );
         self.splash_fill(panel.x, panel.y, panel.width, 1, PANEL_BORDER);
-        self.splash_fill(panel.x, panel.y + panel.height - 1, panel.width, 1, PANEL_BORDER);
+        self.splash_fill(
+            panel.x,
+            panel.y + panel.height - 1,
+            panel.width,
+            1,
+            PANEL_BORDER,
+        );
         self.splash_fill(panel.x, panel.y, 1, panel.height, PANEL_BORDER);
-        self.splash_fill(panel.x + panel.width - 1, panel.y, 1, panel.height, PANEL_BORDER);
+        self.splash_fill(
+            panel.x + panel.width - 1,
+            panel.y,
+            1,
+            panel.height,
+            PANEL_BORDER,
+        );
         for (row, text) in lines.iter().take(panel.rows).enumerate() {
-            for (column, &b) in text.iter().take(panel.columns).enumerate() {
+            for (column, &(b, color)) in text.iter().take(panel.columns).enumerate() {
                 if b != b' ' {
                     self.splash_glyph(
                         panel.x + PANEL_PADDING + column * CHAR_WIDTH,
                         panel.y + PANEL_PADDING + row * CHAR_HEIGHT,
                         b,
-                        PANEL_TEXT,
+                        color,
                     );
                 }
             }

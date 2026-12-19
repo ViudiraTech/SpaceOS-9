@@ -61,7 +61,7 @@ impl FbConsole {
                         values,
                         index: parameter,
                     };
-                } else if byte == b';' && parameter + 1 < values.len() {
+                } else if matches!(byte, b';' | b':') && parameter + 1 < values.len() {
                     parameter += 1;
                     self.terminals[index].escape = Escape::Csi {
                         values,

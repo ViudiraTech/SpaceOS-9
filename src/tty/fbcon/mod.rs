@@ -11,6 +11,7 @@
 //! Limine framebuffer console, split by terminal state and rendering.
 mod ansi;
 mod render;
+mod sgr;
 mod simd;
 pub mod splash;
 mod state;
@@ -28,7 +29,7 @@ const MAX_ROWS: usize = 128;
 const HISTORY_ROWS: usize = 256;
 const DEFAULT_FOREGROUND: u32 = 0xd8dee9;
 const DEFAULT_BACKGROUND: u32 = 0x101620;
-const PALETTE: [u32; 16] = [
+const PALETTE: sgr::Palette = [
     0x1b1f2a, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xd8dee9, 0x4c566a,
     0xd08770, 0xb7d99a, 0xf0d68a, 0x8fb9dd, 0xc5a0d2, 0x9bd6dc, 0xeceff4,
 ];
@@ -259,14 +260,24 @@ impl FbConsole {
         if index >= VT_COUNT {
             return false;
         }
-        // The splash panel follows what the foreground console receives;
-        // the terminal itself keeps every byte for when the splash ends.
-        if index == self.active && splash::active() {
+        // The log panel (splash or overlay) follows what the foreground
+        // console receives; the terminal itself keeps every byte.
+        if index == self.active {
             splash::record(bytes);
         }
         for &byte in bytes {
             self.feed(index, byte);
         }
+        if index == self.active {
+            self.paint_log_overlay();
+        }
         true
+    }
+
+    /// The log overlay was switched on or off: repaint the text console.
+    pub fn overlay_changed(&mut self) {
+        if !splash::active() && !crate::tty::vt::graphics_active() {
+            self.redraw();
+        }
     }
 }

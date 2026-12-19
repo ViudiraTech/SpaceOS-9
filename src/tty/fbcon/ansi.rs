@@ -98,13 +98,20 @@ impl FbConsole {
                     terminal.background = DEFAULT_BACKGROUND;
                 }
                 38 | 48 => {
-                    if params.next() == Some(2)
-                        && let (Some(r), Some(g), Some(b)) =
-                            (params.next(), params.next(), params.next())
-                    {
-                        let rgb = (u32::from(r.min(255)) << 16)
-                            | (u32::from(g.min(255)) << 8)
-                            | u32::from(b.min(255));
+                    let rgb = match params.next() {
+                        // xterm 256-color index (`38;5;n`, or `38:5:n`).
+                        Some(5) => params.next().map(|n| super::sgr::xterm_256(n, &PALETTE)),
+                        Some(2) => match (params.next(), params.next(), params.next()) {
+                            (Some(r), Some(g), Some(b)) => Some(
+                                (u32::from(r.min(255)) << 16)
+                                    | (u32::from(g.min(255)) << 8)
+                                    | u32::from(b.min(255)),
+                            ),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(rgb) = rgb {
                         if value == 38 {
                             terminal.foreground = rgb;
                         } else {

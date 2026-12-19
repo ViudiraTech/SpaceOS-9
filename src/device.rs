@@ -214,6 +214,24 @@ fn init_empty() {
             ),
         )
         .unwrap();
+    // Log panel outside the splash (text console overlay; the desktop reads
+    // this to draw its own). "1" shows it, "0" hides it.
+    sys.lookup("kernel")
+        .unwrap()
+        .insert_node(
+            "log_overlay",
+            Attribute::writable(
+                0o644,
+                || Ok(format!("{}\n", u8::from(crate::tty::log_overlay())).into_bytes()),
+                |buf| {
+                    let word = core::str::from_utf8(buf)
+                        .map_err(|_| VfsError::InvalidArgument)?
+                        .trim();
+                    crate::tty::set_log_overlay(word)
+                },
+            ),
+        )
+        .unwrap();
     *manager = Some(Manager {
         dev,
         sys,

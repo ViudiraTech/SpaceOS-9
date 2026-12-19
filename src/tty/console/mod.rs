@@ -320,6 +320,28 @@ pub fn set_splash_mode(word: &str) -> Result<(), crate::vfs::VfsError> {
     Ok(())
 }
 
+/// `/sys/kernel/log_overlay`: whether the log panel is shown outside the
+/// splash ("1" or "0").
+pub fn log_overlay() -> bool {
+    super::fbcon::splash::overlay_enabled()
+}
+
+/// Switch the log overlay from userspace ("1"/"on" or "0"/"off").
+pub fn set_log_overlay(word: &str) -> Result<(), crate::vfs::VfsError> {
+    let enabled = match word {
+        "1" | "on" | "yes" => true,
+        "0" | "off" | "no" => false,
+        _ => return Err(crate::vfs::VfsError::InvalidArgument),
+    };
+    if super::fbcon::splash::set_overlay(enabled)
+        && let Some(framebuffer) = CONSOLE.lock().framebuffer.as_mut()
+    {
+        framebuffer.overlay_changed();
+    }
+    DIRTY.fetch_add(1, core::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
 /// Show the text console instead of the splash (a VT is being read from).
 pub fn end_splash() {
     if !super::fbcon::splash::active() {

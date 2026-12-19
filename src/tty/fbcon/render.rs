@@ -32,6 +32,7 @@ impl FbConsole {
                 }
             }
         }
+        self.paint_log_overlay();
     }
 
     pub(super) fn clear_screen(&mut self) {
