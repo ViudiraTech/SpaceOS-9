@@ -3,6 +3,7 @@
 #include "litehtml.h"
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 struct SpacePage;
 
@@ -41,6 +42,12 @@ class SpaceContainer : public litehtml::document_container {
                              const litehtml::background_layer::conic_gradient& gradient) override;
     void draw_borders(litehtml::uint_ptr hdc, const litehtml::borders& borders,
                       const litehtml::position& draw_pos, bool root) override;
+    void draw_box_shadow(litehtml::uint_ptr hdc, const litehtml::position& border_box,
+                         const litehtml::border_radiuses& radii,
+                         const litehtml::box_shadow_vector& shadows, bool inset) override;
+    void push_opacity(float opacity) override;
+    void pop_opacity() override;
+    float current_opacity() const;
 
     void set_caption(const char* caption) override;
     void set_base_url(const char* base_url) override;
@@ -65,6 +72,7 @@ class SpaceContainer : public litehtml::document_container {
   private:
     SpacePage* page_ = nullptr;
     std::unordered_map<litehtml::uint_ptr, int> font_decorations_;
+    std::vector<float> opacity_stack_{1.0f};
 };
 
 } // namespace space

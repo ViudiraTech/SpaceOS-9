@@ -36,6 +36,23 @@ namespace litehtml
         element_position      m_el_position    = element_position_static;
         text_align            m_text_align     = text_align_left;
         overflow              m_overflow       = overflow_visible;
+        overflow              m_overflow_x     = overflow_visible;
+        overflow              m_overflow_y     = overflow_visible;
+        float                 m_opacity        = 1.0f;
+        css_length            m_filter_blur;
+        css_length            m_transform_x;
+        css_length            m_transform_y;
+        bool                  m_transform_hidden = false;
+        pointer_events_t      m_pointer_events = pointer_events_auto;
+        bool                  m_mask_exclude   = false;
+        box_shadow_vector     m_box_shadows;
+        css_border            m_outline;
+        css_length            m_outline_offset;
+        std::string           m_svg_fill;
+        std::string           m_svg_stroke;
+        css_length            m_svg_stroke_width;
+        std::string           m_svg_stroke_linecap;
+        std::string           m_svg_stroke_linejoin;
         white_space           m_white_space    = white_space_normal;
         style_display         m_display        = display_inline;
         visibility            m_visibility     = visibility_visible;
@@ -134,6 +151,25 @@ namespace litehtml
 
         overflow get_overflow() const;
         void     set_overflow(overflow mOverflow);
+        overflow get_overflow_x() const { return m_overflow_x; }
+        overflow get_overflow_y() const { return m_overflow_y; }
+        float    get_opacity() const { return m_opacity; }
+        void     set_opacity(float op) { m_opacity = op; }
+        const css_length& get_filter_blur() const { return m_filter_blur; }
+        pixel_t  get_filter_blur_px() const { return m_filter_blur.is_predefined() ? 0_px : pixel_t(m_filter_blur.val()); }
+        const css_length& get_transform_x() const { return m_transform_x; }
+        const css_length& get_transform_y() const { return m_transform_y; }
+        bool     is_transform_hidden() const { return m_transform_hidden; }
+        pointer_events_t get_pointer_events() const { return m_pointer_events; }
+        bool     get_mask_exclude() const { return m_mask_exclude; }
+        const box_shadow_vector& get_box_shadows() const { return m_box_shadows; }
+        const css_border& get_outline() const { return m_outline; }
+        const css_length& get_outline_offset() const { return m_outline_offset; }
+        const std::string& get_svg_fill() const { return m_svg_fill; }
+        const std::string& get_svg_stroke() const { return m_svg_stroke; }
+        const css_length& get_svg_stroke_width() const { return m_svg_stroke_width; }
+        const std::string& get_svg_stroke_linecap() const { return m_svg_stroke_linecap; }
+        const std::string& get_svg_stroke_linejoin() const { return m_svg_stroke_linejoin; }
 
         white_space get_white_space() const;
         void        set_white_space(white_space mWhiteSpace);

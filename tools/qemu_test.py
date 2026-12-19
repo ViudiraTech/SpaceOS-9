@@ -127,7 +127,14 @@ def main():
         command += ["-gdb", f"tcp:127.0.0.1:{args.gdb}"]
         if args.gdb_wait:
             command += ["-S"]
-    command += ["-nic", args.nic or "none"]
+    if arch == "riscv64" and args.nic and args.nic != "none" and "model=" in args.nic:
+        parts = [p for p in args.nic.split(",") if p]
+        model = next(p.split("=", 1)[1] for p in parts if p.startswith("model="))
+        netdev = ",".join(p for p in parts if not p.startswith("model="))
+        command += ["-nic", "none", "-netdev", f"{netdev},id=nic0",
+                    "-device", f"{model},netdev=nic0"]
+    else:
+        command += ["-nic", args.nic or "none"]
     if arch == "x86_64" and args.sound:
         command += ["-audiodev", "none,id=snd0"]
     if arch == "x86_64" and args.sound in ("hda", "both"):

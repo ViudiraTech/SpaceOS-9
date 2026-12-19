@@ -1327,12 +1327,7 @@ fn draw_spectrum(
             } else {
                 0.28
             };
-            cv.rounded_rect(
-                bar,
-                theme.radius_control().min(2),
-                theme.accent,
-                alpha,
-            );
+            cv.rounded_rect(bar, theme.radius_control().min(2), theme.accent, alpha);
         }
     });
 }

@@ -120,6 +120,48 @@ pub fn run() -> &'static str {
     let mut point = [0; 8];
     scratch.lock().read_bytes(0x12010, &mut point).unwrap();
     assert_eq!(u64::from_le_bytes(point), 7);
+    // WAIT_AVAILABLE on an unsubmitted timeline point must time out rather than
+    // failing immediately with EINVAL (Linux drm_syncobj_array_wait_timeout).
+    scratch
+        .lock()
+        .write_bytes(0x12010, &99u64.to_le_bytes())
+        .unwrap();
+    let mut avail_wait = empty(48);
+    put64(&mut avail_wait, 0, 0x12000);
+    put64(&mut avail_wait, 8, 0x12010);
+    put64(&mut avail_wait, 16, 0); // immediate absolute deadline
+    put32(&mut avail_wait, 24, 1);
+    put32(&mut avail_wait, 28, 4); // DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE
+    assert_eq!(
+        call(&first, 0xca, &mut avail_wait, &scratch).unwrap_err(),
+        VfsError::TimedOut
+    );
+    // Binary SYNCOBJ_WAIT must reject timeline-only WAIT_AVAILABLE (4) and accept WAIT_DEADLINE (8).
+    put32(&mut wait, 20, 4);
+    assert_eq!(
+        call(&first, 0xc3, &mut wait, &scratch).unwrap_err(),
+        VfsError::InvalidArgument
+    );
+    put32(&mut wait, 20, 8);
+    call(&first, 0xc3, &mut wait, &scratch).unwrap();
+    // Synthetic error-fence propagation through sync_file poll (POLLIN | POLLERR).
+    let err_fence = syncobj::Fence::pending();
+    err_fence.complete(-5);
+    let err_fd = syncobj::install_fd(
+        Arc::new(syncobj::SyncFile { fence: err_fence }),
+        vfs::abi::O_CLOEXEC,
+    )
+    .unwrap();
+    let err_poll = fd_inode(err_fd).unwrap().poll();
+    assert_eq!(
+        err_poll & (1 | 8),
+        1 | 8,
+        "error fence must report POLLIN|POLLERR"
+    );
+    vfs::current_fd_table()
+        .lock()
+        .close(err_fd as usize)
+        .unwrap();
     modeset(&gpu, &first, &scratch);
     let mut verified_virgl = false;
     let mut verified_venus = false;
@@ -637,6 +679,39 @@ fn modeset(gpu: &Arc<Gpu>, file: &Arc<dyn Inode>, space: &Arc<Mutex<UserAddressS
     assert_eq!(file.read_at(0, &mut event).unwrap(), 32);
     assert_eq!(u32_at(&event, 0).unwrap(), 2);
     assert_eq!(u64_at(&event, 8).unwrap(), 0x391);
+    // Non-blocking atomic commit with OUT_FENCE_PTR must signal at vblank
+    // together with the FLIP_COMPLETE event (Linux drm_crtc_send_vblank_event).
+    space
+        .lock()
+        .write_bytes(0x19000, &u32::MAX.to_le_bytes())
+        .unwrap();
+    put32(&mut atomic, 0, 0x201); // NONBLOCK | PAGE_FLIP_EVENT
+    put64(&mut atomic, 48, 0x392);
+    call(file, 0xbc, &mut atomic, space).unwrap();
+    let mut nb_fd_bytes = [0u8; 4];
+    space.lock().read_bytes(0x19000, &mut nb_fd_bytes).unwrap();
+    let nb_fd = u32::from_le_bytes(nb_fd_bytes);
+    let nb_fence = fd_inode(nb_fd).unwrap();
+    let nb_deadline = crate::time::uptime_micros() + 1_000_000;
+    while nb_fence.poll() & 1 == 0 && crate::time::uptime_micros() < nb_deadline {
+        crate::sched::sleep_micros(2000);
+    }
+    assert_ne!(
+        nb_fence.poll() & 1,
+        0,
+        "NONBLOCK OUT_FENCE_PTR did not signal at vblank"
+    );
+    vfs::current_fd_table()
+        .lock()
+        .close(nb_fd as usize)
+        .unwrap();
+    let ev_deadline = crate::time::uptime_micros() + 1_000_000;
+    while file.poll() & 1 == 0 && crate::time::uptime_micros() < ev_deadline {
+        crate::sched::sleep_micros(2000);
+    }
+    assert_eq!(file.read_at(0, &mut event).unwrap(), 32);
+    assert_eq!(u32_at(&event, 0).unwrap(), 2);
+    assert_eq!(u64_at(&event, 8).unwrap(), 0x392);
     space
         .lock()
         .write_bytes(0x18300 + 12 * 8, &(output.width as u64 + 1).to_le_bytes())

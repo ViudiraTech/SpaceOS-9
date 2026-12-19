@@ -451,7 +451,8 @@ pub fn run() -> Result<()> {
                     if button == 1 && down && content.contains(x, y) {
                         // Check tab bar
                         let tab_w = 200;
-                        let tab_r = Rect::new(content.right() - 16 - tab_w, content.y + 10, tab_w, 28);
+                        let tab_r =
+                            Rect::new(content.right() - 16 - tab_w, content.y + 10, tab_w, 28);
                         if tab_r.contains(x, y) {
                             let seg0 = ui::segmented_item_rect(tab_r, 2, 0);
                             tab = if seg0.contains(x, y) {
@@ -466,8 +467,12 @@ pub fn run() -> Result<()> {
                         }
 
                         if tab == Tab::Processes {
-                            let kill_btn =
-                                Rect::new(content.right() - 18 - 100, content.bottom() - 44, 100, 30);
+                            let kill_btn = Rect::new(
+                                content.right() - 18 - 100,
+                                content.bottom() - 44,
+                                100,
+                                30,
+                            );
                             if kill_btn.contains(x, y) {
                                 if let Some(pid) = selected_pid {
                                     // SAFETY: Standard POSIX kill signal sent to designated PID.
@@ -785,7 +790,12 @@ fn draw_processes_tab(
     );
 
     // Kill button
-    let kill_rect = Rect::new(content.right() - 18 - 100, content.bottom() - 14 - 30, 100, 30);
+    let kill_rect = Rect::new(
+        content.right() - 18 - 100,
+        content.bottom() - 14 - 30,
+        100,
+        30,
+    );
     let has_selection = selected_pid.is_some();
     ui::button(
         canvas,

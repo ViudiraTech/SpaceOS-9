@@ -385,9 +385,9 @@ int main(void) {
         fail("E:stopreap\n");
     }
 
-    /* Controlling terminal: a session leader's open claims the console and
+    /* Controlling terminal: a session leader's open claims the serial tty and
      * sets the foreground pgrp, then the ioctls read it back. */
-    i64 console = sys_openat(AT_FDCWD, "/dev/console", O_RDWR, 0);
+    i64 console = sys_openat(AT_FDCWD, "/dev/ttyS0", O_RDWR, 0);
     if (console < 0) {
         fail("E:consoleopen\n");
     }

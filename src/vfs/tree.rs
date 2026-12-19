@@ -24,6 +24,9 @@ pub struct Directory {
     metadata: SpinLock<Stat>,
     children: SpinLock<BTreeMap<String, Arc<dyn Inode>>>,
     writable: bool,
+    /// bpffs-style tree: user space may create directories and symlinks
+    /// only; other objects are inserted by the kernel.
+    dirs_only: bool,
 }
 impl Directory {
     pub fn new(mode: u32, writable: bool) -> Arc<Self> {
@@ -31,6 +34,15 @@ impl Directory {
             metadata: SpinLock::new(Stat::simple(ino(), InodeKind::Directory, mode, 0)),
             children: SpinLock::new(BTreeMap::new()),
             writable,
+            dirs_only: false,
+        })
+    }
+    pub fn new_dirs_only(mode: u32) -> Arc<Self> {
+        Arc::new(Self {
+            metadata: SpinLock::new(Stat::simple(ino(), InodeKind::Directory, mode, 0)),
+            children: SpinLock::new(BTreeMap::new()),
+            writable: true,
+            dirs_only: true,
         })
     }
     pub fn insert(&self, name: &str, inode: Arc<dyn Inode>) -> Result<(), VfsError> {
@@ -107,7 +119,11 @@ impl Inode for Directory {
         if !self.writable {
             return Err(VfsError::ReadOnlyFs);
         }
+        if self.dirs_only && kind != InodeKind::Directory {
+            return Err(VfsError::PermissionDenied);
+        }
         let node: Arc<dyn Inode> = match kind {
+            InodeKind::Directory if self.dirs_only => Self::new_dirs_only(mode),
             InodeKind::Directory => Self::new(mode, true),
             InodeKind::Regular => super::ramfs::RamInode::new_file(mode),
             _ => return Err(VfsError::NotSupported),
@@ -118,6 +134,87 @@ impl Inode for Directory {
     fn mkdir(&self, name: &str, mode: u32) -> Result<Arc<dyn Inode>, VfsError> {
         self.create(name, InodeKind::Directory, mode)
     }
+    fn mknod_device(
+        &self,
+        name: &str,
+        kind: InodeKind,
+        mode: u32,
+        rdev: u64,
+    ) -> Result<Arc<dyn Inode>, VfsError> {
+        if !self.writable {
+            return Err(VfsError::ReadOnlyFs);
+        }
+        if self.dirs_only {
+            return Err(VfsError::PermissionDenied);
+        }
+        let node: Arc<dyn Inode> = super::special::SpecialInode::new(kind, mode, rdev)?;
+        self.insert(name, node.clone())?;
+        Ok(node)
+    }
+    fn rename(
+        &self,
+        old: &str,
+        parent: &Arc<dyn Inode>,
+        new: &str,
+        no_replace: bool,
+    ) -> Result<(), VfsError> {
+        let any: Arc<dyn core::any::Any + Send + Sync> = parent.clone();
+        let dst = any
+            .downcast::<Directory>()
+            .map_err(|_| VfsError::CrossDevice)?;
+        if !self.writable || !dst.writable {
+            return Err(VfsError::ReadOnlyFs);
+        }
+        if !name_valid(new) || !name_valid(old) {
+            return Err(VfsError::InvalidArgument);
+        }
+        type Entries = BTreeMap<String, Arc<dyn Inode>>;
+        let check = |src: &Entries, dest: &Entries| -> Result<(), VfsError> {
+            let moved = src.get(old).ok_or(VfsError::NotFound)?;
+            if let Some(target) = dest.get(new) {
+                if no_replace {
+                    return Err(VfsError::AlreadyExists);
+                }
+                let dir = InodeKind::Directory;
+                match (
+                    moved.metadata()?.kind == dir,
+                    target.metadata()?.kind == dir,
+                ) {
+                    (true, false) => return Err(VfsError::NotADirectory),
+                    (false, true) => return Err(VfsError::IsADirectory),
+                    (true, true)
+                        if target
+                            .readdir()?
+                            .iter()
+                            .any(|e| !matches!(e.name.as_str(), "." | "..")) =>
+                    {
+                        return Err(VfsError::NotEmpty);
+                    }
+                    _ => (),
+                }
+            }
+            Ok(())
+        };
+        if core::ptr::eq(self, dst.as_ref()) {
+            let mut nodes = self.children.lock();
+            check(&nodes, &nodes)?;
+            let node = nodes.remove(old).ok_or(VfsError::NotFound)?;
+            nodes.insert(String::from(new), node);
+        } else {
+            let (mut from, mut to) = if (self as *const Self as usize) < Arc::as_ptr(&dst) as usize
+            {
+                (self.children.lock(), dst.children.lock())
+            } else {
+                let to = dst.children.lock();
+                (self.children.lock(), to)
+            };
+            check(&from, &to)?;
+            let node = from.remove(old).ok_or(VfsError::NotFound)?;
+            to.insert(String::from(new), node);
+        }
+        Ok(())
+    }
+
     fn unlink(&self, name: &str) -> Result<(), VfsError> {
         if !self.writable {
             return Err(VfsError::ReadOnlyFs);

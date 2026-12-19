@@ -9,7 +9,7 @@ use crate::{
     sync::SpinLock,
     user::UserAddressSpace,
     vfs::{
-        Inode, InodeKind, Stat, VfsError,
+        DirEntry, Inode, InodeKind, Stat, VfsError,
         tree::{Attribute, Directory, Symlink},
     },
 };
@@ -47,6 +47,7 @@ pub struct Device {
     pub node: Option<String>,
     pub rdev: u64,
     pub active: AtomicBool,
+    properties: Vec<(String, String)>,
     pub directory: Arc<Directory>,
     backend: Option<Arc<dyn Inode>>,
     metadata: SpinLock<Stat>,
@@ -152,6 +153,18 @@ fn init_empty() {
     for name in ["class", "bus", "dev", "kernel", "fs"] {
         sys.insert(name, Directory::new(0o555, false)).unwrap();
     }
+    // Mount points that Linux filesystems create when they register
+    // (sysfs_create_mount_point): cgroup2, pstore, bpf and securityfs.
+    for name in ["cgroup", "pstore", "bpf"] {
+        sys.lookup("fs")
+            .unwrap()
+            .insert_node(name, Directory::new(0o755, false))
+            .unwrap();
+    }
+    sys.lookup("kernel")
+        .unwrap()
+        .insert_node("security", Directory::new(0o755, false))
+        .unwrap();
     sys.lookup("kernel")
         .unwrap()
         .insert_node(
@@ -181,6 +194,24 @@ fn init_empty() {
                 }
                 Ok(out.into_bytes())
             }),
+        )
+        .unwrap();
+    // Graphical boot/shutdown splash (src/tty/fbcon/splash.rs). The shutdown
+    // transaction writes "poweroff", "reboot" or "halt"; "off" shows text.
+    sys.lookup("kernel")
+        .unwrap()
+        .insert_node(
+            "splash",
+            Attribute::writable(
+                0o644,
+                || Ok(format!("{}\n", crate::tty::splash_mode()).into_bytes()),
+                |buf| {
+                    let word = core::str::from_utf8(buf)
+                        .map_err(|_| VfsError::InvalidArgument)?
+                        .trim();
+                    crate::tty::set_splash_mode(word)
+                },
+            ),
         )
         .unwrap();
     *manager = Some(Manager {
@@ -252,6 +283,25 @@ impl Inode for ActiveAttr {
             return Err(VfsError::NoDevice);
         }
         self.inner.truncate(size)
+    }
+    // Attribute groups (Linux `attribute_group` with a name, e.g. an input
+    // device's `capabilities/` and `id/`) are subdirectories: forward lookup
+    // and readdir, and keep the children tied to the device's lifetime.
+    fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>, VfsError> {
+        if !self.device.active.load(Ordering::Acquire) {
+            return Err(VfsError::NoDevice);
+        }
+        let inner = self.inner.lookup(name)?;
+        Ok(Arc::new(ActiveAttr {
+            device: self.device.clone(),
+            inner,
+        }))
+    }
+    fn readdir(&self) -> Result<Vec<DirEntry>, VfsError> {
+        if !self.device.active.load(Ordering::Acquire) {
+            return Err(VfsError::NoDevice);
+        }
+        self.inner.readdir()
     }
 }
 
@@ -336,6 +386,7 @@ fn register_inner(
         node: node.map(String::from),
         rdev: meta.rdev,
         active: AtomicBool::new(false),
+        properties: properties.clone(),
         directory: directory.clone(),
         backend: backend.clone(),
         metadata: SpinLock::new(meta),
@@ -368,13 +419,29 @@ fn register_inner(
             let s = core::str::from_utf8(buf)
                 .map_err(|_| VfsError::InvalidArgument)?
                 .trim();
-            let action: &'static str = match s {
+            let (action, uuid) = match s.split_once(' ') {
+                Some((action, id))
+                    if id.len() == 36
+                        && id.bytes().enumerate().all(|(i, b)| {
+                            if matches!(i, 8 | 13 | 18 | 23) {
+                                b == b'-'
+                            } else {
+                                b.is_ascii_hexdigit()
+                            }
+                        }) =>
+                {
+                    (action, id)
+                }
+                Some(_) => return Err(VfsError::InvalidArgument),
+                None => (s, "0"),
+            };
+            let action: &'static str = match action {
                 "add" => "add",
                 "remove" => "remove",
                 "change" => "change",
                 _ => return Err(VfsError::InvalidArgument),
             };
-            trigger_event(id, action)
+            emit_event(id, action, Some(uuid))
         },
     );
     directory.insert(
@@ -525,17 +592,7 @@ fn register_inner(
         path: path.clone(),
     });
     drop(manager);
-    let mut uevent: Vec<(String, String)> = alloc::vec![
-        (String::from("SUBSYSTEM"), String::from(subsystem)),
-        (String::from("SEQNUM"), format!("{}", sequence)),
-    ];
-    if let Some(node) = node {
-        uevent.push((String::from("DEVNAME"), String::from(node)));
-        uevent.push((String::from("MAJOR"), format!("{}", major)));
-        uevent.push((String::from("MINOR"), format!("{}", minor)));
-    }
-    uevent.extend(properties);
-    crate::ipc::netlink::broadcast_uevent("add", &path, &uevent);
+    multicast(&device, "add", sequence, None);
     Ok(device)
 }
 pub fn unregister(id: u64) -> Result<(), VfsError> {
@@ -597,6 +654,7 @@ pub fn unregister(id: u64) -> Result<(), VfsError> {
     });
     let backend = device.backend.clone();
     drop(manager);
+    multicast(&device, "remove", sequence, None);
     if let Some(backend) = backend {
         backend.deactivate()?;
     }
@@ -660,6 +718,14 @@ fn publish_legacy(name: &str, kind: InodeKind, backend: Arc<dyn Inode>) {
                 .into_bytes())
             }),
         ));
+        if name == "zram0" {
+            attrs.push((
+                "mm_stat",
+                Attribute::new(0o444, || {
+                    Ok(crate::block::zram::mm_stat_string().into_bytes())
+                }),
+            ));
+        }
         if let Some(parent_disk) = name
             .strip_suffix("p1")
             .or_else(|| name.strip_suffix('1').filter(|p| !p.ends_with('m')))
@@ -668,7 +734,30 @@ fn publish_legacy(name: &str, kind: InodeKind, backend: Arc<dyn Inode>) {
             attrs.push(("device", Symlink::new(&format!("../{}", parent_disk))));
         }
     }
-    let _ = register(name, subsystem, Some(name), Some(backend), attrs);
+    if name == "console" {
+        attrs.push((
+            "active",
+            Attribute::new(0o444, || {
+                let text = if crate::tty::status().framebuffer {
+                    "tty0 ttyS0\n"
+                } else {
+                    "ttyS0\n"
+                };
+                Ok(String::from(text).into_bytes())
+            }),
+        ));
+    }
+    if name == "tty0" {
+        attrs.push((
+            "active",
+            Attribute::new(0o444, || {
+                Ok(format!("tty{}\n", crate::tty::status().active_vt).into_bytes())
+            }),
+        ));
+    }
+    if let Err(error) = register(name, subsystem, Some(name), Some(backend), attrs) {
+        crate::kwarn!("devtmpfs: failed to publish {name}: {error:?}");
+    }
 }
 
 /// Publish a block device registered after boot (hot-plugged disks and their
@@ -696,6 +785,7 @@ pub fn unpublish(name: &str) {
 }
 
 pub fn init() {
+    crate::vfs::devfs::devkmsg_setup_cmdline();
     init_empty();
     if INITIALIZED.swap(true, Ordering::AcqRel) {
         return;
@@ -707,6 +797,20 @@ pub fn init() {
             continue;
         }
         if let Ok(backend) = legacy.lookup(&entry.name) {
+            if entry.kind == InodeKind::Directory {
+                // Register devices below /dev/net individually so that the
+                // parent remains a directory, not a device wrapper.
+                if entry.name == "net"
+                    && let Ok(tun) = backend.lookup("tun")
+                {
+                    if let Err(error) =
+                        register("tun", "misc", Some("net/tun"), Some(tun), Vec::new())
+                    {
+                        crate::kwarn!("devtmpfs: failed to publish net/tun: {error:?}");
+                    }
+                }
+                continue;
+            }
             publish_legacy(&entry.name, entry.kind, backend);
         }
     }
@@ -755,18 +859,65 @@ pub fn init() {
             }
         }
         let is_display = pci.class == 0x03;
+        // Subsystem IDs live at 0x2c/0x2e in a type 0 header; bridges carry
+        // them in an optional capability, which Linux reports as 0 if absent.
+        let (subsystem_vendor, subsystem_device) = crate::pci::config_for(address)
+            .ok()
+            .and_then(|config| {
+                (config.read_u8(0x0e).ok()? & 0x7f == 0)
+                    .then(|| Some((config.read_u16(0x2c).ok()?, config.read_u16(0x2e).ok()?)))
+                    .flatten()
+            })
+            .unwrap_or((0, 0));
+        // Linux drivers/pci/pci-sysfs.c modalias_show().
+        let modalias = format!(
+            "pci:v{:08X}d{:08X}sv{:08X}sd{:08X}bc{:02X}sc{:02X}i{:02X}",
+            pci.vendor_id,
+            pci.device_id,
+            subsystem_vendor,
+            subsystem_device,
+            pci.class,
+            pci.subclass,
+            pci.programming_interface
+        );
+        // Linux pci_uevent().
+        let mut properties = alloc::vec![
+            (
+                String::from("PCI_CLASS"),
+                format!(
+                    "{:X}",
+                    (u32::from(pci.class) << 16)
+                        | (u32::from(pci.subclass) << 8)
+                        | u32::from(pci.programming_interface)
+                ),
+            ),
+            (
+                String::from("PCI_ID"),
+                format!("{:04X}:{:04X}", pci.vendor_id, pci.device_id),
+            ),
+            (
+                String::from("PCI_SUBSYS_ID"),
+                format!("{:04X}:{:04X}", subsystem_vendor, subsystem_device),
+            ),
+            (String::from("PCI_SLOT_NAME"), name.clone()),
+            (String::from("MODALIAS"), modalias.clone()),
+        ];
+        if let Some(drv) = driver {
+            properties.insert(0, (String::from("DRIVER"), String::from(drv)));
+        }
         let mut attrs: Vec<(&str, Arc<dyn Inode>)> = alloc::vec![
             ("config", config_attr),
             ("resource", Attribute::text(resource_text)),
             ("irq", Attribute::text("0\n")),
             (
                 "subsystem_vendor",
-                Attribute::text(format!("0x{:04x}\n", pci.vendor_id))
+                Attribute::text(format!("0x{:04x}\n", subsystem_vendor))
             ),
             (
                 "subsystem_device",
-                Attribute::text(format!("0x{:04x}\n", pci.device_id))
+                Attribute::text(format!("0x{:04x}\n", subsystem_device))
             ),
+            ("modalias", Attribute::text(format!("{modalias}\n"))),
             (
                 "boot_vga",
                 Attribute::text(if is_display { "1\n" } else { "0\n" })
@@ -797,7 +948,7 @@ pub fn init() {
                 Symlink::new(&format!("../../bus/pci/drivers/{}", drv)),
             ));
         }
-        if register(&name, "pci", None, None, attrs).is_ok()
+        if register_with_uevent(&name, "pci", None, None, attrs, properties).is_ok()
             && let Some(drv) = driver
         {
             let sys = sys_root();
@@ -825,6 +976,90 @@ pub fn init() {
             }
         }
     }
+    publish_acpi_sysfs();
+    let dev = dev_root();
+    for (name, target) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        let _ = dev.insert_node(name, Symlink::new(target));
+    }
+}
+
+fn publish_acpi_sysfs() {
+    let sys = sys_root();
+    if let Ok(class_dir) = sys.lookup("class") {
+        let ps_dir = Directory::new(0o555, false);
+        for ps in crate::hardware::acpi::power::power_supply_entries() {
+            let entry = Directory::new(0o555, false);
+            let _ = entry.insert("type", Attribute::text(format!("{}\n", ps.kind)));
+            let _ = entry.insert(
+                "present",
+                Attribute::text(format!("{}\n", u8::from(ps.present))),
+            );
+            if let Some(online) = ps.online {
+                let _ = entry.insert("online", Attribute::text(format!("{}\n", u8::from(online))));
+            }
+            if let Some(cap) = ps.capacity {
+                let _ = entry.insert("capacity", Attribute::text(format!("{cap}\n")));
+            }
+            let _ = entry.insert("status", Attribute::text(format!("{}\n", ps.status)));
+            if let Some(volt) = ps.voltage_uv {
+                let _ = entry.insert("voltage_now", Attribute::text(format!("{volt}\n")));
+            }
+            let _ = ps_dir.insert(&ps.name, entry);
+        }
+        let _ = class_dir.insert_node("power_supply", ps_dir);
+
+        let bl_dir = Directory::new(0o555, false);
+        for bl in crate::hardware::acpi::power::backlight_entries() {
+            let entry = Directory::new(0o555, false);
+            let _ = entry.insert(
+                "actual_brightness",
+                Attribute::text(format!("{}\n", bl.actual_brightness)),
+            );
+            let _ = entry.insert(
+                "brightness",
+                Attribute::text(format!("{}\n", bl.brightness)),
+            );
+            let _ = entry.insert(
+                "max_brightness",
+                Attribute::text(format!("{}\n", bl.max_brightness)),
+            );
+            let _ = bl_dir.insert(&bl.name, entry);
+        }
+        let _ = class_dir.insert_node("backlight", bl_dir);
+    }
+
+    let cf = crate::hardware::acpi::power::cpufreq_sysfs();
+    let cpu_root = Directory::new(0o555, false);
+    let system_dir = Directory::new(0o555, false);
+    let cpufreq_dir = Directory::new(0o555, false);
+    let _ = cpufreq_dir.insert(
+        "scaling_cur_freq",
+        Attribute::text(format!("{}\n", cf.scaling_cur_freq)),
+    );
+    let _ = cpufreq_dir.insert(
+        "cpuinfo_min_freq",
+        Attribute::text(format!("{}\n", cf.cpuinfo_min_freq)),
+    );
+    let _ = cpufreq_dir.insert(
+        "cpuinfo_max_freq",
+        Attribute::text(format!("{}\n", cf.cpuinfo_max_freq)),
+    );
+    let _ = cpufreq_dir.insert("scaling_governor", Attribute::text(cf.scaling_governor));
+    let _ = cpufreq_dir.insert(
+        "scaling_available_governors",
+        Attribute::text(cf.scaling_available_governors),
+    );
+    let _ = cpu_root.insert("cpufreq", cpufreq_dir);
+    let _ = system_dir.insert("cpu", cpu_root);
+    let devices_dir = sys.lookup("devices").ok();
+    if let Some(d) = devices_dir {
+        let _ = d.insert_node("system", system_dir);
+    }
 }
 
 pub fn alias(rdev: u64, kind: InodeKind, mode: u32) -> Result<Arc<dyn Inode>, VfsError> {
@@ -849,15 +1084,40 @@ pub fn alias(rdev: u64, kind: InodeKind, mode: u32) -> Result<Arc<dyn Inode>, Vf
 }
 
 pub fn trigger_event(id: u64, action: &'static str) -> Result<(), VfsError> {
+    emit_event(id, action, None)
+}
+
+fn multicast(device: &Device, action: &str, sequence: u64, uuid: Option<&str>) {
+    let mut env = device.properties.clone();
+    env.push((String::from("SUBSYSTEM"), device.subsystem.clone()));
+    env.push((String::from("SEQNUM"), format!("{sequence}")));
+    if let Some(node) = &device.node {
+        env.push((String::from("DEVNAME"), node.clone()));
+        env.push((
+            String::from("MAJOR"),
+            format!("{}", crate::vfs::abi::major(device.rdev)),
+        ));
+        env.push((
+            String::from("MINOR"),
+            format!("{}", crate::vfs::abi::minor(device.rdev)),
+        ));
+    }
+    if let Some(id) = uuid {
+        env.push((String::from("SYNTH_UUID"), String::from(id)));
+    }
+    crate::ipc::netlink::broadcast_uevent(action, &device.path, &env);
+}
+
+fn emit_event(id: u64, action: &'static str, uuid: Option<&str>) -> Result<(), VfsError> {
     let mut manager = MANAGER.lock();
     let m = manager.as_mut().ok_or(VfsError::NoDevice)?;
-    let path = m
+    let device = m
         .records
         .iter()
         .find(|d| d.id == id && d.active.load(Ordering::Acquire))
-        .ok_or(VfsError::NotFound)?
-        .path
-        .clone();
+        .cloned()
+        .ok_or(VfsError::NotFound)?;
+    let path = device.path.clone();
     m.sequence += 1;
     let sequence = m.sequence;
     if m.events.len() == 256 {
@@ -868,6 +1128,8 @@ pub fn trigger_event(id: u64, action: &'static str) -> Result<(), VfsError> {
         action,
         path,
     });
+    drop(manager);
+    multicast(&device, action, sequence, uuid);
     Ok(())
 }
 

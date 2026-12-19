@@ -45,6 +45,29 @@ pub const RO_SUPPORTED: u32 = RO_SPARSE_SUPER
     | RO_METADATA_CSUM;
 
 pub const COMPAT_HAS_JOURNAL: u32 = 0x4;
+pub const COMPAT_DIR_INDEX: u32 = 0x20;
+
+pub const SB_FLAG_SIGNED_HASH: u32 = 0x1;
+pub const SB_FLAG_UNSIGNED_HASH: u32 = 0x2;
+
+pub const DX_HASH_LEGACY: u8 = 0;
+pub const DX_HASH_HALF_MD4: u8 = 1;
+pub const DX_HASH_TEA: u8 = 2;
+pub const DX_HASH_LEGACY_UNSIGNED: u8 = 3;
+pub const DX_HASH_HALF_MD4_UNSIGNED: u8 = 4;
+pub const DX_HASH_TEA_UNSIGNED: u8 = 5;
+
+pub const XATTR_MAGIC: u32 = 0xEA02_0000;
+pub const XATTR_CREATE: u32 = 1;
+pub const XATTR_REPLACE: u32 = 2;
+pub const XATTR_NAME_MAX: usize = 255;
+
+pub const XATTR_INDEX_USER: u8 = 1;
+pub const XATTR_INDEX_POSIX_ACL_ACCESS: u8 = 2;
+pub const XATTR_INDEX_POSIX_ACL_DEFAULT: u8 = 3;
+pub const XATTR_INDEX_TRUSTED: u8 = 4;
+pub const XATTR_INDEX_SECURITY: u8 = 6;
+pub const XATTR_INDEX_SYSTEM: u8 = 7;
 
 pub const BG_INODE_UNINIT: u16 = 0x1;
 pub const BG_BLOCK_UNINIT: u16 = 0x2;
@@ -150,6 +173,9 @@ pub struct Geometry {
     pub desc_per_block: u32,
     pub sparse_super: bool,
     pub uuid: [u8; 16],
+    pub hash_seed: [u32; 4],
+    pub def_hash_version: u8,
+    pub sb_flags: u32,
 }
 
 impl Geometry {
@@ -297,4 +323,243 @@ pub fn dirblock_tail_init(raw: &mut [u8]) {
     raw[tail + 6] = 0;
     raw[tail + 7] = FT_DIR_CSUM;
     put32(raw, tail + 8, 0);
+}
+
+// ------------------------------------------------------------------ dir_index
+
+fn str2hashbuf(msg: &[u8], out: &mut [u32], signed: bool) {
+    let num = out.len();
+    let len = msg.len();
+    let pad = (len as u32) | ((len as u32) << 8);
+    let pad = pad | (pad << 16);
+    let mut val = pad;
+    let take = len.min(num * 4);
+    let mut idx = 0usize;
+    for (i, &b) in msg[..take].iter().enumerate() {
+        let ch = if signed {
+            (b as i8 as i32) as u32
+        } else {
+            u32::from(b)
+        };
+        val = (val << 8).wrapping_add(ch);
+        if (i & 3) == 3 {
+            out[idx] = val;
+            idx += 1;
+            val = pad;
+        }
+    }
+    if idx < num {
+        out[idx] = val;
+        idx += 1;
+    }
+    while idx < num {
+        out[idx] = pad;
+        idx += 1;
+    }
+}
+
+fn half_md4_transform(buf: &mut [u32; 4], input: &[u32; 8]) {
+    const K1: u32 = 0;
+    const K2: u32 = 0x5A82_7999;
+    const K3: u32 = 0x6ED9_EBA1;
+
+    #[inline(always)]
+    fn f(x: u32, y: u32, z: u32) -> u32 {
+        z ^ (x & (y ^ z))
+    }
+    #[inline(always)]
+    fn g(x: u32, y: u32, z: u32) -> u32 {
+        (x & y).wrapping_add((x ^ y) & z)
+    }
+    #[inline(always)]
+    fn h(x: u32, y: u32, z: u32) -> u32 {
+        x ^ y ^ z
+    }
+    #[inline(always)]
+    fn round(a: u32, fval: u32, x: u32, k: u32, s: u32) -> u32 {
+        a.wrapping_add(fval.wrapping_add(x.wrapping_add(k)))
+            .rotate_left(s)
+    }
+
+    let (mut a, mut b, mut c, mut d) = (buf[0], buf[1], buf[2], buf[3]);
+
+    // Round 1
+    a = round(a, f(b, c, d), input[0], K1, 3);
+    d = round(d, f(a, b, c), input[1], K1, 7);
+    c = round(c, f(d, a, b), input[2], K1, 11);
+    b = round(b, f(c, d, a), input[3], K1, 19);
+    a = round(a, f(b, c, d), input[4], K1, 3);
+    d = round(d, f(a, b, c), input[5], K1, 7);
+    c = round(c, f(d, a, b), input[6], K1, 11);
+    b = round(b, f(c, d, a), input[7], K1, 19);
+
+    // Round 2
+    a = round(a, g(b, c, d), input[1], K2, 3);
+    d = round(d, g(a, b, c), input[3], K2, 5);
+    c = round(c, g(d, a, b), input[5], K2, 9);
+    b = round(b, g(c, d, a), input[7], K2, 13);
+    a = round(a, g(b, c, d), input[0], K2, 3);
+    d = round(d, g(a, b, c), input[2], K2, 5);
+    c = round(c, g(d, a, b), input[4], K2, 9);
+    b = round(b, g(c, d, a), input[6], K2, 13);
+
+    // Round 3
+    a = round(a, h(b, c, d), input[3], K3, 3);
+    d = round(d, h(a, b, c), input[7], K3, 9);
+    c = round(c, h(d, a, b), input[2], K3, 11);
+    b = round(b, h(c, d, a), input[6], K3, 15);
+    a = round(a, h(b, c, d), input[1], K3, 3);
+    d = round(d, h(a, b, c), input[5], K3, 9);
+    c = round(c, h(d, a, b), input[0], K3, 11);
+    b = round(b, h(c, d, a), input[4], K3, 15);
+
+    buf[0] = buf[0].wrapping_add(a);
+    buf[1] = buf[1].wrapping_add(b);
+    buf[2] = buf[2].wrapping_add(c);
+    buf[3] = buf[3].wrapping_add(d);
+}
+
+fn tea_transform(buf: &mut [u32; 4], input: &[u32; 4]) {
+    const DELTA: u32 = 0x9E37_79B9;
+    let mut sum = 0u32;
+    let (mut b0, mut b1) = (buf[0], buf[1]);
+    let (a, b, c, d) = (input[0], input[1], input[2], input[3]);
+
+    for _ in 0..16 {
+        sum = sum.wrapping_add(DELTA);
+        b0 = b0.wrapping_add(
+            ((b1 << 4).wrapping_add(a)) ^ (b1.wrapping_add(sum)) ^ ((b1 >> 5).wrapping_add(b)),
+        );
+        b1 = b1.wrapping_add(
+            ((b0 << 4).wrapping_add(c)) ^ (b0.wrapping_add(sum)) ^ ((b0 >> 5).wrapping_add(d)),
+        );
+    }
+
+    buf[0] = buf[0].wrapping_add(b0);
+    buf[1] = buf[1].wrapping_add(b1);
+}
+
+fn dx_hack_hash(name: &[u8], signed: bool) -> u32 {
+    let mut hash0 = 0x12A3_FE2Du32;
+    let mut hash1 = 0x37AB_E8F9u32;
+    for &b in name {
+        let ch = if signed {
+            (b as i8 as i32) as u32
+        } else {
+            u32::from(b)
+        };
+        let mut hash = hash1.wrapping_add(hash0 ^ ch.wrapping_mul(7_152_373));
+        if hash & 0x8000_0000 != 0 {
+            hash = hash.wrapping_sub(0x7FFF_FFFF);
+        }
+        hash1 = hash0;
+        hash0 = hash;
+    }
+    hash0 << 1
+}
+
+/// Linux `ext4fs_dirhash` returning `(major_hash, minor_hash)` for htree lookup.
+pub fn dx_hash(version: u8, seed: &[u32; 4], name: &[u8], sb_flags: u32) -> Option<(u32, u32)> {
+    let effective = if version <= DX_HASH_TEA && (sb_flags & SB_FLAG_UNSIGNED_HASH) != 0 {
+        version + 3
+    } else {
+        version
+    };
+
+    let mut buf = [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476];
+    if seed.iter().any(|&w| w != 0) {
+        buf = *seed;
+    }
+
+    let (mut hash, minor_hash) = match effective {
+        DX_HASH_LEGACY => (dx_hack_hash(name, true), 0),
+        DX_HASH_LEGACY_UNSIGNED => (dx_hack_hash(name, false), 0),
+        DX_HASH_HALF_MD4 | DX_HASH_HALF_MD4_UNSIGNED => {
+            let signed = effective == DX_HASH_HALF_MD4;
+            let mut input = [0u32; 8];
+            let mut pos = 0usize;
+            while pos < name.len() {
+                str2hashbuf(&name[pos..], &mut input, signed);
+                half_md4_transform(&mut buf, &input);
+                pos += 32;
+            }
+            (buf[1], buf[2])
+        }
+        DX_HASH_TEA | DX_HASH_TEA_UNSIGNED => {
+            let signed = effective == DX_HASH_TEA;
+            let mut input = [0u32; 4];
+            let mut pos = 0usize;
+            while pos < name.len() {
+                str2hashbuf(&name[pos..], &mut input, signed);
+                tea_transform(&mut buf, &input);
+                pos += 16;
+            }
+            (buf[0], buf[1])
+        }
+        _ => return None,
+    };
+
+    hash &= !1;
+    if hash == 0xFFFF_FFFE {
+        hash = 0xFFFF_FFFC;
+    }
+    Some((hash, minor_hash))
+}
+
+// ---------------------------------------------------------------------- xattr
+
+/// Map an on-disk `e_name_index` to its Linux xattr namespace prefix.
+pub fn xattr_prefix(index: u8) -> Option<&'static str> {
+    match index {
+        XATTR_INDEX_USER => Some("user."),
+        XATTR_INDEX_POSIX_ACL_ACCESS => Some("system.posix_acl_access"),
+        XATTR_INDEX_POSIX_ACL_DEFAULT => Some("system.posix_acl_default"),
+        XATTR_INDEX_TRUSTED => Some("trusted."),
+        XATTR_INDEX_SECURITY => Some("security."),
+        XATTR_INDEX_SYSTEM => Some("system."),
+        _ => None,
+    }
+}
+
+/// Compute Linux `ext4_xattr_hash_entry` for an external xattr block entry.
+pub fn xattr_entry_hash(name: &[u8], value: &[u8]) -> u32 {
+    let mut hash = 0u32;
+    for &b in name {
+        hash = hash.rotate_left(5) ^ u32::from(b);
+    }
+    if !value.is_empty() {
+        let mut offset = 0usize;
+        while offset < value.len() {
+            let mut word = [0u8; 4];
+            let take = (value.len() - offset).min(4);
+            word[..take].copy_from_slice(&value[offset..offset + take]);
+            hash = hash.rotate_left(16) ^ u32::from_le_bytes(word);
+            offset += 4;
+        }
+    }
+    hash
+}
+
+/// Compute Linux `ext4_xattr_rehash` (`h_hash`) over all entries in a block.
+pub fn xattr_block_hash(entry_hashes: &[u32]) -> u32 {
+    let mut hash = 0u32;
+    for &eh in entry_hashes {
+        if eh == 0 {
+            return 0;
+        }
+        hash = hash.rotate_left(16) ^ eh;
+    }
+    hash
+}
+
+/// Compute and store `h_checksum` of an external xattr block (`metadata_csum`).
+pub fn xattr_block_checksum_set(geometry: &Geometry, block_nr: u64, raw: &mut [u8]) {
+    if !geometry.metadata_csum() {
+        return;
+    }
+    let mut crc = crc32c(geometry.csum_seed, &block_nr.to_le_bytes());
+    crc = crc32c(crc, &raw[..0x10]);
+    crc = crc32c(crc, &[0, 0, 0, 0]);
+    crc = crc32c(crc, &raw[0x14..]);
+    put32(raw, 0x10, crc);
 }

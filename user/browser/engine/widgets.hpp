@@ -32,6 +32,8 @@ class el_space_input : public litehtml::html_tag {
     void set_current_value(const std::string& v, bool mark_dirty = true);
     bool is_checked() const { return checked_; }
     void set_checked(bool c, bool handle_radio_group = false);
+    void select_all();
+    bool check_validity(std::string* out_message = nullptr) const;
 
     void on_mouse_click(int rel_x, int rel_y);
     bool on_key(int key_code, const char* utf8_text, int mods);
@@ -53,6 +55,7 @@ class el_space_input : public litehtml::html_tag {
     bool checked_ = false;
     bool checked_dirty_ = false;
     size_t caret_ = 0;
+    bool all_selected_ = false;
 
     std::string display_text() const;
     void uncheck_radio_siblings();
@@ -64,6 +67,8 @@ class el_space_textarea : public litehtml::html_tag {
 
     const std::string& current_value() const;
     void set_current_value(const std::string& v);
+    void select_all();
+    bool check_validity(std::string* out_message = nullptr) const;
     bool on_key(int key_code, const char* utf8_text, int mods);
     void on_mouse_click(int rel_x, int rel_y);
 
@@ -81,6 +86,7 @@ class el_space_textarea : public litehtml::html_tag {
     mutable std::string value_;
     bool value_dirty_ = false;
     size_t caret_ = 0;
+    bool all_selected_ = false;
 };
 
 class el_space_button : public litehtml::html_tag {
@@ -153,6 +159,66 @@ class el_space_canvas : public litehtml::html_tag {
   private:
     SpacePage* page_ = nullptr;
     Canvas2D canvas_{300, 150};
+};
+
+class el_space_svg : public litehtml::html_tag {
+  public:
+    explicit el_space_svg(const std::shared_ptr<litehtml::document>& doc, SpacePage* page);
+
+    bool is_sprite_only() const;
+    bool is_replaced() const override { return true; }
+    void parse_attributes() override;
+    void get_content_size(litehtml::size& sz, litehtml::pixel_t max_width) override;
+    void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
+              const litehtml::position* clip,
+              const std::shared_ptr<litehtml::render_item>& ri) override;
+    std::shared_ptr<litehtml::render_item> create_render_item(
+        const std::shared_ptr<litehtml::render_item>& parent_ri) override;
+
+  private:
+    SpacePage* page_ = nullptr;
+    std::string build_svg_xml(int target_w, int target_h) const;
+};
+
+class el_space_details : public litehtml::html_tag {
+  public:
+    explicit el_space_details(const std::shared_ptr<litehtml::document>& doc, SpacePage* page);
+
+    bool is_open() const;
+    void set_open(bool open, bool fire_event = true);
+    void compute_styles(bool recursive = true) override;
+
+  private:
+    SpacePage* page_ = nullptr;
+};
+
+class el_space_summary : public litehtml::html_tag {
+  public:
+    explicit el_space_summary(const std::shared_ptr<litehtml::document>& doc, SpacePage* page);
+    void on_click() override;
+
+  private:
+    SpacePage* page_ = nullptr;
+};
+
+class el_space_dialog : public litehtml::html_tag {
+  public:
+    explicit el_space_dialog(const std::shared_ptr<litehtml::document>& doc, SpacePage* page);
+
+    bool is_open() const;
+    bool is_modal() const { return modal_; }
+    const std::string& return_value() const { return return_value_; }
+    void set_return_value(const std::string& rv) { return_value_ = rv; }
+    void show(bool modal);
+    void close(const std::string& rv, bool has_rv);
+    void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
+              const litehtml::position* clip,
+              const std::shared_ptr<litehtml::render_item>& ri) override;
+
+  private:
+    SpacePage* page_ = nullptr;
+    bool modal_ = false;
+    std::string return_value_;
 };
 
 } // namespace space

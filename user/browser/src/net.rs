@@ -27,6 +27,7 @@ const DEFAULT_USER_AGENT: &str =
 pub enum FetchKind {
     Navigation,
     Subresource,
+    Api,
 }
 
 #[derive(Clone, Debug)]
@@ -129,8 +130,10 @@ impl FetchPool {
                 let colors = *tc.lock().unwrap();
                 let kind = if job.is_navigation {
                     FetchKind::Navigation
-                } else {
+                } else if job.is_image {
                     FetchKind::Subresource
+                } else {
+                    FetchKind::Api
                 };
                 let response = sync_fetch_with_kind_themed(
                     &job.method,
@@ -773,12 +776,99 @@ static DNS_CACHE: OnceLock<Mutex<HashMap<(String, u16), (Instant, Vec<SocketAddr
     OnceLock::new();
 static NEG_HOST_CACHE: OnceLock<Mutex<HashMap<(String, u16), (Instant, String)>>> = OnceLock::new();
 static TLS_CLIENT_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+static CONN_POOL: OnceLock<Mutex<HashMap<(bool, String, u16), Vec<(PooledTransport, Instant)>>>> =
+    OnceLock::new();
 
 const SUBRESOURCE_TTL: Duration = Duration::from_secs(120);
 const SUBRESOURCE_MAX_ENTRIES: usize = 64;
 const SUBRESOURCE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const NEG_HOST_TTL: Duration = Duration::from_secs(15);
+const CONN_IDLE_TTL: Duration = Duration::from_secs(30);
+const CONN_POOL_PER_ORIGIN: usize = 4;
+const CONN_POOL_MAX_TOTAL: usize = 32;
+
+enum PooledTransport {
+    Plain(TimeoutTcp),
+    Tls(Box<rustls::StreamOwned<ClientConnection, TimeoutTcp>>),
+}
+
+impl PooledTransport {
+    fn set_timeouts(&mut self, read_timeout: Duration, write_timeout: Duration) {
+        match self {
+            Self::Plain(t) => {
+                t.read_timeout = read_timeout;
+                t.write_timeout = write_timeout;
+                let _ = t.inner.set_read_timeout(Some(read_timeout));
+                let _ = t.inner.set_write_timeout(Some(write_timeout));
+            }
+            Self::Tls(s) => {
+                s.sock.read_timeout = read_timeout;
+                s.sock.write_timeout = write_timeout;
+                let _ = s.sock.inner.set_read_timeout(Some(read_timeout));
+                let _ = s.sock.inner.set_write_timeout(Some(write_timeout));
+            }
+        }
+    }
+}
+
+impl Read for PooledTransport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(t) => t.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for PooledTransport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(t) => t.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(t) => t.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+fn conn_pool_take(is_tls: bool, host: &str, port: u16) -> Option<PooledTransport> {
+    let lock = CONN_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut pool = lock.lock().ok()?;
+    let key = (is_tls, host.to_ascii_lowercase(), port);
+    let list = pool.get_mut(&key)?;
+    while let Some((conn, stored_at)) = list.pop() {
+        if stored_at.elapsed() <= CONN_IDLE_TTL {
+            return Some(conn);
+        }
+    }
+    None
+}
+
+fn conn_pool_put(is_tls: bool, host: &str, port: u16, conn: PooledTransport) {
+    let lock = CONN_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut pool) = lock.lock() else {
+        return;
+    };
+    let mut total = 0usize;
+    for list in pool.values_mut() {
+        list.retain(|(_, at)| at.elapsed() <= CONN_IDLE_TTL);
+        total += list.len();
+    }
+    if total >= CONN_POOL_MAX_TOTAL {
+        pool.clear();
+    }
+    let key = (is_tls, host.to_ascii_lowercase(), port);
+    let list = pool.entry(key).or_default();
+    if list.len() < CONN_POOL_PER_ORIGIN {
+        list.push((conn, Instant::now()));
+    }
+}
 
 fn tls_client_config() -> &'static Arc<rustls::ClientConfig> {
     TLS_CLIENT_CONFIG.get_or_init(|| {
@@ -816,12 +906,18 @@ fn subresource_cache_put(url: &str, resp: &FetchResponse) {
     if resp.body.len() > 1024 * 1024 {
         return;
     }
-    if resp
-        .headers
-        .get("cache-control")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("no-store"))
-    {
+    if resp.headers.contains_key("set-cookie") {
         return;
+    }
+    if let Some(cc) = resp.headers.get("cache-control") {
+        let l = cc.to_ascii_lowercase();
+        if l.contains("no-store")
+            || l.contains("no-cache")
+            || l.contains("private")
+            || l.contains("max-age=0")
+        {
+            return;
+        }
     }
     let lock = SUBRESOURCE_CACHE.get_or_init(|| Mutex::new(SubresourceCache::default()));
     let Ok(mut cache) = lock.lock() else {
@@ -1024,7 +1120,7 @@ fn fetch_http_once(
     let mut req_buf = Vec::new();
     let _ = write!(
         req_buf,
-        "{method} {path_q} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {DEFAULT_USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: close\r\n"
+        "{method} {path_q} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {DEFAULT_USER_AGENT}\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: keep-alive\r\n"
     );
     if let Some(st) = storage.and_then(|s| s.lock().ok()) {
         let cookie_hdr = st.cookies_for_url(url_str);
@@ -1032,13 +1128,24 @@ fn fetch_http_once(
             let _ = write!(req_buf, "Cookie: {cookie_hdr}\r\n");
         }
     }
+    let mut has_origin = false;
     for (k, v) in req_headers {
         let kl = k.to_ascii_lowercase();
+        if kl == "origin" {
+            has_origin = true;
+        }
         if !matches!(kl.as_str(), "host" | "connection" | "content-length") {
             let _ = write!(req_buf, "{k}: {v}\r\n");
         }
     }
-    if !req_body.is_empty() {
+    let method_has_body = matches!(
+        method.to_ascii_uppercase().as_str(),
+        "POST" | "PUT" | "PATCH" | "DELETE"
+    );
+    if method_has_body && !has_origin {
+        let _ = write!(req_buf, "Origin: {}://{host_header}\r\n", parsed.scheme());
+    }
+    if !req_body.is_empty() || method_has_body {
         let _ = write!(req_buf, "Content-Length: {}\r\n", req_body.len());
     }
     req_buf.extend_from_slice(b"\r\n");
@@ -1054,6 +1161,41 @@ fn fetch_http_once(
                 error: Some(cached_err),
             };
         }
+    }
+
+    let (connect_timeout, read_timeout, write_timeout) = match kind {
+        FetchKind::Navigation | FetchKind::Api => (
+            Duration::from_secs(6),
+            Duration::from_secs(12),
+            Duration::from_secs(6),
+        ),
+        FetchKind::Subresource => (
+            Duration::from_millis(3500),
+            Duration::from_secs(5),
+            Duration::from_secs(4),
+        ),
+    };
+
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+
+    // 1) Fast path: try a warm HTTP/1.1 Keep-Alive connection from the pool.
+    if let Some(mut pooled) = conn_pool_take(is_tls, host, port) {
+        pooled.set_timeouts(read_timeout, write_timeout);
+        let mut raw_resp = Vec::new();
+        let io_ok = pooled
+            .write_all(&req_buf)
+            .and_then(|_| pooled.flush())
+            .and_then(|_| read_to_end_allow_eof(&mut pooled, &mut raw_resp, is_head))
+            .is_ok();
+        if io_ok && http_has_headers(&raw_resp) {
+            if let Some(framed_len) = http_response_reusable_len(&raw_resp, is_head) {
+                if raw_resp.len() == framed_len {
+                    conn_pool_put(is_tls, host, port, pooled);
+                }
+            }
+            return parse_http_response(url_str, &raw_resp, storage);
+        }
+        // Stale server-closed keep-alive socket: fall through to fresh connect.
     }
 
     let addrs = match resolve_host_addrs(host, port) {
@@ -1086,19 +1228,6 @@ fn fetch_http_once(
         };
     }
 
-    let (connect_timeout, read_timeout, write_timeout) = match kind {
-        FetchKind::Navigation => (
-            Duration::from_secs(6),
-            Duration::from_secs(12),
-            Duration::from_secs(6),
-        ),
-        FetchKind::Subresource => (
-            Duration::from_millis(3500),
-            Duration::from_secs(5),
-            Duration::from_secs(4),
-        ),
-    };
-
     let tcp = match connect_tcp_with_fallback(addrs, connect_timeout) {
         Ok(s) => s,
         Err(e) => {
@@ -1115,6 +1244,7 @@ fn fetch_http_once(
             };
         }
     };
+    let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(read_timeout));
     let _ = tcp.set_write_timeout(Some(write_timeout));
     let timeout_io = TimeoutTcp {
@@ -1123,9 +1253,7 @@ fn fetch_http_once(
         write_timeout,
     };
 
-    let is_head = method.eq_ignore_ascii_case("HEAD");
-    let mut raw_resp = Vec::new();
-    let io_res = if is_tls {
+    let mut transport = if is_tls {
         let cfg = Arc::clone(tls_client_config());
         let Ok(sni) = rustls::pki_types::ServerName::try_from(host.to_string()) else {
             return FetchResponse {
@@ -1137,22 +1265,26 @@ fn fetch_http_once(
             };
         };
         match ClientConnection::new(cfg, sni) {
-            Ok(conn) => {
-                let mut stream = rustls::StreamOwned::new(conn, timeout_io);
-                stream
-                    .write_all(&req_buf)
-                    .and_then(|_| stream.flush())
-                    .and_then(|_| read_to_end_allow_eof(&mut stream, &mut raw_resp, is_head))
+            Ok(conn) => PooledTransport::Tls(Box::new(rustls::StreamOwned::new(conn, timeout_io))),
+            Err(e) => {
+                return FetchResponse {
+                    status: 502,
+                    final_url: url_str.to_string(),
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                    error: Some(format!("TLS 初始化失败: {e}")),
+                };
             }
-            Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
         }
     } else {
-        let mut stream = timeout_io;
-        stream
-            .write_all(&req_buf)
-            .and_then(|_| stream.flush())
-            .and_then(|_| read_to_end_allow_eof(&mut stream, &mut raw_resp, is_head))
+        PooledTransport::Plain(timeout_io)
     };
+
+    let mut raw_resp = Vec::new();
+    let io_res = transport
+        .write_all(&req_buf)
+        .and_then(|_| transport.flush())
+        .and_then(|_| read_to_end_allow_eof(&mut transport, &mut raw_resp, is_head));
 
     if let Err(e) = io_res {
         if raw_resp.is_empty() || !http_has_headers(&raw_resp) {
@@ -1163,6 +1295,10 @@ fn fetch_http_once(
                 body: Vec::new(),
                 error: Some(format!("网络读取错误: {e}")),
             };
+        }
+    } else if let Some(framed_len) = http_response_reusable_len(&raw_resp, is_head) {
+        if raw_resp.len() == framed_len {
+            conn_pool_put(is_tls, host, port, transport);
         }
     }
 
@@ -1433,28 +1569,84 @@ fn http_response_complete(raw: &[u8], is_head: bool) -> bool {
     false
 }
 
-fn chunked_body_complete(raw: &[u8]) -> bool {
+fn chunked_body_end(raw: &[u8]) -> Option<usize> {
     let mut pos = 0usize;
     while pos < raw.len() {
-        let Some(crlf_rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return false;
-        };
+        let crlf_rel = raw[pos..].windows(2).position(|w| w == b"\r\n")?;
         let line = std::str::from_utf8(&raw[pos..pos + crlf_rel]).unwrap_or("");
         let hex = line.split(';').next().unwrap_or("").trim();
-        let Ok(sz) = usize::from_str_radix(hex, 16) else {
-            return false;
-        };
+        let sz = usize::from_str_radix(hex, 16).ok()?;
         pos += crlf_rel + 2;
         if sz == 0 {
-            return raw.get(pos..pos + 2) == Some(b"\r\n")
-                || raw[pos..].windows(4).any(|w| w == b"\r\n\r\n");
+            if raw.get(pos..pos + 2) == Some(b"\r\n") {
+                return Some(pos + 2);
+            }
+            let tail_end = raw[pos..].windows(4).position(|w| w == b"\r\n\r\n")?;
+            return Some(pos + tail_end + 4);
         }
         if pos + sz + 2 > raw.len() {
-            return false;
+            return None;
         }
         pos += sz + 2;
     }
-    false
+    None
+}
+
+fn chunked_body_complete(raw: &[u8]) -> bool {
+    chunked_body_end(raw).is_some()
+}
+
+/// Returns the exact framed byte length of `raw` if the connection is safe to
+/// return to the HTTP/1.1 Keep-Alive pool (explicit framing & not `Connection: close`).
+fn http_response_reusable_len(raw: &[u8], is_head: bool) -> Option<usize> {
+    let mut headers_arr = [httparse::EMPTY_HEADER; 128];
+    let mut resp = httparse::Response::new(&mut headers_arr);
+    let Ok(httparse::Status::Complete(body_off)) = resp.parse(raw) else {
+        return None;
+    };
+    let mut version_1_1 = resp.version == Some(1);
+    let mut conn_close = false;
+    let mut conn_keep = false;
+    let mut chunked = false;
+    let mut content_len: Option<usize> = None;
+    for h in resp.headers.iter() {
+        if h.name.eq_ignore_ascii_case("connection") {
+            let v = String::from_utf8_lossy(h.value).to_ascii_lowercase();
+            if v.contains("close") {
+                conn_close = true;
+            }
+            if v.contains("keep-alive") {
+                conn_keep = true;
+            }
+        } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            let v = String::from_utf8_lossy(h.value).to_ascii_lowercase();
+            if v.contains("chunked") {
+                chunked = true;
+            }
+        } else if h.name.eq_ignore_ascii_case("content-length") {
+            if let Ok(n) = String::from_utf8_lossy(h.value).trim().parse::<usize>() {
+                content_len = Some(n);
+            }
+        }
+    }
+    if conn_close || (!version_1_1 && !conn_keep) {
+        return None;
+    }
+    let _ = &mut version_1_1;
+    let status = resp.code.unwrap_or(200);
+    if is_head || matches!(status, 100..=199 | 204 | 304) {
+        return Some(body_off);
+    }
+    if chunked {
+        return chunked_body_end(&raw[body_off..]).map(|end| body_off + end);
+    }
+    if let Some(n) = content_len {
+        let total = body_off.checked_add(n)?;
+        if raw.len() >= total {
+            return Some(total);
+        }
+    }
+    None
 }
 
 fn read_to_end_allow_eof<R: Read>(
@@ -1584,23 +1776,51 @@ fn decompress_body(encoding: &str, data: &[u8]) -> Vec<u8> {
     data.to_vec()
 }
 
+pub fn is_svg_bytes(bytes: &[u8], hint: &str) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(192)]).to_ascii_lowercase();
+    hint.to_ascii_lowercase().contains(".svg")
+        || hint.to_ascii_lowercase().contains("image/svg+xml")
+        || prefix.contains("<svg")
+        || prefix.trim_start().starts_with("<?xml")
+}
+
+/// Rasterize SVG bytes to a crisp premultiplied `Sprite` at exact `(dst_w, dst_h)`.
+/// If `dst_w == 0 || dst_h == 0`, uses the SVG's natural size.
+pub fn render_svg_sprite(bytes: &[u8], dst_w: u32, dst_h: u32) -> Option<Sprite> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let tree = Tree::from_data(bytes, &Options::default()).ok()?;
+    let sz = tree.size();
+    let nat_w = sz.width().max(1.0);
+    let nat_h = sz.height().max(1.0);
+    let w = if dst_w > 0 {
+        dst_w.clamp(1, 2048)
+    } else {
+        (nat_w.ceil() as u32).clamp(1, 2048)
+    };
+    let h = if dst_h > 0 {
+        dst_h.clamp(1, 2048)
+    } else {
+        (nat_h.ceil() as u32).clamp(1, 2048)
+    };
+    let mut pixmap = Pixmap::new(w, h)?;
+    let sx = (w as f32) / nat_w;
+    let sy = (h as f32) / nat_h;
+    resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
+    Some(Sprite::from_rgba_premul(w, h, pixmap.data()))
+}
+
 pub fn decode_image_sprite(bytes: &[u8], hint: &str) -> Option<Sprite> {
     if bytes.is_empty() {
         return None;
     }
-    let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(128)]).to_ascii_lowercase();
-    if hint.to_ascii_lowercase().contains(".svg")
-        || prefix.contains("<svg")
-        || prefix.trim_start().starts_with("<?xml")
-    {
-        if let Ok(tree) = Tree::from_data(bytes, &Options::default()) {
-            let sz = tree.size();
-            let w = (sz.width().ceil() as u32).clamp(1, 2048);
-            let h = (sz.height().ceil() as u32).clamp(1, 2048);
-            if let Some(mut pixmap) = Pixmap::new(w, h) {
-                resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
-                return Some(Sprite::from_rgba_premul(w, h, pixmap.data()));
-            }
+    if is_svg_bytes(bytes, hint) {
+        if let Some(sp) = render_svg_sprite(bytes, 0, 0) {
+            return Some(sp);
         }
     }
 

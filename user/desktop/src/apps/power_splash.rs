@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::EventMask;
 
-pub const SHUTDOWN_LOG_PATH: &str = "/run/systemg-shutdown.log";
+pub const SHUTDOWN_LOG_PATH: &str = "/run/systemd-shutdown.log";
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -130,7 +130,9 @@ struct LogLine {
 }
 
 fn classify_log_line(raw: &str) -> u32 {
-    if raw.contains("[WARN") || raw.contains("timed out") || raw.contains("Deferred") {
+    if raw.contains("[FAILED]") || raw.contains("Failed") {
+        0xf87171
+    } else if raw.contains("[WARN") || raw.contains("timed out") || raw.contains("Deferred") {
         0xfbbf24
     } else if raw.contains("[DONE") || raw.contains("[TARGET") || raw.contains("Reached target") {
         0x34d399
@@ -138,16 +140,23 @@ fn classify_log_line(raw: &str) -> u32 {
         0x818cf8
     } else if raw.contains("[SYNC") {
         0x38bdf8
-    } else if raw.contains("[STOP") || raw.contains("[OK") {
+    } else if raw.contains("[STOP") || raw.contains("[OK") || raw.contains("[  OK  ]") {
         0x6ee7b7
     } else {
         0x94a3b8
     }
 }
 
+/// systemd PID 1's console output, as the kernel records it.
+const CONSOLE_LOG_PATH: &str = "/proc/bootlog";
+
 struct LogTailer {
     offset: u64,
     partial: String,
+    /// Bytes of the console record already shown; `None` until the first
+    /// poll, which starts following at the transition.
+    console_offset: Option<usize>,
+    console_partial: String,
     lines: Vec<LogLine>,
     done: bool,
 }
@@ -157,12 +166,24 @@ impl LogTailer {
         Self {
             offset: 0,
             partial: String::new(),
+            console_offset: None,
+            console_partial: String::new(),
             lines: Vec::with_capacity(64),
             done: false,
         }
     }
 
     fn poll(&mut self) {
+        self.poll_ddm_log();
+        self.poll_console();
+        if self.lines.len() > 200 {
+            let drain = self.lines.len() - 200;
+            self.lines.drain(..drain);
+        }
+    }
+
+    /// DDM's own record of the transition.
+    fn poll_ddm_log(&mut self) {
         let Ok(mut file) = File::open(SHUTDOWN_LOG_PATH) else {
             return;
         };
@@ -181,17 +202,48 @@ impl LogTailer {
             return;
         }
         self.offset += buf.len() as u64;
-        self.partial.push_str(&String::from_utf8_lossy(&buf));
+        let mut partial = std::mem::take(&mut self.partial);
+        partial.push_str(&String::from_utf8_lossy(&buf));
+        self.take_lines(&mut partial);
+        self.partial = partial;
+    }
 
-        while let Some(pos) = self.partial.find('\n') {
-            let line = self.partial[..pos].trim_end_matches('\r').to_string();
-            self.partial.drain(..=pos);
+    /// The stop jobs systemd reports on the console while shutting down.
+    fn poll_console(&mut self) {
+        let Ok(record) = std::fs::read(CONSOLE_LOG_PATH) else {
+            return;
+        };
+        let start = match self.console_offset {
+            None => {
+                self.console_offset = Some(record.len());
+                return;
+            }
+            // The record is a bounded ring: after it wrapped, resume at its end.
+            Some(offset) if offset > record.len() => record.len(),
+            Some(offset) => offset,
+        };
+        self.console_offset = Some(record.len());
+        if start == record.len() {
+            return;
+        }
+        let mut partial = std::mem::take(&mut self.console_partial);
+        partial.push_str(&String::from_utf8_lossy(&record[start..]));
+        self.take_lines(&mut partial);
+        self.console_partial = partial;
+    }
+
+    fn take_lines(&mut self, partial: &mut String) {
+        while let Some(pos) = partial.find('\n') {
+            let line = partial[..pos].trim_end_matches('\r').trim().to_string();
+            partial.drain(..=pos);
             if line.is_empty() {
                 continue;
             }
             if line.contains("[DONE")
                 || line.contains("poweroff.target")
                 || line.contains("reboot.target")
+                || line.contains("Reached target System Power Off")
+                || line.contains("Reached target System Reboot")
             {
                 self.done = true;
             }
@@ -199,10 +251,6 @@ impl LogTailer {
                 accent: classify_log_line(&line),
                 text: line,
             });
-        }
-        if self.lines.len() > 200 {
-            let drain = self.lines.len() - 200;
-            self.lines.drain(..drain);
         }
     }
 }
@@ -350,7 +398,7 @@ fn draw_log_lines(
         if tailer.lines.is_empty() {
             text.draw(
                 canvas,
-                "[  +0.000s] [INIT  ] Awaiting telemetry stream from systemg PID 1...",
+                "[  +0.000s] [INIT  ] Awaiting telemetry stream from systemd PID 1...",
                 body.x as f32,
                 (body.y + 15) as f32,
                 13.0,
@@ -492,7 +540,7 @@ fn draw_frame_declarative(
         );
         text.draw(
             canvas,
-            "SYSTEMG PID-1 // SHUTDOWN LOG",
+            "SYSTEMD PID-1 // SHUTDOWN LOG",
             (box_x + 12) as f32,
             (box_y + 19) as f32,
             12.0,
@@ -574,7 +622,14 @@ fn draw_frame_win98(
         Face::Bold,
     );
 
-    icons::draw(canvas, Icon::SpaceLogo, dialog.x + 22, tb.bottom() + 18, 42, None);
+    icons::draw(
+        canvas,
+        Icon::SpaceLogo,
+        dialog.x + 22,
+        tb.bottom() + 18,
+        42,
+        None,
+    );
     let heading = if tailer.done {
         if is_reboot {
             "即将重新启动计算机…"
@@ -658,7 +713,7 @@ fn draw_frame_win98(
         if tailer.lines.is_empty() {
             text.draw(
                 canvas,
-                "Awaiting systemg PID-1 shutdown telemetry...",
+                "Awaiting systemd PID-1 shutdown telemetry...",
                 body.x as f32,
                 (body.y + 14) as f32,
                 11.5,
@@ -834,7 +889,7 @@ fn draw_frame_spui(
 
     text.draw(
         canvas,
-        "SYSTEMG PID-1 // SHUTDOWN TELEMETRY",
+        "SYSTEMD PID-1 // SHUTDOWN TELEMETRY",
         (box_x + 14) as f32,
         (panel_top + 20) as f32,
         13.0,
@@ -899,7 +954,15 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut show_logs = false;
     let start = Instant::now();
 
-    draw_frame(&mut canvas, &mut text, &theme, action, 0.0, &tailer, show_logs);
+    draw_frame(
+        &mut canvas,
+        &mut text,
+        &theme,
+        action,
+        0.0,
+        &tailer,
+        show_logs,
+    );
     let _ = x.put_canvas(win, &canvas, canvas.bounds());
     x.map(win)?;
     x.raise(win)?;

@@ -384,6 +384,53 @@ anchor = "center"
 x = 0
 y = 46
 
+[ddm]
+show_wallpaper = true
+backdrop_scrim = "#0b2468"
+backdrop_scrim_alpha = 0.24
+blur_backdrop = true
+blur_radius = 12
+topbar_height = 36
+topbar_bg = "linear-gradient(to bottom, #00309c 0%, #00288a 92%, #001f70 100%)"
+topbar_border_bottom = "2px solid #8eb8ff"
+topbar_text = "#ffffff"
+topbar_muted = "#cfe0ff"
+card_radius = 8
+card_blur = false
+card_bg = "linear-gradient(180deg, #f7f5ec 0%, #ece9d8 100%)"
+card_border = "2px solid #0831d9"
+card_box_shadow = "inset 1px 1px #ffffff, inset -1px -1px #aca899"
+card_header_height = 34
+card_header_bg = "linear-gradient(to bottom, #0058ee 0%, #3593ff 8%, #0262ee 24%, #0054e3 56%, #005bf5 76%, #0040ab 94%, #003092 100%)"
+card_header_text = "#ffffff"
+card_header_shadow = "#0f1089"
+card_sidebar_bg = "linear-gradient(180deg, #dceafc 0%, #c8def7 100%)"
+card_sidebar_border_right = "1px solid #95bdee"
+clock_color = "#ffffff"
+clock_muted = "#dce8ff"
+clock_shadow = "#091b54"
+avatar_ring = "#f58220"
+avatar_bg = "#245edc"
+avatar_text = "#ffffff"
+welcome_title = "欢迎使用 SpaceOS"
+welcome_subtitle = "请选择您的账户并输入密码以登录"
+
+[[ddm.backdrop_layers]]
+anchor = "bottom_left"
+x = 0
+y = 0
+w = "100%"
+h = 44
+bg = "linear-gradient(to bottom, #002d96 0%, #002275 100%)"
+
+[[ddm.backdrop_layers]]
+anchor = "bottom_left"
+x = 0
+y = -44
+w = "100%"
+h = 2
+bg = "linear-gradient(to right, #3a62c4 0%, #f59b38 50%, #3a62c4 100%)"
+
 # ==============================================================================
 # XP Color Scheme Variant 1: Olive Green (Homestead)
 # Activated when user selects Green (#10b981) or Amber (#f59e0b) accent swatch.
@@ -533,6 +580,34 @@ bg = "linear-gradient(to bottom, #394526 0%, #2a331c 100%)"
 anchor = "bottom_left"
 x = 0
 y = "-14%"
+w = "100%"
+h = 2
+bg = "linear-gradient(to right, #4f5f35 0%, #e68b2c 50%, #4f5f35 100%)"
+
+[accents.olive.ddm]
+backdrop_scrim = "#253017"
+topbar_bg = "linear-gradient(to bottom, #3b4827 0%, #2e381e 100%)"
+topbar_border_bottom = "2px solid #b8cc93"
+card_border = "2px solid #5d6f40"
+card_header_bg = "linear-gradient(to bottom, #92a66d 0%, #c0d19e 8%, #99ad75 24%, #7d9159 58%, #637544 94%, #4f5f35 100%)"
+card_header_shadow = "#2f3a1c"
+card_sidebar_bg = "linear-gradient(180deg, #eef2e4 0%, #dfe6d1 100%)"
+card_sidebar_border_right = "1px solid #b9c59e"
+avatar_ring = "#e68b2c"
+avatar_bg = "#748753"
+
+[[accents.olive.ddm.backdrop_layers]]
+anchor = "bottom_left"
+x = 0
+y = 0
+w = "100%"
+h = 44
+bg = "linear-gradient(to bottom, #394526 0%, #2a331c 100%)"
+
+[[accents.olive.ddm.backdrop_layers]]
+anchor = "bottom_left"
+x = 0
+y = -44
 w = "100%"
 h = 2
 bg = "linear-gradient(to right, #4f5f35 0%, #e68b2c 50%, #4f5f35 100%)"
@@ -693,6 +768,35 @@ bg = "linear-gradient(to bottom, #424854 0%, #323740 100%)"
 anchor = "bottom_left"
 x = 0
 y = "-14%"
+w = "100%"
+h = 2
+bg = "linear-gradient(to right, #5a6272 0%, #cfd6e4 50%, #5a6272 100%)"
+
+[accents.silver.ddm]
+backdrop_scrim = "#252932"
+topbar_bg = "linear-gradient(to bottom, #464c59 0%, #363b45 100%)"
+topbar_border_bottom = "2px solid #cfd6e4"
+card_border = "2px solid #666d7c"
+card_header_bg = "linear-gradient(to bottom, #b8beca 0%, #e6e9f0 10%, #b5bcc9 26%, #9aa1b0 56%, #6b7282 95%, #545a68 100%)"
+card_header_text = "#1c2028"
+card_header_shadow = "#eef0f5"
+card_sidebar_bg = "linear-gradient(180deg, #eff1f5 0%, #dfe3ec 100%)"
+card_sidebar_border_right = "1px solid #b2b8c6"
+avatar_ring = "#6b7485"
+avatar_bg = "#5f6d85"
+
+[[accents.silver.ddm.backdrop_layers]]
+anchor = "bottom_left"
+x = 0
+y = 0
+w = "100%"
+h = 44
+bg = "linear-gradient(to bottom, #424854 0%, #323740 100%)"
+
+[[accents.silver.ddm.backdrop_layers]]
+anchor = "bottom_left"
+x = 0
+y = -44
 w = "100%"
 h = 2
 bg = "linear-gradient(to right, #5a6272 0%, #cfd6e4 50%, #5a6272 100%)"
@@ -954,6 +1058,40 @@ bg = "linear-gradient(to bottom, #0d111a 0%, #080a10 100%)"
 anchor = "bottom_left"
 x = 0
 y = "-14%"
+w = "100%"
+h = 2
+bg = "linear-gradient(to right, #232d42 0%, #d96b18 50%, #232d42 100%)"
+
+[dark.ddm]
+backdrop_scrim = "#090c14"
+backdrop_scrim_alpha = 0.44
+topbar_bg = "linear-gradient(to bottom, #141a26 0%, #0b0f18 100%)"
+topbar_border_bottom = "2px solid #425985"
+topbar_text = "#eef1f7"
+topbar_muted = "#a4b0c6"
+card_bg = "linear-gradient(180deg, #242934 0%, #1b1f29 100%)"
+card_border = "2px solid #394866"
+card_box_shadow = "inset 1px 1px #394660, inset -1px -1px #0c0e13"
+card_header_bg = "linear-gradient(to bottom, #343e52 0%, #52607c 8%, #252c3b 48%, #161b25 54%, #242e42 92%, #10141d 100%)"
+card_header_text = "#f4f6fb"
+card_header_shadow = "#080a0f"
+card_sidebar_bg = "linear-gradient(180deg, #1b202b 0%, #141821 100%)"
+card_sidebar_border_right = "1px solid #323a4a"
+avatar_ring = "#5a87cf"
+avatar_bg = "#3964a8"
+
+[[dark.ddm.backdrop_layers]]
+anchor = "bottom_left"
+x = 0
+y = 0
+w = "100%"
+h = 44
+bg = "linear-gradient(to bottom, #0f141f 0%, #080a10 100%)"
+
+[[dark.ddm.backdrop_layers]]
+anchor = "bottom_left"
+x = 0
+y = -44
 w = "100%"
 h = 2
 bg = "linear-gradient(to right, #232d42 0%, #d96b18 50%, #232d42 100%)"

@@ -164,7 +164,10 @@ impl CssBackground {
 
     pub fn tinted(&self, target: u32, weight: f32) -> Self {
         let map_stops = |stops: &[(f32, u32)]| -> Vec<(f32, u32)> {
-            stops.iter().map(|&(p, c)| (p, mix(c, target, weight))).collect()
+            stops
+                .iter()
+                .map(|&(p, c)| (p, mix(c, target, weight)))
+                .collect()
         };
         match self {
             Self::Solid(c, a) => Self::Solid(mix(*c, target, weight), *a),
@@ -260,7 +263,10 @@ impl SurfaceCache {
     }
 
     fn insert(&mut self, key: SurfaceCacheKey, sprite: Arc<Sprite>) {
-        let bytes = sprite.pixels.len().saturating_mul(std::mem::size_of::<u32>());
+        let bytes = sprite
+            .pixels
+            .len()
+            .saturating_mul(std::mem::size_of::<u32>());
         if bytes == 0 || bytes > SURFACE_CACHE_MAX_ENTRY_BYTES {
             return;
         }
@@ -374,9 +380,7 @@ impl CssSurface {
                 return;
             }
             if self.cache_id != 0
-                && (w as usize)
-                    .saturating_mul(h as usize)
-                    .saturating_mul(4)
+                && (w as usize).saturating_mul(h as usize).saturating_mul(4)
                     <= SURFACE_CACHE_MAX_ENTRY_BYTES
             {
                 let key = SurfaceCacheKey {
@@ -989,6 +993,39 @@ pub struct PowerSplashSkin {
     pub hint_color: u32,
 }
 
+/// Declarative DDM greeter & OOBE visual skin (`[ddm]`, `[accents.*.ddm]`, `[dark.ddm]`).
+#[derive(Clone, Debug)]
+pub struct DdmSkin {
+    pub show_wallpaper: bool,
+    pub backdrop_scrim: u32,
+    pub backdrop_scrim_alpha: f32,
+    pub backdrop_layers: Vec<PowerSplashLayer>,
+    pub blur_backdrop: bool,
+    pub blur_radius: i32,
+    pub topbar: CssSurface,
+    pub topbar_height: i32,
+    pub topbar_text: u32,
+    pub topbar_muted: u32,
+    pub card: CssSurface,
+    pub card_radius: i32,
+    pub card_blur: bool,
+    pub card_tint: u32,
+    pub card_tint_alpha: f32,
+    pub card_header: CssSurface,
+    pub card_header_height: i32,
+    pub card_header_text: u32,
+    pub card_header_shadow: Option<u32>,
+    pub card_sidebar: CssSurface,
+    pub clock_color: u32,
+    pub clock_muted: u32,
+    pub clock_shadow: Option<u32>,
+    pub avatar_ring: u32,
+    pub avatar_bg: u32,
+    pub avatar_text: u32,
+    pub welcome_title: String,
+    pub welcome_subtitle: String,
+}
+
 /// Complete parsed declarative skin for an external theme package.
 #[derive(Clone, Debug)]
 pub struct CustomThemeSkin {
@@ -1001,6 +1038,7 @@ pub struct CustomThemeSkin {
     pub start_menu: Option<StartMenuSkin>,
     pub controls: ControlsSkin,
     pub power_splash: Option<PowerSplashSkin>,
+    pub ddm: Option<DdmSkin>,
 }
 
 /// Copyable static reference wrapper around [`CustomThemeSkin`] so [`Theme`] stays `Copy + Eq`.
@@ -1127,7 +1165,9 @@ pub fn discover_installed_themes() -> Vec<InstalledThemeInfo> {
                 .trim()
                 .to_string();
             if !valid_theme_id(&id)
-                || THEME_PRESETS.iter().any(|p| p.id().eq_ignore_ascii_case(&id))
+                || THEME_PRESETS
+                    .iter()
+                    .any(|p| p.id().eq_ignore_ascii_case(&id))
                 || found.iter().any(|item| item.id == id)
             {
                 continue;
@@ -1175,9 +1215,7 @@ pub fn discover_installed_themes() -> Vec<InstalledThemeInfo> {
                 .get("panel_size")
                 .and_then(toml::Value::as_integer)
                 .map(|v| (v as i32).clamp(28, 60));
-            let start_fullscreen = table
-                .get("start_fullscreen")
-                .and_then(toml::Value::as_bool);
+            let start_fullscreen = table.get("start_fullscreen").and_then(toml::Value::as_bool);
             let button_layout = table
                 .get("button_layout")
                 .and_then(toml::Value::as_str)
@@ -1268,7 +1306,11 @@ fn parse_preview_spec(table: &toml::value::Table, accent: u32) -> ThemePreviewSp
             .unwrap_or(fallback)
     };
     let titlebar_left = get_c("titlebar_left", "titlebar", accent);
-    let titlebar_right = get_c("titlebar_right", "titlebar_hi", mix(titlebar_left, 0xffffff, 0.28));
+    let titlebar_right = get_c(
+        "titlebar_right",
+        "titlebar_hi",
+        mix(titlebar_left, 0xffffff, 0.28),
+    );
     let window_top_radius = preview
         .and_then(|p| p.get("window_top_radius"))
         .and_then(toml::Value::as_integer)
@@ -1432,7 +1474,11 @@ pub fn installed_themes_fingerprint() -> u64 {
                         .flatten()
                         .filter_map(|a| {
                             let s = a.file_name().to_string_lossy().to_string();
-                            if s.ends_with(".svg") { Some(s) } else { None }
+                            if s.ends_with(".svg") {
+                                Some(s)
+                            } else {
+                                None
+                            }
                         })
                         .collect();
                     svgs.sort();
@@ -1447,8 +1493,9 @@ pub fn installed_themes_fingerprint() -> u64 {
     h
 }
 
-static SKIN_CACHE: OnceLock<Mutex<HashMap<(String, ThemeMode, u32, u64), &'static CustomThemeSkin>>> =
-    OnceLock::new();
+static SKIN_CACHE: OnceLock<
+    Mutex<HashMap<(String, ThemeMode, u32, u64), &'static CustomThemeSkin>>,
+> = OnceLock::new();
 
 fn load_external_theme(id: &str, req_mode: ThemeMode, req_accent: u32) -> Option<ExternalTheme> {
     if !valid_theme_id(id) {
@@ -1474,7 +1521,11 @@ fn load_external_theme(id: &str, req_mode: ThemeMode, req_accent: u32) -> Option
     let default_accent = table.get("accent").and_then(parse_color);
 
     // Apply accent color variant tables and dark mode overlay defined in `theme.toml`.
-    if let Some(accents_tbl) = table.get("accents").and_then(toml::Value::as_table).cloned() {
+    if let Some(accents_tbl) = table
+        .get("accents")
+        .and_then(toml::Value::as_table)
+        .cloned()
+    {
         if let Some(acc_sub) = select_accent_variant(&accents_tbl, req_accent) {
             merge_toml_tables(&mut table, acc_sub);
         }
@@ -1515,7 +1566,12 @@ fn load_external_theme(id: &str, req_mode: ThemeMode, req_accent: u32) -> Option
         || table.contains_key("taskbar")
         || table.contains_key("controls")
         || table.contains_key("power_splash")
-        || table.get("schema").and_then(toml::Value::as_integer).unwrap_or(1) >= 2;
+        || table.contains_key("ddm")
+        || table
+            .get("schema")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(1)
+            >= 2;
 
     let skin = if has_skin_sections {
         let key = (id.to_string(), req_mode, req_accent & 0x00ff_ffff, dir_fp);
@@ -2009,7 +2065,12 @@ fn tint_surface(src: &CssSurface, target: u32, weight: f32) -> CssSurface {
     out
 }
 
-fn slice_sprite_horizontal(sheet: &Sprite, frame_w: u32, frame_h: u32, count: usize) -> Vec<Sprite> {
+fn slice_sprite_horizontal(
+    sheet: &Sprite,
+    frame_w: u32,
+    frame_h: u32,
+    count: usize,
+) -> Vec<Sprite> {
     let fw = frame_w.max(1) as usize;
     let fh = frame_h.max(1) as usize;
     let sw = sheet.width as usize;
@@ -2033,6 +2094,179 @@ fn slice_sprite_horizontal(sheet: &Sprite, frame_w: u32, frame_h: u32, count: us
         });
     }
     frames
+}
+
+fn parse_ddm_skin(root: &toml::value::Table, theme_dir: &Path, pal: &Theme) -> Option<DdmSkin> {
+    let ddm_tbl = root.get("ddm")?.as_table()?;
+    let show_wallpaper = ddm_tbl
+        .get("show_wallpaper")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    let backdrop_scrim = ddm_tbl
+        .get("backdrop_scrim")
+        .and_then(parse_color)
+        .unwrap_or(if pal.is_dark() { 0x070a10 } else { 0x0b1220 });
+    let backdrop_scrim_alpha = ddm_tbl
+        .get("backdrop_scrim_alpha")
+        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        .unwrap_or(if pal.is_dark() { 0.34 } else { 0.18 })
+        .clamp(0.0, 0.95) as f32;
+
+    let mut backdrop_layers = Vec::new();
+    if let Some(arr) = ddm_tbl
+        .get("backdrop_layers")
+        .and_then(toml::Value::as_array)
+    {
+        for item in arr {
+            let Some(ltbl) = item.as_table() else {
+                continue;
+            };
+            let surface = parse_surface(Some(ltbl), "", theme_dir, None);
+            if surface.is_empty() {
+                continue;
+            }
+            let radii = ltbl
+                .get("radius")
+                .and_then(parse_radii_val)
+                .unwrap_or([0; 4]);
+            backdrop_layers.push(PowerSplashLayer {
+                anchor: parse_splash_anchor_key(Some(ltbl), "anchor", SplashAnchor::TopLeft),
+                x: parse_splash_dim_key(Some(ltbl), "x", SplashDim::Px(0)),
+                y: parse_splash_dim_key(Some(ltbl), "y", SplashDim::Px(0)),
+                w: parse_splash_dim_key(Some(ltbl), "w", SplashDim::Pct(1.0)),
+                h: parse_splash_dim_key(Some(ltbl), "h", SplashDim::Pct(1.0)),
+                radii,
+                surface,
+            });
+        }
+    }
+
+    let blur_backdrop = ddm_tbl
+        .get("blur_backdrop")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    let blur_radius = ddm_tbl
+        .get("blur_radius")
+        .and_then(toml::Value::as_integer)
+        .unwrap_or(14)
+        .clamp(0, 32) as i32;
+
+    let topbar = parse_surface(Some(ddm_tbl), "topbar", theme_dir, None);
+    let topbar_height = ddm_tbl
+        .get("topbar_height")
+        .and_then(toml::Value::as_integer)
+        .unwrap_or(34)
+        .clamp(24, 56) as i32;
+    let topbar_text = ddm_tbl
+        .get("topbar_text")
+        .and_then(parse_color)
+        .unwrap_or(pal.titlebar_text);
+    let topbar_muted = ddm_tbl
+        .get("topbar_muted")
+        .and_then(parse_color)
+        .unwrap_or(mix(topbar_text, pal.panel, 0.28));
+
+    let card = parse_surface(Some(ddm_tbl), "card", theme_dir, None);
+    let card_radius = ddm_tbl
+        .get("card_radius")
+        .and_then(toml::Value::as_integer)
+        .unwrap_or(12)
+        .clamp(0, 28) as i32;
+    let card_blur = ddm_tbl
+        .get("card_blur")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(blur_backdrop);
+    let card_tint = ddm_tbl
+        .get("card_tint")
+        .and_then(parse_color)
+        .unwrap_or(pal.window);
+    let card_tint_alpha = ddm_tbl
+        .get("card_tint_alpha")
+        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        .unwrap_or(if card_blur { 0.84 } else { 0.96 })
+        .clamp(0.15, 1.0) as f32;
+
+    let card_header = parse_surface(Some(ddm_tbl), "card_header", theme_dir, None);
+    let card_header_height = ddm_tbl
+        .get("card_header_height")
+        .and_then(toml::Value::as_integer)
+        .unwrap_or(if card_header.is_empty() { 0 } else { 32 })
+        .clamp(0, 64) as i32;
+    let card_header_text = ddm_tbl
+        .get("card_header_text")
+        .and_then(parse_color)
+        .unwrap_or(pal.titlebar_text);
+    let card_header_shadow = ddm_tbl.get("card_header_shadow").and_then(parse_color);
+
+    let card_sidebar = parse_surface(Some(ddm_tbl), "card_sidebar", theme_dir, None);
+
+    let clock_color = ddm_tbl
+        .get("clock_color")
+        .and_then(parse_color)
+        .unwrap_or(0xffffff);
+    let clock_muted = ddm_tbl
+        .get("clock_muted")
+        .and_then(parse_color)
+        .unwrap_or(mix(clock_color, pal.accent_soft, 0.24));
+    let clock_shadow = ddm_tbl
+        .get("clock_shadow")
+        .and_then(parse_color)
+        .or(Some(0x06090f));
+
+    let avatar_ring = ddm_tbl
+        .get("avatar_ring")
+        .and_then(parse_color)
+        .unwrap_or(pal.accent);
+    let avatar_bg = ddm_tbl
+        .get("avatar_bg")
+        .and_then(parse_color)
+        .unwrap_or(pal.accent);
+    let avatar_text = ddm_tbl
+        .get("avatar_text")
+        .and_then(parse_color)
+        .unwrap_or(0xffffff);
+
+    let welcome_title = ddm_tbl
+        .get("welcome_title")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("SpaceOS 9")
+        .to_string();
+    let welcome_subtitle = ddm_tbl
+        .get("welcome_subtitle")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("输入账户凭据以启动桌面会话")
+        .to_string();
+
+    Some(DdmSkin {
+        show_wallpaper,
+        backdrop_scrim,
+        backdrop_scrim_alpha,
+        backdrop_layers,
+        blur_backdrop,
+        blur_radius,
+        topbar,
+        topbar_height,
+        topbar_text,
+        topbar_muted,
+        card,
+        card_radius,
+        card_blur,
+        card_tint,
+        card_tint_alpha,
+        card_header,
+        card_header_height,
+        card_header_text,
+        card_header_shadow,
+        card_sidebar,
+        clock_color,
+        clock_muted,
+        clock_shadow,
+        avatar_ring,
+        avatar_bg,
+        avatar_text,
+        welcome_title,
+        welcome_subtitle,
+    })
 }
 
 fn parse_power_splash(
@@ -2102,15 +2336,14 @@ fn parse_power_splash(
                     .and_then(toml::Value::as_integer)
                     .unwrap_or(1)
                     .clamp(1, 64) as usize;
-                if !sheet_rel.is_empty()
-                    && !sheet_rel.contains("..")
-                    && !sheet_rel.starts_with('/')
+                if !sheet_rel.is_empty() && !sheet_rel.contains("..") && !sheet_rel.starts_with('/')
                 {
                     if let Some(sheet) = icons::decode_theme_asset(
                         &theme_dir.join(sheet_rel),
                         Some(((width * count as i32) as u32, height as u32)),
                     ) {
-                        frames = slice_sprite_horizontal(&sheet, width as u32, height as u32, count);
+                        frames =
+                            slice_sprite_horizontal(&sheet, width as u32, height as u32, count);
                     }
                 }
             } else if let Some(list) = atbl.get("frames").and_then(toml::Value::as_array) {
@@ -2464,18 +2697,28 @@ fn parse_custom_skin(
     }
     let mut btn_norm = parse_surface(task_tbl, "button_normal", theme_dir, None);
     if btn_norm.is_empty() {
-        btn_norm.bg = parse_css_background("linear-gradient(to bottom, #4b92f7 0%, #3c81f3 45%, #2b6ee3 100%)");
-        btn_norm.box_shadows = parse_css_box_shadow("inset -1px -1px #1746a2, inset 1px 1px #7db4ff");
+        btn_norm.bg = parse_css_background(
+            "linear-gradient(to bottom, #4b92f7 0%, #3c81f3 45%, #2b6ee3 100%)",
+        );
+        btn_norm.box_shadows =
+            parse_css_box_shadow("inset -1px -1px #1746a2, inset 1px 1px #7db4ff");
     }
     let mut btn_hov = parse_surface(task_tbl, "button_hover", theme_dir, None);
     if btn_hov.is_empty() {
-        btn_hov.bg = parse_css_background("linear-gradient(to bottom, #68abff 0%, #53a3ff 50%, #3783eb 100%)");
-        btn_hov.box_shadows = parse_css_box_shadow("inset -1px -1px #1a50b8, inset 1px 1px #9ec9ff");
+        btn_hov.bg = parse_css_background(
+            "linear-gradient(to bottom, #68abff 0%, #53a3ff 50%, #3783eb 100%)",
+        );
+        btn_hov.box_shadows =
+            parse_css_box_shadow("inset -1px -1px #1a50b8, inset 1px 1px #9ec9ff");
     }
     let mut btn_act = parse_surface(task_tbl, "button_active", theme_dir, None);
     if btn_act.is_empty() {
-        btn_act.bg = parse_css_background("linear-gradient(to bottom, #173f94 0%, #1e52b7 55%, #1b4aa8 100%)");
-        btn_act.box_shadows = parse_css_box_shadow("inset 1px 1px #0d2358, inset -1px -1px #2e67cf, inset 2px 2px #13337c");
+        btn_act.bg = parse_css_background(
+            "linear-gradient(to bottom, #173f94 0%, #1e52b7 55%, #1b4aa8 100%)",
+        );
+        btn_act.box_shadows = parse_css_box_shadow(
+            "inset 1px 1px #0d2358, inset -1px -1px #2e67cf, inset 2px 2px #13337c",
+        );
     }
     let mut btn_press = parse_surface(task_tbl, "button_pressed", theme_dir, None);
     if btn_press.is_empty() {
@@ -2534,24 +2777,21 @@ fn parse_custom_skin(
         sb_norm.bg = parse_css_background(
             "linear-gradient(to bottom, #74c56d 0%, #43a13d 12%, #379231 48%, #2e8428 54%, #257820 88%, #185814 100%)",
         );
-        sb_norm.box_shadows =
-            parse_css_box_shadow("inset 0 1px #9ce096, inset -1px -1px #175214");
+        sb_norm.box_shadows = parse_css_box_shadow("inset 0 1px #9ce096, inset -1px -1px #175214");
     }
     let mut sb_hov = parse_surface(sb_tbl, "hover", theme_dir, None);
     if sb_hov.is_empty() {
         sb_hov.bg = parse_css_background(
             "linear-gradient(to bottom, #8be084 0%, #52b44b 12%, #43a23d 48%, #379531 54%, #2d8727 88%, #1e681a 100%)",
         );
-        sb_hov.box_shadows =
-            parse_css_box_shadow("inset 0 1px #b8f2b2, inset -1px -1px #1d6419");
+        sb_hov.box_shadows = parse_css_box_shadow("inset 0 1px #b8f2b2, inset -1px -1px #1d6419");
     }
     let mut sb_act = parse_surface(sb_tbl, "active", theme_dir, None);
     if sb_act.is_empty() {
         sb_act.bg = parse_css_background(
             "linear-gradient(to bottom, #1e5e1a 0%, #267021 20%, #2c7c26 80%, #378e31 100%)",
         );
-        sb_act.box_shadows =
-            parse_css_box_shadow("inset 1px 1px #113c0e, inset -1px -1px #429e3b");
+        sb_act.box_shadows = parse_css_box_shadow("inset 1px 1px #113c0e, inset -1px -1px #429e3b");
     }
     let sb_icon = sb_tbl
         .and_then(|t| t.get("icon_svg").or_else(|| t.get("icon")))
@@ -2744,12 +2984,14 @@ fn parse_custom_skin(
     let ctrl_tbl = root.get("controls").and_then(toml::Value::as_table);
     let mut btn_normal = parse_surface(ctrl_tbl, "button_normal", theme_dir, None);
     if btn_normal.is_empty() {
-        btn_normal.bg = parse_css_background("linear-gradient(180deg, #ffffff 0%, #ecebe5 86%, #d8d0c4 100%)");
+        btn_normal.bg =
+            parse_css_background("linear-gradient(180deg, #ffffff 0%, #ecebe5 86%, #d8d0c4 100%)");
         btn_normal.border = Some((0x003c74, 1.0, 1));
     }
     let mut btn_hover = parse_surface(ctrl_tbl, "button_hover", theme_dir, None);
     if btn_hover.is_empty() {
-        btn_hover.bg = parse_css_background("linear-gradient(180deg, #ffffff 0%, #f5f4ef 86%, #e3ded4 100%)");
+        btn_hover.bg =
+            parse_css_background("linear-gradient(180deg, #ffffff 0%, #f5f4ef 86%, #e3ded4 100%)");
         btn_hover.border = Some((0x003c74, 1.0, 1));
         btn_hover.box_shadows = parse_css_box_shadow(
             "inset -1px 1px #fff0cf, inset 1px 2px #fdd889, inset -2px 2px #fbc761, inset 2px -2px #e5a01a",
@@ -2798,23 +3040,31 @@ fn parse_custom_skin(
     }
     let mut sb_track = parse_surface(ctrl_tbl, "scrollbar_track", theme_dir, None);
     if sb_track.is_empty() {
-        sb_track.bg = parse_css_background("linear-gradient(to right, #eeede5 0%, #f6f5f0 45%, #fefefb 100%)");
+        sb_track.bg = parse_css_background(
+            "linear-gradient(to right, #eeede5 0%, #f6f5f0 45%, #fefefb 100%)",
+        );
     }
     let mut sb_thumb = parse_surface(ctrl_tbl, "scrollbar_thumb", theme_dir, None);
     if sb_thumb.is_empty() {
-        sb_thumb.bg = parse_css_background("linear-gradient(to right, #d8e6fe 0%, #c8d6fb 50%, #9bbaf8 100%)");
+        sb_thumb.bg = parse_css_background(
+            "linear-gradient(to right, #d8e6fe 0%, #c8d6fb 50%, #9bbaf8 100%)",
+        );
         sb_thumb.border = Some((0x6b90dc, 1.0, 1));
         sb_thumb.box_shadows = parse_css_box_shadow("inset 1px 1px #ffffff");
     }
     let mut sb_thumb_hov = parse_surface(ctrl_tbl, "scrollbar_thumb_hover", theme_dir, None);
     if sb_thumb_hov.is_empty() {
-        sb_thumb_hov.bg = parse_css_background("linear-gradient(to right, #e8f1ff 0%, #d8e5ff 50%, #b0cbfb 100%)");
+        sb_thumb_hov.bg = parse_css_background(
+            "linear-gradient(to right, #e8f1ff 0%, #d8e5ff 50%, #b0cbfb 100%)",
+        );
         sb_thumb_hov.border = Some((0x537dd4, 1.0, 1));
         sb_thumb_hov.box_shadows = parse_css_box_shadow("inset 1px 1px #ffffff");
     }
     let mut sb_thumb_act = parse_surface(ctrl_tbl, "scrollbar_thumb_active", theme_dir, None);
     if sb_thumb_act.is_empty() {
-        sb_thumb_act.bg = parse_css_background("linear-gradient(to right, #b6cdfb 0%, #9ab8f7 50%, #7d9fe8 100%)");
+        sb_thumb_act.bg = parse_css_background(
+            "linear-gradient(to right, #b6cdfb 0%, #9ab8f7 50%, #7d9fe8 100%)",
+        );
         sb_thumb_act.border = Some((0x3b63b8, 1.0, 1));
     }
     let mut prog_track = parse_surface(ctrl_tbl, "progress_track", theme_dir, None);
@@ -2882,7 +3132,10 @@ fn parse_custom_skin(
 
     let mut switch_track_off = parse_surface(ctrl_tbl, "switch_track_off", theme_dir, None);
     if switch_track_off.is_empty() {
-        switch_track_off.bg = Some(CssBackground::Solid(mix(input_bg, pal.window_alt, 0.45), 1.0));
+        switch_track_off.bg = Some(CssBackground::Solid(
+            mix(input_bg, pal.window_alt, 0.45),
+            1.0,
+        ));
         switch_track_off.border = Some((input_border, 1.0, 1));
         switch_track_off.box_shadows = parse_css_box_shadow("inset 0 1px rgba(0, 0, 0, 0.14)");
     }
@@ -2961,12 +3214,13 @@ fn parse_custom_skin(
         let b = (c & 0xff) as f32;
         (0.299 * r + 0.587 * g + 0.114 * b) < 138.0
     };
-    let default_tab_active_text = tab_active
-        .bg
-        .as_ref()
-        .map_or(pal.text, |b| {
-            if is_dark_rgb(b.primary_color()) { 0xffffff } else { 0x111111 }
-        });
+    let default_tab_active_text = tab_active.bg.as_ref().map_or(pal.text, |b| {
+        if is_dark_rgb(b.primary_color()) {
+            0xffffff
+        } else {
+            0x111111
+        }
+    });
 
     let controls = ControlsSkin {
         button_normal: btn_normal,
@@ -3055,6 +3309,7 @@ fn parse_custom_skin(
     };
 
     let power_splash = parse_power_splash(root, theme_dir, pal);
+    let ddm = parse_ddm_skin(root, theme_dir, pal);
 
     let mut skin = CustomThemeSkin {
         cache_key,
@@ -3066,6 +3321,7 @@ fn parse_custom_skin(
         start_menu,
         controls,
         power_splash,
+        ddm,
     };
     finalize_skin_cache_ids(&mut skin);
     skin
@@ -3147,6 +3403,15 @@ fn finalize_skin_cache_ids(skin: &mut CustomThemeSkin) {
         for layer in &mut ps.layers {
             layer.surface.assign_cache_id();
         }
+    }
+    if let Some(ref mut ddm) = skin.ddm {
+        for layer in &mut ddm.backdrop_layers {
+            layer.surface.assign_cache_id();
+        }
+        ddm.topbar.assign_cache_id();
+        ddm.card.assign_cache_id();
+        ddm.card_header.assign_cache_id();
+        ddm.card_sidebar.assign_cache_id();
     }
 }
 
@@ -3775,8 +4040,14 @@ mod tests {
             ThemePreset::from_style(ThemeStyle::VortexGlass),
             ThemePreset::VortexGlass
         );
-        assert_eq!(ThemePreset::from_style(ThemeStyle::Spui), ThemePreset::Spui4);
-        assert_eq!(ThemePreset::from_style(ThemeStyle::Win98), ThemePreset::Win98);
+        assert_eq!(
+            ThemePreset::from_style(ThemeStyle::Spui),
+            ThemePreset::Spui4
+        );
+        assert_eq!(
+            ThemePreset::from_style(ThemeStyle::Win98),
+            ThemePreset::Win98
+        );
 
         let base = std::env::temp_dir().join(format!("spui_theme_ro_{}", std::process::id()));
         let sys_dir = base.join("sys");
@@ -3891,7 +4162,9 @@ mod tests {
 
         let _env = ThemeDirGuard::enter(base);
         let discovered = discover_installed_themes();
-        assert!(discovered.iter().any(|t| t.id == "testpack" && t.name == "Test XP Pack"));
+        assert!(discovered
+            .iter()
+            .any(|t| t.id == "testpack" && t.name == "Test XP Pack"));
 
         let mut config = DesktopConfig::default();
         config.theme_id = "testpack".to_string();
@@ -3910,7 +4183,10 @@ mod tests {
         assert!(theme.skin().is_some());
     }
 
-    fn stage_real_theme_pkg(pkg_dir_name: &str, theme_id: &str) -> Option<(PathBuf, ThemeDirGuard)> {
+    fn stage_real_theme_pkg(
+        pkg_dir_name: &str,
+        theme_id: &str,
+    ) -> Option<(PathBuf, ThemeDirGuard)> {
         let pkg_src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join("packages")
@@ -3975,7 +4251,9 @@ mod tests {
             return;
         };
         let discovered = discover_installed_themes();
-        assert!(discovered.iter().any(|t| t.id == "winxp" && t.name == "XP Luna"));
+        assert!(discovered
+            .iter()
+            .any(|t| t.id == "winxp" && t.name == "XP Luna"));
 
         let wp_thumb = icons::decode_theme_asset(&pkg_src.join("winxp-bliss.jpg"), Some((144, 90)))
             .expect("decode winxp-bliss.jpg thumbnail");
@@ -4094,7 +4372,11 @@ mod tests {
         assert!(graphite_skin.caption_buttons.close_normal.sprite.is_none());
         assert!(graphite_skin.caption_buttons.min_normal.sprite.is_none());
         assert!(graphite_skin.caption_buttons.max_normal.sprite.is_none());
-        assert!(graphite_skin.caption_buttons.restore_normal.sprite.is_none());
+        assert!(graphite_skin
+            .caption_buttons
+            .restore_normal
+            .sprite
+            .is_none());
 
         // 3. Aqua Dark mode
         cfg.mode = ThemeMode::Dark;
@@ -4190,6 +4472,84 @@ mod tests {
             .expect("Darkness power_splash");
         assert_ne!(dark_ps.bg_color, amb_ps.bg_color);
         assert_eq!(dark_ps.animation.as_ref().unwrap().frames.len(), 10);
+
+        let amb_ddm = def_skin.ddm.as_ref().expect("Ambiance ddm skin");
+        assert!(amb_ddm.card_blur);
+        assert!(!amb_ddm.topbar.is_empty());
+        assert!(!amb_ddm.backdrop_layers.is_empty());
+        let rad_ddm = radiance
+            .skin()
+            .and_then(|s| s.ddm.as_ref())
+            .expect("Radiance ddm skin");
+        assert_ne!(rad_ddm.topbar_text, amb_ddm.topbar_text);
+        let mate_ddm = mate
+            .skin()
+            .and_then(|s| s.ddm.as_ref())
+            .expect("MATE ddm skin");
+        assert_eq!(mate_ddm.avatar_bg, 0x6f913d);
+        let dark_ddm = darkness
+            .skin()
+            .and_then(|s| s.ddm.as_ref())
+            .expect("Darkness ddm skin");
+        assert_ne!(dark_ddm.card_tint, amb_ddm.card_tint);
+    }
+
+    #[test]
+    fn winxp_and_aqua_ddm_skins_follow_variants() {
+        {
+            let Some((_pkg_src, _guard)) = stage_real_theme_pkg("theme-winxp", "winxp") else {
+                return;
+            };
+            let mut cfg = DesktopConfig::default();
+            cfg.theme_id = "winxp".to_string();
+            cfg.mode = ThemeMode::Light;
+            cfg.accent = 0x0054e3;
+            let xp_luna = Theme::from_config(&cfg);
+            let luna_ddm = xp_luna
+                .skin()
+                .and_then(|s| s.ddm.as_ref())
+                .expect("XP Luna ddm");
+            assert!(!luna_ddm.backdrop_layers.is_empty());
+            assert!(luna_ddm.card_header_height >= 30);
+
+            cfg.accent = 0x10b981;
+            let xp_olive = Theme::from_config(&cfg);
+            let olive_ddm = xp_olive
+                .skin()
+                .and_then(|s| s.ddm.as_ref())
+                .expect("XP Olive ddm");
+            assert_ne!(olive_ddm.avatar_bg, luna_ddm.avatar_bg);
+
+            cfg.mode = ThemeMode::Dark;
+            let xp_dark = Theme::from_config(&cfg);
+            let dark_ddm = xp_dark
+                .skin()
+                .and_then(|s| s.ddm.as_ref())
+                .expect("XP Dark ddm");
+            assert_ne!(dark_ddm.backdrop_scrim, luna_ddm.backdrop_scrim);
+        }
+
+        {
+            let Some((_pkg_src, _guard)) = stage_real_theme_pkg("theme-aqua", "aqua") else {
+                return;
+            };
+            let mut cfg = DesktopConfig::default();
+            cfg.theme_id = "aqua".to_string();
+            cfg.mode = ThemeMode::Light;
+            cfg.accent = 0x1b74e4;
+            let aqua = Theme::from_config(&cfg);
+            let aqua_ddm = aqua.skin().and_then(|s| s.ddm.as_ref()).expect("Aqua ddm");
+            assert!(aqua_ddm.card_blur);
+            assert_eq!(aqua_ddm.topbar_text, 0x1f1f1f);
+
+            cfg.mode = ThemeMode::Dark;
+            let aqua_dark = Theme::from_config(&cfg);
+            let aqua_dark_ddm = aqua_dark
+                .skin()
+                .and_then(|s| s.ddm.as_ref())
+                .expect("Aqua Dark ddm");
+            assert_ne!(aqua_dark_ddm.topbar_text, aqua_ddm.topbar_text);
+        }
     }
 
     #[test]
@@ -4239,8 +4599,11 @@ mod tests {
 
         let mut miss = Canvas::new(32, 24, 0x00000000);
         surf.paint(&mut miss, rect, [4; 4]);
-        for (idx, (&cached_px, &direct_px)) in
-            miss.pixels().iter().zip(expected.pixels().iter()).enumerate()
+        for (idx, (&cached_px, &direct_px)) in miss
+            .pixels()
+            .iter()
+            .zip(expected.pixels().iter())
+            .enumerate()
         {
             for shift in [16, 8, 0] {
                 let c = ((cached_px >> shift) & 0xff) as i32;

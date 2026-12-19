@@ -424,6 +424,9 @@ namespace litehtml
             if(tok0.type == NUMBER)
             {
                 hue = tok0.n.number;
+            } else if(h.from_token(tok0, f_number))
+            {
+                hue = h.val();
             } else if(!parse_angle(tok0, hue))
             {
                 return false;
@@ -476,10 +479,98 @@ namespace litehtml
         return true;
     }
 
-    // https://drafts.csswg.org/css-color-5/#typedef-color-function
-    bool parse_func_color(const css_token& tok, web_color& color)
+    // https://drafts.csswg.org/css-color-5/#color-mix
+    // color-mix(in <colorspace> [<hue-interpolation> hue]?, <color> [<pct>]?, <color> [<pct>]?)
+    bool parse_color_mix_func(const css_token& tok, web_color& color, document_container* container)
     {
-        return parse_rgb_func(tok, color) || parse_hsl_func(tok, color);
+        if(tok.type != CV_FUNCTION || lowcase(tok.name()) != "color-mix")
+        {
+            return false;
+        }
+        auto list = parse_comma_separated_list(tok.value);
+        if(list.size() != 3)
+        {
+            return false;
+        }
+        const auto& method = list[0];
+        if(method.size() < 2 || method[0].ident() != "in")
+        {
+            return false;
+        }
+        auto parse_mix_item = [&](const css_token_vector& item, web_color& c, bool& has_pct, float& pct) -> bool {
+            has_pct = false;
+            pct     = 0.0f;
+            if(item.size() == 1)
+            {
+                return parse_color(item[0], c, container);
+            }
+            if(item.size() == 2)
+            {
+                css_length p;
+                if(parse_color(item[0], c, container) && p.from_token(item[1], f_percentage | f_positive))
+                {
+                    has_pct = true;
+                    pct     = p.val();
+                    return pct >= 0.0f && pct <= 100.0f;
+                }
+                if(p.from_token(item[0], f_percentage | f_positive) && parse_color(item[1], c, container))
+                {
+                    has_pct = true;
+                    pct     = p.val();
+                    return pct >= 0.0f && pct <= 100.0f;
+                }
+            }
+            return false;
+        };
+
+        web_color c1, c2;
+        bool      has_p1 = false, has_p2 = false;
+        float     p1 = 0.0f, p2 = 0.0f;
+        if(!parse_mix_item(list[1], c1, has_p1, p1) || !parse_mix_item(list[2], c2, has_p2, p2))
+        {
+            return false;
+        }
+        if(!has_p1 && !has_p2)
+        {
+            p1 = 50.0f;
+            p2 = 50.0f;
+        } else if(has_p1 && !has_p2)
+        {
+            p2 = 100.0f - p1;
+        } else if(!has_p1 && has_p2)
+        {
+            p1 = 100.0f - p2;
+        }
+        float sum = p1 + p2;
+        if(sum <= 0.0f)
+        {
+            return false;
+        }
+        float alpha_mult = sum < 100.0f ? (sum / 100.0f) : 1.0f;
+        float w1         = p1 / sum;
+        float w2         = p2 / sum;
+        float a1         = static_cast<float>(c1.alpha) / 255.0f;
+        float a2         = static_cast<float>(c2.alpha) / 255.0f;
+        float a_out      = w1 * a1 + w2 * a2;
+        float r_out = 0.0f, g_out = 0.0f, b_out = 0.0f;
+        if(a_out > 0.0001f)
+        {
+            r_out = (w1 * static_cast<float>(c1.red) * a1 + w2 * static_cast<float>(c2.red) * a2) / a_out;
+            g_out = (w1 * static_cast<float>(c1.green) * a1 + w2 * static_cast<float>(c2.green) * a2) / a_out;
+            b_out = (w1 * static_cast<float>(c1.blue) * a1 + w2 * static_cast<float>(c2.blue) * a2) / a_out;
+        }
+        float a_final = clamp(a_out * alpha_mult, 0.0f, 1.0f);
+        color         = web_color(static_cast<byte>(std::round(clamp(r_out, 0.0f, 255.0f))),
+                                  static_cast<byte>(std::round(clamp(g_out, 0.0f, 255.0f))),
+                                  static_cast<byte>(std::round(clamp(b_out, 0.0f, 255.0f))),
+                                  static_cast<byte>(std::round(a_final * 255.0f)));
+        return true;
+    }
+
+    // https://drafts.csswg.org/css-color-5/#typedef-color-function
+    bool parse_func_color(const css_token& tok, web_color& color, document_container* container)
+    {
+        return parse_rgb_func(tok, color) || parse_hsl_func(tok, color) || parse_color_mix_func(tok, color, container);
     }
 
     std::string resolve_name(const std::string& name, document_container* container)
@@ -523,7 +614,8 @@ namespace litehtml
     // https://drafts.csswg.org/css-color-5/#typedef-color
     bool parse_color(const css_token& tok, web_color& color, document_container* container)
     {
-        return parse_hash_color(tok, color) || parse_func_color(tok, color) || parse_name_color(tok, color, container);
+        return parse_hash_color(tok, color) || parse_func_color(tok, color, container) ||
+               parse_name_color(tok, color, container);
     }
 
     web_color web_color::darken(double fraction) const

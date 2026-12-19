@@ -504,6 +504,13 @@ namespace litehtml
             // has no UI state of its own).
             "checked",
             "disabled",
+            "enabled",
+            "invalid",
+            "valid",
+            "read-only",
+            "read-write",
+            "placeholder-shown",
+            "open",
             // Tree-Structural pseudo-classes  https://www.w3.org/TR/selectors-4/#structural-pseudos
             "root",
             "empty",

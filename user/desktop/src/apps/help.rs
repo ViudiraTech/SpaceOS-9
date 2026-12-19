@@ -183,7 +183,7 @@ fn topic_content(topic: Topic) -> (&'static str, &'static [Section]) {
                     bullets: &[
                         "多架构原生支持：一套代码库适配 x86_64、AArch64 与 RISC-V 64 三大 CPU 指令集架构。",
                         "高可靠持久化：内置 ext4 与 JBD2 日志文件系统驱动，降低异常断电导致的数据损坏风险。",
-                        "现代化系统管理：由 systemg 作为 PID 1 统一编排系统服务，支持依赖解析、顺序启动与崩溃自动拉起。",
+                        "现代化系统管理：由 systemd 作为 PID 1 统一编排系统服务，支持依赖解析、顺序启动与崩溃自动拉起。",
                     ],
                     code_snippet: None,
                 },
@@ -251,19 +251,17 @@ pub fn run() -> Result<()> {
                         CursorKind::Default
                     });
                     if !scroll.is_dragging() {
-                        let next_hover = if x >= content.x
-                            && x < content.x + SIDEBAR_W
-                            && y >= content.y
-                        {
-                            let idx = ((y - (content.y + 24)) / 38) as usize;
-                            if idx < TOPICS.len() {
-                                Some(idx)
+                        let next_hover =
+                            if x >= content.x && x < content.x + SIDEBAR_W && y >= content.y {
+                                let idx = ((y - (content.y + 24)) / 38) as usize;
+                                if idx < TOPICS.len() {
+                                    Some(idx)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
-                            }
-                        } else {
-                            None
-                        };
+                            };
                         if next_hover != hover_topic {
                             hover_topic = next_hover;
                             app.needs_redraw = true;
@@ -309,7 +307,11 @@ fn draw_help(
     canvas.clear(theme.window);
 
     // Left navigation sidebar
-    ui::sidebar_surface(canvas, theme, Rect::new(content.x, content.y, SIDEBAR_W, content.h));
+    ui::sidebar_surface(
+        canvas,
+        theme,
+        Rect::new(content.x, content.y, SIDEBAR_W, content.h),
+    );
 
     text.draw(
         canvas,

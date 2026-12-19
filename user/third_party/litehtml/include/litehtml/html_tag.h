@@ -55,6 +55,11 @@ namespace litehtml
             return m_str_classes;
         }
 
+        const string_map& attrs() const
+        {
+            return m_attrs;
+        }
+
         void        set_attr(const char* name, const char* val) override;
         void        remove_attr(const char* name) override;
         const char* get_attr(const char* name, const char* def = nullptr) const override;

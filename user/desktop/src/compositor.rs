@@ -19,6 +19,17 @@ use crate::theme::Theme;
 use crate::vortex::{
     blit_aero_sheen, draw_glass_chrome_overlay, smootherstep, VortexFrameCache, AERO_BLUR_RADIUS,
 };
+
+/// Active Aero frosted-glass blur radius: full-blooded 16px Dual-Kawase under 3D
+/// VirGL acceleration, 8px fast box blur under CPU software fallback.
+#[inline]
+pub fn active_aero_blur_radius() -> i32 {
+    if crate::gpu3d::is_active() {
+        crate::gpu3d::FULL_AERO_BLUR_RADIUS
+    } else {
+        AERO_BLUR_RADIUS
+    }
+}
 use crate::x11::{ShmReadBuf, X};
 use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::Window;
@@ -131,6 +142,7 @@ impl WindowAnim {
 
 /// Snapshot kept alive after a window closes or minimizes so its zoom/fly tween finishes cleanly.
 pub struct ClosingGhost {
+    pub window: Window,
     pub pixels: Vec<u32>,
     pub pw: usize,
     pub ph: usize,
@@ -345,9 +357,17 @@ impl DirtyRegion {
     }
 }
 
-/// Software compositor state owned by `Shell`.
+/// Compositor state owned by `Shell` (drives zero-readback VirGL 3D Direct-Scanout
+/// when available, and falls back to pure CPU compositing on 2D/simplefb displays).
 pub struct Compositor {
     pub active: bool,
+    pub direct: Option<crate::gpu3d::DirectCompositor>,
+    pub layer_gen: [u64; 6],
+    pub desktop_gpu_dirty: Option<Rect>,
+    pub taskbar_gpu_dirty: Option<Rect>,
+    pub hud_canvas: Option<Canvas>,
+    pub hud_key: u64,
+    pub hud_gen: u64,
     pub overlay: Option<Window>,
     pub canvas: Option<Canvas>,
     pub frost_tmp: Option<Canvas>,
@@ -386,6 +406,11 @@ impl Compositor {
     pub fn new(x: &X, theme: &Theme) -> Self {
         let overlay = x.enable_compositor().ok().flatten();
         let active = overlay.is_some();
+        let direct = if active {
+            crate::gpu3d::DirectCompositor::acquire(x)
+        } else {
+            None
+        };
         let (canvas, frost_tmp, shm_read) = if active {
             let mut c = x.create_canvas(x.width as usize, x.height as usize, theme.bg_top);
             c.set_argb(false);
@@ -399,6 +424,13 @@ impl Compositor {
         dirty.mark_full();
         Self {
             active,
+            direct,
+            layer_gen: [1; 6],
+            desktop_gpu_dirty: None,
+            taskbar_gpu_dirty: None,
+            hud_canvas: None,
+            hud_key: 0,
+            hud_gen: 0,
             overlay,
             canvas,
             frost_tmp,
@@ -434,7 +466,55 @@ impl Compositor {
         }
     }
 
+    pub fn is_direct_gpu(&self) -> bool {
+        self.direct.is_some()
+    }
+
+    pub fn bump_layer(&mut self, idx: usize, dirty: Option<Rect>) {
+        if idx >= self.layer_gen.len() {
+            return;
+        }
+        self.layer_gen[idx] = self.layer_gen[idx].wrapping_add(1).max(1);
+        match idx {
+            0 => {
+                self.desktop_gpu_dirty = match (self.desktop_gpu_dirty, dirty) {
+                    (Some(a), Some(b)) => Some(a.union(b)),
+                    (None, b) => b,
+                    (Some(_), None) => None,
+                };
+            }
+            1 => {
+                self.taskbar_gpu_dirty = match (self.taskbar_gpu_dirty, dirty) {
+                    (Some(a), Some(b)) => Some(a.union(b)),
+                    (None, b) => b,
+                    (Some(_), None) => None,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    pub fn release_direct_lease(&mut self, x: &X) {
+        if let Some(d) = self.direct.take() {
+            d.release(x);
+        }
+    }
+
+    pub fn ensure_direct_lease(&mut self, x: &X) {
+        if self.active && self.direct.is_none() {
+            self.direct = crate::gpu3d::DirectCompositor::acquire(x);
+            for g in &mut self.layer_gen {
+                *g = g.wrapping_add(1).max(1);
+            }
+            self.desktop_gpu_dirty = None;
+            self.taskbar_gpu_dirty = None;
+            self.hud_key = 0;
+            self.mark_full_dirty();
+        }
+    }
+
     pub fn shutdown(&mut self, x: &X) {
+        self.release_direct_lease(x);
         if let Some(c) = self.canvas.take() {
             x.release_canvas(&c);
         }
@@ -452,6 +532,7 @@ impl Compositor {
         if !self.active {
             return;
         }
+        self.release_direct_lease(x);
         if let Some(ov) = self.overlay {
             let _ = x.move_resize(ov, 0, 0, w, h);
         }
@@ -470,6 +551,13 @@ impl Compositor {
         self.shm_read = x.create_shm_read_buffer(w as usize, h as usize);
         self.desktop_blur_valid = false;
         self.desktop_serial = self.desktop_serial.wrapping_add(1);
+        self.direct = crate::gpu3d::DirectCompositor::acquire(x);
+        for g in &mut self.layer_gen {
+            *g = g.wrapping_add(1).max(1);
+        }
+        self.desktop_gpu_dirty = None;
+        self.taskbar_gpu_dirty = None;
+        self.hud_key = 0;
         self.mark_full_dirty();
     }
 
@@ -502,7 +590,7 @@ impl Compositor {
             w,
             h,
             Rect::new(0, 0, w as i32, h as i32),
-            crate::vortex::AERO_BLUR_RADIUS,
+            active_aero_blur_radius(),
             &mut self.blur_scratch,
         );
         self.desktop_blur_valid = true;
@@ -835,7 +923,18 @@ pub fn blit_window_pixels(
     corner_r: i32,
     is_argb_source: bool,
 ) {
-    blit_window_pixels_split(dst, src, sw, sh, dx, dy, opacity, corner_r, is_argb_source, 0);
+    blit_window_pixels_split(
+        dst,
+        src,
+        sw,
+        sh,
+        dx,
+        dy,
+        opacity,
+        corner_r,
+        is_argb_source,
+        0,
+    );
 }
 
 /// Composite a window snapshot onto `dst`, splitting `[0..glass_top]` (ARGB blend) from
@@ -969,6 +1068,23 @@ pub fn draw_aero_peek_sheet(dst: &mut Canvas, rect: Rect, accent: u32, opacity: 
     if rect.is_empty() || opacity <= 0.01 {
         return;
     }
+    if crate::gpu3d::is_active() {
+        dst.rounded_rect(rect, 6, mix(0xffffff, accent, 0.22), 0.14 * opacity);
+        dst.with_clip(rect, |c| {
+            blit_aero_sheen(c, rect, rect.x, rect.y, None, 0.42 * opacity);
+        });
+        dst.rounded_border(rect, 6, 0xffffff, 0.72 * opacity, 1);
+        if rect.w > 4 && rect.h > 4 {
+            dst.rounded_border(
+                rect.inset(1),
+                5,
+                mix(accent, 0x000000, 0.22),
+                0.42 * opacity,
+                1,
+            );
+        }
+        return;
+    }
     dst.rounded_rect(rect, 6, mix(0xffffff, accent, 0.25), 0.10 * opacity);
     dst.rounded_border(rect, 6, 0xffffff, 0.55 * opacity, 1);
     if rect.w > 4 && rect.h > 4 {
@@ -999,7 +1115,7 @@ pub fn paint_aero_backdrop_band(
     if clip.is_empty() {
         return;
     }
-    dst.blur_rect(clip, AERO_BLUR_RADIUS, blur_scratch);
+    dst.blur_rect(clip, active_aero_blur_radius(), blur_scratch);
     draw_glass_chrome_overlay(dst, clip, 0, theme, active, clip.x, clip.y, None);
 }
 
@@ -1031,7 +1147,7 @@ pub fn paint_shell_glass_region(
     if rect.is_empty() {
         return;
     }
-    dst.blur_rect(rect, AERO_BLUR_RADIUS, blur_scratch);
+    dst.blur_rect(rect, active_aero_blur_radius(), blur_scratch);
     finish_shell_glass_overlay(dst, rect, theme, sheen_opacity);
 }
 
@@ -1451,7 +1567,15 @@ pub fn draw_thumb_preview(
     let glow = TextGlow::aero_compact(theme.is_dark(), true);
     let title_clip = Rect::new(r.x + 28, r.y + 1, (r.w - 60).max(1), 28);
     dst.with_clip(title_clip, |c| {
-        text.draw_glow(c, &shown, (r.x + 32) as f32, (r.y + 20) as f32, 11.5, Face::Bold, glow);
+        text.draw_glow(
+            c,
+            &shown,
+            (r.x + 32) as f32,
+            (r.y + 20) as f32,
+            11.5,
+            Face::Bold,
+            glow,
+        );
     });
     text.draw(
         dst,

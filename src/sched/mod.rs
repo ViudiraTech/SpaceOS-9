@@ -24,6 +24,8 @@ mod rbtree;
 #[cfg(feature = "boot-self-test")]
 pub mod sched_test;
 mod task;
+pub mod cap;
+pub mod ns;
 mod wait;
 
 use crate::{
@@ -448,9 +450,13 @@ pub fn current_mount_namespace() -> Option<Arc<SpinLock<crate::vfs::MountNamespa
 
 /// Terminate every other thread and then the current one.
 pub fn exit_group(status: i32) -> ! {
+    let mut status = status;
     if let Some(current) = current() {
         let stats = current.stats();
         if stats.user {
+            // Linux do_group_exit: a group exit already under way (a fatal
+            // signal or exit_group(2) in another thread) keeps its status.
+            status = current.signals().start_group_exit(status);
             for member in tasks_in_group(stats.tgid) {
                 if member.stats().ltid != stats.ltid {
                     crate::signal::send_to_thread(
@@ -580,6 +586,13 @@ pub fn exit(exit_code: i32) -> ! {
             crate::user::UserAddressSpace::deactivate();
         }
         drop(space);
+        if stats.user {
+            let cg = current_task.cgroup();
+            crate::vfs::cgroup::uncharge_pid(&cg);
+            if tasks_in_group(stats.tgid).len() <= 1 {
+                cg.unregister_tgid(stats.tgid);
+            }
+        }
     }
     arch::disable_interrupts();
     let rq = scheduler().cpus[smp::current_cpu()].queue.lock();
@@ -843,6 +856,7 @@ pub(crate) fn finish_switch() {
                 } else {
                     (crate::signal::CLD_KILLED, stats.exit_code & 0x7f)
                 };
+                crate::syscall::release_process_locks(stats.tgid, None);
                 crate::signal::notify_child_exit(stats.ppid, stats.tgid, code, status);
             }
         }

@@ -95,7 +95,7 @@
 1. **`lo` 启动即 UP**：`net::init()` 初始化阶段直接拉起 `lo` 并配置 `127.0.0.1/8` 与 `::1/128`，保证早期自测与无网络管理器的精简环境可用。
 2. **模块加载权归属 `systemg`**：内核自身不在用户态启动路径中自动加载任何 `.ko`；`src/module/self_test.rs` 仅在无 `init=` 的纯内核自测（`CONFIG_BOOT_SELF_TEST=y`）中运行驱动加载/ping/卸载回归。
 3. **权限检查**：当前以 `euid == 0` 代替 `CAP_NET_ADMIN` / `CAP_NET_RAW`；非特权桌面会话（`spui` / `nmcli`）通过 `/run/NetworkManager/nm.sock` 请求 root 身份运行的 `NetworkManager.service` 执行底层 `NETLINK_ROUTE` 与 DHCPv4 操作。
-4. **跨架构中断边界（已知待扩展项）**：协议栈、Netlink、Socket 与模块 API 在 `x86_64`、`aarch64`、`riscv64` 三架构共享并通过 `--all-features` 编译检查；但 `src/module/hw.rs` 的 PCI MSI/MSI-X/INTx 硬件中断接线目前仅在 `x86_64`（APIC/IOAPIC）实现，`aarch64`/`riscv64` 当前返回 `-ENODEV`，后续需补充 GIC ITS / APLIC-IMSIC 或 `virtio-net` 后端以在非 x86 平台做实卡收发验收。
+4. **跨架构中断边界（2026-12-14 更新）**：协议栈、Netlink、Socket 与模块 API 在 `x86_64`、`aarch64`、`riscv64` 三架构共享并通过 `--all-features` 编译检查；`src/module/hw.rs` 与 `src/pci/irq.rs` 现已通过标准设备树 `interrupt-map`（`of_irq_parse_pci` + PCI 桥旋转）与 GIC/PLIC 共享中断完成 AArch64 与 RISC-V 64 的 PCI INTx 接线，已在 QEMU `virt` 上实测 `e1000e.ko`（`NET_PING_OK` 含卸载重载）与 `usb.ko` 同 `virtio-gpu` 共存通过；非 x86 的 MSI/MSI-X（GIC ITS / APLIC-IMSIC）仍待后续扩展。
 
 ### 标准验证命令
 

@@ -354,7 +354,7 @@ input[type="hidden"] {
 }
 
 
-article, aside, footer, header, hgroup, nav, section
+article, aside, details, figcaption, footer, header, hgroup, main, nav, search, section, summary
 {
 	display: block;
 }

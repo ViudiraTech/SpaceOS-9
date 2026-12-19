@@ -20,6 +20,7 @@ pub mod net;
 pub mod protocol;
 pub mod schema;
 pub mod storage;
+pub mod system;
 
 use std::fmt;
 
@@ -1129,6 +1130,8 @@ pub struct DesktopConfig {
     pub clock_seconds: bool,
     pub clock_show_date: bool,
     pub timezone: String,
+    /// Network time synchronization (systemd-timesyncd via timedated).
+    pub ntp: bool,
     // network
     pub net_enabled: bool,
     pub net_mode: NetMode,
@@ -1210,6 +1213,7 @@ impl Default for DesktopConfig {
             clock_seconds: false,
             clock_show_date: true,
             timezone: "UTC".to_string(),
+            ntp: true,
             net_enabled: true,
             net_mode: NetMode::Dhcp,
             net_address: "10.0.2.15".to_string(),
@@ -1604,6 +1608,11 @@ impl DesktopConfig {
             ("datetime", "/clock-show-date") => {
                 if let Some(b) = value.as_bool() {
                     self.clock_show_date = b;
+                }
+            }
+            ("datetime", "/ntp") => {
+                if let Some(b) = value.as_bool() {
+                    self.ntp = b;
                 }
             }
             ("datetime", "/timezone") => {

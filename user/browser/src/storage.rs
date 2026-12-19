@@ -25,6 +25,8 @@ pub struct CookieEntry {
     pub name: String,
     pub value: String,
     pub expires: u64,
+    pub http_only: bool,
+    pub secure: bool,
 }
 
 pub struct BrowserStorage {
@@ -382,12 +384,16 @@ impl BrowserStorage {
                     if expires != 0 && expires < now {
                         continue;
                     }
+                    let http_only = parts.get(5).map(|s| *s == "1").unwrap_or(false);
+                    let secure = parts.get(6).map(|s| *s == "1").unwrap_or(false);
                     self.cookies.push(CookieEntry {
                         domain: unescape_field(parts[0]),
                         path: unescape_field(parts[1]),
                         name: unescape_field(parts[2]),
                         value: unescape_field(parts[3]),
                         expires,
+                        http_only,
+                        secure,
                     });
                 }
             }
@@ -398,12 +404,14 @@ impl BrowserStorage {
         let mut buf = String::new();
         for c in &self.cookies {
             buf.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 escape_field(&c.domain),
                 escape_field(&c.path),
                 escape_field(&c.name),
                 escape_field(&c.value),
-                c.expires
+                c.expires,
+                if c.http_only { 1 } else { 0 },
+                if c.secure { 1 } else { 0 }
             ));
         }
         let _ = fs::write(self.base_dir.join("cookies.tsv"), buf);
@@ -415,6 +423,9 @@ impl BrowserStorage {
         let mut domain = default_domain.clone();
         let mut path = String::from("/");
         let mut expires = 0u64;
+        let mut max_age_set = false;
+        let mut http_only = false;
+        let mut secure = false;
         let mut parts = header_val.split(';');
         let Some(first) = parts.next() else { return };
         let Some((raw_k, raw_v)) = first.split_once('=') else { return };
@@ -441,9 +452,23 @@ impl BrowserStorage {
                     }
                     "max-age" => {
                         if let Ok(sec) = av.trim().parse::<i64>() {
+                            max_age_set = true;
                             expires = if sec <= 0 { 1 } else { now_unix_secs().saturating_add(sec as u64) };
                         }
                     }
+                    "expires" => {
+                        if !max_age_set {
+                            if let Some(ts) = parse_http_date_unix(av.trim()) {
+                                expires = if ts <= now_unix_secs() { 1 } else { ts };
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "httponly" => http_only = true,
+                    "secure" => secure = true,
                     _ => {}
                 }
             }
@@ -458,27 +483,101 @@ impl BrowserStorage {
                 name,
                 value,
                 expires,
+                http_only,
+                secure,
             });
         }
         self.save_cookies();
     }
 
     pub fn cookies_for_url(&self, url_str: &str) -> String {
+        self.cookies_for_url_with_opts(url_str, true)
+    }
+
+    pub fn js_cookies_for_url(&self, url_str: &str) -> String {
+        self.cookies_for_url_with_opts(url_str, false)
+    }
+
+    pub fn cookies_for_url_with_opts(&self, url_str: &str, include_http_only: bool) -> String {
         let Ok(u) = Url::parse(url_str) else { return String::new() };
         let host = u.host_str().unwrap_or("local").to_lowercase();
         let path = u.path();
+        let is_https = u.scheme().eq_ignore_ascii_case("https");
         let now = now_unix_secs();
         let mut pairs = Vec::new();
         for c in &self.cookies {
             if c.expires != 0 && c.expires < now {
                 continue;
             }
+            if c.http_only && !include_http_only {
+                continue;
+            }
+            if c.secure && !is_https {
+                continue;
+            }
             let domain_ok = host == c.domain || host.ends_with(&format!(".{}", c.domain));
-            let path_ok = path.starts_with(&c.path);
+            let path_ok = path == c.path
+                || (c.path.ends_with('/') && path.starts_with(&c.path))
+                || (path.starts_with(&c.path)
+                    && path.as_bytes().get(c.path.len()) == Some(&b'/'));
             if domain_ok && path_ok {
                 pairs.push(format!("{}={}", c.name, c.value));
             }
         }
         pairs.join("; ")
     }
+}
+
+/// Minimal RFC 7231 / IMF-fixdate HTTP date parser (`Thu, 01 Jan 1970 00:00:00 GMT`
+/// or `Thu, 01-Jan-1970 00:00:00 GMT`) returning Unix timestamp in seconds.
+fn parse_http_date_unix(raw: &str) -> Option<u64> {
+    let s = raw.split(',').nth(1).unwrap_or(raw).trim();
+    let tokens: Vec<&str> = s
+        .split(|c: char| c.is_ascii_whitespace() || c == '-')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 4 {
+        return None;
+    }
+    let day: i64 = tokens[0].parse().ok()?;
+    let month: i64 = match tokens[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let mut year: i64 = tokens[2].parse().ok()?;
+    if year < 100 {
+        year += if year >= 70 { 1900 } else { 2000 };
+    }
+    if year < 1970 {
+        return Some(1);
+    }
+    let time_parts: Vec<&str> = tokens[3].split(':').collect();
+    if time_parts.len() != 3 {
+        return None;
+    }
+    let hour: i64 = time_parts[0].parse().ok()?;
+    let min: i64 = time_parts[1].parse().ok()?;
+    let sec: i64 = time_parts[2].parse().ok()?;
+
+    // Howard Hinnant's civil-from-days inverse algorithm (days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total = days * 86_400 + hour * 3600 + min * 60 + sec;
+    Some(if total <= 0 { 1 } else { total as u64 })
 }

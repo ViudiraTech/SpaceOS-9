@@ -136,7 +136,8 @@ const BUILTIN_SPECS: [BuiltinSpec; 11] = [
         id: "settings",
         name: "系统设置",
         subtitle: "外观、网络、桌面、输入设备与系统偏好",
-        keywords: "settings network ip dhcp ethernet display wallpaper theme 外观 网络 壁纸 分辨率 设置",
+        keywords:
+            "settings network ip dhcp ethernet display wallpaper theme 外观 网络 壁纸 分辨率 设置",
         icon: Icon::Settings,
         category: AppCategory::System,
         external_bin: None,
@@ -175,8 +176,8 @@ pub fn resolve_binary(program: &str) -> Option<PathBuf> {
             if let Ok(root) = std::env::var("SPUI_SYSROOT") {
                 let rt = root.trim();
                 if !rt.is_empty() {
-                    let mapped = Path::new(rt.trim_end_matches('/'))
-                        .join(trimmed.trim_start_matches('/'));
+                    let mapped =
+                        Path::new(rt.trim_end_matches('/')).join(trimmed.trim_start_matches('/'));
                     if is_executable_file(&mapped) {
                         return Some(mapped);
                     }
@@ -274,7 +275,18 @@ fn parse_exec_tokens(raw: &str) -> Vec<String> {
         .filter(|tok| {
             !matches!(
                 tok.as_str(),
-                "%u" | "%U" | "%f" | "%F" | "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m"
+                "%u" | "%U"
+                    | "%f"
+                    | "%F"
+                    | "%i"
+                    | "%c"
+                    | "%k"
+                    | "%d"
+                    | "%D"
+                    | "%n"
+                    | "%N"
+                    | "%v"
+                    | "%m"
             )
         })
         .collect()
@@ -293,7 +305,9 @@ fn icon_from_desktop_key(raw: &str) -> Icon {
         "utilities-terminal" | "terminal" => Icon::Terminal,
         "system-file-manager" | "files" => Icon::Files,
         "accessories-text-editor" | "editor" => Icon::Editor,
-        "document" | "space-editor" | "x-office-document"
+        "document"
+        | "space-editor"
+        | "x-office-document"
         | "application-vnd.openxmlformats-officedocument.wordprocessingml.document" => {
             Icon::Document
         }
@@ -325,13 +339,20 @@ fn category_from_desktop_keys(raw: &str) -> AppCategory {
 }
 
 fn parse_bool(raw: &str) -> bool {
-    matches!(raw.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes"
+    )
 }
 
 /// Parse one Freedesktop `[Desktop Entry]` file into a `ResolvedApp`.
 /// Skips non-applications, `NoDisplay=true`/`Hidden=true`, or missing binaries
 /// when `check_exec_exists` is true.
-pub fn parse_desktop_entry(id: &str, content: &str, check_exec_exists: bool) -> Option<ResolvedApp> {
+pub fn parse_desktop_entry(
+    id: &str,
+    content: &str,
+    check_exec_exists: bool,
+) -> Option<ResolvedApp> {
     let mut in_main = false;
     let mut seen_main = false;
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
@@ -402,7 +423,13 @@ pub fn parse_desktop_entry(id: &str, content: &str, check_exec_exists: bool) -> 
         .unwrap_or_default();
 
     let mut kw_parts = vec![name.clone(), subtitle.clone(), id.to_string()];
-    for key in ["Keywords[zh_CN]", "Keywords", "GenericName[zh_CN]", "GenericName", "Name"] {
+    for key in [
+        "Keywords[zh_CN]",
+        "Keywords",
+        "GenericName[zh_CN]",
+        "GenericName",
+        "Name",
+    ] {
         if let Some(v) = fields.get(key) {
             kw_parts.push(v.replace(';', " "));
         }
@@ -635,9 +662,11 @@ X-SpaceOS-DesktopShortcut=true
         let dir = TempDirGuard::new("spui_desktop_fp");
         let dir_path = dir.path().to_path_buf();
         let before = applications_fingerprint_in(std::slice::from_ref(&dir_path), None);
-        assert!(discover_applications_in(std::slice::from_ref(&dir_path), false)
-            .iter()
-            .all(|a| a.id != "sample-app"));
+        assert!(
+            discover_applications_in(std::slice::from_ref(&dir_path), false)
+                .iter()
+                .all(|a| a.id != "sample-app")
+        );
 
         let file = dir.path().join("sample-app.desktop");
         fs::write(
@@ -647,9 +676,11 @@ X-SpaceOS-DesktopShortcut=true
         .unwrap();
         let after_add = applications_fingerprint_in(std::slice::from_ref(&dir_path), None);
         assert_ne!(before, after_add);
-        assert!(discover_applications_in(std::slice::from_ref(&dir_path), true)
-            .iter()
-            .any(|a| a.id == "sample-app" && a.desktop_shortcut));
+        assert!(
+            discover_applications_in(std::slice::from_ref(&dir_path), true)
+                .iter()
+                .any(|a| a.id == "sample-app" && a.desktop_shortcut)
+        );
 
         fs::remove_file(&file).unwrap();
         let after_del = applications_fingerprint_in(std::slice::from_ref(&dir_path), None);
@@ -659,7 +690,9 @@ X-SpaceOS-DesktopShortcut=true
     #[test]
     fn builtin_apps_do_not_prepopulate_store_shortcuts() {
         let apps = builtin_apps();
-        assert!(!apps.iter().any(|a| a.id == "store" || a.id == "store-check"));
+        assert!(!apps
+            .iter()
+            .any(|a| a.id == "store" || a.id == "store-check"));
     }
 }
 
@@ -708,7 +741,11 @@ pub fn discover_autostart() -> Vec<AutostartEntry> {
             .collect();
         files.sort();
         for path in files {
-            let Some(id) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            let Some(id) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
                 continue;
             };
             let Ok(text) = fs::read_to_string(&path) else {

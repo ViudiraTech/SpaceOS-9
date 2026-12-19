@@ -34,4 +34,21 @@ $LD -m elf_x86_64 -T user/test/user_x86_64.ld --no-dynamic-linker \
     -o user/test/p3_syscalls_x86_64.elf \
     "$OUT/crt0_x86_64.o" "$OUT/p3_syscalls_x86_64.o"
 
-printf 'built %s\n' user/test/process_signal_x86_64.elf user/test/exec_target_x86_64.elf user/test/p3_syscalls_x86_64.elf
+$CC -target aarch64-unknown-none -ffreestanding -fno-pic -fno-pie \
+    -c user/test/clone_signal_aarch64.S -o "$OUT/clone_signal_aarch64.o"
+$LD -m aarch64elf -T user/test/user_x86_64.ld --no-dynamic-linker \
+    -o user/test/clone_signal_aarch64.elf \
+    "$OUT/clone_signal_aarch64.o"
+
+$CC -target riscv64-unknown-none -march=rv64imac -mabi=lp64 -ffreestanding -fno-pic -fno-pie \
+    -c user/test/clone_signal_riscv64.S -o "$OUT/clone_signal_riscv64.o"
+$LD -m elf64lriscv -T user/test/user_x86_64.ld --no-dynamic-linker \
+    -o user/test/clone_signal_riscv64.elf \
+    "$OUT/clone_signal_riscv64.o"
+
+printf 'built %s\n' \
+    user/test/process_signal_x86_64.elf \
+    user/test/exec_target_x86_64.elf \
+    user/test/p3_syscalls_x86_64.elf \
+    user/test/clone_signal_aarch64.elf \
+    user/test/clone_signal_riscv64.elf

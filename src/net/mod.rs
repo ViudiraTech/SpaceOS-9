@@ -18,6 +18,11 @@ pub mod ip;
 pub mod ipv4;
 pub mod ipv6;
 pub mod loopback;
+pub mod nat;
+pub mod tun;
+pub mod veth;
+pub mod virtio_net;
+pub mod wireless;
 pub mod module_api;
 pub mod neigh;
 pub mod netlink;
@@ -49,6 +54,8 @@ pub fn init() {
     ipv4::init();
     ipv6::init();
     netlink::route::init();
+    wireless::init_with_hwsim(false);
+    virtio_net::init();
 }
 
 /// Start the softirq thread. Requires the scheduler.

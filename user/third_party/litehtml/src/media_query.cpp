@@ -91,6 +91,16 @@ namespace litehtml
             return compare(feat.monochrome);
         case _resolution_:
             return compare(feat.resolution.value());
+        case _prefers_reduced_motion_:
+            return compare(feat.prefers_reduced_motion ? _reduce_ : _no_preference_);
+        case _prefers_color_scheme_:
+            return compare(feat.prefers_dark_color_scheme ? _dark_ : _light_);
+        case _hover_:
+        case _any_hover_:
+            return compare(feat.can_hover ? _hover_ : _none_);
+        case _pointer_:
+        case _any_pointer_:
+            return compare(feat.fine_pointer ? _fine_ : _coarse_);
         default:
             assert(0); // must never happen, unknown media features are handled in parse_media_feature
             return false;
@@ -504,7 +514,15 @@ namespace litehtml
         {"device-height",       {_range_, _length_}                               },
 
         // https://drafts.csswg.org/mediaqueries/#device-aspect-ratio
-        {"device-aspect-ratio", {_range_, _ratio_}                                },
+        {"device-aspect-ratio",    {_range_, _ratio_}                                          },
+
+        // User preference & interaction media features (Media Queries Level 4/5)
+        {"prefers-reduced-motion", {_discrete_, _keyword_, {_no_preference_, _reduce_}}        },
+        {"prefers-color-scheme",   {_discrete_, _keyword_, {_light_, _dark_}}                  },
+        {"hover",                  {_discrete_, _keyword_, {_none_, _hover_}}                  },
+        {"any-hover",              {_discrete_, _keyword_, {_none_, _hover_}}                  },
+        {"pointer",                {_discrete_, _keyword_, {_none_, _coarse_, _fine_}}         },
+        {"any-pointer",            {_discrete_, _keyword_, {_none_, _coarse_, _fine_}}         },
     };
 
     bool convert_units(const mf_info& mfi, css_token val[2], const std::shared_ptr<document>& doc)

@@ -238,7 +238,8 @@ impl Editor {
         let body = editor_body_rect(content);
         let vp_h = (body.h - TEXT_PAD_Y * 2).max(line_h) as f32;
         let total_h = (self.lines.len() as i32 * line_h) as f32;
-        self.scroll.set_bounds(vp_h, total_h, scrollbar_track(content));
+        self.scroll
+            .set_bounds(vp_h, total_h, scrollbar_track(content));
     }
 
     fn ensure_cursor_visible(&mut self, content: Rect, line_h: i32) {
@@ -296,7 +297,11 @@ fn hit_text_cursor(
     my: i32,
 ) -> Option<(usize, usize)> {
     let body = editor_body_rect(content);
-    if my < body.y || my >= body.bottom() || mx < content.x || mx >= content.right() - SCROLLBAR_W - 2 {
+    if my < body.y
+        || my >= body.bottom()
+        || mx < content.x
+        || mx >= content.right() - SCROLLBAR_W - 2
+    {
         return None;
     }
     let scroll_px = editor.scroll.offset_i32().max(0);
@@ -742,12 +747,18 @@ fn draw_editor(
                 let tail = &line[byte_idx..];
                 let mut caret_x = text_x;
                 if !head.is_empty() {
-                    caret_x += text.draw(c, head, text_x, baseline, font_px, theme.text, Face::Mono);
+                    caret_x +=
+                        text.draw(c, head, text_x, baseline, font_px, theme.text, Face::Mono);
                 }
                 if !ime_preedit.is_empty() {
                     let pre_w = text.measure(ime_preedit, font_px, Face::Mono);
                     c.fill_alpha(
-                        Rect::new(caret_x.floor() as i32, ly + 2, pre_w.ceil() as i32 + 2, line_h - 4),
+                        Rect::new(
+                            caret_x.floor() as i32,
+                            ly + 2,
+                            pre_w.ceil() as i32 + 2,
+                            line_h - 4,
+                        ),
                         theme.accent,
                         0.16,
                     );

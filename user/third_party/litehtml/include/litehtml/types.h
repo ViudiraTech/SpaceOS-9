@@ -635,18 +635,26 @@ namespace litehtml
         int monochrome;  // The number of bits per pixel in a monochrome frame buffer. If the device is not a monochrome
                          // device, the output device value will be 0.
         pixel_t resolution; // The resolution of the output device (in DPI)
+        bool    prefers_reduced_motion;
+        bool    prefers_dark_color_scheme;
+        bool    can_hover;
+        bool    fine_pointer;
 
         media_features()
         {
-            type          = media_type_unknown;
-            width         = 0;
-            height        = 0;
-            device_width  = 0;
-            device_height = 0;
-            color         = 0;
-            color_index   = 0;
-            monochrome    = 0;
-            resolution    = 0;
+            type                      = media_type_unknown;
+            width                     = 0;
+            height                    = 0;
+            device_width              = 0;
+            device_height             = 0;
+            color                     = 0;
+            color_index               = 0;
+            monochrome                = 0;
+            resolution                = 0;
+            prefers_reduced_motion    = false;
+            prefers_dark_color_scheme = false;
+            can_hover                 = true;
+            fine_pointer              = true;
         }
     };
 

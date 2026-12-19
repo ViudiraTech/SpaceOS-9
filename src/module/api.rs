@@ -29,7 +29,7 @@ const ALLOC_MAGIC: u64 = 0x5350_4b4d_414c_4c4f; // "SPKMALLO"
 const MAX_ALLOC: usize = 256 * 1024 * 1024;
 
 static CURRENT_NAME: SpinLock<[u8; 64]> = SpinLock::new([0; 64]);
-static RELEASE_C: [u8; 8] = *b"3.0-spk\0";
+static RELEASE_C: [u8; 8] = *b"6.0-spk\0";
 
 pub struct Export {
     pub name: &'static str,
@@ -82,6 +82,7 @@ pub static EXPORTS: &[Export] = &[
         "spk_eth_type_trans",
         crate::net::module_api::spk_eth_type_trans
     ),
+    export!("spk_firmware_read", crate::module::hw::spk_firmware_read),
     export!("spk_free_irq", crate::module::hw::spk_free_irq),
     export!("spk_get_cpu", spk_get_cpu),
     export!("spk_getpid", spk_getpid),
@@ -186,6 +187,7 @@ pub static EXPORTS: &[Export] = &[
         "spk_pci_enable_msix",
         crate::module::hw::spk_pci_enable_msix
     ),
+    export!("spk_pci_bdf", crate::module::hw::spk_pci_bdf),
     export!("spk_pci_irq_line", crate::module::hw::spk_pci_irq_line),
     export!(
         "spk_pci_read_config_byte",
@@ -308,6 +310,14 @@ pub static EXPORTS: &[Export] = &[
     export!("spk_mutex_free", crate::hal::sync::spk_mutex_free),
     export!("spk_mutex_lock", crate::hal::sync::spk_mutex_lock),
     export!("spk_mutex_unlock", crate::hal::sync::spk_mutex_unlock),
+    export!(
+        "spk_nouveau_register",
+        crate::module::nouveau::spk_nouveau_register
+    ),
+    export!(
+        "spk_nouveau_unregister",
+        crate::module::nouveau::spk_nouveau_unregister
+    ),
     export!(
         "spk_wait_for_completion_timeout",
         crate::hal::sync::spk_wait_for_completion_timeout

@@ -68,6 +68,29 @@ fn decode_object(device: &Device, id: u32) -> Option<(usize, u32)> {
     Some((pipe, kind))
 }
 
+/// Whether `id` is a valid KMS object that may be leased (`DRM_IOCTL_MODE_CREATE_LEASE`):
+/// CRTCs, connectors and planes (Linux `drm_mode_object_lease_required`).
+pub(crate) fn is_leasable_object(device: &Device, id: u32) -> bool {
+    matches!(
+        decode_object(device, id),
+        Some((_, KIND_CONNECTOR | KIND_CRTC | KIND_PRIMARY | KIND_CURSOR))
+    )
+}
+
+/// All leasable object IDs on `device` (connectors, CRTCs, planes).
+pub(crate) fn all_leasable_objects(device: &Device) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for (pipe, info) in device.config.pipes.iter().enumerate() {
+        ids.push(object_id(pipe, KIND_CONNECTOR));
+        ids.push(object_id(pipe, KIND_CRTC));
+        ids.push(object_id(pipe, KIND_PRIMARY));
+        if info.cursor.is_some() {
+            ids.push(object_id(pipe, KIND_CURSOR));
+        }
+    }
+    ids
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
 enum Prop {
@@ -329,6 +352,7 @@ pub(crate) struct Config {
 pub(crate) struct State {
     config: Config,
     cursor_hot: Vec<(i32, i32)>,
+    cursor_fb: Vec<u32>,
     pub(crate) blobs: BTreeMap<u32, Arc<Blob>>,
     next_blob: u32,
     pub(crate) fbs: BTreeMap<u32, Arc<Framebuffer>>,
@@ -378,6 +402,7 @@ impl State {
                 connectors: vec![ConnectorState::default(); pipes],
             },
             cursor_hot: vec![(0, 0); pipes],
+            cursor_fb: vec![0; pipes],
             blobs: BTreeMap::new(),
             next_blob: 0x1_0000,
             fbs: BTreeMap::new(),
@@ -752,15 +777,15 @@ fn damage_for(old: &PlaneState, new: &PlaneState, full: bool) -> Vec<Rect> {
 
 /// Install one sync_file fd per OUT_FENCE_PTR and store it to user memory;
 /// on failure every fd made so far is closed and its pointer reset to -1.
-fn create_out_fences(config: &Config) -> Result<Vec<(u32, u64, Arc<Fence>)>, VfsError> {
-    let mut made: Vec<(u32, u64, Arc<Fence>)> = Vec::new();
-    let undo = |made: &[(u32, u64, Arc<Fence>)]| {
-        for (fd, pointer, _) in made {
+fn create_out_fences(config: &Config) -> Result<Vec<(usize, u32, u64, Arc<Fence>)>, VfsError> {
+    let mut made: Vec<(usize, u32, u64, Arc<Fence>)> = Vec::new();
+    let undo = |made: &[(usize, u32, u64, Arc<Fence>)]| {
+        for (_, fd, pointer, _) in made {
             syncobj::close_fd(*fd);
             let _ = uaccess::write_value(*pointer, &-1i32);
         }
     };
-    for crtc in &config.crtcs {
+    for (pipe, crtc) in config.crtcs.iter().enumerate() {
         if crtc.out_fence == 0 {
             continue;
         }
@@ -780,7 +805,7 @@ fn create_out_fences(config: &Config) -> Result<Vec<(u32, u64, Arc<Fence>)>, Vfs
             undo(&made);
             return Err(error);
         }
-        made.push((fd, crtc.out_fence, fence));
+        made.push((pipe, fd, crtc.out_fence, fence));
     }
     Ok(made)
 }
@@ -926,14 +951,18 @@ fn commit_locked(
         }
         Ok(())
     })();
-    for (fd, pointer, fence) in out_fences {
-        fence.complete(if programmed.is_ok() { 1 } else { -5 });
-        if programmed.is_err() {
+    if let Err(error) = programmed {
+        for (_, fd, pointer, fence) in out_fences {
+            fence.complete(-5);
             syncobj::close_fd(fd);
             let _ = uaccess::write_value(pointer, &-1i32);
         }
+        return Err(error);
     }
-    programmed?;
+    let mut pipe_fences: Vec<Option<Arc<Fence>>> = vec![None; pipes];
+    for (pipe, _, _, fence) in out_fences {
+        pipe_fences[pipe] = Some(fence);
+    }
     let mut new = new;
     for plane in &mut new.planes {
         plane.in_fence = None;
@@ -953,11 +982,23 @@ fn commit_locked(
     let event = flags & ATOMIC_PAGE_FLIP_EVENT != 0;
     let mut waits = Vec::new();
     for pipe in (0..pipes).filter(|&p| touched[p]) {
+        let out_fence = pipe_fences[pipe].take();
         if device.kms.lock().active(pipe) {
-            let target =
-                super::vblank::queue_flip(device, pipe, event.then_some((file, user_data)));
+            // Signal OUT_FENCE_PTR together with FLIP_COMPLETE at vblank,
+            // matching Linux drm_atomic_uapi / drm_crtc_send_vblank_event.
+            let target = super::vblank::queue_flip(
+                device,
+                pipe,
+                event.then_some((file, user_data)),
+                out_fence,
+            );
             waits.push((pipe, target));
+        } else if let Some(fence) = out_fence {
+            fence.complete(1);
         }
+    }
+    for fence in pipe_fences.into_iter().flatten() {
+        fence.complete(1);
     }
     if flags & ATOMIC_NONBLOCK == 0 {
         // Blocking commits return once the update is on screen (flip_done).
@@ -1591,6 +1632,7 @@ pub(crate) fn cursor(c: &Caller, arg: &mut Ioctl, v2: bool) -> Result<(), VfsErr
     let plane = object_id(pipe, KIND_CURSOR);
     let crtc = object_id(pipe, KIND_CRTC);
     let mut changes = Vec::new();
+    let mut new_cursor_fb: Option<u32> = None;
     if flags & CURSOR_BO != 0 {
         let handle = arg.u32(24);
         let fb = if handle == 0 {
@@ -1602,6 +1644,7 @@ pub(crate) fn cursor(c: &Caller, arg: &mut Ioctl, v2: bool) -> Result<(), VfsErr
             }
             add_fb(c, w, h, super::fourcc::ARGB8888, handle, w * 4, 0)?
         };
+        new_cursor_fb = Some(fb);
         if v2 {
             c.device.kms.lock().cursor_hot[pipe] = (arg.i32(28), arg.i32(32));
         }
@@ -1655,7 +1698,19 @@ pub(crate) fn cursor(c: &Caller, arg: &mut Ioctl, v2: bool) -> Result<(), VfsErr
             value: arg.i32(12) as i64 as u64,
         });
     }
-    commit(c.device, c.file, &changes, ATOMIC_NONBLOCK, 0)
+    let result = commit(c.device, c.file, &changes, ATOMIC_NONBLOCK, 0);
+    if let Some(fb) = new_cursor_fb {
+        let mut state = c.device.kms.lock();
+        if result.is_ok() {
+            let prev = core::mem::replace(&mut state.cursor_fb[pipe], fb);
+            if prev != 0 && prev != fb {
+                state.fbs.remove(&prev);
+            }
+        } else if fb != 0 {
+            state.fbs.remove(&fb);
+        }
+    }
+    result
 }
 
 /// OBJ_SETPROPERTY / legacy connector SETPROPERTY (DPMS maps to ACTIVE).

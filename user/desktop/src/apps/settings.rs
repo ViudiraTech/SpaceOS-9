@@ -311,6 +311,13 @@ pub const SETTING_ITEMS: &[SettingSearchItem] = &[
     SettingSearchItem {
         page: Page::Display,
         category: "显示",
+        title: "3D 硬件加速与图形渲染器",
+        subtitle: "查看 VirtIO-GPU VirGL 3D 加速、OpenGL 版本与满血版 Aero 状态",
+        keywords: "3d gpu virgl opengl accel aero graphics 加速 显卡 渲染 毛玻璃",
+    },
+    SettingSearchItem {
+        page: Page::Display,
+        category: "显示",
         title: "屏幕分辨率",
         subtitle: "通过 RandR 调整显示分辨率 (1024x768 - 1920x1080)",
         keywords: "display resolution xrandr 分辨率 显示器 屏幕",
@@ -607,6 +614,7 @@ enum HitTarget {
     Clock24h,
     ClockSeconds,
     ClockShowDate,
+    ClockNtp,
     Timezone(usize),
     FactoryReset,
     LogFilter(usize),
@@ -648,11 +656,156 @@ struct LogViewerState {
     uptime_str: String,
 }
 
+/// The last `limit` journal entries of this boot as field maps, from
+/// `journalctl --output=json` (one flat JSON object per line).
+fn journal_records(limit: usize) -> Vec<std::collections::HashMap<String, String>> {
+    let Ok(output) = Command::new("/usr/bin/journalctl")
+        .args(["--boot", "--output=json", "--no-pager", "--quiet"])
+        .arg(format!("--lines={limit}"))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(parse_journal_json)
+        .collect()
+}
+
+/// Parse one journalctl JSON object. Values are strings, `null`, numbers,
+/// byte arrays (fields that are not valid UTF-8) or arrays of strings (a
+/// field set more than once, of which the first is kept).
+fn parse_journal_json(line: &str) -> Option<std::collections::HashMap<String, String>> {
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        at: usize,
+    }
+    impl Parser<'_> {
+        fn skip_space(&mut self) {
+            while self.bytes.get(self.at).is_some_and(|b| b.is_ascii_whitespace()) {
+                self.at += 1;
+            }
+        }
+        fn eat(&mut self, byte: u8) -> Option<()> {
+            self.skip_space();
+            (self.bytes.get(self.at) == Some(&byte)).then(|| self.at += 1)
+        }
+        fn hex4(&mut self) -> Option<u32> {
+            let digits = std::str::from_utf8(self.bytes.get(self.at..self.at + 4)?).ok()?;
+            self.at += 4;
+            u32::from_str_radix(digits, 16).ok()
+        }
+        fn string(&mut self) -> Option<String> {
+            self.eat(b'"')?;
+            let mut out = Vec::new();
+            loop {
+                let byte = *self.bytes.get(self.at)?;
+                self.at += 1;
+                match byte {
+                    b'"' => return Some(String::from_utf8_lossy(&out).into_owned()),
+                    b'\\' => {
+                        let escaped = *self.bytes.get(self.at)?;
+                        self.at += 1;
+                        let ch = match escaped {
+                            b'n' => '\n',
+                            b'r' => '\r',
+                            b't' => '\t',
+                            b'b' => '\u{8}',
+                            b'f' => '\u{c}',
+                            b'u' => {
+                                let high = self.hex4()?;
+                                let code = if (0xd800..0xdc00).contains(&high)
+                                    && self.bytes.get(self.at..self.at + 2) == Some(b"\\u")
+                                {
+                                    self.at += 2;
+                                    let low = self.hex4()?;
+                                    0x10000 + ((high - 0xd800) << 10) + (low.wrapping_sub(0xdc00) & 0x3ff)
+                                } else {
+                                    high
+                                };
+                                char::from_u32(code).unwrap_or('\u{fffd}')
+                            }
+                            other => other as char,
+                        };
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    other => out.push(other),
+                }
+            }
+        }
+        fn scalar(&mut self) -> Option<String> {
+            self.skip_space();
+            let start = self.at;
+            while self
+                .bytes
+                .get(self.at)
+                .is_some_and(|b| !matches!(b, b',' | b']' | b'}') && !b.is_ascii_whitespace())
+            {
+                self.at += 1;
+            }
+            let text = std::str::from_utf8(&self.bytes[start..self.at]).ok()?;
+            Some(if text == "null" { String::new() } else { text.to_string() })
+        }
+        fn value(&mut self) -> Option<String> {
+            self.skip_space();
+            match self.bytes.get(self.at)? {
+                b'"' => self.string(),
+                b'[' => {
+                    self.at += 1;
+                    let mut bytes = Vec::new();
+                    let mut first = None;
+                    loop {
+                        self.skip_space();
+                        if self.eat(b']').is_some() {
+                            break;
+                        }
+                        let item = self.value()?;
+                        match item.parse::<u8>() {
+                            Ok(byte) if first.is_none() => bytes.push(byte),
+                            _ => {
+                                first.get_or_insert(item);
+                            }
+                        }
+                        self.skip_space();
+                        if self.eat(b',').is_none() {
+                            self.eat(b']')?;
+                            break;
+                        }
+                    }
+                    Some(first.unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()))
+                }
+                _ => self.scalar(),
+            }
+        }
+    }
+    let mut parser = Parser {
+        bytes: line.as_bytes(),
+        at: 0,
+    };
+    parser.eat(b'{')?;
+    let mut fields = std::collections::HashMap::new();
+    if parser.eat(b'}').is_some() {
+        return Some(fields);
+    }
+    loop {
+        let key = parser.string()?;
+        parser.eat(b':')?;
+        let value = parser.value()?;
+        fields.insert(key, value);
+        if parser.eat(b',').is_none() {
+            parser.eat(b'}')?;
+            return Some(fields);
+        }
+    }
+}
+
 impl LogViewerState {
     fn load() -> Self {
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::Read;
         use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::net::UnixStream;
 
         let mut entries = Vec::new();
 
@@ -695,46 +848,37 @@ impl LogViewerState {
             }
         }
 
-        // 2. Query journal daemon if active
-        if let Ok(mut stream) = UnixStream::connect("/run/systemd/journal/query.sock") {
-            let _ = stream.write_all(b"QUERY limit=2000\n");
-            let reader = BufReader::new(stream);
-            for line in reader.lines().flatten() {
-                if line == "END" {
-                    break;
-                }
-                if let Some(rest) = line.strip_prefix("ENTRY|") {
-                    let parts: Vec<&str> = rest.split('|').collect();
-                    if parts.len() >= 13 {
-                        let seq: u64 = parts[0].parse().unwrap_or(0);
-                        let mono_us: u64 = parts[2].parse().unwrap_or(0);
-                        let prio: u8 = parts[3].parse().unwrap_or(6);
-                        let unit = parts[9].to_string();
-                        let comm = parts[10].to_string();
-                        let ident = parts[11].to_string();
-                        let msg = parts[12].replace("\\n", " ").replace("\\r", "");
-                        let tag = if !ident.is_empty() {
-                            ident
-                        } else if !comm.is_empty() {
-                            comm
-                        } else {
-                            unit.clone()
-                        };
-
-                        if unit == "kernel" && entries.iter().any(|e| e.mono_us == mono_us) {
-                            continue;
-                        }
-                        entries.push(SystemLogEntry {
-                            seq,
-                            mono_us,
-                            prio,
-                            unit,
-                            tag,
-                            message: msg,
-                        });
-                    }
-                }
+        // 2. systemd-journald, through journalctl's JSON output (the stable
+        //    interface journald offers; members of wheel may read it).
+        for record in journal_records(2000) {
+            let field = |key: &str| record.get(key).cloned().unwrap_or_default();
+            let mono_us: u64 = field("__MONOTONIC_TIMESTAMP").parse().unwrap_or(0);
+            let unit = if field("_TRANSPORT") == "kernel" {
+                "kernel".to_string()
+            } else {
+                field("_SYSTEMD_UNIT")
+            };
+            // /dev/kmsg already supplied the kernel's own records.
+            if unit == "kernel" && entries.iter().any(|e| e.mono_us == mono_us) {
+                continue;
             }
+            let ident = field("SYSLOG_IDENTIFIER");
+            let comm = field("_COMM");
+            let tag = if !ident.is_empty() {
+                ident
+            } else if !comm.is_empty() {
+                comm
+            } else {
+                unit.clone()
+            };
+            entries.push(SystemLogEntry {
+                seq: field("__SEQNUM").parse().unwrap_or(0),
+                mono_us,
+                prio: field("PRIORITY").parse().unwrap_or(6),
+                unit,
+                tag,
+                message: field("MESSAGE").replace(['\n', '\r'], " "),
+            });
         }
 
         entries.sort_by_key(|e| e.mono_us);
@@ -1317,7 +1461,11 @@ fn paginate_theme_gallery(
 }
 
 fn gallery_cols_for_card_w(card_w: i32) -> i32 {
-    if card_w >= 620 { 3 } else { 2 }
+    if card_w >= 620 {
+        3
+    } else {
+        2
+    }
 }
 
 /// Reusable System Settings UI state shared between `spui settings` and Start Screen `设置中心`.
@@ -1330,6 +1478,7 @@ pub struct SettingsState {
     hits: Vec<HitBox>,
     status: String,
     screen_size: (u16, u16),
+    gpu_info: crate::gpu3d::Gpu3dInfo,
     sound_card: String,
     last_clock_preview: String,
     external_themes: Vec<crate::theme::InstalledThemeInfo>,
@@ -1374,6 +1523,7 @@ impl SettingsState {
             hits: Vec::with_capacity(64),
             status: String::new(),
             screen_size: host.root_resolution(),
+            gpu_info: crate::gpu3d::probe_status(),
             sound_card: crate::sound::detected_card_name(),
             last_clock_preview: String::new(),
             external_themes,
@@ -1417,7 +1567,11 @@ impl SettingsState {
                     self.thumbnails_loaded = true;
                 }
             }
-            Page::Display => self.screen_size = host.root_resolution(),
+            Page::Display => {
+                self.screen_size = host.root_resolution();
+                self.gpu_info = crate::gpu3d::probe_status();
+            }
+            Page::Windows => self.gpu_info = crate::gpu3d::probe_status(),
             Page::Network => self.net_state.refresh(),
             Page::Sound => self.sound_card = crate::sound::detected_card_name(),
             _ => {}
@@ -1470,6 +1624,7 @@ impl SettingsState {
         let cfg = host.config();
         apply_local_timezone(&cfg.timezone);
         self.screen_size = host.root_resolution();
+        self.gpu_info = crate::gpu3d::probe_status();
         self.sound_card = crate::sound::detected_card_name();
         self.external_themes = crate::theme::discover_installed_themes();
         self.last_themes_fp = crate::theme::installed_themes_fingerprint();
@@ -1922,18 +2077,10 @@ impl SettingsState {
                         ),
                     );
                     if let Some(sz) = pack.panel_size {
-                        host.set_config_property(
-                            "panel",
-                            "/size",
-                            Value::Int(sz as i64),
-                        );
+                        host.set_config_property("panel", "/size", Value::Int(sz as i64));
                     }
                     if let Some(fs) = pack.start_fullscreen {
-                        host.set_config_property(
-                            "panel",
-                            "/start-fullscreen",
-                            Value::Bool(fs),
-                        );
+                        host.set_config_property("panel", "/start-fullscreen", Value::Bool(fs));
                     }
                     host.set_config_property(
                         "wm",
@@ -1969,7 +2116,10 @@ impl SettingsState {
             HitTarget::FontRole(role) => {
                 let (property, current) = match role {
                     0 => ("/ui-family", host.config().font_ui_family.clone()),
-                    1 => ("/document-family", host.config().font_document_family.clone()),
+                    1 => (
+                        "/document-family",
+                        host.config().font_document_family.clone(),
+                    ),
                     _ => ("/monospace-family", host.config().font_mono_family.clone()),
                 };
                 let next = next_font_family(&current);
@@ -2339,11 +2489,7 @@ impl SettingsState {
             }
             HitTarget::ImeLayout(i) => {
                 let layout = if i == 1 { "vertical" } else { "horizontal" };
-                host.set_config_property(
-                    "input",
-                    "/ime/layout",
-                    Value::String(layout.to_string()),
-                );
+                host.set_config_property("input", "/ime/layout", Value::String(layout.to_string()));
             }
             HitTarget::ImePageSize(i) => {
                 if let Some(&(ps, _)) = IME_PAGE_SIZES.get(i) {
@@ -2352,11 +2498,7 @@ impl SettingsState {
             }
             HitTarget::ImeToggleKey(i) => {
                 let tk = if i == 1 { "ctrl-space" } else { "shift" };
-                host.set_config_property(
-                    "input",
-                    "/ime/toggle-key",
-                    Value::String(tk.to_string()),
-                );
+                host.set_config_property("input", "/ime/toggle-key", Value::String(tk.to_string()));
             }
             HitTarget::ImeFuzzyPinyin => {
                 let next = !host.config().ime_fuzzy_pinyin;
@@ -2433,6 +2575,11 @@ impl SettingsState {
             HitTarget::ClockShowDate => {
                 let next = !host.config().clock_show_date;
                 host.set_config_property("datetime", "/clock-show-date", Value::Bool(next));
+            }
+            HitTarget::ClockNtp => {
+                // uxconfd applies this through systemd-timedated.
+                let next = !host.config().ntp;
+                host.set_config_property("datetime", "/ntp", Value::Bool(next));
             }
             HitTarget::Timezone(i) => {
                 let (tz_id, _) = TIMEZONES[i];
@@ -2762,10 +2909,7 @@ fn draw_theme_mini_preview(
                     Rect::new(win_m.x + 3, win_m.y + 9, win_m.w - 6, (win_m.h - 12).max(4)),
                     0xf4f8fc,
                 );
-                canvas.fill(
-                    Rect::new(win_m.right() - 12, win_m.y + 2, 9, 4),
-                    0xd94336,
-                );
+                canvas.fill(Rect::new(win_m.right() - 12, win_m.y + 2, 9, 4), 0xd94336);
                 canvas.fill_gradient_v(
                     Rect::new(mini.x + 1, mini.bottom() - 9, mini.w - 2, 8),
                     0x2d6699,
@@ -2810,10 +2954,7 @@ fn draw_theme_mini_preview(
                     Rect::new(mini.x + 1, mini.bottom() - 9, mini.w - 2, 8),
                     0xc0c0c0,
                 );
-                canvas.fill(
-                    Rect::new(mini.x + 3, mini.bottom() - 7, 16, 5),
-                    0xdfdfdf,
-                );
+                canvas.fill(Rect::new(mini.x + 3, mini.bottom() - 7, 16, 5), 0xdfdfdf);
                 canvas.bevel_1px(mini, 0x808080, 0xffffff);
             }
         },
@@ -2843,7 +2984,10 @@ fn draw_theme_mini_preview(
                 0.55,
             );
             if left_btns {
-                for (di, col) in [pv.close_btn, pv.min_btn, pv.max_btn].into_iter().enumerate() {
+                for (di, col) in [pv.close_btn, pv.min_btn, pv.max_btn]
+                    .into_iter()
+                    .enumerate()
+                {
                     canvas.rounded_rect(
                         Rect::new(win_m.x + 4 + di as i32 * 6, win_m.y + 3, 4, 4),
                         2,
@@ -2860,7 +3004,11 @@ fn draw_theme_mini_preview(
                 );
             }
 
-            let tb_y = if top_panel { mini.y + 1 } else { mini.bottom() - 9 };
+            let tb_y = if top_panel {
+                mini.y + 1
+            } else {
+                mini.bottom() - 9
+            };
             let tb_m = Rect::new(mini.x + 1, tb_y, mini.w - 2, 8);
             canvas.vertical_gradient(tb_m, pv.taskbar_top, pv.taskbar_bottom);
             canvas.fill_alpha(
@@ -2870,19 +3018,24 @@ fn draw_theme_mini_preview(
                     tb_m.w,
                     1,
                 ),
-                if top_panel { pv.window_border } else { 0xffffff },
+                if top_panel {
+                    pv.window_border
+                } else {
+                    0xffffff
+                },
                 0.40,
             );
             canvas.rounded_rect_corners(
                 Rect::new(tb_m.x, tb_m.y, 20, tb_m.h),
-                if top_panel { [0, 0, 0, 0] } else { [0, 4, 4, 0] },
+                if top_panel {
+                    [0, 0, 0, 0]
+                } else {
+                    [0, 4, 4, 0]
+                },
                 pv.start_btn,
                 1.0,
             );
-            canvas.fill(
-                Rect::new(tb_m.right() - 16, tb_m.y, 16, tb_m.h),
-                pv.tray_bg,
-            );
+            canvas.fill(Rect::new(tb_m.right() - 16, tb_m.y, 16, tb_m.h), pv.tray_bg);
             canvas.rounded_border(mini, 4, theme.panel_border, 1.0, 1);
         }
     }
@@ -2908,7 +3061,11 @@ impl SettingsState {
 
         let ctrl_r = theme.radius_control();
         canvas.fill(bounds, theme.window);
-        ui::sidebar_surface(canvas, theme, Rect::new(bounds.x, bounds.y, sidebar_w, bounds.h));
+        ui::sidebar_surface(
+            canvas,
+            theme,
+            Rect::new(bounds.x, bounds.y, sidebar_w, bounds.h),
+        );
         let nav_title = match style {
             SettingsRenderStyle::Classic => "系统设置",
             SettingsRenderStyle::Xj380 => "控制分类 / SETTINGS",
@@ -3067,6 +3224,7 @@ impl SettingsState {
         let wallpapers = &self.wallpapers;
         let thumbnails = &self.thumbnails;
         let screen_size = self.screen_size;
+        let gpu_info = &self.gpu_info;
         let sound_card = self.sound_card.as_str();
         let sys_info = &self.sys_info;
         let log_state = &self.log_state;
@@ -3943,7 +4101,7 @@ impl SettingsState {
                         card_w,
                         y,
                         "启用有线网络",
-                        "由 systemg 托管的 NetworkManager 服务自动维护链路、DHCP 与路由",
+                        "由 systemd 托管的 NetworkManager 服务自动维护链路、DHCP 与路由",
                         cfg.net_enabled,
                         HitTarget::NetEnabled,
                         hover,
@@ -4416,6 +4574,11 @@ impl SettingsState {
                         CompositorQuality::Balanced => 1,
                         CompositorQuality::Fast => 2,
                     };
+                    let qual_sub = if gpu_info.active {
+                        "已启用 3D 硬件加速：当前自动锁定满血版 Aero（仅在软件渲染时生效）"
+                    } else {
+                        "高画质：全实时毛玻璃；均衡：拖拽期轻采样；极速：QEMU/低配流畅优先"
+                    };
                     draw_segmented_row(
                         canvas,
                         text,
@@ -4426,7 +4589,7 @@ impl SettingsState {
                         card_w,
                         y,
                         "窗口合成性能模式",
-                        "高画质：全实时毛玻璃；均衡：拖拽期轻采样；极速：QEMU/低配流畅优先",
+                        qual_sub,
                         240,
                         &["高画质", "均衡", "极速"],
                         qual_idx,
@@ -4492,6 +4655,73 @@ impl SettingsState {
                         Face::Ui,
                     );
                     y = c1.bottom() + 16;
+
+                    y = draw_section_heading(canvas, text, theme, content_x, y, "图形与 3D 加速");
+                    let cg = Rect::new(content_x, y, card_w, ROW_H * 2);
+                    ui::card(canvas, theme, cg);
+                    let accel_sub = if gpu_info.hw_capable {
+                        format!("{} · {}", gpu_info.backend, gpu_info.gl_version)
+                    } else {
+                        gpu_info.backend.clone()
+                    };
+                    draw_row_labels(
+                        canvas,
+                        text,
+                        theme,
+                        content_x,
+                        y,
+                        (card_w - 190).max(160),
+                        "3D 硬件加速",
+                        &accel_sub,
+                    );
+                    let accel_badge = if gpu_info.active {
+                        "已启用 · 满血 Aero"
+                    } else if gpu_info.hw_capable {
+                        "硬件就绪 · 回退 CPU"
+                    } else {
+                        "未启用 · 软件渲染"
+                    };
+                    text.draw_right(
+                        canvas,
+                        accel_badge,
+                        (content_x + card_w - 16) as f32,
+                        (y + 33) as f32,
+                        11.5,
+                        if gpu_info.active {
+                            theme.accent
+                        } else {
+                            theme.text_dim
+                        },
+                        Face::Bold,
+                    );
+                    draw_row_divider(canvas, theme, content_x, card_w, y + ROW_H);
+
+                    let ren_sub = format!("{} · {}", gpu_info.renderer, gpu_info.features);
+                    draw_row_labels(
+                        canvas,
+                        text,
+                        theme,
+                        content_x,
+                        y + ROW_H,
+                        (card_w - 190).max(160),
+                        "图形渲染器",
+                        &ren_sub,
+                    );
+                    let ren_right = if gpu_info.max_tex_size > 0 {
+                        format!("{} · 纹理 {}", gpu_info.driver, gpu_info.max_tex_size)
+                    } else {
+                        gpu_info.driver.clone()
+                    };
+                    text.draw_right(
+                        canvas,
+                        &ren_right,
+                        (content_x + card_w - 16) as f32,
+                        (y + ROW_H + 33) as f32,
+                        11.0,
+                        theme.text_dim,
+                        Face::Ui,
+                    );
+                    y += cg.h + 16;
 
                     y = draw_section_heading(canvas, text, theme, content_x, y, "分辨率");
                     let c2 = Rect::new(content_x, y, card_w, 118);
@@ -5269,7 +5499,7 @@ impl SettingsState {
                     y = hero.bottom() + 16;
 
                     y = draw_section_heading(canvas, text, theme, content_x, y, "时钟格式");
-                    let c1 = Rect::new(content_x, y, card_w, ROW_H * 3);
+                    let c1 = Rect::new(content_x, y, card_w, ROW_H * 4);
                     ui::card(canvas, theme, c1);
                     draw_toggle_row(
                         canvas,
@@ -5316,6 +5546,22 @@ impl SettingsState {
                         "在桌面面板右侧时钟旁同时显示月日与星期",
                         cfg.clock_show_date,
                         HitTarget::ClockShowDate,
+                        hover,
+                    );
+                    draw_row_divider(canvas, theme, content_x, card_w, y + ROW_H * 3);
+                    draw_toggle_row(
+                        canvas,
+                        text,
+                        theme,
+                        viewport,
+                        hits,
+                        content_x,
+                        card_w,
+                        y + ROW_H * 3,
+                        "自动同步时间",
+                        "由 systemd-timesyncd 与网络时间服务器同步系统时钟",
+                        cfg.ntp,
+                        HitTarget::ClockNtp,
                         hover,
                     );
                     y += c1.h + 16;
@@ -6034,6 +6280,19 @@ mod tests {
         assert!(hits.iter().any(|item| item.page == Page::DesktopPanel));
         let net_hits = search_settings("DHCP");
         assert!(net_hits.iter().any(|item| item.page == Page::Network));
+    }
+
+    #[test]
+    fn journal_json_lines_parse_into_fields() {
+        let line = r#"{"__MONOTONIC_TIMESTAMP":"1234","PRIORITY":"3","_SYSTEMD_UNIT":"ddm.service","MESSAGE":"Xorg \"started\" \u00e9","_TRANSPORT":"stdout","BIN":[104,105],"MULTI":["a","b"],"NIL":null}"#;
+        let fields = parse_journal_json(line).expect("valid journal JSON");
+        assert_eq!(fields["__MONOTONIC_TIMESTAMP"], "1234");
+        assert_eq!(fields["_SYSTEMD_UNIT"], "ddm.service");
+        assert_eq!(fields["MESSAGE"], "Xorg \"started\" \u{e9}");
+        assert_eq!(fields["BIN"], "hi");
+        assert_eq!(fields["MULTI"], "a");
+        assert_eq!(fields["NIL"], "");
+        assert!(parse_journal_json("not json").is_none());
     }
 
     #[test]

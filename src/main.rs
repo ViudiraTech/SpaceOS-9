@@ -79,6 +79,7 @@ pub extern "C" fn kmain() -> ! {
     time::init();
     random::init();
     tty::init();
+    tty::boot_step_done(tty::BootStep::Console);
     kinfo!("SpaceKernel: Limine entry");
     kinfo!("{}", spk::banner());
     let cpu = cpuid::info().expect("CPU discovery required");
@@ -129,6 +130,7 @@ pub extern "C" fn kmain() -> ! {
         boot::dtb_address()
     );
     hardware::report();
+    tty::boot_step_begin(tty::BootStep::Interrupts);
     #[cfg(target_arch = "x86_64")]
     let interrupt_ready = match arch::apic::init_bsp() {
         Ok(()) => true,
@@ -156,8 +158,15 @@ pub extern "C" fn kmain() -> ! {
             false
         }
     };
+    if interrupt_ready {
+        tty::boot_step_done(tty::BootStep::Interrupts);
+    } else {
+        tty::boot_step_fail(tty::BootStep::Interrupts);
+    }
+    tty::boot_step_begin(tty::BootStep::Pci);
     match pci::init() {
         Ok(count) => {
+            tty::boot_step_done(tty::BootStep::Pci);
             kinfo!(
                 "PCI: discovered {} functions in {} ECAM windows",
                 count,
@@ -175,39 +184,68 @@ pub extern "C" fn kmain() -> ! {
                 );
             }
         }
-        Err(error) => kwarn!("PCI discovery unavailable: {error:?}"),
+        Err(error) => {
+            tty::boot_step_fail(tty::BootStep::Pci);
+            kwarn!("PCI discovery unavailable: {error:?}");
+        }
     }
 
     assert!(interrupt_ready, "scheduler requires interrupt controller");
+    use tty::BootStep;
+    let step = |step: BootStep, run: &mut dyn FnMut()| {
+        tty::boot_step_begin(step);
+        run();
+        tty::boot_step_done(step);
+    };
     arch::serial_enable_irq();
-    hardware::ps2::init();
-    block::init();
-    vfs::init();
-    net::init();
-    #[cfg(feature = "modules")]
-    module::init();
-    #[cfg(feature = "sound")]
-    sound::init();
-    drm::virtio::init();
-    input::init();
+    step(BootStep::Platform, &mut || {
+        hardware::ps2::init();
+        hardware::acpi::power::init();
+    });
+    step(BootStep::Block, &mut || block::init());
+    step(BootStep::Vfs, &mut || vfs::init());
+    step(BootStep::Network, &mut || net::init());
+    step(BootStep::Modules, &mut || {
+        #[cfg(feature = "modules")]
+        module::init();
+    });
+    step(BootStep::Sound, &mut || {
+        #[cfg(feature = "sound")]
+        sound::init();
+    });
+    step(BootStep::Display, &mut || drm::virtio::init());
+    step(BootStep::Input, &mut || input::init());
     #[cfg(feature = "boot-self-test")]
     self_test::run_early();
-    sched::init(boot::cpu_count());
-    smp::start();
+    step(BootStep::Scheduler, &mut || sched::init(boot::cpu_count()));
+    step(BootStep::Cpus, &mut || smp::start());
     kinfo!("Scheduler: per-CPU EEVDF ready");
-    vfs::start_services();
+    step(BootStep::Services, &mut || vfs::start_services());
+    tty::start_splash();
     #[cfg(feature = "modules")]
     module::hw::start_workqueue();
     net::start();
+    tty::boot_step_begin(BootStep::Init);
     match boot::init_path() {
         Some(path) => match user::spawn_init(&path) {
-            Ok(pid) => kinfo!("init started: {} (pid {})", path, pid),
-            Err(error) => kwarn!("init {} could not start: {}", path, error),
+            Ok(pid) => {
+                tty::boot_step_done(BootStep::Init);
+                kinfo!("init started: {} (pid {})", path, pid)
+            }
+            Err(error) => {
+                tty::boot_step_fail(BootStep::Init);
+                kwarn!("init {} could not start: {}", path, error)
+            }
         },
-        None => shell::start(),
+        None => {
+            shell::start();
+            tty::boot_step_done(BootStep::Init);
+        }
     }
-    drm::start();
-    drm::virtio::start();
+    step(BootStep::DisplayStart, &mut || {
+        drm::start();
+        drm::virtio::start();
+    });
     #[cfg(feature = "boot-self-test")]
     self_test::spawn_late();
     #[cfg(not(feature = "boot-self-test"))]

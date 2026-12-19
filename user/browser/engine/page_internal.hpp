@@ -66,6 +66,7 @@ struct SpacePage {
     void ensure_restyle();
     void ensure_layout();
     void ensure_ui_font();
+    void set_focus_element(const std::shared_ptr<litehtml::element>& next_focus);
     void dispatch_click_or_submit(const std::shared_ptr<litehtml::element>& el);
     void submit_form_for(const std::shared_ptr<litehtml::element>& control);
 };

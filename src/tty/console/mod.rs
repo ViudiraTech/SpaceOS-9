@@ -14,6 +14,7 @@ mod device;
 
 pub use device::{TtyDevice, poll_serial, read, readable, receive, set_termios, termios, write};
 
+
 use super::{
     fbcon::{FbConsole, VT_COUNT},
     line::LineDiscipline,
@@ -105,6 +106,13 @@ pub fn init() {
         .and_then(|_| boot::framebuffer())
         .and_then(|framebuffer| FbConsole::new(framebuffer).ok());
     let unavailable = vt.is_some() && framebuffer.is_none();
+    // `splash` (the parameter distributions pass for a graphical boot)
+    // replaces the scrolling text with the boot splash and its log panel.
+    // The framebuffer may still be missing here: a GPU driver installs its
+    // console later (`install_gpu_console`) and then paints the splash.
+    if vt.is_some() && boot::cmdline().split_ascii_whitespace().any(|w| w == "splash") {
+        super::fbcon::splash::enable();
+    }
     if unavailable {
         serial = true;
     }
@@ -183,6 +191,11 @@ pub fn status() -> ConsoleStatus {
 
 /// Console writes serialize each complete log record with terminal output.
 /// Serial and framebuffer are never written under the printk ring lock.
+pub fn write_boot_console(bytes: &[u8]) {
+    super::bootlog::record(bytes);
+    write_kernel(bytes);
+}
+
 pub fn write_kernel(bytes: &[u8]) {
     DIRTY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut state = CONSOLE.lock();
@@ -227,6 +240,99 @@ pub fn scrollback(tty_number: usize, delta: isize) -> bool {
         .framebuffer
         .as_mut()
         .is_some_and(|fb| fb.scrollback(tty_number, delta))
+}
+
+static SPLASH_THREAD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Animate the splash while it shows. At boot it ends when a display server
+/// takes the screen; a shutdown splash waits for the display server to exit
+/// and then takes the screen back. Call once the scheduler runs.
+pub fn start_splash() {
+    use super::fbcon::splash;
+    use core::sync::atomic::Ordering;
+    if !splash::active() || SPLASH_THREAD.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let result = crate::sched::spawn(
+        || loop {
+            let mut graphics = false;
+            while splash::active() {
+                if super::vt::graphics_active() {
+                    if splash::mode() == splash::Mode::Boot {
+                        // The display server owns the scanout: leave it alone.
+                        splash::finish();
+                        break;
+                    }
+                    graphics = true;
+                } else if let Some(framebuffer) = CONSOLE.lock().framebuffer.as_mut() {
+                    if graphics {
+                        // The display server just left: repaint everything.
+                        framebuffer.redraw_splash();
+                        graphics = false;
+                    } else {
+                        framebuffer.splash_frame();
+                    }
+                }
+                DIRTY.fetch_add(1, Ordering::Release);
+                crate::sched::sleep_micros(splash::FRAME_MICROS);
+            }
+            SPLASH_THREAD.store(false, Ordering::Release);
+            // A shutdown splash may have begun while this loop was ending.
+            if !splash::active() || SPLASH_THREAD.swap(true, Ordering::AcqRel) {
+                break;
+            }
+        },
+        0,
+    );
+    if result.is_err() {
+        SPLASH_THREAD.store(false, Ordering::Release);
+        // Without the animation, fall back to the text console at once.
+        end_splash();
+    }
+}
+
+/// `/sys/kernel/splash`: the splash mode, or "off".
+pub fn splash_mode() -> &'static str {
+    if super::fbcon::splash::active() {
+        super::fbcon::splash::mode().name()
+    } else {
+        "off"
+    }
+}
+
+/// Written to `/sys/kernel/splash` by the shutdown transaction: show the
+/// power-off, reboot or halt splash; "off" returns to the text console.
+pub fn set_splash_mode(word: &str) -> Result<(), crate::vfs::VfsError> {
+    use super::fbcon::splash;
+    if word == "off" {
+        end_splash();
+        return Ok(());
+    }
+    let mode = splash::Mode::parse(word).ok_or(crate::vfs::VfsError::InvalidArgument)?;
+    splash::begin_shutdown(mode);
+    if !super::vt::graphics_active()
+        && let Some(framebuffer) = CONSOLE.lock().framebuffer.as_mut()
+    {
+        framebuffer.redraw_splash();
+    }
+    DIRTY.fetch_add(1, core::sync::atomic::Ordering::Release);
+    start_splash();
+    Ok(())
+}
+
+/// Show the text console instead of the splash (a VT is being read from).
+pub fn end_splash() {
+    if !super::fbcon::splash::active() {
+        return;
+    }
+    DIRTY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut state = CONSOLE.lock();
+    match state.framebuffer.as_mut() {
+        Some(framebuffer) => framebuffer.end_splash(),
+        None => {
+            super::fbcon::splash::finish();
+        }
+    }
 }
 
 fn write_serial(bytes: &[u8]) {

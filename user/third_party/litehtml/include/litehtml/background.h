@@ -155,6 +155,8 @@ namespace litehtml
         std::unique_ptr<background_layer::conic_gradient> get_conic_gradient_layer(int                     idx,
                                                                                    const background_layer& layer) const;
         void draw_layer(uint_ptr hdc, int idx, const background_layer& layer, document_container* container) const;
+        bool has_text_clip() const;
+        bool get_representative_color(web_color& out, float t = 0.35f) const;
     };
 } // namespace litehtml
 

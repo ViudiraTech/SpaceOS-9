@@ -451,11 +451,17 @@ pub struct CDriver {
 #[derive(Clone, Copy)]
 pub enum ApiIrq {
     #[cfg(target_arch = "x86_64")]
-    Legacy(crate::arch::apic::Route),
+    Legacy {
+        route: crate::arch::apic::Route,
+        token: usize,
+    },
     #[cfg(target_arch = "x86_64")]
-    Msi(crate::arch::apic::MsiMessage),
+    Msi {
+        message: crate::arch::apic::MsiMessage,
+        token: usize,
+    },
     #[cfg(not(target_arch = "x86_64"))]
-    Unsupported,
+    Shared { irq: u32, token: usize },
 }
 
 pub struct CPciDevice {
@@ -812,7 +818,103 @@ pub unsafe extern "C" fn spk_pci_irq_line(device: *mut CPciDevice) -> c_int {
     let Some(device) = (unsafe { device.as_ref() }) else {
         return 0;
     };
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        if device.info.interrupt_line == 0 || device.info.interrupt_line == 0xff {
+            if let Ok(resolved) = pci::resolve_irq(&device.info) {
+                return resolved.irq as c_int;
+            }
+        }
+    }
     c_int::from(device.info.interrupt_line)
+}
+
+/// # Safety
+/// `device` must be a valid handle; any non-null output pointer must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spk_pci_bdf(
+    device: *mut CPciDevice,
+    segment: *mut u32,
+    bus: *mut u32,
+    slot: *mut u32,
+    func: *mut u32,
+) -> c_int {
+    let Some(device) = (unsafe { device.as_ref() }) else {
+        return -(crate::vfs::abi::EINVAL as c_int);
+    };
+    let addr = device.info.address;
+    unsafe {
+        if !segment.is_null() {
+            segment.write(u32::from(addr.segment()));
+        }
+        if !bus.is_null() {
+            bus.write(u32::from(addr.bus()));
+        }
+        if !slot.is_null() {
+            slot.write(u32::from(addr.device()));
+        }
+        if !func.is_null() {
+            func.write(u32::from(addr.function()));
+        }
+    }
+    0
+}
+
+/// Read a firmware blob from the VFS. When `buffer` is null and `max_len` is 0,
+/// returns the exact file size in bytes (or a negative errno).
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated string. If non-null, `buffer` must be
+/// writable for at least `max_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spk_firmware_read(
+    path: *const core::ffi::c_char,
+    buffer: *mut u8,
+    max_len: usize,
+) -> isize {
+    if path.is_null() {
+        return -(crate::vfs::abi::EINVAL as isize);
+    }
+    let mut len = 0usize;
+    while len < 512 {
+        let byte = unsafe { *path.add(len) } as u8;
+        if byte == 0 {
+            break;
+        }
+        len += 1;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(path as *const u8, len) };
+    let Ok(path_str) = core::str::from_utf8(bytes) else {
+        return -(crate::vfs::abi::EINVAL as isize);
+    };
+    if buffer.is_null() && max_len == 0 {
+        return match crate::vfs::lookup_abs(path_str, true)
+            .and_then(|(inode, _)| inode.metadata())
+        {
+            Ok(meta) => meta.size as isize,
+            Err(err) => err.to_errno() as isize,
+        };
+    }
+    if buffer.is_null() {
+        return -(crate::vfs::abi::EINVAL as isize);
+    }
+    // Stream straight into caller's buffer in 64 KiB chunks so large firmware
+    // images (e.g. 28.9 MiB NVIDIA GSP) avoid a duplicate heap allocation.
+    let file = match crate::vfs::open_abs(path_str, crate::vfs::abi::O_RDONLY, 0) {
+        Ok(file) => file,
+        Err(err) => return err.to_errno() as isize,
+    };
+    let dst = unsafe { core::slice::from_raw_parts_mut(buffer, max_len) };
+    let mut filled = 0usize;
+    while filled < max_len {
+        let end = (filled + 64 * 1024).min(max_len);
+        match file.read(&mut dst[filled..end]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) => return err.to_errno() as isize,
+        }
+    }
+    filled as isize
 }
 
 // ---- ISA port I/O and legacy interrupts ---------------------------------------
@@ -985,7 +1087,7 @@ pub unsafe extern "C" fn spk_request_isa_irq(
         }
         match crate::arch::apic::request_isa(irq as u8, irq_trampoline) {
             Ok(route) => {
-                install_interrupt(route.vector, handler, data);
+                install_interrupt(u32::from(route.vector), (irq as usize) + 1, handler, data);
                 routes[irq as usize] = Some(route);
                 0
             }
@@ -1008,7 +1110,7 @@ pub extern "C" fn spk_free_isa_irq(irq: u32) {
         }
         let route = ISA_ROUTES.lock()[irq as usize].take();
         if let Some(route) = route {
-            remove_interrupt(route.vector);
+            remove_interrupt(u32::from(route.vector), (irq as usize) + 1);
             let _ = crate::arch::apic::release_route(route);
         }
     }
@@ -1024,30 +1126,59 @@ pub extern "C" fn spk_free_isa_irq(irq: u32) {
 struct CInterrupt {
     handler: extern "C" fn(c_int, *mut c_void),
     data: usize,
+    token: usize,
 }
 
-static C_INTERRUPTS: SpinLock<[Option<CInterrupt>; crate::irq::MAX_IRQS]> =
-    SpinLock::new([None; crate::irq::MAX_IRQS]);
+const MAX_C_SHARED: usize = 8;
+
+static C_INTERRUPTS: SpinLock<[[Option<CInterrupt>; MAX_C_SHARED]; crate::irq::MAX_IRQS]> =
+    SpinLock::new([[None; MAX_C_SHARED]; crate::irq::MAX_IRQS]);
 
 fn irq_trampoline(irq: u32) {
-    let entry = C_INTERRUPTS.lock().get(irq as usize).copied().flatten();
-    if let Some(entry) = entry {
+    let entries = C_INTERRUPTS
+        .lock()
+        .get(irq as usize)
+        .copied()
+        .unwrap_or([None; MAX_C_SHARED]);
+    for entry in entries.into_iter().flatten() {
         (entry.handler)(irq as c_int, entry.data as *mut c_void);
     }
 }
 
-fn install_interrupt(vector: u8, handler: extern "C" fn(c_int, *mut c_void), data: *mut c_void) {
-    if let Some(slot) = C_INTERRUPTS.lock().get_mut(vector as usize) {
-        *slot = Some(CInterrupt {
-            handler,
-            data: data as usize,
-        });
+fn install_interrupt(
+    irq: u32,
+    token: usize,
+    handler: extern "C" fn(c_int, *mut c_void),
+    data: *mut c_void,
+) -> bool {
+    let mut table = C_INTERRUPTS.lock();
+    let Some(slots) = table.get_mut(irq as usize) else {
+        return false;
+    };
+    if slots.iter().any(|s| s.is_some_and(|e| e.token == token)) {
+        return false;
     }
+    for slot in slots.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(CInterrupt {
+                handler,
+                data: data as usize,
+                token,
+            });
+            return true;
+        }
+    }
+    false
 }
 
-fn remove_interrupt(vector: u8) {
-    if let Some(slot) = C_INTERRUPTS.lock().get_mut(vector as usize) {
-        *slot = None;
+fn remove_interrupt(irq: u32, token: usize) {
+    let mut table = C_INTERRUPTS.lock();
+    if let Some(slots) = table.get_mut(irq as usize) {
+        for slot in slots.iter_mut() {
+            if slot.is_some_and(|e| e.token == token) {
+                *slot = None;
+            }
+        }
     }
 }
 
@@ -1099,7 +1230,11 @@ pub unsafe extern "C" fn spk_pci_enable_msi(
         let Ok(message) = crate::arch::apic::request_msi(irq_trampoline) else {
             return -(abi::ENODEV as c_int);
         };
-        install_interrupt(message.vector, handler, data);
+        let token = device as *mut CPciDevice as usize;
+        if !install_interrupt(u32::from(message.vector), token, handler, data) {
+            let _ = crate::arch::apic::release_msi(message);
+            return -(abi::EBUSY as c_int);
+        }
         let address = message.address as u32;
         let payload = message.data;
         let configured = pci::config_for(device.info.address).and_then(|mut config| {
@@ -1116,7 +1251,7 @@ pub unsafe extern "C" fn spk_pci_enable_msi(
             config.write_u16(capability + 2, control | 0x1)
         });
         if configured.is_err() {
-            remove_interrupt(message.vector);
+            remove_interrupt(u32::from(message.vector), token);
             let _ = crate::arch::apic::release_msi(message);
             return config_error();
         }
@@ -1128,7 +1263,7 @@ pub unsafe extern "C" fn spk_pci_enable_msi(
             // SAFETY: documented out-parameter.
             unsafe { *message_data = payload };
         }
-        device.irq = Some(ApiIrq::Msi(message));
+        device.irq = Some(ApiIrq::Msi { message, token });
         0
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1141,17 +1276,25 @@ pub unsafe extern "C" fn spk_pci_enable_msi(
 fn release_device_irq(device: &mut CPciDevice) {
     match device.irq.take() {
         #[cfg(target_arch = "x86_64")]
-        Some(ApiIrq::Msi(message)) => {
-            remove_interrupt(message.vector);
+        Some(ApiIrq::Msi { message, token }) => {
+            remove_interrupt(u32::from(message.vector), token);
             let _ = crate::arch::apic::release_msi(message);
         }
         #[cfg(target_arch = "x86_64")]
-        Some(ApiIrq::Legacy(route)) => {
-            remove_interrupt(route.vector);
+        Some(ApiIrq::Legacy { route, token }) => {
+            remove_interrupt(u32::from(route.vector), token);
             let _ = crate::arch::apic::release_route(route);
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        Some(ApiIrq::Unsupported) => {}
+        #[cfg(target_arch = "aarch64")]
+        Some(ApiIrq::Shared { irq, token }) => {
+            remove_interrupt(irq, token);
+            let _ = crate::arch::gic::release_shared(irq, token);
+        }
+        #[cfg(target_arch = "riscv64")]
+        Some(ApiIrq::Shared { irq, token }) => {
+            remove_interrupt(irq, token);
+            let _ = crate::arch::plic::release_shared(irq, token);
+        }
         None => {}
     }
 }
@@ -1209,7 +1352,11 @@ pub unsafe extern "C" fn spk_pci_enable_msix(
         let Ok(message) = crate::arch::apic::request_msi(irq_trampoline) else {
             return -(abi::ENODEV as c_int);
         };
-        install_interrupt(message.vector, handler, data);
+        let token = device as *mut CPciDevice as usize;
+        if !install_interrupt(u32::from(message.vector), token, handler, data) {
+            let _ = crate::arch::apic::release_msi(message);
+            return -(abi::EBUSY as c_int);
+        }
         let table = mapping.as_ptr() as *mut u8;
         for index in 0..entry_count as usize {
             let entry = table.wrapping_add(index * 16) as *mut u32;
@@ -1227,7 +1374,7 @@ pub unsafe extern "C" fn spk_pci_enable_msix(
             let command = config.read_u16(0x04)? | 0x400;
             config.write_u16(0x04, command)
         });
-        device.irq = Some(ApiIrq::Msi(message));
+        device.irq = Some(ApiIrq::Msi { message, token });
         device.msix = Some(mapping);
         0
     }
@@ -1271,10 +1418,14 @@ pub unsafe extern "C" fn spk_request_irq(
         if line == 0 || line == 0xff {
             return -(abi::ENODEV as c_int);
         }
+        let token = device as *mut CPciDevice as usize;
         match crate::arch::apic::request_isa(line, irq_trampoline) {
             Ok(route) => {
-                install_interrupt(route.vector, handler, data);
-                device.irq = Some(ApiIrq::Legacy(route));
+                if !install_interrupt(u32::from(route.vector), token, handler, data) {
+                    let _ = crate::arch::apic::release_route(route);
+                    return -(abi::EBUSY as c_int);
+                }
+                device.irq = Some(ApiIrq::Legacy { route, token });
                 0
             }
             Err(_) => -(abi::ENODEV as c_int),
@@ -1282,8 +1433,39 @@ pub unsafe extern "C" fn spk_request_irq(
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (device, handler, data);
-        -(abi::ENODEV as c_int)
+        if device.irq.is_some() {
+            return -(abi::EBUSY as c_int);
+        }
+        let Ok(resolved) = pci::resolve_irq(&device.info) else {
+            return -(abi::ENODEV as c_int);
+        };
+        let token = device as *mut CPciDevice as usize;
+        if !install_interrupt(resolved.irq, token, handler, data) {
+            return -(abi::EBUSY as c_int);
+        }
+        // Clear PCI Command INTx Disable (bit 10) before unmasking the controller.
+        let _ = pci::config_for(device.info.address).and_then(|mut config| {
+            let command = config.read_u16(0x04)? & !0x400;
+            config.write_u16(0x04, command)
+        });
+        #[cfg(target_arch = "aarch64")]
+        let registered =
+            crate::arch::gic::request_shared(resolved.irq, irq_trampoline, token, resolved.edge);
+        #[cfg(target_arch = "riscv64")]
+        let registered = crate::arch::plic::request_shared(resolved.irq, irq_trampoline, token);
+        match registered {
+            Ok(()) => {
+                device.irq = Some(ApiIrq::Shared {
+                    irq: resolved.irq,
+                    token,
+                });
+                0
+            }
+            Err(_) => {
+                remove_interrupt(resolved.irq, token);
+                -(abi::ENODEV as c_int)
+            }
+        }
     }
 }
 

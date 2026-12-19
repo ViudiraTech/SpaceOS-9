@@ -9,6 +9,7 @@
  */
 
 pub mod dma;
+pub mod page_cache;
 pub mod pmm;
 pub mod slab;
 pub mod vmm;

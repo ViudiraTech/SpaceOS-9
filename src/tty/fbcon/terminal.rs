@@ -17,6 +17,21 @@ impl FbConsole {
         match escape {
             Escape::Ground if byte == 0x1b => self.terminals[index].escape = Escape::Esc,
             Escape::Ground => self.feed_plain(index, byte),
+            Escape::Esc if matches!(byte, b']' | b'P' | b'_' | b'^') => {
+                self.terminals[index].escape = Escape::StringControl(false)
+            }
+            Escape::StringControl(esc) => {
+                self.terminals[index].escape = if byte == 7 || (esc && byte == b'\\') {
+                    Escape::Ground
+                } else {
+                    Escape::StringControl(byte == 27)
+                }
+            }
+            Escape::IgnoreCsi => {
+                if (0x40..=0x7e).contains(&byte) {
+                    self.terminals[index].escape = Escape::Ground;
+                }
+            }
             Escape::Esc if byte == b'[' => {
                 self.terminals[index].escape = Escape::Csi {
                     values: [0; 8],
@@ -52,6 +67,8 @@ impl FbConsole {
                         values,
                         index: parameter,
                     };
+                } else if byte < 0x40 {
+                    self.terminals[index].escape = Escape::IgnoreCsi;
                 } else {
                     self.terminals[index].escape = Escape::Ground;
                     self.execute_csi(index, byte, &values[..=parameter]);

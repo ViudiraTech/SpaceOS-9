@@ -137,6 +137,11 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
     const bool height_is_auto = src_el()->css().get_height().is_predefined() ||
                                 self_size.height.type == containing_block_context::cbc_value_type_auto;
 
+    const bool is_form_widget = is_one_of(src_el()->tag(), _input_, _textarea_, _select_);
+    const bool is_border_box  = css().get_box_sizing() == box_sizing_border_box;
+    const pixel_t bs_w        = is_border_box ? box_sizing_width() : 0_px;
+    const pixel_t bs_h        = is_border_box ? box_sizing_height() : 0_px;
+
     if(height_is_auto && src_el()->css().get_width().is_predefined())
     {
         m_pos.height = sz.height;
@@ -145,12 +150,12 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
         // check for max-width
         if(!src_el()->css().get_max_width().is_predefined())
         {
-            pixel_t max_width = doc->to_pixels(css().get_max_width(), css().get_font_metrics(), parent_width);
+            pixel_t max_width = std::max(0_px, doc->to_pixels(css().get_max_width(), css().get_font_metrics(), parent_width) - bs_w);
             if(m_pos.width > max_width)
             {
                 m_pos.width = max_width;
             }
-            if(sz.width != 0_px)
+            if(!is_form_widget && sz.width != 0_px)
             {
                 m_pos.height = m_pos.width * sz.height / sz.width;
             } else
@@ -162,12 +167,12 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
         // check for max-height
         if(!src_el()->css().get_max_height().is_predefined())
         {
-            pixel_t max_height = calc_max_height(sz.height, containing_block_size.height);
+            pixel_t max_height = std::max(0_px, calc_max_height(sz.height, containing_block_size.height) - bs_h);
             if(m_pos.height > max_height)
             {
                 m_pos.height = max_height;
             }
-            if(sz.height != 0_px)
+            if(!is_form_widget && sz.height != 0_px)
             {
                 m_pos.width = m_pos.height * sz.width / sz.height;
             } else
@@ -182,14 +187,14 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
         // check for max-height
         if(!src_el()->css().get_max_height().is_predefined())
         {
-            pixel_t max_height = calc_max_height(sz.height, containing_block_size.height);
+            pixel_t max_height = std::max(0_px, calc_max_height(sz.height, containing_block_size.height) - bs_h);
             if(m_pos.height > max_height)
             {
                 m_pos.height = max_height;
             }
         }
 
-        if(sz.height != 0_px)
+        if(!is_form_widget && sz.height != 0_px)
         {
             m_pos.width = m_pos.height * sz.width / sz.height;
         } else
@@ -198,19 +203,30 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
         }
     } else if(height_is_auto && !src_el()->css().get_width().is_predefined())
     {
-        m_pos.width = src_el()->css().get_width().calc_percent(parent_width);
+        m_pos.width = std::max(0_px, src_el()->css().get_width().calc_percent(parent_width) - bs_w);
 
         // check for max-width
         if(!src_el()->css().get_max_width().is_predefined())
         {
-            pixel_t max_width = doc->to_pixels(css().get_max_width(), css().get_font_metrics(), parent_width);
+            pixel_t max_width = std::max(0_px, doc->to_pixels(css().get_max_width(), css().get_font_metrics(), parent_width) - bs_w);
             if(m_pos.width > max_width)
             {
                 m_pos.width = max_width;
             }
         }
 
-        if(sz.width != 0_px)
+        if(is_form_widget)
+        {
+            m_pos.height = sz.height;
+            if(!css().get_min_height().is_predefined())
+            {
+                pixel_t min_h = std::max(0_px, doc->to_pixels(css().get_min_height(), css().get_font_metrics(), containing_block_size.height) - bs_h);
+                if(m_pos.height < min_h)
+                {
+                    m_pos.height = min_h;
+                }
+            }
+        } else if(sz.width != 0_px)
         {
             m_pos.height = m_pos.width * sz.height / sz.width;
         } else
@@ -219,23 +235,23 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
         }
     } else
     {
-        m_pos.width  = src_el()->css().get_width().calc_percent(parent_width);
+        m_pos.width  = std::max(0_px, src_el()->css().get_width().calc_percent(parent_width) - bs_w);
         m_pos.height = self_size.height;
 
         // check for max-height
         if(!src_el()->css().get_max_height().is_predefined())
         {
-            pixel_t max_height = calc_max_height(sz.height, containing_block_size.height);
+            pixel_t max_height = std::max(0_px, calc_max_height(sz.height, containing_block_size.height) - bs_h);
             if(m_pos.height > max_height)
             {
                 m_pos.height = max_height;
             }
         }
 
-        // check for max-height
+        // check for max-width
         if(!src_el()->css().get_max_width().is_predefined())
         {
-            pixel_t max_width = doc->to_pixels(css().get_max_width(), css().get_font_metrics(), parent_width);
+            pixel_t max_width = std::max(0_px, doc->to_pixels(css().get_max_width(), css().get_font_metrics(), parent_width) - bs_w);
             if(m_pos.width > max_width)
             {
                 m_pos.width = max_width;

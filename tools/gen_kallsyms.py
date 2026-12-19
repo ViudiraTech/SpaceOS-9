@@ -88,11 +88,10 @@ class Elf:
         end = min(offset + limit, len(self.data))
         if offset < 0 or offset >= end:
             return ""
-        raw = bytes(self.data[offset:end])
-        nul = raw.find(b"\0")
+        nul = self.data.find(b"\0", offset, end)
         if nul < 0:
             return ""
-        return raw[:nul].decode("utf-8", "replace")
+        return bytes(self.data[offset:nul]).decode("utf-8", "replace")
 
     def find(self, name: str) -> dict | None:
         for index, section in enumerate(self.sections):

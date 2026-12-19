@@ -1,8 +1,0 @@
-[Unit]
-Description=Serial login console
-
-[Service]
-Type=simple
-ExecStart=/bin/getty -L 115200 ttyS0 vt100
-Restart=always
-RestartSec=2

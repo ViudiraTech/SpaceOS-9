@@ -43,7 +43,29 @@ int to_int(litehtml::pixel_t p) {
     return static_cast<int>(std::round(p.value()));
 }
 
+uint32_t apply_opacity(uint32_t argb, float op) {
+    if (op >= 0.999f) return argb;
+    if (op <= 0.0f) return argb & 0x00ffffffu;
+    uint32_t a = (argb >> 24) & 0xffu;
+    uint32_t na = static_cast<uint32_t>(std::round(static_cast<float>(a) * op));
+    if (na > 255u) na = 255u;
+    return (na << 24) | (argb & 0x00ffffffu);
+}
+
 } // namespace
+
+float SpaceContainer::current_opacity() const {
+    return opacity_stack_.empty() ? 1.0f : opacity_stack_.back();
+}
+
+void SpaceContainer::push_opacity(float opacity) {
+    float clamped = std::clamp(opacity, 0.0f, 1.0f);
+    opacity_stack_.push_back(current_opacity() * clamped);
+}
+
+void SpaceContainer::pop_opacity() {
+    if (opacity_stack_.size() > 1) opacity_stack_.pop_back();
+}
 
 SpaceContainer::SpaceContainer(SpacePage* page) : page_(page) {}
 
@@ -82,7 +104,7 @@ void SpaceContainer::draw_text(litehtml::uint_ptr /*hdc*/, const char* text, lit
     auto it = font_decorations_.find(hFont);
     if (it != font_decorations_.end()) deco = it->second;
     page_->cb.draw_text(page_->cb.user_data, text, static_cast<uint64_t>(hFont),
-                        web_color_to_argb(color), to_int(pos.x), to_int(pos.y),
+                        apply_opacity(web_color_to_argb(color), current_opacity()), to_int(pos.x), to_int(pos.y),
                         to_int(pos.width), to_int(pos.height), deco);
 }
 
@@ -101,7 +123,7 @@ const char* SpaceContainer::get_default_font_name() const {
 void SpaceContainer::draw_list_marker(litehtml::uint_ptr /*hdc*/, const litehtml::list_marker& marker) {
     if (!page_ || !page_->cb.draw_list_marker) return;
     page_->cb.draw_list_marker(page_->cb.user_data, static_cast<int>(marker.marker_type),
-                               web_color_to_argb(marker.color), to_int(marker.pos.x),
+                               apply_opacity(web_color_to_argb(marker.color), current_opacity()), to_int(marker.pos.x),
                                to_int(marker.pos.y), to_int(marker.pos.width),
                                to_int(marker.pos.height), marker.index);
 }
@@ -126,6 +148,8 @@ void SpaceContainer::get_image_size(const char* src, const char* baseurl, liteht
 void SpaceContainer::draw_image(litehtml::uint_ptr /*hdc*/, const litehtml::background_layer& layer,
                                 const std::string& url, const std::string& base_url) {
     if (!page_ || !page_->cb.draw_image || url.empty()) return;
+    float op = current_opacity();
+    if (op <= 0.001f) return;
     const char* eff_base = base_url.empty() ? page_->base_url.c_str() : base_url.c_str();
     page_->cb.draw_image(page_->cb.user_data, url.c_str(), eff_base,
                          to_int(layer.clip_box.x), to_int(layer.clip_box.y),
@@ -134,7 +158,7 @@ void SpaceContainer::draw_image(litehtml::uint_ptr /*hdc*/, const litehtml::back
                          to_int(layer.origin_box.width), to_int(layer.origin_box.height),
                          to_int(layer.border_box.x), to_int(layer.border_box.y),
                          to_int(layer.border_box.width), to_int(layer.border_box.height),
-                         static_cast<int>(layer.repeat));
+                         static_cast<int>(layer.repeat), op);
 }
 
 void SpaceContainer::draw_solid_fill(litehtml::uint_ptr /*hdc*/, const litehtml::background_layer& layer,
@@ -144,7 +168,7 @@ void SpaceContainer::draw_solid_fill(litehtml::uint_ptr /*hdc*/, const litehtml:
     fill_radii8(layer.border_radius, radii);
     page_->cb.fill_rect(page_->cb.user_data, to_int(layer.border_box.x), to_int(layer.border_box.y),
                         to_int(layer.border_box.width), to_int(layer.border_box.height),
-                        web_color_to_argb(color), radii);
+                        apply_opacity(web_color_to_argb(color), current_opacity()), radii);
 }
 
 void SpaceContainer::draw_linear_gradient(litehtml::uint_ptr /*hdc*/, const litehtml::background_layer& layer,
@@ -152,11 +176,12 @@ void SpaceContainer::draw_linear_gradient(litehtml::uint_ptr /*hdc*/, const lite
     if (!page_ || gradient.color_points.empty()) return;
     int radii[8];
     fill_radii8(layer.border_radius, radii);
+    float op = current_opacity();
     if (!page_->cb.draw_linear_gradient) {
         if (page_->cb.fill_rect) {
             page_->cb.fill_rect(page_->cb.user_data, to_int(layer.border_box.x), to_int(layer.border_box.y),
                                 to_int(layer.border_box.width), to_int(layer.border_box.height),
-                                web_color_to_argb(gradient.color_points.front().color), radii);
+                                apply_opacity(web_color_to_argb(gradient.color_points.front().color), op), radii);
         }
         return;
     }
@@ -165,7 +190,7 @@ void SpaceContainer::draw_linear_gradient(litehtml::uint_ptr /*hdc*/, const lite
     colors.reserve(gradient.color_points.size());
     stops.reserve(gradient.color_points.size());
     for (const auto& cp : gradient.color_points) {
-        colors.push_back(web_color_to_argb(cp.color));
+        colors.push_back(apply_opacity(web_color_to_argb(cp.color), op));
         stops.push_back(cp.offset);
     }
     page_->cb.draw_linear_gradient(
@@ -180,18 +205,19 @@ void SpaceContainer::draw_radial_gradient(litehtml::uint_ptr /*hdc*/, const lite
     if (!page_ || gradient.color_points.empty()) return;
     int radii[8];
     fill_radii8(layer.border_radius, radii);
+    float op = current_opacity();
     if (!page_->cb.draw_radial_gradient) {
         if (page_->cb.fill_rect) {
             page_->cb.fill_rect(page_->cb.user_data, to_int(layer.border_box.x), to_int(layer.border_box.y),
                                 to_int(layer.border_box.width), to_int(layer.border_box.height),
-                                web_color_to_argb(gradient.color_points.front().color), radii);
+                                apply_opacity(web_color_to_argb(gradient.color_points.front().color), op), radii);
         }
         return;
     }
     std::vector<uint32_t> colors;
     std::vector<float> stops;
     for (const auto& cp : gradient.color_points) {
-        colors.push_back(web_color_to_argb(cp.color));
+        colors.push_back(apply_opacity(web_color_to_argb(cp.color), op));
         stops.push_back(cp.offset);
     }
     page_->cb.draw_radial_gradient(
@@ -208,21 +234,22 @@ void SpaceContainer::draw_conic_gradient(litehtml::uint_ptr /*hdc*/, const liteh
     fill_radii8(layer.border_radius, radii);
     page_->cb.fill_rect(page_->cb.user_data, to_int(layer.border_box.x), to_int(layer.border_box.y),
                         to_int(layer.border_box.width), to_int(layer.border_box.height),
-                        web_color_to_argb(gradient.color_points.front().color), radii);
+                        apply_opacity(web_color_to_argb(gradient.color_points.front().color), current_opacity()), radii);
 }
 
 void SpaceContainer::draw_borders(litehtml::uint_ptr /*hdc*/, const litehtml::borders& borders,
                                   const litehtml::position& draw_pos, bool /*root*/) {
     if (!page_ || !page_->cb.draw_borders) return;
+    float op = current_opacity();
     SpaceBorders b{};
     b.x = to_int(draw_pos.x);
     b.y = to_int(draw_pos.y);
     b.w = to_int(draw_pos.width);
     b.h = to_int(draw_pos.height);
-    b.left = {to_int(borders.left.width), web_color_to_argb(borders.left.color), map_border_style(borders.left.style)};
-    b.top = {to_int(borders.top.width), web_color_to_argb(borders.top.color), map_border_style(borders.top.style)};
-    b.right = {to_int(borders.right.width), web_color_to_argb(borders.right.color), map_border_style(borders.right.style)};
-    b.bottom = {to_int(borders.bottom.width), web_color_to_argb(borders.bottom.color), map_border_style(borders.bottom.style)};
+    b.left = {to_int(borders.left.width), apply_opacity(web_color_to_argb(borders.left.color), op), map_border_style(borders.left.style)};
+    b.top = {to_int(borders.top.width), apply_opacity(web_color_to_argb(borders.top.color), op), map_border_style(borders.top.style)};
+    b.right = {to_int(borders.right.width), apply_opacity(web_color_to_argb(borders.right.color), op), map_border_style(borders.right.style)};
+    b.bottom = {to_int(borders.bottom.width), apply_opacity(web_color_to_argb(borders.bottom.color), op), map_border_style(borders.bottom.style)};
     b.radius_tl_x = to_int(borders.radius.top_left_x);
     b.radius_tl_y = to_int(borders.radius.top_left_y);
     b.radius_tr_x = to_int(borders.radius.top_right_x);
@@ -232,6 +259,32 @@ void SpaceContainer::draw_borders(litehtml::uint_ptr /*hdc*/, const litehtml::bo
     b.radius_bl_x = to_int(borders.radius.bottom_left_x);
     b.radius_bl_y = to_int(borders.radius.bottom_left_y);
     page_->cb.draw_borders(page_->cb.user_data, &b);
+}
+
+void SpaceContainer::draw_box_shadow(litehtml::uint_ptr /*hdc*/, const litehtml::position& border_box,
+                                     const litehtml::border_radiuses& radii,
+                                     const litehtml::box_shadow_vector& shadows, bool inset) {
+    if (!page_ || !page_->cb.draw_box_shadow || shadows.empty()) return;
+    float op = current_opacity();
+    std::vector<SpaceBoxShadow> out;
+    out.reserve(shadows.size());
+    for (const auto& s : shadows) {
+        if (s.inset != inset) continue;
+        SpaceBoxShadow bs{};
+        bs.offset_x = static_cast<int>(std::round(s.offset_x.val()));
+        bs.offset_y = static_cast<int>(std::round(s.offset_y.val()));
+        bs.blur_radius = std::max(0, static_cast<int>(std::round(s.blur_radius.val())));
+        bs.spread_radius = static_cast<int>(std::round(s.spread_radius.val()));
+        bs.argb = apply_opacity(web_color_to_argb(s.color), op);
+        bs.inset = inset ? 1 : 0;
+        if ((bs.argb >> 24) != 0) out.push_back(bs);
+    }
+    if (out.empty()) return;
+    int r8[8];
+    fill_radii8(radii, r8);
+    page_->cb.draw_box_shadow(page_->cb.user_data, to_int(border_box.x), to_int(border_box.y),
+                              to_int(border_box.width), to_int(border_box.height), r8,
+                              out.data(), static_cast<int>(out.size()), inset ? 1 : 0);
 }
 
 void SpaceContainer::set_caption(const char* caption) {
@@ -280,8 +333,9 @@ bool SpaceContainer::on_element_click(const litehtml::element::ptr& /*el*/) {
 
 void SpaceContainer::on_mouse_event(const litehtml::element::ptr& el, litehtml::mouse_event event) {
     if (!page_ || !page_->dom || !el) return;
-    page_->dom->dispatch_ui_event(
-        el, event == litehtml::mouse_event_enter ? "mouseover" : "mouseout", true, true);
+    const bool enter = (event == litehtml::mouse_event_enter);
+    page_->dom->dispatch_ui_event(el, enter ? "mouseover" : "mouseout", true, true);
+    page_->dom->dispatch_ui_event(el, enter ? "mouseenter" : "mouseleave", false, false);
 }
 
 void SpaceContainer::set_cursor(const char* cursor) {
@@ -372,6 +426,10 @@ litehtml::element::ptr SpaceContainer::create_element(const char* tag_name,
     if (tag == "button") return std::make_shared<el_space_button>(doc, page_);
     if (tag == "select") return std::make_shared<el_space_select>(doc, page_);
     if (tag == "canvas") return std::make_shared<el_space_canvas>(doc, page_);
+    if (tag == "svg") return std::make_shared<el_space_svg>(doc, page_);
+    if (tag == "details") return std::make_shared<el_space_details>(doc, page_);
+    if (tag == "summary") return std::make_shared<el_space_summary>(doc, page_);
+    if (tag == "dialog") return std::make_shared<el_space_dialog>(doc, page_);
     return nullptr;
 }
 
@@ -387,6 +445,10 @@ void SpaceContainer::get_media_features(litehtml::media_features& media) const {
     media.color_index = 0;
     media.monochrome = 0;
     media.resolution = 96_px;
+    media.prefers_reduced_motion = true;
+    media.prefers_dark_color_scheme = page_ ? page_->dark_mode : false;
+    media.can_hover = true;
+    media.fine_pointer = true;
 }
 
 void SpaceContainer::get_language(std::string& language, std::string& culture) const {

@@ -63,9 +63,11 @@ const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_QDISC: u16 = 6;
 const IFLA_STATS: u16 = 7;
+const IFLA_MASTER: u16 = 10;
 const IFLA_TXQLEN: u16 = 13;
 const IFLA_OPERSTATE: u16 = 16;
 const IFLA_LINKMODE: u16 = 17;
+const IFLA_LINKINFO: u16 = 18;
 const IFLA_IFALIAS: u16 = 20;
 const IFLA_STATS64: u16 = 23;
 const IFLA_GROUP: u16 = 27;
@@ -73,6 +75,10 @@ const IFLA_NUM_TX_QUEUES: u16 = 31;
 const IFLA_NUM_RX_QUEUES: u16 = 32;
 const IFLA_CARRIER: u16 = 33;
 const IFLA_PERM_ADDRESS: u16 = 54;
+
+const IFLA_INFO_KIND: u16 = 1;
+const IFLA_INFO_DATA: u16 = 2;
+const VETH_INFO_PEER: u16 = 1;
 
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
@@ -239,6 +245,14 @@ fn link_message(
     message.put_u32(IFLA_GROUP, 0);
     message.put_u32(IFLA_NUM_TX_QUEUES, 1);
     message.put_u32(IFLA_NUM_RX_QUEUES, 1);
+    if let Some(master) = crate::net::veth::master_of(device.ifindex()) {
+        message.put_u32(IFLA_MASTER, master);
+    }
+    if let Some(kind_name) = crate::net::veth::link_kind(device.ifindex()) {
+        let li = message.nest_start(IFLA_LINKINFO);
+        message.put_str(IFLA_INFO_KIND, kind_name);
+        message.nest_end(li);
+    }
     message.put_attr(IFLA_PERM_ADDRESS, device.perm_addr());
     let stats = device.stats_snapshot();
     message.put_attr(IFLA_STATS64, &stats64(&stats));
@@ -372,6 +386,81 @@ fn link_set(request: &Request<'_>) -> Result<(), i32> {
     {
         let _ = alias;
     }
+    if let Some(master) = Attrs::find(attributes, IFLA_MASTER).and_then(|attr| attr.u32()) {
+        if master == 0 {
+            crate::net::veth::bridge_del_port(device.ifindex()).map_err(errno)?;
+        } else {
+            crate::net::veth::bridge_add_port(master, device.ifindex()).map_err(errno)?;
+        }
+    }
+    Ok(())
+}
+
+fn link_new(request: &Request<'_>) -> Result<(), i32> {
+    need_privilege(request)?;
+    if find_device(request.payload).is_some() {
+        if request.header.flags & (NLM_F_CREATE | NLM_F_EXCL) == (NLM_F_CREATE | NLM_F_EXCL) {
+            return Err(-(abi::EEXIST as i32));
+        }
+        return link_set(request);
+    }
+    if request.header.flags & NLM_F_CREATE == 0 {
+        return Err(-(abi::ENODEV as i32));
+    }
+    let attributes = request.payload.get(16..).unwrap_or_default();
+    let linkinfo = Attrs::find(attributes, IFLA_LINKINFO).ok_or(-(abi::EOPNOTSUPP as i32))?;
+    let kind = Attrs::find(linkinfo.data, IFLA_INFO_KIND)
+        .and_then(|attr| attr.string())
+        .ok_or(-(abi::EINVAL as i32))?;
+    let ifname = Attrs::find(attributes, IFLA_IFNAME).and_then(|attr| attr.string());
+
+    let created = match kind {
+        "veth" => {
+            let name_a = ifname.unwrap_or("veth%d");
+            let peer_name = Attrs::find(linkinfo.data, IFLA_INFO_DATA)
+                .and_then(|info_data| Attrs::find(info_data.data, VETH_INFO_PEER))
+                .and_then(|peer| {
+                    // Linux encodes a 16-byte `ifinfomsg` before peer `IFLA_*` attrs;
+                    // tolerate direct `IFLA_*` attrs if a caller omits `ifinfomsg`.
+                    peer.data
+                        .get(16..)
+                        .and_then(|attrs| Attrs::find(attrs, IFLA_IFNAME))
+                        .or_else(|| Attrs::find(peer.data, IFLA_IFNAME))
+                        .and_then(|attr| attr.string())
+                })
+                .unwrap_or("veth%d");
+            let (dev_a, _dev_b) =
+                crate::net::veth::create_veth_pair(name_a, peer_name).map_err(errno)?;
+            dev_a
+        }
+        "bridge" => {
+            let name = ifname.unwrap_or("br%d");
+            crate::net::veth::create_bridge(name).map_err(errno)?
+        }
+        _ => return Err(-(abi::EOPNOTSUPP as i32)),
+    };
+
+    let flags = u32_at(request.payload, 8).unwrap_or(0);
+    let change = u32_at(request.payload, 12).unwrap_or(0);
+    let _rtnl = dev::rtnl_lock();
+    if let Some(mtu) = Attrs::find(attributes, IFLA_MTU).and_then(|attr| attr.u32()) {
+        dev::change_mtu_locked(&created, mtu).map_err(errno)?;
+    }
+    if let Some(master) = Attrs::find(attributes, IFLA_MASTER).and_then(|attr| attr.u32())
+        && master != 0
+    {
+        crate::net::veth::bridge_add_port(master, created.ifindex()).map_err(errno)?;
+    }
+    if change != 0 {
+        dev::change_flags_locked(&created, flags).map_err(errno)?;
+    }
+    Ok(())
+}
+
+fn link_delete(request: &Request<'_>) -> Result<(), i32> {
+    need_privilege(request)?;
+    let device = find_device(request.payload).ok_or(-(abi::ENODEV as i32))?;
+    crate::net::veth::delete_link(&device).map_err(errno)?;
     Ok(())
 }
 
@@ -1036,8 +1125,8 @@ fn input(request: &Request<'_>, _ext: &mut super::msg::ExtAck) -> Result<(), i32
         RTM_GETNEIGH => neighbor_get(request, false),
         RTM_NEWNEIGH => neighbor_add(request),
         RTM_DELNEIGH => neighbor_delete(request),
-        RTM_NEWLINK => link_set(request),
-        RTM_DELLINK => Err(-(abi::EOPNOTSUPP as i32)),
+        RTM_NEWLINK => link_new(request),
+        RTM_DELLINK => link_delete(request),
         _ => Err(-(abi::EOPNOTSUPP as i32)),
     }
 }

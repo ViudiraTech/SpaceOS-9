@@ -933,11 +933,7 @@ impl VortexFrameCache {
         let mut top_c = Canvas::new(tstrip_w as usize, top_h as usize, 0);
         top_c.set_argb(true);
         let glass_x_loc = if maximized { 0 } else { AERO_FRAME_SIDE - 4 };
-        let glass_w = if maximized {
-            tstrip_w
-        } else {
-            (w + 8).max(1)
-        };
+        let glass_w = if maximized { tstrip_w } else { (w + 8).max(1) };
         let glass_y_loc = top_pad + 1;
         paint_top_chrome_base(
             &mut top_c,
@@ -988,7 +984,10 @@ impl VortexFrameCache {
                     edge_op,
                     assets.right.as_ref(),
                 );
-                (Some(sprite_from_argb_canvas(lc)), Some(sprite_from_argb_canvas(rc)))
+                (
+                    Some(sprite_from_argb_canvas(lc)),
+                    Some(sprite_from_argb_canvas(rc)),
+                )
             } else {
                 (None, None)
             };
@@ -1060,9 +1059,17 @@ pub fn draw_vortex_frame_chrome_cached(
     }
     let scr_w = canvas.width as i32;
     let top_glass_h = glass_top.clamp(1, draw_rect.h);
-    let need_rebuild = cache
-        .as_ref()
-        .is_none_or(|c| !c.matches(draw_rect.w, draw_rect.h, scr_w, top_glass_h, theme, active, maximized));
+    let need_rebuild = cache.as_ref().is_none_or(|c| {
+        !c.matches(
+            draw_rect.w,
+            draw_rect.h,
+            scr_w,
+            top_glass_h,
+            theme,
+            active,
+            maximized,
+        )
+    });
     if need_rebuild {
         *cache = Some(VortexFrameCache::build(
             draw_rect.w,
@@ -1079,7 +1086,11 @@ pub fn draw_vortex_frame_chrome_cached(
     };
 
     let refl_op = if theme.is_dark() {
-        if active { 0.48 } else { 0.28 }
+        if active {
+            0.48
+        } else {
+            0.28
+        }
     } else if active {
         0.72
     } else {

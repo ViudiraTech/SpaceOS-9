@@ -215,6 +215,18 @@ namespace litehtml
             return *this;
         }
     };
+    struct css_box_shadow
+    {
+        css_length offset_x;
+        css_length offset_y;
+        css_length blur_radius;
+        css_length spread_radius;
+        web_color  color;
+        bool       has_color = false;
+        bool       inset     = false;
+    };
+
+    using box_shadow_vector = std::vector<css_box_shadow>;
 } // namespace litehtml
 
 #endif // LITEHTML_BORDERS_H

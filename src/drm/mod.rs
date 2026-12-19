@@ -31,6 +31,7 @@ pub mod file;
 pub mod gem;
 pub mod ioctl;
 pub mod kms;
+pub mod nouveau;
 #[cfg(feature = "boot-self-test")]
 pub mod self_test;
 pub mod syncobj;
@@ -396,6 +397,8 @@ pub struct Device {
     pub(crate) vblank: Vec<vblank::Crtc>,
     pub(crate) gem: gem::Registry,
     pub(crate) files: SpinLock<Vec<alloc::sync::Weak<file::File>>>,
+    pub(crate) leases: SpinLock<Vec<file::LeaseEntry>>,
+    pub(crate) next_lease: core::sync::atomic::AtomicU32,
     pub(crate) master: AtomicU64,
     pub(crate) next_file: AtomicU64,
     pub(crate) nodes: SpinLock<Vec<u64>>,
@@ -440,6 +443,8 @@ pub fn register(config: DeviceConfig, driver: Arc<dyn Driver>) -> Result<Arc<Dev
         modeset_busy: core::sync::atomic::AtomicBool::new(false),
         gem: gem::Registry::new(),
         files: SpinLock::new(Vec::new()),
+        leases: SpinLock::new(Vec::new()),
+        next_lease: core::sync::atomic::AtomicU32::new(1),
         master: AtomicU64::new(0),
         next_file: AtomicU64::new(1),
         nodes: SpinLock::new(Vec::new()),

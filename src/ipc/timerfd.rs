@@ -59,6 +59,24 @@ impl TimerFd {
         self.clockid
     }
 
+    fn now_micros(&self) -> u64 {
+        if self.clockid == 0 {
+            crate::time::realtime_micros()
+        } else {
+            crate::time::uptime_micros()
+        }
+    }
+
+    fn monotonic_deadline(&self, deadline: u64) -> u64 {
+        if self.clockid == 0 {
+            let now_rt = crate::time::realtime_micros();
+            let now_mono = crate::time::uptime_micros();
+            now_mono.saturating_add(deadline.saturating_sub(now_rt))
+        } else {
+            deadline
+        }
+    }
+
     fn update(&self, state: &mut TimerState, now: u64) {
         let Some(deadline) = state.deadline else {
             return;
@@ -81,8 +99,9 @@ impl TimerFd {
         if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
             return Err(VfsError::InvalidArgument);
         }
-        if flags & TFD_TIMER_CANCEL_ON_SET != 0 {
-            // Only meaningful for CLOCK_REALTIME, which is unsupported.
+        if flags & TFD_TIMER_CANCEL_ON_SET != 0
+            && (self.clockid != 0 || flags & TFD_TIMER_ABSTIME == 0)
+        {
             return Err(VfsError::InvalidArgument);
         }
         let interval_sec = spec[0];
@@ -102,7 +121,7 @@ impl TimerFd {
         let value = value_sec
             .saturating_mul(1_000_000)
             .saturating_add(value_nsec.div_ceil(1_000));
-        let now = crate::time::uptime_micros();
+        let now = self.now_micros();
         let mut state = self.state.lock();
         let old_value = state
             .deadline
@@ -130,7 +149,7 @@ impl TimerFd {
     }
 
     pub fn gettime(&self) -> [u64; 4] {
-        let now = crate::time::uptime_micros();
+        let now = self.now_micros();
         let mut state = self.state.lock();
         self.update(&mut state, now);
         let remaining = state
@@ -146,7 +165,7 @@ impl TimerFd {
     }
 
     fn take(&self) -> u64 {
-        let now = crate::time::uptime_micros();
+        let now = self.now_micros();
         let mut state = self.state.lock();
         self.update(&mut state, now);
         let ticks = state.ticks;
@@ -155,7 +174,7 @@ impl TimerFd {
     }
 
     fn readable(&self) -> bool {
-        let now = crate::time::uptime_micros();
+        let now = self.now_micros();
         let mut state = self.state.lock();
         self.update(&mut state, now);
         state.ticks != 0
@@ -180,7 +199,7 @@ impl Inode for TimerFd {
             if self.nonblock.load(Ordering::Acquire) {
                 return Err(VfsError::WouldBlock);
             }
-            let deadline = self.state.lock().deadline;
+            let deadline = self.state.lock().deadline.map(|d| self.monotonic_deadline(d));
             let result = self.wait.wait_event(|| self.readable(), true, deadline);
             if result == crate::sched::WaitResult::Interrupted {
                 return Err(VfsError::Interrupted);
@@ -194,7 +213,7 @@ impl Inode for TimerFd {
 
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
         if let Some(deadline) = self.state.lock().deadline {
-            sources.expire_at(deadline);
+            sources.expire_at(self.monotonic_deadline(deadline));
         }
     }
 

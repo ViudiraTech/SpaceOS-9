@@ -35,8 +35,37 @@ canvas {
     display: inline-block;
     vertical-align: middle;
 }
-script, style, head, title, meta, link {
+script, style, head, title, meta, link, template {
     display: none;
+}
+[hidden] {
+    display: none !important;
+}
+svg {
+    display: inline-block;
+    vertical-align: middle;
+}
+svg.sprite {
+    display: none;
+}
+details {
+    display: block;
+}
+summary {
+    display: block;
+    cursor: pointer;
+}
+dialog {
+    display: none;
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    max-width: 92vw;
+    max-height: 88vh;
+    z-index: 900;
+}
+dialog[open] {
+    display: block;
 }
 a {
     color: #2563eb;
@@ -346,6 +375,25 @@ void SpacePage::ensure_layout() {
     }
 }
 
+void SpacePage::set_focus_element(const std::shared_ptr<litehtml::element>& next_focus) {
+    auto prev = focused_el.lock();
+    if (prev.get() == next_focus.get()) return;
+    if (prev) {
+        prev->set_pseudo_class(litehtml::_focus_, false);
+        prev->set_pseudo_class(litehtml::_focus_visible_, false);
+        if (dom) dom->dispatch_ui_event(prev, "blur", false, false);
+    }
+    ime_preedit.clear();
+    focused_el = next_focus;
+    if (next_focus) {
+        next_focus->set_pseudo_class(litehtml::_focus_, true);
+        next_focus->set_pseudo_class(litehtml::_focus_visible_, true);
+        if (dom) dom->dispatch_ui_event(next_focus, "focus", false, false);
+    }
+    restyle_needed = true;
+    mark_dirty(false, true);
+}
+
 void SpacePage::submit_form_for(const std::shared_ptr<litehtml::element>& control) {
     if (!control || !cb.on_navigate) return;
     auto form = control->parent();
@@ -416,7 +464,12 @@ void SpacePage::dispatch_click_or_submit(const std::shared_ptr<litehtml::element
     // Trigger anchor or interactive control if needed
     auto cur = target;
     while (cur) {
+        if (auto* sum = dynamic_cast<space::el_space_summary*>(cur.get())) {
+            sum->on_click();
+            return;
+        }
         if (auto* inp = dynamic_cast<space::el_space_input*>(cur.get())) {
+            set_focus_element(cur);
             auto p = cur->get_placement();
             inp->on_mouse_click(static_cast<int>(p.width.value() / 2), static_cast<int>(p.height.value() / 2));
             return;
@@ -428,6 +481,43 @@ void SpacePage::dispatch_click_or_submit(const std::shared_ptr<litehtml::element
         if (auto* sel = dynamic_cast<space::el_space_select*>(cur.get())) {
             sel->on_mouse_click(cur->get_placement());
             return;
+        }
+        if (cur->get_tagName() && space::to_lower_ascii(cur->get_tagName()) == "label") {
+            litehtml::element::ptr linked;
+            if (const char* for_id = cur->get_attr("for")) {
+                if (*for_id && doc && doc->root()) {
+                    std::vector<litehtml::element::ptr> stk = {doc->root()};
+                    while (!stk.empty()) {
+                        auto n = stk.back();
+                        stk.pop_back();
+                        if (!n->is_text() && n->get_attr("id") && std::strcmp(n->get_attr("id"), for_id) == 0) {
+                            linked = n;
+                            break;
+                        }
+                        for (auto it = n->children().rbegin(); it != n->children().rend(); ++it) stk.push_back(*it);
+                    }
+                }
+            } else {
+                std::vector<litehtml::element::ptr> stk = {cur};
+                while (!stk.empty()) {
+                    auto n = stk.back();
+                    stk.pop_back();
+                    if (dynamic_cast<space::el_space_input*>(n.get()) ||
+                        dynamic_cast<space::el_space_textarea*>(n.get()) ||
+                        dynamic_cast<space::el_space_select*>(n.get())) {
+                        linked = n;
+                        break;
+                    }
+                    for (auto it = n->children().rbegin(); it != n->children().rend(); ++it) stk.push_back(*it);
+                }
+            }
+            if (linked && linked.get() != target.get()) {
+                set_focus_element(linked);
+                if (auto* inp = dynamic_cast<space::el_space_input*>(linked.get())) {
+                    if (inp->is_checkable()) inp->on_mouse_click(8, 8);
+                }
+                return;
+            }
         }
         if (cur->get_tagName() && space::to_lower_ascii(cur->get_tagName()) == "a") {
             const char* href = cur->get_attr("href");
@@ -487,20 +577,37 @@ void space_page_load_html(SpacePage* page, const char* html, int html_len, const
                                ? std::string(html, static_cast<size_t>(html_len))
                                : (html ? std::string(html) : std::string("<html><body></body></html>"));
 
-    std::string master = std::string(litehtml::master_css) + "\n" + space::kExtraUaCss;
-    std::string user_css;
-    if (page->has_palette) user_css = space::build_palette_ua_css(page->palette);
-    else if (page->is_win98) user_css = space::kWin98UaOverride;
-    else if (page->is_vortex) user_css = page->dark_mode ? space::kVortexDarkUaOverride : space::kVortexLightUaOverride;
-    else if (page->dark_mode) user_css = space::kDarkUaOverride;
+    // Place SpaceOS theme defaults in UA master CSS (BEFORE author stylesheets)
+    // so author rules always win while unstyled pages still match the active system theme.
+    std::string ua_theme_css;
+    if (page->has_palette) ua_theme_css = space::build_palette_ua_css(page->palette);
+    else if (page->is_win98) ua_theme_css = space::kWin98UaOverride;
+    else if (page->is_vortex) ua_theme_css = page->dark_mode ? space::kVortexDarkUaOverride : space::kVortexLightUaOverride;
+    else if (page->dark_mode) ua_theme_css = space::kDarkUaOverride;
+
+    std::string master = std::string(litehtml::master_css) + "\n" + space::kExtraUaCss + "\n" + ua_theme_css;
 
     page->doc = litehtml::document::createFromString(
-        html_str.c_str(), page->container.get(), master.c_str(), user_css.c_str());
+        html_str.c_str(), page->container.get(), master.c_str(), "");
 
     if (page->doc) {
         page->restyle_needed = false;
         page->relayout_needed = false;
         page->doc->render(static_cast<litehtml::pixel_t>(page->viewport_w));
+        // Honor HTML [autofocus] before document scripts run (scripts may override)
+        if (auto root = page->doc->root()) {
+            std::vector<litehtml::element::ptr> stk = {root};
+            while (!stk.empty()) {
+                auto n = stk.back();
+                stk.pop_back();
+                if (!n->is_text() && n->get_attr("autofocus") != nullptr &&
+                    n->css().get_display() != litehtml::display_none) {
+                    page->set_focus_element(n);
+                    break;
+                }
+                for (auto it = n->children().rbegin(); it != n->children().rend(); ++it) stk.push_back(*it);
+            }
+        }
         page->dom->execute_document_scripts();
         if (page->restyle_needed || page->relayout_needed) {
             page->ensure_layout();
@@ -568,7 +675,7 @@ void space_page_mouse_move(SpacePage* page, int x, int y, int scroll_x, int scro
                                  static_cast<litehtml::pixel_t>(x),
                                  static_cast<litehtml::pixel_t>(y),
                                  [&](const litehtml::position& pos) { redraw_boxes.push_back(pos); })) {
-        page->repaint_needed = true;
+        page->mark_dirty(false, true);
     }
 }
 
@@ -600,14 +707,7 @@ void space_page_mouse_down(SpacePage* page, int x, int y, int scroll_x, int scro
             }
             cur = cur->parent();
         }
-        auto prev = page->focused_el.lock();
-        if (prev.get() != focus_target.get()) {
-            if (prev && page->dom) page->dom->dispatch_ui_event(prev, "blur", false, false);
-            page->ime_preedit.clear();
-            page->focused_el = focus_target;
-            if (focus_target && page->dom) page->dom->dispatch_ui_event(focus_target, "focus", false, false);
-            page->mark_dirty(false, true);
-        }
+        page->set_focus_element(focus_target);
     }
 
     if (hit && page->dom) {
@@ -644,6 +744,11 @@ void space_page_mouse_up(SpacePage* page, int x, int y, int scroll_x, int scroll
             bool handled_widget = false;
             auto cur = hit;
             while (cur) {
+                if (auto* sum = dynamic_cast<space::el_space_summary*>(cur.get())) {
+                    sum->on_click();
+                    handled_widget = true;
+                    break;
+                }
                 if (auto* inp = dynamic_cast<space::el_space_input*>(cur.get())) {
                     auto p = cur->get_placement();
                     inp->on_mouse_click(static_cast<int>(dx - p.x.value()), static_cast<int>(dy - p.y.value()));
@@ -656,10 +761,40 @@ void space_page_mouse_up(SpacePage* page, int x, int y, int scroll_x, int scroll
                     handled_widget = true;
                     break;
                 }
+                if (auto* btn = dynamic_cast<space::el_space_button*>(cur.get())) {
+                    btn->on_click();
+                    handled_widget = true;
+                    break;
+                }
                 if (auto* sel = dynamic_cast<space::el_space_select*>(cur.get())) {
                     sel->on_mouse_click(cur->get_placement());
                     handled_widget = true;
                     break;
+                }
+                if (cur->get_tagName() && space::to_lower_ascii(cur->get_tagName()) == "label") {
+                    litehtml::element::ptr linked;
+                    if (const char* for_id = cur->get_attr("for")) {
+                        if (*for_id && page->doc && page->doc->root()) {
+                            std::vector<litehtml::element::ptr> stk = {page->doc->root()};
+                            while (!stk.empty()) {
+                                auto n = stk.back();
+                                stk.pop_back();
+                                if (!n->is_text() && n->get_attr("id") && std::strcmp(n->get_attr("id"), for_id) == 0) {
+                                    linked = n;
+                                    break;
+                                }
+                                for (auto it = n->children().rbegin(); it != n->children().rend(); ++it) stk.push_back(*it);
+                            }
+                        }
+                    }
+                    if (linked) {
+                        page->set_focus_element(linked);
+                        if (auto* inp = dynamic_cast<space::el_space_input*>(linked.get())) {
+                            if (inp->is_checkable()) inp->on_mouse_click(8, 8);
+                        }
+                        handled_widget = true;
+                        break;
+                    }
                 }
                 cur = cur->parent();
             }
@@ -704,10 +839,34 @@ int space_page_key_down(SpacePage* page, int key_code, const char* utf8_text, in
     }
 
     int handled = 0;
-    if (auto* inp = dynamic_cast<space::el_space_input*>(focus.get())) {
-        if (inp->on_key(key_code, utf8_text, mods)) handled = 1;
-    } else if (auto* ta = dynamic_cast<space::el_space_textarea*>(focus.get())) {
-        if (ta->on_key(key_code, utf8_text, mods)) handled = 1;
+    if (key_code == 0xff1b && page->doc->root()) {
+        // Escape closes top-most open modal <dialog>
+        std::vector<litehtml::element::ptr> stk = {page->doc->root()};
+        space::el_space_dialog* top_dlg = nullptr;
+        litehtml::element::ptr top_dlg_el;
+        while (!stk.empty()) {
+            auto n = stk.back();
+            stk.pop_back();
+            if (auto* dlg = dynamic_cast<space::el_space_dialog*>(n.get())) {
+                if (dlg->is_open() && dlg->is_modal()) {
+                    top_dlg = dlg;
+                    top_dlg_el = n;
+                }
+            }
+            for (const auto& ch : n->children()) stk.push_back(ch);
+        }
+        if (top_dlg && top_dlg_el) {
+            bool cancel_prev = page->dom ? page->dom->dispatch_ui_event(top_dlg_el, "cancel", false, true) : false;
+            if (!cancel_prev) top_dlg->close("", false);
+            handled = 1;
+        }
+    }
+    if (!handled) {
+        if (auto* inp = dynamic_cast<space::el_space_input*>(focus.get())) {
+            if (inp->on_key(key_code, utf8_text, mods)) handled = 1;
+        } else if (auto* ta = dynamic_cast<space::el_space_textarea*>(focus.get())) {
+            if (ta->on_key(key_code, utf8_text, mods)) handled = 1;
+        }
     }
 
     if (event_target && page->dom) {
@@ -852,6 +1011,28 @@ int space_page_ime_caret_info(SpacePage* page, int* out_x, int* out_y, int* out_
     if (out_y) *out_y = page->ime_caret_y;
     if (out_h) *out_h = page->ime_caret_h;
     return 1;
+}
+
+int space_page_has_viewport_fixed(SpacePage* page) {
+    if (!page || !page->doc || !page->doc->root()) return 0;
+    std::vector<litehtml::element::ptr> stk = {page->doc->root()};
+    while (!stk.empty()) {
+        auto cur = stk.back();
+        stk.pop_back();
+        if (!cur->is_text()) {
+            const auto& css = cur->css();
+            if (css.get_display() != litehtml::display_none &&
+                css.get_visibility() == litehtml::visibility_visible &&
+                css.get_opacity() >= 0.001f) {
+                auto pos = css.get_position();
+                if (pos == litehtml::element_position_fixed || pos == litehtml::element_position_sticky) {
+                    return 1;
+                }
+            }
+        }
+        for (const auto& ch : cur->children()) stk.push_back(ch);
+    }
+    return 0;
 }
 
 } // extern "C"

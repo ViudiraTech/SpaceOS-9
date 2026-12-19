@@ -45,11 +45,20 @@ def build_binary() -> pathlib.Path:
     OUT.mkdir(parents=True, exist_ok=True)
     binary = OUT / "spbench"
     cc = shutil.which("musl-gcc")
-    if cc is None:
-        raise SystemExit("musl-gcc not found (install musl-tools)")
-    run(cc, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(binary),
-        "user/bench/spbench.c", "-lpthread")
-    return binary
+    if cc is not None:
+        run(cc, "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(binary),
+            "user/bench/spbench.c", "-lpthread")
+        return binary
+    sysroot = ROOT / "build" / "musl-sysroot"
+    clang = shutil.which("clang")
+    if clang is not None and (sysroot / "usr" / "lib" / "libc.a").exists():
+        lib = sysroot / "usr" / "lib"
+        run(clang, "--target=x86_64-linux-musl", f"--sysroot={sysroot}",
+            "-static", "-nostdlib", "-fuse-ld=lld", "-O2", "-Wall", "-Wextra", "-Werror",
+            str(lib / "crt1.o"), str(lib / "crti.o"), "user/bench/spbench.c",
+            f"-L{lib}", "-lc", str(lib / "crtn.o"), "-o", str(binary))
+        return binary
+    raise SystemExit("musl-gcc not found and build/musl-sysroot unavailable (install musl-tools)")
 
 
 def build_image(binary: pathlib.Path, conf: str = "") -> None:

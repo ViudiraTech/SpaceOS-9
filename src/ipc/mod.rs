@@ -11,6 +11,7 @@
 pub mod epoll;
 pub mod futex;
 pub mod inotify;
+pub mod io_uring;
 pub mod memfd;
 pub use crate::net::netlink;
 pub mod pollwait;
@@ -168,7 +169,7 @@ pub fn eventfd2(initval: u32, flags: u32) -> i64 {
 // ---- AF_UNIX system call surface ------------------------------------------
 
 const MSG_PEEK: u64 = 2;
-const MSG_CTRUNC: i32 = 0x20;
+const MSG_CTRUNC: i32 = 0x08;
 const MSG_TRUNC: u64 = 0x20;
 const MSG_DONTWAIT: u64 = 0x40;
 const MSG_EOR: u64 = 0x80;
@@ -354,7 +355,8 @@ fn netlink_receive(
     source: u64,
     source_length: u64,
 ) -> Result<(usize, usize), VfsError> {
-    let (pid, groups, payload) = socket.receive(flags & MSG_DONTWAIT != 0)?;
+    let (pid, groups, payload) =
+        socket.receive_flags(flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
     let copied = capacity.min(payload.len());
     uaccess::write(buffer, &payload[..copied])?;
     if source != 0 {
@@ -652,7 +654,7 @@ fn parse_control(control: &[u8]) -> Result<SendControl, VfsError> {
     Ok(result)
 }
 
-fn read_iovecs(address: u64, count: u64) -> Result<Vec<(u64, usize)>, VfsError> {
+fn read_iovecs(address: u64, count: u64, partial: bool) -> Result<Vec<(u64, usize)>, VfsError> {
     if count > 1024 {
         return Err(VfsError::InvalidArgument);
     }
@@ -669,11 +671,21 @@ fn read_iovecs(address: u64, count: u64) -> Result<Vec<(u64, usize)>, VfsError> 
         let base = u64_at(entry, 0)?;
         let length = u64_at(entry, 8)?;
         let length = usize::try_from(length).map_err(|_| VfsError::InvalidArgument)?;
-        total = total
-            .checked_add(length)
-            .filter(|&size| size <= MAX_IOV_TOTAL)
-            .ok_or(VfsError::NoSpace)?;
-        result.push((base, length));
+        if length > isize::MAX as usize {
+            return Err(VfsError::InvalidArgument);
+        }
+        // Large receive vectors describe capacity, not the size of a
+        // kernel allocation. Streams may also make a short write.
+        let remaining = MAX_IOV_TOTAL - total;
+        if !partial && length > remaining {
+            return Err(VfsError::MessageTooLong);
+        }
+        let take = length.min(remaining);
+        result.push((base, take));
+        total += take;
+        if partial && total == MAX_IOV_TOTAL {
+            break;
+        }
     }
     Ok(result)
 }
@@ -734,6 +746,28 @@ fn send_with_control(
     }
 }
 
+/// Linux LP64 mmsghdr is a 56-byte msghdr followed by msg_len and padding.
+pub fn sendmmsg(fd: u64, vector: u64, count: u32, flags: u64) -> i64 {
+    let mut sent = 0;
+    while sent < i64::from(count.min(1024)) {
+        let Some(addr) = vector
+            .checked_add(sent as u64 * 64)
+            .filter(|p| p.checked_add(64).is_some())
+        else {
+            return if sent == 0 { -abi::EFAULT } else { sent };
+        };
+        let n = sendmsg(fd, addr, flags);
+        if n < 0 {
+            return if sent == 0 { n } else { sent };
+        }
+        if let Err(e) = uaccess::write_value(addr + 56, &(n as u32)) {
+            return if sent == 0 { e.to_errno() } else { sent };
+        }
+        sent += 1;
+    }
+    sent
+}
+
 pub fn sendmsg(fd: u64, message: u64, flags: u64) -> i64 {
     if let Some(socket) = netlink::instance(fd) {
         let result = (|| -> Result<usize, VfsError> {
@@ -774,7 +808,7 @@ pub fn sendmsg(fd: u64, message: u64, flags: u64) -> i64 {
             } else {
                 None
             };
-            let iovecs = read_iovecs(header.iov, header.iovlen)?;
+            let iovecs = read_iovecs(header.iov, header.iovlen, false)?;
             let payload = read_payload(&iovecs)?;
             socket.send(&payload, destination.as_deref(), flags)
         })();
@@ -798,7 +832,15 @@ pub fn sendmsg(fd: u64, message: u64, flags: u64) -> i64 {
     } else {
         None
     };
-    let iovecs = match read_iovecs(header.iov, header.iovlen) {
+    let socket = match socket_inode(fd) {
+        Ok(socket) => socket,
+        Err(error) => return error.to_errno(),
+    };
+    let iovecs = match read_iovecs(
+        header.iov,
+        header.iovlen,
+        socket.kind() == unix::SocketKind::Stream,
+    ) {
         Ok(iovecs) => iovecs,
         Err(error) => return error.to_errno(),
     };
@@ -816,10 +858,6 @@ pub fn sendmsg(fd: u64, message: u64, flags: u64) -> i64 {
     };
     let control = match parse_control(&control_bytes) {
         Ok(control) => control,
-        Err(error) => return error.to_errno(),
-    };
-    let socket = match socket_inode(fd) {
-        Ok(socket) => socket,
         Err(error) => return error.to_errno(),
     };
     match send_with_control(&socket, destination.as_ref(), &payload, &control, flags) {
@@ -1020,22 +1058,52 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
         const MSG_TRUNC_OUT: u32 = 0x20;
         let result = (|| -> Result<usize, VfsError> {
             let header = read_msghdr(message)?;
-            let vector = uaccess::read_value::<abi::IoVec>(header.iov)?;
-            let (pid, groups, payload) = socket.receive(flags & MSG_DONTWAIT != 0)?;
-            let copied = (vector.iov_len as usize).min(payload.len());
-            uaccess::write(vector.iov_base as u64, &payload[..copied])?;
+            let iovecs = read_iovecs(header.iov, header.iovlen, true)?;
+            let (pid, groups, payload, creds) =
+                socket.receive_message(flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
+            let mut copied = 0usize;
+            for (base, length) in iovecs {
+                if copied >= payload.len() {
+                    break;
+                }
+                let take = length.min(payload.len() - copied);
+                uaccess::write(base, &payload[copied..copied + take])?;
+                copied += take;
+            }
             if header.name != 0 {
                 let raw = netlink::encoded_source(pid, groups);
                 let room = (header.namelen as usize).min(raw.len());
                 uaccess::write(header.name, &raw[..room])?;
                 uaccess::write_value(message + 8, &(raw.len() as u32))?;
             }
-            uaccess::write_value(message + 40, &0u64)?;
-            let out = if copied < payload.len() {
-                MSG_TRUNC_OUT
-            } else {
-                0
-            };
+            let mut used = 0;
+            let mut control_flags = 0;
+            if let Some(cred) = creds {
+                let mut buf = [0u8; 32];
+                let room = if header.control == 0 {
+                    0
+                } else {
+                    header.controllen.min(32)
+                };
+                if room < 28 {
+                    control_flags = MSG_CTRUNC as u32;
+                }
+                if room >= 16 {
+                    buf[..8].copy_from_slice(&room.min(28).to_ne_bytes());
+                    buf[8..12].copy_from_slice(&unix::SOL_SOCKET.to_ne_bytes());
+                    buf[12..16].copy_from_slice(&unix::SCM_CREDENTIALS.to_ne_bytes());
+                    buf[16..28].copy_from_slice(&cred.encode());
+                    uaccess::write(header.control, &buf[..room as usize])?;
+                    used = room;
+                }
+            }
+            uaccess::write_value(message + 40, &used)?;
+            let out = control_flags
+                | if copied < payload.len() {
+                    MSG_TRUNC_OUT
+                } else {
+                    0
+                };
             uaccess::write_value(message + 48, &out)?;
             Ok(if flags & MSG_TRUNC != 0 {
                 payload.len()
@@ -1059,7 +1127,7 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
         }
         let result = (|| -> Result<usize, VfsError> {
             let header = read_msghdr(message)?;
-            let iovecs = read_iovecs(header.iov, header.iovlen)?;
+            let iovecs = read_iovecs(header.iov, header.iovlen, true)?;
             let total = iovecs.iter().map(|(_, length)| *length).sum::<usize>();
             let received = socket.receive(total, flags)?;
             write_payload(&iovecs, &received.data)?;
@@ -1109,7 +1177,7 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
         Ok(header) => header,
         Err(error) => return error.to_errno(),
     };
-    let iovecs = match read_iovecs(header.iov, header.iovlen) {
+    let iovecs = match read_iovecs(header.iov, header.iovlen, true) {
         Ok(iovecs) => iovecs,
         Err(error) => return error.to_errno(),
     };
@@ -1144,6 +1212,35 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
             } else {
                 control_truncated = true;
             }
+        }
+    }
+    if let Some(nanoseconds) = socket.timestamping()
+        && (!received.bytes.is_empty() || received.stamp_us.is_some())
+    {
+        // SCM_TIMESTAMP carries a timeval, SCM_TIMESTAMPNS a timespec.
+        let stamp = received
+            .stamp_us
+            .unwrap_or_else(crate::time::realtime_micros);
+        let seconds = (stamp / 1_000_000) as i64;
+        let fraction = if nanoseconds {
+            (stamp % 1_000_000 * 1_000) as i64
+        } else {
+            (stamp % 1_000_000) as i64
+        };
+        if header.control != 0 && capacity.saturating_sub(control.len()) >= CMSG_HEADER + 16 {
+            control.extend_from_slice(&((CMSG_HEADER + 16) as u64).to_le_bytes());
+            control.extend_from_slice(&unix::SOL_SOCKET.to_le_bytes());
+            let kind = if nanoseconds {
+                unix::SO_TIMESTAMPNS
+            } else {
+                unix::SO_TIMESTAMP
+            };
+            control.extend_from_slice(&kind.to_le_bytes());
+            control.extend_from_slice(&seconds.to_le_bytes());
+            control.extend_from_slice(&fraction.to_le_bytes());
+            pad_control(&mut control);
+        } else {
+            control_truncated = true;
         }
     }
     if let Err(error) = write_payload(&iovecs, &received.bytes) {
@@ -1361,12 +1458,53 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, length: u64) -> i6
             Some(credentials) => (credentials.encode().to_vec(), Ok(())),
             None => (Vec::new(), Err(-abi::ENOTCONN)),
         },
+        unix::SO_PEERGROUPS => match socket.peer_credentials() {
+            Some(credentials) => {
+                let mut gids = Vec::new();
+                if let Some(task) = crate::sched::find_tgid(u64::from(credentials.pid)) {
+                    let groups = task.groups();
+                    if groups.is_empty() {
+                        gids.push(credentials.gid);
+                    } else {
+                        gids = groups;
+                    }
+                } else {
+                    gids.push(credentials.gid);
+                }
+                let mut out = Vec::with_capacity(gids.len() * 4);
+                for g in gids {
+                    out.extend_from_slice(&g.to_le_bytes());
+                }
+                (out, Ok(()))
+            }
+            None => (Vec::new(), Err(-abi::ENOTCONN)),
+        },
+        unix::SO_TIMESTAMP => (
+            i32::from(socket.timestamping() == Some(false))
+                .to_le_bytes()
+                .to_vec(),
+            Ok(()),
+        ),
+        unix::SO_TIMESTAMPNS => (
+            i32::from(socket.timestamping() == Some(true))
+                .to_le_bytes()
+                .to_vec(),
+            Ok(()),
+        ),
         unix::SO_ACCEPTCONN => (
             (socket.is_listening() as i32).to_le_bytes().to_vec(),
             Ok(()),
         ),
         unix::SO_PROTOCOL => (0i32.to_le_bytes().to_vec(), Ok(())),
         unix::SO_DOMAIN => ((unix::AF_UNIX as i32).to_le_bytes().to_vec(), Ok(())),
+        UNIX_SOCK_COMMON_REUSEADDR
+        | UNIX_SOCK_COMMON_DONTROUTE
+        | UNIX_SOCK_COMMON_BROADCAST
+        | UNIX_SOCK_COMMON_KEEPALIVE
+        | UNIX_SOCK_COMMON_OOBINLINE
+        | UNIX_SOCK_COMMON_PRIORITY
+        | UNIX_SOCK_COMMON_REUSEPORT
+        | UNIX_SOCK_COMMON_PASSSEC => (socket.sockopt(name as i32).to_le_bytes().to_vec(), Ok(())),
         _ => (Vec::new(), Err(-abi::ENOPROTOOPT)),
     };
     if let Err(error) = result {
@@ -1577,13 +1715,13 @@ pub fn signalfd(fd: i64, mask: u64, sigsetsize: u64) -> i64 {
 }
 
 pub fn timerfd_create(clockid: u32, flags: u32) -> i64 {
+    const CLOCK_REALTIME: u32 = 0;
     const CLOCK_MONOTONIC: u32 = 1;
     const CLOCK_BOOTTIME: u32 = 7;
     if flags & !(abi::O_CLOEXEC | O_NONBLOCK) != 0 {
         return -abi::EINVAL;
     }
-    if !matches!(clockid, CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
-        // CLOCK_REALTIME needs a wall-clock source that does not exist yet.
+    if !matches!(clockid, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
         return -abi::EINVAL;
     }
     let nonblock = flags & O_NONBLOCK != 0;
@@ -1693,6 +1831,55 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, length: u64) -> i6
             socket.set_buffer(None, Some(setting.max(0) as usize));
             0
         }
+        unix::SO_SNDBUFFORCE => {
+            if !crate::sched::cap::current_capable(crate::sched::cap::CAP_NET_ADMIN) {
+                return -abi::EPERM;
+            }
+            socket.set_buffer(Some(setting.max(0) as usize), None);
+            0
+        }
+        unix::SO_RCVBUFFORCE => {
+            if !crate::sched::cap::current_capable(crate::sched::cap::CAP_NET_ADMIN) {
+                return -abi::EPERM;
+            }
+            socket.set_buffer(None, Some(setting.max(0) as usize));
+            0
+        }
+        unix::SO_TIMESTAMP | unix::SO_TIMESTAMPNS => {
+            socket.set_timestamping(name as i32 == unix::SO_TIMESTAMPNS, setting != 0);
+            0
+        }
+        // Common socket-layer fields Linux keeps for every family; AF_UNIX
+        // stores and reports them but they do not change its behaviour.
+        // SO_PASSSEC carries SCM_SECURITY labels, which no LSM here produces.
+        UNIX_SOCK_COMMON_REUSEADDR
+        | UNIX_SOCK_COMMON_DONTROUTE
+        | UNIX_SOCK_COMMON_BROADCAST
+        | UNIX_SOCK_COMMON_KEEPALIVE
+        | UNIX_SOCK_COMMON_OOBINLINE
+        | UNIX_SOCK_COMMON_REUSEPORT
+        | UNIX_SOCK_COMMON_PASSSEC => {
+            socket.set_sockopt(name as i32, i32::from(setting != 0));
+            0
+        }
+        UNIX_SOCK_COMMON_PRIORITY => {
+            if !(0..=6).contains(&setting)
+                && !crate::sched::cap::current_capable(crate::sched::cap::CAP_NET_ADMIN)
+            {
+                return -abi::EPERM;
+            }
+            socket.set_sockopt(name as i32, setting);
+            0
+        }
         _ => -abi::ENOPROTOOPT,
     }
 }
+
+const UNIX_SOCK_COMMON_REUSEADDR: i32 = 2;
+const UNIX_SOCK_COMMON_DONTROUTE: i32 = 5;
+const UNIX_SOCK_COMMON_BROADCAST: i32 = 6;
+const UNIX_SOCK_COMMON_KEEPALIVE: i32 = 9;
+const UNIX_SOCK_COMMON_OOBINLINE: i32 = 10;
+const UNIX_SOCK_COMMON_PRIORITY: i32 = 12;
+const UNIX_SOCK_COMMON_REUSEPORT: i32 = 15;
+const UNIX_SOCK_COMMON_PASSSEC: i32 = 34;

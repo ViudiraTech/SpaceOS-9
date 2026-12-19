@@ -373,6 +373,110 @@ JSValue js_perf_now(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSV
 // Location / History / Storage / Cookies / Fetch / XHR
 // =========================================================================
 
+struct ParsedUrlParts {
+    std::string protocol;
+    std::string host;
+    std::string hostname;
+    std::string port;
+    std::string pathname;
+    std::string search;
+    std::string hash;
+    std::string origin;
+};
+
+ParsedUrlParts parse_url_parts(const std::string& raw) {
+    ParsedUrlParts p;
+    std::string s = raw;
+    size_t hpos = s.find('#');
+    if (hpos != std::string::npos) {
+        p.hash = s.substr(hpos);
+        s = s.substr(0, hpos);
+    }
+    size_t qpos = s.find('?');
+    if (qpos != std::string::npos) {
+        p.search = s.substr(qpos);
+        s = s.substr(0, qpos);
+    }
+    size_t scheme_end = s.find("://");
+    if (scheme_end != std::string::npos) {
+        p.protocol = to_lower_ascii(s.substr(0, scheme_end)) + ":";
+        std::string rest = s.substr(scheme_end + 3);
+        size_t slash = rest.find('/');
+        p.host = (slash == std::string::npos) ? rest : rest.substr(0, slash);
+        p.pathname = (slash == std::string::npos) ? "/" : rest.substr(slash);
+        size_t colon = p.host.rfind(':');
+        if (colon != std::string::npos && p.host.find(']') == std::string::npos) {
+            p.hostname = p.host.substr(0, colon);
+            p.port = p.host.substr(colon + 1);
+        } else {
+            p.hostname = p.host;
+        }
+        p.origin = p.host.empty() ? "null" : (p.protocol + "//" + p.host);
+    } else {
+        size_t colon = s.find(':');
+        if (colon != std::string::npos) {
+            p.protocol = to_lower_ascii(s.substr(0, colon)) + ":";
+            p.pathname = s.substr(colon + 1);
+        } else {
+            p.pathname = s.empty() ? "/" : s;
+        }
+        p.origin = "null";
+    }
+    if (p.pathname.empty()) p.pathname = "/";
+    return p;
+}
+
+JSValue js_location_get_part(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSValueConst* /*argv*/, int magic) {
+    auto* b = get_bridge(ctx);
+    std::string url = (b && b->page()) ? b->page()->url : "about:blank";
+    if (magic == 0) return JS_NewString(ctx, url.c_str());
+    auto p = parse_url_parts(url);
+    switch (magic) {
+    case 1: return JS_NewString(ctx, p.protocol.c_str());
+    case 2: return JS_NewString(ctx, p.host.c_str());
+    case 3: return JS_NewString(ctx, p.hostname.c_str());
+    case 4: return JS_NewString(ctx, p.port.c_str());
+    case 5: return JS_NewString(ctx, p.pathname.c_str());
+    case 6: return JS_NewString(ctx, p.search.c_str());
+    case 7: return JS_NewString(ctx, p.hash.c_str());
+    case 8: return JS_NewString(ctx, p.origin.c_str());
+    default: return JS_NewString(ctx, "");
+    }
+}
+
+JSValue js_location_set_hash(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv, int /*magic*/) {
+    auto* b = get_bridge(ctx);
+    if (!b || !b->page() || argc < 1) return JS_UNDEFINED;
+    std::string h = DomBridge::js_to_std_string(ctx, argv[0]);
+    if (!h.empty() && h[0] != '#') h = "#" + h;
+    std::string cur = b->page()->url;
+    size_t pos = cur.find('#');
+    std::string base = (pos == std::string::npos) ? cur : cur.substr(0, pos);
+    std::string next = base + h;
+    if (next == cur) return JS_UNDEFINED;
+    b->page()->url = next;
+    if (b->page()->cb.on_history_op) {
+        b->page()->cb.on_history_op(b->page()->cb.user_data, 3, 0, next.c_str(), b->page()->title.c_str());
+    }
+    if (h.size() > 1 && b->page()->doc && b->page()->doc->root() && b->page()->cb.on_scroll_to) {
+        std::string target_id = h.substr(1);
+        std::vector<litehtml::element::ptr> stk = {b->page()->doc->root()};
+        while (!stk.empty()) {
+            auto n = stk.back();
+            stk.pop_back();
+            if (!n->is_text() && n->get_attr("id") && target_id == n->get_attr("id")) {
+                b->page()->ensure_layout();
+                auto pl = n->get_placement();
+                b->page()->cb.on_scroll_to(b->page()->cb.user_data, 0, static_cast<int>(pl.y.value()));
+                break;
+            }
+            for (auto it = n->children().rbegin(); it != n->children().rend(); ++it) stk.push_back(*it);
+        }
+    }
+    b->dispatch_window_event("hashchange");
+    return JS_UNDEFINED;
+}
+
 JSValue js_location_get_href(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/, JSValueConst* /*argv*/) {
     auto* b = get_bridge(ctx);
     return JS_NewString(ctx, (b && b->page()) ? b->page()->url.c_str() : "about:blank");
@@ -386,6 +490,56 @@ JSValue js_location_set_href(JSContext* ctx, JSValueConst /*this_val*/, int argc
         b->page()->cb.on_navigate(b->page()->cb.user_data, resolved.c_str(), 0);
     }
     return JS_UNDEFINED;
+}
+
+JSValue js_window_scroll(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv, int is_by) {
+    auto* b = get_bridge(ctx);
+    if (!b || !b->page() || !b->page()->cb.on_scroll_to) return JS_UNDEFINED;
+    double x = b->page()->scroll_x;
+    double y = b->page()->scroll_y;
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue lv = JS_GetPropertyStr(ctx, argv[0], "left");
+        JSValue tv = JS_GetPropertyStr(ctx, argv[0], "top");
+        double dx = 0, dy = 0;
+        bool has_l = !JS_IsUndefined(lv) && JS_ToFloat64(ctx, &dx, lv) == 0;
+        bool has_t = !JS_IsUndefined(tv) && JS_ToFloat64(ctx, &dy, tv) == 0;
+        JS_FreeValue(ctx, lv);
+        JS_FreeValue(ctx, tv);
+        if (is_by) {
+            if (has_l) x += dx;
+            if (has_t) y += dy;
+        } else {
+            if (has_l) x = dx;
+            if (has_t) y = dy;
+        }
+    } else {
+        double dx = 0, dy = 0;
+        if (argc >= 1) JS_ToFloat64(ctx, &dx, argv[0]);
+        if (argc >= 2) JS_ToFloat64(ctx, &dy, argv[1]);
+        if (is_by) { x += dx; y += dy; }
+        else { x = dx; y = dy; }
+    }
+    b->page()->cb.on_scroll_to(b->page()->cb.user_data, std::max(0, static_cast<int>(std::round(x))),
+                               std::max(0, static_cast<int>(std::round(y))));
+    return JS_UNDEFINED;
+}
+
+JSValue js_clipboard_write_text(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* b = get_bridge(ctx);
+    if (b && b->page() && b->page()->cb.on_clipboard_write && argc >= 1) {
+        std::string txt = DomBridge::js_to_std_string(ctx, argv[0]);
+        b->page()->cb.on_clipboard_write(b->page()->cb.user_data, txt.c_str());
+    }
+    JSValue resolving[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+    if (!JS_IsException(promise)) {
+        JSValue u = JS_UNDEFINED;
+        JSValue r = JS_Call(ctx, resolving[0], JS_UNDEFINED, 1, &u);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, resolving[0]);
+        JS_FreeValue(ctx, resolving[1]);
+    }
+    return promise;
 }
 
 JSValue js_location_replace(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
@@ -502,7 +656,10 @@ JSValue js_cookie_set(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSVal
 
 std::string serialize_headers_obj(JSContext* ctx, JSValueConst hdrs) {
     if (JS_IsUndefined(hdrs) || JS_IsNull(hdrs) || !JS_IsObject(hdrs)) return "{}";
-    JSValue j = JS_JSONStringify(ctx, hdrs, JS_UNDEFINED, JS_UNDEFINED);
+    JSValue inner = JS_GetPropertyStr(ctx, hdrs, "_map");
+    JSValueConst target = JS_IsObject(inner) ? inner : hdrs;
+    JSValue j = JS_JSONStringify(ctx, target, JS_UNDEFINED, JS_UNDEFINED);
+    JS_FreeValue(ctx, inner);
     if (JS_IsException(j) || !JS_IsString(j)) {
         JS_FreeValue(ctx, j);
         return "{}";
@@ -963,6 +1120,25 @@ JSValue js_node_attr_op(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     if (magic == 3) { // hasAttribute
         return JS_NewBool(ctx, el->get_attr(lname.c_str()) != nullptr);
     }
+    if (magic == 4) { // toggleAttribute
+        bool present = el->get_attr(lname.c_str()) != nullptr;
+        bool want = (argc >= 2) ? (JS_ToBool(ctx, argv[1]) != 0) : !present;
+        if (want) el->set_attr(lname.c_str(), "");
+        else el->remove_attr(lname.c_str());
+        el->parse_attributes();
+        trigger_restyle_relayout(b, true);
+        return JS_NewBool(ctx, want);
+    }
+    if (magic == 5) { // __attrNames
+        JSValue arr = JS_NewArray(ctx);
+        if (auto* htag = dynamic_cast<const litehtml::html_tag*>(el.get())) {
+            uint32_t idx = 0;
+            for (const auto& kv : htag->attrs()) {
+                JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, kv.first.c_str()));
+            }
+        }
+        return arr;
+    }
     return JS_UNDEFINED;
 }
 
@@ -1140,6 +1316,29 @@ JSValue js_node_prop_str_get(JSContext* ctx, JSValueConst this_val, int /*argc*/
         for (char& ch : t) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         return JS_NewString(ctx, t.c_str());
     }
+    case 10: return JS_NewString(ctx, el->get_attr("name") ? el->get_attr("name") : "");
+    case 11: {
+        if (auto* inp = dynamic_cast<el_space_input*>(el.get())) return JS_NewString(ctx, inp->input_type().c_str());
+        const char* t = el->get_attr("type");
+        if (t) return JS_NewString(ctx, t);
+        if (el->get_tagName() && to_lower_ascii(el->get_tagName()) == "button") return JS_NewString(ctx, "submit");
+        return JS_NewString(ctx, "");
+    }
+    case 12: return JS_NewString(ctx, el->get_attr("placeholder") ? el->get_attr("placeholder") : "");
+    case 13: return JS_NewString(ctx, el->get_attr("title") ? el->get_attr("title") : "");
+    case 14: return JS_NewString(ctx, el->get_attr("rel") ? el->get_attr("rel") : "");
+    case 15: return JS_NewString(ctx, el->get_attr("target") ? el->get_attr("target") : "");
+    case 16: return JS_NewString(ctx, el->get_attr("autocomplete") ? el->get_attr("autocomplete") : "");
+    case 17: {
+        if (auto* dlg = dynamic_cast<el_space_dialog*>(el.get())) return JS_NewString(ctx, dlg->return_value().c_str());
+        return JS_NewString(ctx, "");
+    }
+    case 18: { // validationMessage
+        std::string msg;
+        if (auto* inp = dynamic_cast<el_space_input*>(el.get())) inp->check_validity(&msg);
+        else if (auto* ta = dynamic_cast<el_space_textarea*>(el.get())) ta->check_validity(&msg);
+        return JS_NewString(ctx, msg.c_str());
+    }
     default: return JS_UNDEFINED;
     }
 }
@@ -1214,6 +1413,20 @@ JSValue js_node_prop_str_set(JSContext* ctx, JSValueConst this_val, int argc, JS
         el->parse_attributes();
         trigger_restyle_relayout(b, true);
         break;
+    case 10: el->set_attr("name", val.c_str()); break;
+    case 11:
+        el->set_attr("type", val.c_str());
+        el->parse_attributes();
+        trigger_restyle_relayout(b, true);
+        break;
+    case 12: el->set_attr("placeholder", val.c_str()); if (b->page()) b->page()->mark_dirty(false, true); break;
+    case 13: el->set_attr("title", val.c_str()); break;
+    case 14: el->set_attr("rel", val.c_str()); break;
+    case 15: el->set_attr("target", val.c_str()); break;
+    case 16: el->set_attr("autocomplete", val.c_str()); break;
+    case 17:
+        if (auto* dlg = dynamic_cast<el_space_dialog*>(el.get())) dlg->set_return_value(val);
+        break;
     default:
         break;
     }
@@ -1250,9 +1463,181 @@ JSValue js_node_disabled_set(JSContext* ctx, JSValueConst this_val, int argc, JS
     DomBridge* b = nullptr;
     auto el = unwrap_node(ctx, this_val, b);
     if (!el || argc < 1) return JS_UNDEFINED;
-    if (JS_ToBool(ctx, argv[0])) el->set_attr("disabled", "");
+    bool d = JS_ToBool(ctx, argv[0]) != 0;
+    if (d) el->set_attr("disabled", "");
     else el->remove_attr("disabled");
-    if (b && b->page()) b->page()->mark_dirty(false, true);
+    el->set_pseudo_class(litehtml::_disabled_, d);
+    trigger_restyle_relayout(b, true);
+    return JS_UNDEFINED;
+}
+
+JSValue js_node_bool_attr_get(JSContext* ctx, JSValueConst this_val, int /*argc*/, JSValueConst* /*argv*/, int magic) {
+    DomBridge* b = nullptr;
+    auto el = unwrap_node(ctx, this_val, b);
+    if (!el) return JS_FALSE;
+    static const char* kBoolAttrs[] = {"hidden", "open", "required", "readonly", "autofocus"};
+    if (magic < 0 || magic >= 5) return JS_FALSE;
+    return JS_NewBool(ctx, el->get_attr(kBoolAttrs[magic]) != nullptr);
+}
+
+JSValue js_node_bool_attr_set(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+    DomBridge* b = nullptr;
+    auto el = unwrap_node(ctx, this_val, b);
+    if (!el || argc < 1) return JS_UNDEFINED;
+    static const char* kBoolAttrs[] = {"hidden", "open", "required", "readonly", "autofocus"};
+    if (magic < 0 || magic >= 5) return JS_UNDEFINED;
+    bool on = JS_ToBool(ctx, argv[0]) != 0;
+    if (magic == 1) {
+        if (auto* det = dynamic_cast<el_space_details*>(el.get())) {
+            det->set_open(on, false);
+            return JS_UNDEFINED;
+        }
+    }
+    if (on) el->set_attr(kBoolAttrs[magic], "");
+    else el->remove_attr(kBoolAttrs[magic]);
+    if (magic == 0 || magic == 1) {
+        trigger_restyle_relayout(b, true);
+    } else if (b && b->page()) {
+        b->page()->mark_dirty(false, true);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_node_clone(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    DomBridge* b = nullptr;
+    auto el = unwrap_node(ctx, this_val, b);
+    if (!el || !b || !b->page() || !b->page()->doc) return JS_NULL;
+    bool deep = (argc >= 1) ? (JS_ToBool(ctx, argv[0]) != 0) : false;
+    std::function<litehtml::element::ptr(const litehtml::element::ptr&)> clone_rec;
+    clone_rec = [&](const litehtml::element::ptr& src) -> litehtml::element::ptr {
+        if (src->is_text()) {
+            std::string txt;
+            src->get_text(txt);
+            return std::make_shared<litehtml::el_text>(txt.c_str(), b->page()->doc);
+        }
+        std::string tag = src->get_tagName() ? to_lower_ascii(src->get_tagName()) : "div";
+        litehtml::string_map attrs;
+        if (auto* ht = dynamic_cast<const litehtml::html_tag*>(src.get())) {
+            attrs = ht->attrs();
+        }
+        auto copy = b->page()->doc->create_element(tag.c_str(), attrs);
+        if (deep && copy) {
+            for (const auto& ch : src->children()) {
+                if (auto cc = clone_rec(ch)) {
+                    copy->appendChild(cc);
+                    cc->parent(copy);
+                }
+            }
+        }
+        return copy;
+    };
+    return b->wrap_node(clone_rec(el));
+}
+
+JSValue js_node_dialog_op(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+    DomBridge* b = nullptr;
+    auto el = unwrap_node(ctx, this_val, b);
+    if (!el) return JS_UNDEFINED;
+    if (auto* dlg = dynamic_cast<el_space_dialog*>(el.get())) {
+        if (magic == 0) dlg->show(false);
+        else if (magic == 1) dlg->show(true);
+        else if (magic == 2) {
+            bool has_rv = argc >= 1 && !JS_IsUndefined(argv[0]);
+            std::string rv = has_rv ? DomBridge::js_to_std_string(ctx, argv[0]) : "";
+            dlg->close(rv, has_rv);
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_node_form_op(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+    DomBridge* b = nullptr;
+    auto el = unwrap_node(ctx, this_val, b);
+    if (!el || !b || !b->page()) return JS_UNDEFINED;
+    if (magic == 0 || magic == 1) { // checkValidity / reportValidity
+        if (auto* inp = dynamic_cast<el_space_input*>(el.get())) {
+            bool ok = inp->check_validity();
+            inp->set_pseudo_class(litehtml::_invalid_, !ok);
+            inp->set_pseudo_class(litehtml::_valid_, ok);
+            if (!ok && magic == 1) b->page()->set_focus_element(el);
+            return JS_NewBool(ctx, ok);
+        }
+        if (auto* ta = dynamic_cast<el_space_textarea*>(el.get())) {
+            bool ok = ta->check_validity();
+            ta->set_pseudo_class(litehtml::_invalid_, !ok);
+            ta->set_pseudo_class(litehtml::_valid_, ok);
+            if (!ok && magic == 1) b->page()->set_focus_element(el);
+            return JS_NewBool(ctx, ok);
+        }
+        // Form-level check: validate all descendant controls
+        bool all_ok = true;
+        litehtml::element::ptr first_bad;
+        std::vector<litehtml::element::ptr> stk = {el};
+        while (!stk.empty()) {
+            auto cur = stk.back();
+            stk.pop_back();
+            if (auto* inp = dynamic_cast<el_space_input*>(cur.get())) {
+                bool ok = inp->check_validity();
+                inp->set_pseudo_class(litehtml::_invalid_, !ok);
+                inp->set_pseudo_class(litehtml::_valid_, ok);
+                if (!ok) {
+                    all_ok = false;
+                    if (!first_bad) first_bad = cur;
+                }
+            } else if (auto* ta = dynamic_cast<el_space_textarea*>(cur.get())) {
+                bool ok = ta->check_validity();
+                ta->set_pseudo_class(litehtml::_invalid_, !ok);
+                ta->set_pseudo_class(litehtml::_valid_, ok);
+                if (!ok) {
+                    all_ok = false;
+                    if (!first_bad) first_bad = cur;
+                }
+            }
+            for (auto it = cur->children().rbegin(); it != cur->children().rend(); ++it) stk.push_back(*it);
+        }
+        if (!all_ok && magic == 1 && first_bad) b->page()->set_focus_element(first_bad);
+        trigger_restyle_relayout(b, false);
+        return JS_NewBool(ctx, all_ok);
+    }
+    if (magic == 2 || magic == 3) { // requestSubmit / submit
+        if (magic == 2 && !el->get_attr("novalidate")) {
+            JSValue ok = js_node_form_op(ctx, this_val, 0, nullptr, 1);
+            bool valid = JS_ToBool(ctx, ok) != 0;
+            JS_FreeValue(ctx, ok);
+            if (!valid) return JS_UNDEFINED;
+        }
+        litehtml::element::ptr submitter = el;
+        if (magic == 2 && argc >= 1 && !JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0])) {
+            DomBridge* b2 = nullptr;
+            if (auto s = unwrap_node(ctx, argv[0], b2)) submitter = s;
+        }
+        // Always ensure submit_form_for handles el being the <form> itself
+        if (submitter->get_tagName() && to_lower_ascii(submitter->get_tagName()) == "form") {
+            if (b->dispatch_ui_event(submitter, "submit", true, true)) return JS_UNDEFINED;
+        } else {
+            b->page()->submit_form_for(submitter);
+        }
+        return JS_UNDEFINED;
+    }
+    if (magic == 4) { // reset
+        std::vector<litehtml::element::ptr> stk = {el};
+        while (!stk.empty()) {
+            auto cur = stk.back();
+            stk.pop_back();
+            if (auto* inp = dynamic_cast<el_space_input*>(cur.get())) {
+                const char* defv = inp->get_attr("value");
+                inp->set_current_value(defv ? defv : "", false);
+                inp->set_checked(inp->get_attr("checked") != nullptr, false);
+            } else if (auto* ta = dynamic_cast<el_space_textarea*>(cur.get())) {
+                std::string txt;
+                ta->get_text(txt);
+                ta->set_current_value(txt);
+            }
+            for (const auto& ch : cur->children()) stk.push_back(ch);
+        }
+        b->page()->mark_dirty(false, true);
+        return JS_UNDEFINED;
+    }
     return JS_UNDEFINED;
 }
 
@@ -1527,13 +1912,49 @@ JSValue js_node_query(JSContext* ctx, JSValueConst this_val, int argc, JSValueCo
     } else if (magic == 4 && el) { // closest
         auto cur = el;
         while (cur) {
-            auto sel_list = b->page()->doc->root()->select_all(q);
-            for (const auto& m : sel_list) {
-                if (m.get() == cur.get()) return b->wrap_node(cur);
+            std::vector<std::string> parts;
+            std::string acc;
+            int paren = 0, brack = 0;
+            for (char c : q) {
+                if (c == '(') paren++;
+                else if (c == ')') paren--;
+                else if (c == '[') brack++;
+                else if (c == ']') brack--;
+                if (c == ',' && paren == 0 && brack == 0) {
+                    if (!trim_ascii(acc).empty()) parts.push_back(trim_ascii(acc));
+                    acc.clear();
+                } else {
+                    acc.push_back(c);
+                }
+            }
+            if (!trim_ascii(acc).empty()) parts.push_back(trim_ascii(acc));
+            for (const auto& p : parts) {
+                if (cur->select(p) != litehtml::select_no_match) return b->wrap_node(cur);
             }
             cur = cur->parent();
         }
         return JS_NULL;
+    } else if (magic == 5 && el) { // matches
+        std::vector<std::string> parts;
+        std::string acc;
+        int paren = 0, brack = 0;
+        for (char c : q) {
+            if (c == '(') paren++;
+            else if (c == ')') paren--;
+            else if (c == '[') brack++;
+            else if (c == ']') brack--;
+            if (c == ',' && paren == 0 && brack == 0) {
+                if (!trim_ascii(acc).empty()) parts.push_back(trim_ascii(acc));
+                acc.clear();
+            } else {
+                acc.push_back(c);
+            }
+        }
+        if (!trim_ascii(acc).empty()) parts.push_back(trim_ascii(acc));
+        for (const auto& p : parts) {
+            if (el->select(p) != litehtml::select_no_match) return JS_TRUE;
+        }
+        return JS_FALSE;
     }
 
     JSValue arr = JS_NewArray(ctx);
@@ -1574,22 +1995,42 @@ JSValue js_node_action(JSContext* ctx, JSValueConst this_val, int /*argc*/, JSVa
     auto el = unwrap_node(ctx, this_val, b);
     if (!el || !b || !b->page()) return JS_UNDEFINED;
     if (magic == 0) { // focus
-        auto prev = b->page()->focused_el.lock();
-        if (prev && prev.get() != el.get()) b->dispatch_ui_event(prev, "blur", false, false);
-        b->page()->focused_el = el;
-        b->dispatch_ui_event(el, "focus", false, false);
-        b->page()->mark_dirty(false, true);
+        b->page()->set_focus_element(el);
     } else if (magic == 1) { // blur
         auto prev = b->page()->focused_el.lock();
         if (prev && prev.get() == el.get()) {
-            b->page()->focused_el.reset();
-            b->dispatch_ui_event(el, "blur", false, false);
-            b->page()->mark_dirty(false, true);
+            b->page()->set_focus_element(nullptr);
         }
     } else if (magic == 2) { // click
         b->page()->dispatch_click_or_submit(el);
+    } else if (magic == 3) { // select
+        if (auto* inp = dynamic_cast<el_space_input*>(el.get())) inp->select_all();
+        else if (auto* ta = dynamic_cast<el_space_textarea*>(el.get())) ta->select_all();
+    } else if (magic == 4) { // scrollIntoView
+        if (b->page()->cb.on_scroll_to) {
+            b->page()->ensure_layout();
+            auto p = el->get_placement();
+            b->page()->cb.on_scroll_to(b->page()->cb.user_data, 0, std::max(0, static_cast<int>(p.y.value()) - 64));
+        }
     }
     return JS_UNDEFINED;
+}
+
+JSValue js_node_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    DomBridge* b = nullptr;
+    auto el = unwrap_node(ctx, this_val, b);
+    if (!el || !b || argc < 1 || !JS_IsObject(argv[0])) return JS_TRUE;
+    JSValue type_v = JS_GetPropertyStr(ctx, argv[0], "type");
+    JSValue bub_v = JS_GetPropertyStr(ctx, argv[0], "bubbles");
+    JSValue can_v = JS_GetPropertyStr(ctx, argv[0], "cancelable");
+    std::string type = DomBridge::js_to_std_string(ctx, type_v);
+    bool bubbles = JS_ToBool(ctx, bub_v) != 0;
+    bool cancelable = JS_ToBool(ctx, can_v) != 0;
+    JS_FreeValue(ctx, type_v);
+    JS_FreeValue(ctx, bub_v);
+    JS_FreeValue(ctx, can_v);
+    bool prevented = b->dispatch_ui_event(el, type, bubbles, cancelable);
+    return JS_NewBool(ctx, !prevented);
 }
 
 JSValue js_node_get_context(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -1679,8 +2120,15 @@ JSValue js_doc_query(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValu
 JSValue js_doc_create_el(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv, int is_text) {
     auto* b = get_bridge(ctx);
     if (!b || !b->page() || !b->page()->doc || argc < 1) return JS_NULL;
+    if (is_text == 2) { // createElementNS(ns, tag)
+        if (argc < 2) return JS_NULL;
+        std::string tag = to_lower_ascii(DomBridge::js_to_std_string(ctx, argv[1]));
+        litehtml::string_map empty_attrs;
+        auto el = b->page()->doc->create_element(tag.c_str(), empty_attrs);
+        return b->wrap_node(el);
+    }
     std::string s = DomBridge::js_to_std_string(ctx, argv[0]);
-    if (is_text) {
+    if (is_text == 1) {
         auto tn = std::make_shared<litehtml::el_text>(s.c_str(), b->page()->doc);
         return b->wrap_node(tn);
     }
@@ -1700,6 +2148,16 @@ JSValue js_doc_prop_get(JSContext* ctx, JSValueConst /*this_val*/, int /*argc*/,
     if (magic == 3) return JS_NewString(ctx, b->page()->title.c_str());
     if (magic == 4) return JS_NewString(ctx, b->page()->url.c_str());
     if (magic == 5) return b->wrap_node(b->page()->focused_el.lock());
+    if (magic >= 6 && magic <= 9) {
+        const char* sel = (magic == 6) ? "a[href]" : (magic == 7) ? "script" : (magic == 8) ? "form" : "img";
+        std::vector<litehtml::element::ptr> found;
+        if (doc && doc->root()) DomBridge::collect_elements_by_selector(doc->root(), sel, found, false);
+        JSValue arr = JS_NewArray(ctx);
+        for (size_t i = 0; i < found.size(); ++i) {
+            JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), b->wrap_node(found[i]));
+        }
+        return arr;
+    }
     return JS_UNDEFINED;
 }
 
@@ -1745,6 +2203,41 @@ JSValue js_get_computed_style(JSContext* ctx, JSValueConst /*this_val*/, int arg
     default: break;
     }
     JS_SetPropertyStr(ctx, obj, "display", JS_NewString(ctx, disp));
+    JS_SetPropertyStr(ctx, obj, "__nid", JS_NewInt64(ctx, static_cast<int64_t>(b ? b->intern_node(el) : 0)));
+    def_fn(ctx, obj, "getPropertyValue", [](JSContext* c, JSValueConst th, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1) return JS_NewString(c, "");
+        std::string prop = DomBridge::js_to_std_string(c, av[0]);
+        if (prop.rfind("--", 0) == 0) {
+            auto* br = get_bridge(c);
+            JSValue nv = JS_GetPropertyStr(c, th, "__nid");
+            int64_t nid = 0;
+            JS_ToInt64(c, &nid, nv);
+            JS_FreeValue(c, nv);
+            if (br) {
+                if (auto node = br->find_node(static_cast<uint64_t>(nid))) {
+                    if (auto* ht = dynamic_cast<const litehtml::html_tag*>(node.get())) {
+                        litehtml::css_token_vector toks;
+                        if (ht->get_custom_property(litehtml::_id(prop), toks)) {
+                            return JS_NewString(c, litehtml::get_repr(toks).c_str());
+                        }
+                    }
+                }
+            }
+            return JS_NewString(c, "");
+        }
+        // Convert kebab-case to camelCase lookup on obj
+        std::string camel;
+        bool up = false;
+        for (char ch : prop) {
+            if (ch == '-') { up = true; continue; }
+            camel.push_back(up ? static_cast<char>(std::toupper(static_cast<unsigned char>(ch))) : ch);
+            up = false;
+        }
+        JSValue v = JS_GetPropertyStr(c, th, camel.c_str());
+        if (JS_IsString(v)) return v;
+        JS_FreeValue(c, v);
+        return JS_NewString(c, "");
+    }, 1);
     return obj;
 }
 
@@ -1773,6 +2266,7 @@ std::string DomBridge::js_to_std_string(JSContext* ctx, JSValueConst val) {
 }
 
 std::string DomBridge::normalize_css_prop(const std::string& name) {
+    if (name.rfind("--", 0) == 0) return name;
     if (name.find('-') != std::string::npos) return to_lower_ascii(name);
     std::string out;
     for (unsigned char c : name) {
@@ -1791,13 +2285,88 @@ void DomBridge::collect_elements_by_selector(const litehtml::element::ptr& root,
                                              std::vector<litehtml::element::ptr>& out,
                                              bool first_only) {
     if (!root || sel.empty()) return;
-    if (first_only) {
-        auto one = root->select_one(sel);
-        if (one) out.push_back(one);
-        return;
+    // Split selector list on top-level commas
+    std::vector<std::string> parts;
+    {
+        std::string acc;
+        int paren = 0, brack = 0;
+        char quote = 0;
+        for (char c : sel) {
+            if (quote) {
+                if (c == quote) quote = 0;
+                acc.push_back(c);
+                continue;
+            }
+            if (c == '"' || c == '\'') { quote = c; acc.push_back(c); continue; }
+            if (c == '(') paren++;
+            else if (c == ')') paren--;
+            else if (c == '[') brack++;
+            else if (c == ']') brack--;
+            if (c == ',' && paren == 0 && brack == 0) {
+                std::string t = trim_ascii(acc);
+                if (!t.empty()) parts.push_back(std::move(t));
+                acc.clear();
+            } else {
+                acc.push_back(c);
+            }
+        }
+        std::string t = trim_ascii(acc);
+        if (!t.empty()) parts.push_back(std::move(t));
     }
-    auto list = root->select_all(sel);
-    for (const auto& item : list) out.push_back(item);
+    if (parts.empty()) return;
+
+    struct CompiledPart {
+        bool direct_child = false;
+        litehtml::css_selector selector;
+        bool valid = false;
+    };
+    litehtml::document_mode mode = root->get_document() ? root->get_document()->mode() : litehtml::no_quirks_mode;
+    std::vector<CompiledPart> compiled;
+    compiled.reserve(parts.size());
+    for (const auto& raw_part : parts) {
+        std::string p = trim_ascii(raw_part);
+        CompiledPart cp;
+        if (p.rfind(":scope", 0) == 0) {
+            std::string rest = trim_ascii(p.substr(6));
+            if (!rest.empty() && rest[0] == '>') {
+                cp.direct_child = true;
+                rest = trim_ascii(rest.substr(1));
+            }
+            p = rest;
+        }
+        if (!p.empty() && cp.selector.parse(p, mode)) {
+            cp.valid = true;
+            compiled.push_back(std::move(cp));
+        }
+    }
+    if (compiled.empty()) return;
+
+    // Document-order DFS over descendants of root (never matching root itself)
+    std::vector<std::pair<litehtml::element::ptr, int>> stk;
+    for (auto it = root->children().rbegin(); it != root->children().rend(); ++it) {
+        stk.emplace_back(*it, 1);
+    }
+    while (!stk.empty()) {
+        auto [cur, depth] = stk.back();
+        stk.pop_back();
+        if (!cur->is_text()) {
+            bool matched = false;
+            for (const auto& cp : compiled) {
+                if (cp.direct_child && depth != 1) continue;
+                if (cur->select(cp.selector) != litehtml::select_no_match) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) {
+                out.push_back(cur);
+                if (first_only) return;
+            }
+        }
+        for (auto it = cur->children().rbegin(); it != cur->children().rend(); ++it) {
+            stk.emplace_back(*it, depth + 1);
+        }
+    }
 }
 
 void DomBridge::begin_watchdog(double budget_ms) {
@@ -2039,14 +2608,34 @@ void DomBridge::install_globals() {
     JS_SetPropertyStr(ctx_, nav, "platform", JS_NewString(ctx_, "SpaceOS-9"));
     JS_SetPropertyStr(ctx_, nav, "language", JS_NewString(ctx_, "zh-CN"));
     JS_SetPropertyStr(ctx_, nav, "onLine", JS_TRUE);
+    JSValue clip = JS_NewObject(ctx_);
+    def_fn(ctx_, clip, "writeText", js_clipboard_write_text, 1);
+    JS_SetPropertyStr(ctx_, nav, "clipboard", clip);
     JS_SetPropertyStr(ctx_, global, "navigator", nav);
 
     JSValue loc = JS_NewObject(ctx_);
     def_getset(ctx_, loc, "href", js_location_get_href, js_location_set_href);
+    def_getset_magic(ctx_, loc, "protocol", 1, js_location_get_part);
+    def_getset_magic(ctx_, loc, "host", 2, js_location_get_part);
+    def_getset_magic(ctx_, loc, "hostname", 3, js_location_get_part);
+    def_getset_magic(ctx_, loc, "port", 4, js_location_get_part);
+    def_getset_magic(ctx_, loc, "pathname", 5, js_location_get_part);
+    def_getset_magic(ctx_, loc, "search", 6, js_location_get_part);
+    def_getset_magic(ctx_, loc, "hash", 7, js_location_get_part, js_location_set_hash);
+    def_getset_magic(ctx_, loc, "origin", 8, js_location_get_part);
     def_fn(ctx_, loc, "assign", js_location_set_href, 1);
     def_fn(ctx_, loc, "replace", js_location_replace, 1);
     def_fn(ctx_, loc, "reload", js_location_reload, 0);
+    def_fn(ctx_, loc, "toString", js_location_get_href, 0);
     JS_SetPropertyStr(ctx_, global, "location", loc);
+
+    def_fn_magic(ctx_, global, "scrollTo", js_window_scroll, 2, 0);
+    def_fn_magic(ctx_, global, "scroll", js_window_scroll, 2, 0);
+    def_fn_magic(ctx_, global, "scrollBy", js_window_scroll, 2, 1);
+    def_getset(ctx_, global, "__spaceDarkMode", [](JSContext* c, JSValueConst, int, JSValueConst*) {
+        auto* br = get_bridge(c);
+        return JS_NewBool(c, br && br->page() && br->page()->dark_mode);
+    });
 
     JSValue hist = JS_NewObject(ctx_);
     def_fn_magic(ctx_, hist, "back", js_history_op, 0, 0);
@@ -2107,23 +2696,38 @@ void DomBridge::install_dom_apis() {
     def_fn_magic(ctx_, node_proto, "setAttribute", js_node_attr_op, 2, 1);
     def_fn_magic(ctx_, node_proto, "removeAttribute", js_node_attr_op, 1, 2);
     def_fn_magic(ctx_, node_proto, "hasAttribute", js_node_attr_op, 1, 3);
+    def_fn_magic(ctx_, node_proto, "toggleAttribute", js_node_attr_op, 2, 4);
+    def_fn_magic(ctx_, node_proto, "__attrNames", js_node_attr_op, 0, 5);
     def_fn_magic(ctx_, node_proto, "appendChild", js_node_tree_op, 1, 0);
     def_fn_magic(ctx_, node_proto, "removeChild", js_node_tree_op, 1, 1);
     def_fn_magic(ctx_, node_proto, "insertBefore", js_node_tree_op, 2, 2);
     def_fn_magic(ctx_, node_proto, "remove", js_node_tree_op, 0, 3);
     def_fn_magic(ctx_, node_proto, "replaceChild", js_node_tree_op, 2, 4);
     def_fn_magic(ctx_, node_proto, "contains", js_node_tree_op, 1, 5);
+    def_fn(ctx_, node_proto, "cloneNode", js_node_clone, 1);
 
     def_fn_magic(ctx_, node_proto, "querySelector", js_node_query, 1, 0);
     def_fn_magic(ctx_, node_proto, "querySelectorAll", js_node_query, 1, 1);
     def_fn_magic(ctx_, node_proto, "getElementsByTagName", js_node_query, 1, 2);
     def_fn_magic(ctx_, node_proto, "getElementsByClassName", js_node_query, 1, 3);
     def_fn_magic(ctx_, node_proto, "closest", js_node_query, 1, 4);
+    def_fn_magic(ctx_, node_proto, "matches", js_node_query, 1, 5);
 
     def_fn(ctx_, node_proto, "getBoundingClientRect", js_node_get_rect, 0);
     def_fn_magic(ctx_, node_proto, "focus", js_node_action, 0, 0);
     def_fn_magic(ctx_, node_proto, "blur", js_node_action, 0, 1);
     def_fn_magic(ctx_, node_proto, "click", js_node_action, 0, 2);
+    def_fn_magic(ctx_, node_proto, "select", js_node_action, 0, 3);
+    def_fn_magic(ctx_, node_proto, "scrollIntoView", js_node_action, 1, 4);
+    def_fn(ctx_, node_proto, "dispatchEvent", js_node_dispatch_event, 1);
+    def_fn_magic(ctx_, node_proto, "show", js_node_dialog_op, 0, 0);
+    def_fn_magic(ctx_, node_proto, "showModal", js_node_dialog_op, 0, 1);
+    def_fn_magic(ctx_, node_proto, "close", js_node_dialog_op, 1, 2);
+    def_fn_magic(ctx_, node_proto, "checkValidity", js_node_form_op, 0, 0);
+    def_fn_magic(ctx_, node_proto, "reportValidity", js_node_form_op, 0, 1);
+    def_fn_magic(ctx_, node_proto, "requestSubmit", js_node_form_op, 1, 2);
+    def_fn_magic(ctx_, node_proto, "submit", js_node_form_op, 0, 3);
+    def_fn_magic(ctx_, node_proto, "reset", js_node_form_op, 0, 4);
     def_fn(ctx_, node_proto, "getContext", js_node_get_context, 1);
     def_fn_magic(ctx_, node_proto, "addEventListener", js_node_listener_op, 3, 0);
     def_fn_magic(ctx_, node_proto, "removeEventListener", js_node_listener_op, 2, 1);
@@ -2139,9 +2743,23 @@ void DomBridge::install_dom_apis() {
     def_getset_magic(ctx_, node_proto, "href", 8, js_node_prop_str_get, js_node_prop_str_set);
     def_getset_magic(ctx_, node_proto, "tagName", 9, js_node_prop_str_get);
     def_getset_magic(ctx_, node_proto, "nodeName", 9, js_node_prop_str_get);
+    def_getset_magic(ctx_, node_proto, "name", 10, js_node_prop_str_get, js_node_prop_str_set);
+    def_getset_magic(ctx_, node_proto, "type", 11, js_node_prop_str_get, js_node_prop_str_set);
+    def_getset_magic(ctx_, node_proto, "placeholder", 12, js_node_prop_str_get, js_node_prop_str_set);
+    def_getset_magic(ctx_, node_proto, "title", 13, js_node_prop_str_get, js_node_prop_str_set);
+    def_getset_magic(ctx_, node_proto, "rel", 14, js_node_prop_str_get, js_node_prop_str_set);
+    def_getset_magic(ctx_, node_proto, "target", 15, js_node_prop_str_get, js_node_prop_str_set);
+    def_getset_magic(ctx_, node_proto, "autocomplete", 16, js_node_prop_str_get, js_node_prop_str_set);
+    def_getset_magic(ctx_, node_proto, "returnValue", 17, js_node_prop_str_get, js_node_prop_str_set);
+    def_getset_magic(ctx_, node_proto, "validationMessage", 18, js_node_prop_str_get);
 
     def_getset(ctx_, node_proto, "checked", js_node_checked_get, js_node_checked_set);
     def_getset(ctx_, node_proto, "disabled", js_node_disabled_get, js_node_disabled_set);
+    def_getset_magic(ctx_, node_proto, "hidden", 0, js_node_bool_attr_get, js_node_bool_attr_set);
+    def_getset_magic(ctx_, node_proto, "open", 1, js_node_bool_attr_get, js_node_bool_attr_set);
+    def_getset_magic(ctx_, node_proto, "required", 2, js_node_bool_attr_get, js_node_bool_attr_set);
+    def_getset_magic(ctx_, node_proto, "readOnly", 3, js_node_bool_attr_get, js_node_bool_attr_set);
+    def_getset_magic(ctx_, node_proto, "autofocus", 4, js_node_bool_attr_get, js_node_bool_attr_set);
     def_getset(ctx_, node_proto, "selectedIndex", js_node_selidx_get, js_node_selidx_set);
     def_getset_magic(ctx_, node_proto, "width", 0, js_node_dim_get, js_node_dim_set);
     def_getset_magic(ctx_, node_proto, "height", 1, js_node_dim_get, js_node_dim_set);
@@ -2149,6 +2767,8 @@ void DomBridge::install_dom_apis() {
     def_getset_magic(ctx_, node_proto, "offsetHeight", 3, js_node_dim_get);
     def_getset_magic(ctx_, node_proto, "clientWidth", 2, js_node_dim_get);
     def_getset_magic(ctx_, node_proto, "clientHeight", 3, js_node_dim_get);
+    def_getset_magic(ctx_, node_proto, "scrollWidth", 2, js_node_dim_get);
+    def_getset_magic(ctx_, node_proto, "scrollHeight", 3, js_node_dim_get);
     def_getset_magic(ctx_, node_proto, "offsetLeft", 4, js_node_dim_get);
     def_getset_magic(ctx_, node_proto, "offsetTop", 5, js_node_dim_get);
 
@@ -2172,6 +2792,9 @@ void DomBridge::install_dom_apis() {
         def_getset_magic(ctx_, node_proto, prop.c_str(), i, js_node_on_get, js_node_on_set);
     }
     JS_SetClassProto(ctx_, cls_node_, node_proto);
+    JSValue global_for_proto = JS_GetGlobalObject(ctx_);
+    JS_SetPropertyStr(ctx_, global_for_proto, "__nodeProto", JS_DupValue(ctx_, node_proto));
+    JS_FreeValue(ctx_, global_for_proto);
 
     // CanvasRenderingContext2D prototype
     JSValue c2d = JS_NewObject(ctx_);
@@ -2219,14 +2842,24 @@ void DomBridge::install_dom_apis() {
     def_fn_magic(ctx_, doc, "getElementsByClassName", js_doc_query, 1, 4);
     def_fn_magic(ctx_, doc, "createElement", js_doc_create_el, 1, 0);
     def_fn_magic(ctx_, doc, "createTextNode", js_doc_create_el, 1, 1);
+    def_fn_magic(ctx_, doc, "createElementNS", js_doc_create_el, 2, 2);
     def_getset_magic(ctx_, doc, "body", 0, js_doc_prop_get);
     def_getset_magic(ctx_, doc, "head", 1, js_doc_prop_get);
     def_getset_magic(ctx_, doc, "documentElement", 2, js_doc_prop_get);
+    def_getset_magic(ctx_, doc, "scrollingElement", 2, js_doc_prop_get);
     def_getset_magic(ctx_, doc, "title", 3, js_doc_prop_get, js_doc_title_set);
     def_getset_magic(ctx_, doc, "URL", 4, js_doc_prop_get);
     def_getset_magic(ctx_, doc, "activeElement", 5, js_doc_prop_get);
+    def_getset_magic(ctx_, doc, "links", 6, js_doc_prop_get);
+    def_getset_magic(ctx_, doc, "scripts", 7, js_doc_prop_get);
+    def_getset_magic(ctx_, doc, "forms", 8, js_doc_prop_get);
+    def_getset_magic(ctx_, doc, "images", 9, js_doc_prop_get);
     def_getset(ctx_, doc, "cookie", js_cookie_get, js_cookie_set);
+    JSValue doc_loc = JS_GetPropertyStr(ctx_, global, "location");
+    JS_SetPropertyStr(ctx_, doc, "location", doc_loc);
     JS_SetPropertyStr(ctx_, doc, "readyState", JS_NewString(ctx_, "complete"));
+    JS_SetPropertyStr(ctx_, doc, "visibilityState", JS_NewString(ctx_, "visible"));
+    JS_SetPropertyStr(ctx_, doc, "hidden", JS_FALSE);
     JS_SetPropertyStr(ctx_, global, "document", doc);
     JS_FreeValue(ctx_, global);
 }
@@ -2357,17 +2990,379 @@ void DomBridge::install_bootstrap_polyfills() {
   var winListeners = {};
   var docListeners = {};
   function attachET(target, map){
-    target.addEventListener = function(t, fn){ (map[t]=map[t]||[]).push(fn); };
-    target.removeEventListener = function(t, fn){ if(map[t]) map[t]=map[t].filter(f=>f!==fn); };
+    target.addEventListener = function(t, fn, opts){
+      if (typeof fn !== 'function') return;
+      var once = !!(opts && typeof opts === 'object' && opts.once);
+      (map[t]=map[t]||[]).push({fn: fn, once: once});
+    };
+    target.removeEventListener = function(t, fn){
+      if(map[t]) map[t]=map[t].filter(function(e){ return e.fn !== fn; });
+    };
     target.dispatchEvent = function(ev){
       if(!ev.target) ev.target = target;
       ev.currentTarget = target;
-      for (var fn of (map[ev.type]||[]).slice()) { fn.call(target, ev); if (ev._stopImm) break; }
+      var list = (map[ev.type]||[]).slice();
+      for (var i = 0; i < list.length; i++) {
+        var entry = list[i];
+        if (entry.once && map[ev.type]) {
+          map[ev.type] = map[ev.type].filter(function(e){ return e !== entry; });
+        }
+        entry.fn.call(target, ev);
+        if (ev._stopImm) break;
+      }
       return !ev.defaultPrevented;
     };
   }
   attachET(g, winListeners);
   attachET(g.document, docListeners);
+
+  // Enhance URLSearchParams with iteration / forEach / getAll
+  URLSearchParams.prototype.getAll = function(k){
+    k = String(k);
+    return this._entries.filter(function(e){ return e[0]===k; }).map(function(e){ return e[1]; });
+  };
+  URLSearchParams.prototype.forEach = function(cb, thisArg){
+    for (var i = 0; i < this._entries.length; i++) cb.call(thisArg, this._entries[i][1], this._entries[i][0], this);
+  };
+  URLSearchParams.prototype.entries = function(){ return this._entries.slice()[Symbol.iterator](); };
+  URLSearchParams.prototype[Symbol.iterator] = URLSearchParams.prototype.entries;
+
+  // FormData
+  class FormData {
+    constructor(form){
+      this._entries = [];
+      if (form && typeof form.querySelectorAll === 'function') {
+        var controls = form.querySelectorAll('input, textarea, select');
+        for (var i = 0; i < controls.length; i++) {
+          var el = controls[i];
+          if (!el || el.disabled) continue;
+          var name = el.getAttribute('name');
+          if (!name) continue;
+          var tag = (el.tagName || '').toUpperCase();
+          if (tag === 'INPUT') {
+            var type = (el.type || 'text').toLowerCase();
+            if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image' || type === 'file') continue;
+            if ((type === 'checkbox' || type === 'radio') && !el.checked) continue;
+            this._entries.push([name, (type === 'checkbox' || type === 'radio') ? (el.value || 'on') : (el.value || '')]);
+          } else {
+            this._entries.push([name, el.value || '']);
+          }
+        }
+      }
+    }
+    append(k, v){ this._entries.push([String(k), String(v)]); }
+    set(k, v){ k = String(k); this.delete(k); this._entries.push([k, String(v)]); }
+    get(k){ k = String(k); for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0]===k) return this._entries[i][1]; return null; }
+    getAll(k){ k = String(k); return this._entries.filter(function(e){ return e[0]===k; }).map(function(e){ return e[1]; }); }
+    has(k){ return this.get(k) !== null; }
+    delete(k){ k = String(k); this._entries = this._entries.filter(function(e){ return e[0]!==k; }); }
+    forEach(cb, thisArg){ for (var i = 0; i < this._entries.length; i++) cb.call(thisArg, this._entries[i][1], this._entries[i][0], this); }
+    entries(){ return this._entries.slice()[Symbol.iterator](); }
+    keys(){ return this._entries.map(function(e){ return e[0]; })[Symbol.iterator](); }
+    values(){ return this._entries.map(function(e){ return e[1]; })[Symbol.iterator](); }
+    [Symbol.iterator](){ return this.entries(); }
+    toString(){
+      var p = new URLSearchParams();
+      for (var i = 0; i < this._entries.length; i++) p.append(this._entries[i][0], this._entries[i][1]);
+      return p.toString();
+    }
+  }
+  g.FormData = FormData;
+
+  // Headers / AbortController / Blob / URL.createObjectURL
+  class Headers {
+    constructor(init){
+      this._map = {};
+      if (init && typeof init === 'object') {
+        if (init instanceof Headers) {
+          for (var k in init._map) this._map[k] = init._map[k];
+        } else if (Array.isArray(init)) {
+          for (var i = 0; i < init.length; i++) this.append(init[i][0], init[i][1]);
+        } else {
+          for (var k2 in init) this.set(k2, init[k2]);
+        }
+      }
+    }
+    set(k, v){ this._map[String(k).toLowerCase()] = String(v); }
+    append(k, v){ var kl = String(k).toLowerCase(); this._map[kl] = this._map[kl] ? (this._map[kl] + ', ' + v) : String(v); }
+    get(k){ var kl = String(k).toLowerCase(); return (kl in this._map) ? this._map[kl] : null; }
+    has(k){ return String(k).toLowerCase() in this._map; }
+    delete(k){ delete this._map[String(k).toLowerCase()]; }
+    forEach(cb, thisArg){ for (var k in this._map) cb.call(thisArg, this._map[k], k, this); }
+  }
+  g.Headers = Headers;
+
+  class AbortSignal {
+    constructor(){ this.aborted = false; this.reason = undefined; this._ls = []; }
+    addEventListener(t, fn){ if (t === 'abort' && typeof fn === 'function') this._ls.push(fn); }
+    removeEventListener(t, fn){ this._ls = this._ls.filter(function(f){ return f !== fn; }); }
+  }
+  class AbortController {
+    constructor(){ this.signal = new AbortSignal(); }
+    abort(reason){
+      if (this.signal.aborted) return;
+      this.signal.aborted = true;
+      this.signal.reason = reason;
+      var ev = new Event('abort');
+      for (var i = 0; i < this.signal._ls.length; i++) this.signal._ls[i](ev);
+    }
+  }
+  g.AbortSignal = AbortSignal;
+  g.AbortController = AbortController;
+
+  class Blob {
+    constructor(parts, opts){
+      this._text = Array.isArray(parts) ? parts.map(function(p){ return String(p); }).join('') : '';
+      this.type = (opts && opts.type) ? String(opts.type) : '';
+      this.size = this._text.length;
+    }
+    text(){ return Promise.resolve(this._text); }
+  }
+  g.Blob = Blob;
+  var _blobSeq = 1;
+  URL.createObjectURL = function(){ return 'blob:space/' + (_blobSeq++); };
+  URL.revokeObjectURL = function(){};
+
+  // window.matchMedia
+  function evalMediaFeature(expr){
+    var s = expr.trim().toLowerCase();
+    if (s.startsWith('(') && s.endsWith(')')) s = s.slice(1, -1).trim();
+    if (!s || s === 'all' || s === 'screen') return true;
+    if (s === 'print') return false;
+    var colon = s.indexOf(':');
+    if (colon < 0) return false;
+    var k = s.slice(0, colon).trim();
+    var v = s.slice(colon + 1).trim();
+    var parsePx = function(raw){
+      var m = raw.match(/^(-?[\d.]+)\s*(px|rem|em)?$/);
+      if (!m) return NaN;
+      var n = parseFloat(m[1]);
+      if (m[2] === 'rem' || m[2] === 'em') n *= 16;
+      return n;
+    };
+    if (k === 'prefers-reduced-motion') return v === 'reduce';
+    if (k === 'prefers-color-scheme') return v === (g.__spaceDarkMode ? 'dark' : 'light');
+    if (k === 'hover' || k === 'any-hover') return v === 'hover';
+    if (k === 'pointer' || k === 'any-pointer') return v === 'fine';
+    if (k === 'min-width') return g.innerWidth >= parsePx(v);
+    if (k === 'max-width') return g.innerWidth <= parsePx(v);
+    if (k === 'min-height') return g.innerHeight >= parsePx(v);
+    if (k === 'max-height') return g.innerHeight <= parsePx(v);
+    return false;
+  }
+  g.matchMedia = function(query){
+    var q = String(query || '');
+    var matched = q.split(',').some(function(branch){
+      var b = branch.trim();
+      if (!b) return false;
+      var neg = false;
+      if (/^not\s+/i.test(b)) { neg = true; b = b.replace(/^not\s+/i, ''); }
+      var parts = b.split(/\s+and\s+/i);
+      var ok = parts.every(evalMediaFeature);
+      return neg ? !ok : ok;
+    });
+    return {
+      media: q,
+      matches: matched,
+      addEventListener: function(){},
+      removeEventListener: function(){},
+      addListener: function(){},
+      removeListener: function(){}
+    };
+  };
+
+  // Standard Observer shims
+  class MutationObserver {
+    constructor(cb){ this._cb = cb; }
+    observe(){}
+    disconnect(){}
+    takeRecords(){ return []; }
+  }
+  class IntersectionObserver {
+    constructor(cb){ this._cb = cb; }
+    observe(){}
+    unobserve(){}
+    disconnect(){}
+    takeRecords(){ return []; }
+  }
+  class ResizeObserver {
+    constructor(cb){ this._cb = cb; }
+    observe(){}
+    unobserve(){}
+    disconnect(){}
+  }
+  g.MutationObserver = MutationObserver;
+  g.IntersectionObserver = IntersectionObserver;
+  g.ResizeObserver = ResizeObserver;
+
+  // crypto helpers
+  if (!g.crypto) {
+    g.crypto = {
+      getRandomValues: function(arr){
+        for (var i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+        return arr;
+      },
+      randomUUID: function(){
+        return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c){
+          var r = Math.random() * 16 | 0;
+          return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+        });
+      }
+    };
+  }
+
+  // DocumentFragment helper
+  g.document.createDocumentFragment = function(){
+    var f = g.document.createElement('div');
+    f.__isFragment = true;
+    return f;
+  };
+
+  // Modern Element / ParentNode / ChildNode / dataset / validity helpers on __nodeProto
+  var np = g.__nodeProto;
+  if (np) {
+    function toNodeList(args){
+      var list = [];
+      for (var i = 0; i < args.length; i++) {
+        var a = args[i];
+        if (a === null || a === undefined) continue;
+        if (typeof a === 'object' && a.__isFragment) {
+          var ch = a.childNodes;
+          for (var j = 0; j < ch.length; j++) list.push(ch[j]);
+        } else if (typeof a === 'object' && typeof a.nodeType === 'number') {
+          list.push(a);
+        } else {
+          list.push(g.document.createTextNode(String(a)));
+        }
+      }
+      return list;
+    }
+    var origAppendChild = np.appendChild;
+    np.appendChild = function(node){
+      if (node && node.__isFragment) {
+        var ch = node.childNodes.slice();
+        for (var i = 0; i < ch.length; i++) origAppendChild.call(this, ch[i]);
+        return node;
+      }
+      return origAppendChild.call(this, node);
+    };
+    np.append = function(){
+      var list = toNodeList(arguments);
+      for (var i = 0; i < list.length; i++) origAppendChild.call(this, list[i]);
+    };
+    np.prepend = function(){
+      var list = toNodeList(arguments);
+      var first = this.firstChild;
+      for (var i = 0; i < list.length; i++) this.insertBefore(list[i], first);
+    };
+    np.replaceChildren = function(){
+      while (this.firstChild) this.removeChild(this.firstChild);
+      var list = toNodeList(arguments);
+      for (var i = 0; i < list.length; i++) origAppendChild.call(this, list[i]);
+    };
+    np.replaceWith = function(){
+      var parent = this.parentNode;
+      if (!parent) return;
+      var list = toNodeList(arguments);
+      for (var i = 0; i < list.length; i++) parent.insertBefore(list[i], this);
+      parent.removeChild(this);
+    };
+    np.before = function(){
+      var parent = this.parentNode;
+      if (!parent) return;
+      var list = toNodeList(arguments);
+      for (var i = 0; i < list.length; i++) parent.insertBefore(list[i], this);
+    };
+    np.after = function(){
+      var parent = this.parentNode;
+      if (!parent) return;
+      var next = this.nextSibling;
+      var list = toNodeList(arguments);
+      for (var i = 0; i < list.length; i++) parent.insertBefore(list[i], next);
+    };
+    np.insertAdjacentElement = function(pos, node){
+      if (!node) return null;
+      var p = String(pos).toLowerCase();
+      if (p === 'beforebegin') { if (this.parentNode) this.parentNode.insertBefore(node, this); }
+      else if (p === 'afterbegin') { this.insertBefore(node, this.firstChild); }
+      else if (p === 'beforeend') { this.appendChild(node); }
+      else if (p === 'afterend') { if (this.parentNode) this.parentNode.insertBefore(node, this.nextSibling); }
+      return node;
+    };
+    np.insertAdjacentHTML = function(pos, html){
+      var tmp = g.document.createElement('div');
+      tmp.innerHTML = String(html);
+      var nodes = tmp.childNodes.slice();
+      var p = String(pos).toLowerCase();
+      if (p === 'beforebegin') { if (this.parentNode) for (var i = 0; i < nodes.length; i++) this.parentNode.insertBefore(nodes[i], this); }
+      else if (p === 'afterbegin') { var f = this.firstChild; for (var i = 0; i < nodes.length; i++) this.insertBefore(nodes[i], f); }
+      else if (p === 'beforeend') { for (var i = 0; i < nodes.length; i++) this.appendChild(nodes[i]); }
+      else if (p === 'afterend') { var n = this.nextSibling; if (this.parentNode) for (var i = 0; i < nodes.length; i++) this.parentNode.insertBefore(nodes[i], n); }
+    };
+    np.insertAdjacentText = function(pos, text){
+      this.insertAdjacentElement(pos, g.document.createTextNode(String(text)));
+    };
+    np.setCustomValidity = function(){};
+    function camelToDataAttr(k){
+      return 'data-' + String(k).replace(/[A-Z]/g, function(m){ return '-' + m.toLowerCase(); });
+    }
+    function dataAttrToCamel(a){
+      return a.slice(5).replace(/-([a-z])/g, function(_, c){ return c.toUpperCase(); });
+    }
+    Object.defineProperty(np, 'dataset', {
+      configurable: true,
+      get: function(){
+        var self = this;
+        return new Proxy({}, {
+          get: function(_, k){
+            if (typeof k !== 'string') return undefined;
+            var v = self.getAttribute(camelToDataAttr(k));
+            return v === null ? undefined : v;
+          },
+          set: function(_, k, v){
+            if (typeof k === 'string') self.setAttribute(camelToDataAttr(k), String(v));
+            return true;
+          },
+          deleteProperty: function(_, k){
+            if (typeof k === 'string') self.removeAttribute(camelToDataAttr(k));
+            return true;
+          },
+          has: function(_, k){
+            return typeof k === 'string' && self.hasAttribute(camelToDataAttr(k));
+          },
+          ownKeys: function(){
+            var names = self.__attrNames ? self.__attrNames() : [];
+            var out = [];
+            for (var i = 0; i < names.length; i++) {
+              if (names[i].startsWith('data-')) out.push(dataAttrToCamel(names[i]));
+            }
+            return out;
+          },
+          getOwnPropertyDescriptor: function(_, k){
+            if (typeof k !== 'string') return undefined;
+            var v = self.getAttribute(camelToDataAttr(k));
+            if (v === null) return undefined;
+            return { configurable: true, enumerable: true, value: v, writable: true };
+          }
+        });
+      }
+    });
+    Object.defineProperty(np, 'lastElementChild', {
+      configurable: true,
+      get: function(){ var c = this.children; return c.length ? c[c.length - 1] : null; }
+    });
+    Object.defineProperty(np, 'childElementCount', {
+      configurable: true,
+      get: function(){ return this.children.length; }
+    });
+    Object.defineProperty(np, 'validity', {
+      configurable: true,
+      get: function(){
+        var ok = this.checkValidity ? this.checkValidity() : true;
+        return { valid: ok, valueMissing: !ok && !this.value };
+      }
+    });
+  }
 
   Object.defineProperty(g.Node ? g.Node : g, 'UNUSED', {value:0});
 })(globalThis);
@@ -2547,7 +3542,11 @@ bool DomBridge::dispatch_ui_event(const litehtml::element::ptr& target, const st
     JS_SetPropertyStr(ctx_, ev, "target", JS_DupValue(ctx_, target_js));
     JS_SetPropertyStr(ctx_, ev, "clientX", JS_NewInt32(ctx_, x));
     JS_SetPropertyStr(ctx_, ev, "clientY", JS_NewInt32(ctx_, y));
+    JS_SetPropertyStr(ctx_, ev, "pageX", JS_NewInt32(ctx_, x + (page_ ? page_->scroll_x : 0)));
+    JS_SetPropertyStr(ctx_, ev, "pageY", JS_NewInt32(ctx_, y + (page_ ? page_->scroll_y : 0)));
     JS_SetPropertyStr(ctx_, ev, "button", JS_NewInt32(ctx_, button));
+    JS_SetPropertyStr(ctx_, ev, "detail", JS_NewInt32(ctx_, (type == "click" || type == "mousedown" || type == "mouseup") ? 1 : 0));
+    JS_SetPropertyStr(ctx_, ev, "isTrusted", JS_TRUE);
     JS_SetPropertyStr(ctx_, ev, "keyCode", JS_NewInt32(ctx_, key_code));
     JS_SetPropertyStr(ctx_, ev, "which", JS_NewInt32(ctx_, key_code));
     JS_SetPropertyStr(ctx_, ev, "key", JS_NewString(ctx_, key.c_str()));
@@ -2639,6 +3638,41 @@ bool DomBridge::dispatch_ui_event(const litehtml::element::ptr& target, const st
         }
 
         JS_FreeValue(ctx_, node_js);
+    }
+
+    // Bubble up to document and window if not stopped (critical for delegated click/keydown listeners!)
+    if (bubbles) {
+        JSValue cb_flag = JS_GetPropertyStr(ctx_, ev, "cancelBubble");
+        bool stopped = JS_ToBool(ctx_, cb_flag) != 0;
+        JS_FreeValue(ctx_, cb_flag);
+        if (!stopped) {
+            JSValue glob = JS_GetGlobalObject(ctx_);
+            JSValue doc_obj = JS_GetPropertyStr(ctx_, glob, "document");
+            if (JS_IsObject(doc_obj)) {
+                JSValue d_disp = JS_GetPropertyStr(ctx_, doc_obj, "dispatchEvent");
+                if (JS_IsFunction(ctx_, d_disp)) {
+                    JSValue r = JS_Call(ctx_, d_disp, doc_obj, 1, &ev);
+                    if (JS_IsException(r)) report_exception();
+                    JS_FreeValue(ctx_, r);
+                }
+                JS_FreeValue(ctx_, d_disp);
+            }
+            JS_FreeValue(ctx_, doc_obj);
+
+            JSValue cb2 = JS_GetPropertyStr(ctx_, ev, "cancelBubble");
+            bool stopped2 = JS_ToBool(ctx_, cb2) != 0;
+            JS_FreeValue(ctx_, cb2);
+            if (!stopped2) {
+                JSValue w_disp = JS_GetPropertyStr(ctx_, glob, "dispatchEvent");
+                if (JS_IsFunction(ctx_, w_disp)) {
+                    JSValue r = JS_Call(ctx_, w_disp, glob, 1, &ev);
+                    if (JS_IsException(r)) report_exception();
+                    JS_FreeValue(ctx_, r);
+                }
+                JS_FreeValue(ctx_, w_disp);
+            }
+            JS_FreeValue(ctx_, glob);
+        }
     }
 
     JSValue dp = JS_GetPropertyStr(ctx_, ev, "defaultPrevented");

@@ -19,6 +19,8 @@ pub mod ide;
 pub mod nvme;
 pub mod partition;
 pub mod ramdisk;
+pub mod virtio_blk;
+pub mod zram;
 
 use crate::{kinfo, sync::SpinLock};
 use alloc::{string::String, sync::Arc, vec::Vec};
@@ -42,6 +44,7 @@ pub enum BlockDeviceKind {
     Ide,
     Ahci,
     Nvme,
+    Virtio,
     RamDisk,
     Partition,
     /// A disk registered by a loadable driver through the HAL block class.
@@ -54,6 +57,7 @@ impl BlockDeviceKind {
             Self::Ide => "ide",
             Self::Ahci => "ahci",
             Self::Nvme => "nvme",
+            Self::Virtio => "virtio",
             Self::RamDisk => "ram",
             Self::Partition => "part",
             Self::Hal => "hal",
@@ -430,6 +434,12 @@ pub fn init() {
             }
         }
     }
+
+    // 5. Discover VirtIO PCI block devices (`vda`, `vdb`, ...)
+    virtio_blk::init();
+
+    // 6. Initialize compressed RAM swap device (`zram0`)
+    zram::init();
 
     let total = REGISTRY.lock().len();
     kinfo!(

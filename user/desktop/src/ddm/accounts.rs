@@ -61,7 +61,11 @@ pub fn create_user(
     let uid = next_id(&passwd, spec.minimum_uid).ok_or("无法分配 UID")?;
     let gid = next_gid(&group, uid).ok_or("无法分配 GID")?;
     let home = format!("/home/{}", spec.username);
-    let shell = "/bin/sh";
+    let shell = if Path::new("/usr/bin/bash").exists() {
+        "/usr/bin/bash"
+    } else {
+        "/bin/sh"
+    };
     let full_name = sanitize_gecos(spec.full_name);
     let hash = hash_password(spec.password.as_bytes())?;
 
@@ -89,6 +93,8 @@ pub fn create_user(
     add_member(&mut new_group, "wheel", spec.username);
     add_member(&mut new_group, "video", spec.username);
     add_member(&mut new_group, "input", spec.username);
+    add_member(&mut new_group, "audio", spec.username);
+    add_member(&mut new_group, "render", spec.username);
 
     // Apply system settings first.  If a setting cannot be written, no account
     // is published, so retrying the wizard starts from a clean state.
@@ -254,11 +260,64 @@ pub fn mark_oobe_complete(username: &str) -> Result<(), String> {
     write_secure(&path, content.as_bytes(), 0o644)
 }
 
+/// Outcome of asking a systemd service (through its control tool) to change
+/// a system setting.
+enum Service {
+    Applied,
+    Unavailable(String),
+}
+
+/// Run `hostnamectl`/`timedatectl`/`localectl`: they talk to hostnamed,
+/// timedated and localed, which own /etc/hostname, /etc/localtime,
+/// /etc/locale.conf and the X11 keyboard configuration on a systemd system.
+fn systemd_service(tool: &str, args: &[&str]) -> Service {
+    if !Path::new(tool).is_file() {
+        return Service::Unavailable(format!("{tool} is not installed"));
+    }
+    match std::process::Command::new(tool)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .output()
+    {
+        Ok(output) if output.status.success() => Service::Applied,
+        Ok(output) => Service::Unavailable(format!(
+            "{tool} {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => Service::Unavailable(format!("{tool}: {error}")),
+    }
+}
+
+/// Settle for writing the file the service would have written (as
+/// systemd-firstboot does) and say why.
+fn fallback(service: Service, what: &str) -> bool {
+    match service {
+        Service::Applied => false,
+        Service::Unavailable(reason) => {
+            eprintln!("ddm: {what} via systemd failed ({reason}); writing it directly");
+            true
+        }
+    }
+}
+
+/// libinput for every input class, without a keyboard layout: the layout
+/// lives in 00-keyboard.conf, which localed owns.
+const LIBINPUT_CONF: &str = "Section \"InputClass\"\n    Identifier \"libinput keyboard\"\n    MatchIsKeyboard \"on\"\n    Driver \"libinput\"\nEndSection\n\n\
+Section \"InputClass\"\n    Identifier \"libinput pointer\"\n    MatchIsPointer \"on\"\n    Driver \"libinput\"\nEndSection\n\n\
+Section \"InputClass\"\n    Identifier \"libinput tablet\"\n    MatchIsTablet \"on\"\n    Driver \"libinput\"\nEndSection\n";
+
 pub fn apply_settings(settings: &SystemSettings<'_>) -> Result<(), String> {
-    if valid_hostname(settings.hostname) {
+    if valid_hostname(settings.hostname)
+        && fallback(
+            systemd_service("/usr/bin/hostnamectl", &["hostname", settings.hostname]),
+            "hostname",
+        )
+    {
         write_secure(
             Path::new("/etc/hostname"),
-            settings.hostname.as_bytes(),
+            format!("{}\n", settings.hostname).as_bytes(),
             0o644,
         )?;
         let hostname = std::ffi::CString::new(settings.hostname)
@@ -272,16 +331,15 @@ pub fn apply_settings(settings: &SystemSettings<'_>) -> Result<(), String> {
 
     if is_safe_zone(settings.timezone) {
         let zone = format!("/usr/share/zoneinfo/{}", settings.timezone);
-        if Path::new(&zone).exists() {
+        if Path::new(&zone).exists()
+            && fallback(
+                systemd_service("/usr/bin/timedatectl", &["set-timezone", settings.timezone]),
+                "time zone",
+            )
+        {
             let _ = fs::remove_file("/etc/localtime");
-            let _ = std::os::unix::fs::symlink(&zone, "/etc/localtime");
-            let posix = uxconf::posix_tz_for_zone(settings.timezone);
-            let _ = write_secure(Path::new("/etc/TZ"), format!("{posix}\n").as_bytes(), 0o644);
-            let _ = write_secure(
-                Path::new("/etc/timezone"),
-                format!("{}\n", settings.timezone).as_bytes(),
-                0o644,
-            );
+            std::os::unix::fs::symlink(&zone, "/etc/localtime")
+                .map_err(|error| format!("/etc/localtime: {error}"))?;
         }
     }
 
@@ -290,37 +348,44 @@ pub fn apply_settings(settings: &SystemSettings<'_>) -> Result<(), String> {
     } else {
         "zh_CN.UTF-8"
     };
-    write_secure(
-        Path::new("/etc/locale.conf"),
-        format!("LANG={locale}\n").as_bytes(),
-        0o644,
-    )?;
-    write_secure(
-        Path::new("/etc/profile"),
-        format!(
-            "export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\n\
-             export TERM=${{TERM:-xterm-256color}}\n\
-             export COLORTERM=truecolor\n\
-             export LANG={locale}\n\
-             export XMODIFIERS=@im=spime\n\
-             export PS1='\\u@\\h:\\w\\$ '\n"
-        )
-        .as_bytes(),
-        0o644,
-    )?;
-
-    if is_safe_keyboard(settings.keyboard) {
+    let lang = format!("LANG={locale}");
+    if fallback(
+        systemd_service("/usr/bin/localectl", &["set-locale", &lang]),
+        "locale",
+    ) {
         write_secure(
-            Path::new("/etc/X11/xorg.conf.d/20-input.conf"),
-            format!(
-                "Section \"InputClass\"\n    Identifier \"keyboard\"\n    MatchIsKeyboard \"on\"\n    Driver \"libinput\"\n    Option \"XkbLayout\" \"{}\"\nEndSection\n\n\
-                 Section \"InputClass\"\n    Identifier \"pointer\"\n    MatchIsPointer \"on\"\n    Driver \"libinput\"\nEndSection\n\n\
-                 Section \"InputClass\"\n    Identifier \"tablet\"\n    MatchIsTablet \"on\"\n    Driver \"libinput\"\nEndSection\n",
-                settings.keyboard
-            )
-            .as_bytes(),
+            Path::new("/etc/locale.conf"),
+            format!("{lang}\n").as_bytes(),
             0o644,
         )?;
+    }
+
+    if is_safe_keyboard(settings.keyboard) {
+        // Images before systemd kept the layout in 20-input.conf, which
+        // would override localed's 00-keyboard.conf: keep only libinput.
+        let legacy = Path::new("/etc/X11/xorg.conf.d/20-input.conf");
+        if legacy.exists() {
+            write_secure(
+                Path::new("/etc/X11/xorg.conf.d/40-libinput.conf"),
+                LIBINPUT_CONF.as_bytes(),
+                0o644,
+            )?;
+            let _ = fs::remove_file(legacy);
+        }
+        if fallback(
+            systemd_service("/usr/bin/localectl", &["set-x11-keymap", settings.keyboard]),
+            "keyboard layout",
+        ) {
+            write_secure(
+                Path::new("/etc/X11/xorg.conf.d/00-keyboard.conf"),
+                format!(
+                    "Section \"InputClass\"\n    Identifier \"system-keyboard\"\n    MatchIsKeyboard \"on\"\n    Option \"XkbLayout\" \"{}\"\nEndSection\n",
+                    settings.keyboard
+                )
+                .as_bytes(),
+                0o644,
+            )?;
+        }
     }
     Ok(())
 }

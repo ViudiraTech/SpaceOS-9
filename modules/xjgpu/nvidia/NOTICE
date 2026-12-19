@@ -1,0 +1,260 @@
+Blackwell firmware protocol references
+
+The FSP mailbox, firmware container definitions, GSP boot metadata and
+message queue layouts were checked against NVIDIA open-gpu-kernel-modules
+570.190 MIT interface and driver files. The years below are the years in
+the corresponding files' NVIDIA CORPORATION & AFFILIATES notices.
+
+https://github.com/NVIDIA/open-gpu-kernel-modules/tree/570.190
+
+  2021-2024 src/nvidia/src/kernel/gpu/fsp/arch/hopper/kern_fsp_gh100.c
+  2021-2025 src/nvidia/src/kernel/gpu/fsp/arch/blackwell/kern_fsp_gb202.c
+  2021-2024 src/nvidia/inc/kernel/gpu/fsp/kern_fsp_cot_payload.h
+  2022      src/nvidia/arch/nvalloc/common/inc/fsp/fsp_mctp_format.h
+  2022-2025 src/nvidia/arch/nvalloc/common/inc/fsp/fsp_nvdm_format.h
+  2022      src/nvidia/arch/nvalloc/common/inc/fsp/nvdm_payload_cmd_response.h
+  2019-2024 src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c
+  2019-2020 src/nvidia/arch/nvalloc/common/inc/rmgspseq.h
+  2018-2019 src/common/shared/msgq/inc/msgq/msgq_priv.h
+  2019-2025 src/nvidia/inc/kernel/gpu/gsp/gsp_static_config.h
+  1993-2024 src/common/inc/swref/published/nv_ref.h
+  2004-2024 src/common/inc/swref/published/nv_arch.h
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Structure sizes and offsets were also checked against
+src/nvidia/interface/gsp_abi_check.c and GET_GSP_STATIC_INFO.
+PCI device IDs come from the GeForce RTX 50 entries in the R570.190 PCI table.
+GB20x firmware selection was checked against the release's generated
+src/nvidia/generated/g_kernel_gsp_nvoc.c dispatch table.
+
+https://download.nvidia.com/XFree86/Linux-x86_64/570.190/README/supportedchips.html
+
+The PCI configuration mirror ranges follow these MIT references from the same release.
+
+  2013-2024 src/nvidia/src/kernel/gpu/bif/arch/maxwell/kernel_bif_gm107.c
+  2021-2025 src/nvidia/src/kernel/gpu/bif/arch/hopper/kernel_bif_gh100.c
+  2003-2023 src/common/inc/swref/published/maxwell/gm107/dev_nv_xve.h
+  2003-2022 src/common/inc/swref/published/hopper/gh100/dev_xtl_ep_pri.h
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+The per-chip dispatch is documented in src/nvidia/generated/g_kernel_bif_nvoc.c.
+
+Ada GSP and VBIOS boot-input definitions were checked against these MIT files
+from the same release.
+
+  2023      nouveau/extract-firmware-nouveau.py
+  2021-2023 src/nvidia/src/kernel/gpu/gsp/kernel_gsp_booter.c
+  2021-2023 src/nvidia/src/kernel/gpu/gsp/kernel_gsp_fwsec.c
+  2021-2023 src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_frts_tu102.c
+  2021-2022 src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_vbios_tu102.c
+  2022-2023 src/nvidia/src/kernel/gpu/bif/arch/ada/kernel_bif_ad102.c
+  2022-2023 src/common/inc/swref/published/ada/ad102/dev_bus.h
+  2022      src/common/inc/swref/published/ada/ad102/dev_bus_addendum.h
+  1993-2021 src/nvidia/inc/kernel/platform/pci_exp_table.h
+  2003-2022 src/common/inc/swref/published/turing/tu102/dev_ext_devices.h
+  2003-2023 src/common/inc/swref/published/turing/tu102/dev_bus.h
+  2003-2022 src/common/inc/swref/published/ampere/ga100/dev_fuse.h
+  2021-2022 src/nvidia/src/kernel/gpu/gsp/arch/ampere/kernel_gsp_ga100.c
+  2021-2022 src/nvidia/src/kernel/gpu/sec2/arch/ampere/kernel_sec2_ga100.c
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+Ada Falcon startup and framebuffer layout also use these MIT references.
+
+  2021-2024 src/nvidia/src/kernel/gpu/gsp/arch/ampere/kernel_gsp_falcon_ga102.c
+  2017-2024 src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c
+  2017-2024 src/nvidia/src/kernel/gpu/falcon/arch/turing/kernel_falcon_tu102.c
+  2021-2024 src/nvidia/src/kernel/gpu/falcon/arch/ampere/kernel_falcon_ga102.c
+  2021-2023 src/nvidia/src/kernel/gpu/sec2/arch/turing/kernel_sec2_tu102.c
+  2021-2024 src/nvidia/src/kernel/gpu/arch/turing/kern_gpu_tu102.c
+  2021-2024 src/nvidia/arch/nvalloc/common/inc/gsp/gsp_fw_wpr_meta.h
+  2022-2024 src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h
+  2003-2022 src/common/inc/swref/published/ampere/ga102/dev_falcon_v4.h
+  2003-2022 src/common/inc/swref/published/ampere/ga102/dev_falcon_v4_addendum.h
+  2003-2022 src/common/inc/swref/published/ampere/ga102/dev_falcon_second_pri.h
+  2003-2022 src/common/inc/swref/published/ampere/ga102/dev_fbif_v4.h
+  2003-2024 src/common/inc/swref/published/ampere/ga102/dev_riscv_pri.h
+  2003-2022 src/common/inc/swref/published/ada/ad102/dev_gc6_island.h
+  2003-2022 src/common/inc/swref/published/ada/ad102/dev_gc6_island_addendum.h
+  2003-2021 src/common/inc/swref/published/disp/v03_00/dev_disp.h
+  2003-2022 src/common/inc/swref/published/disp/v04_00/dev_disp.h
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+The copy path uses the following MIT protocol references from the same release.
+
+  2003-2023 src/common/sdk/nvidia/inc/class/clca6f.h
+  2024      src/common/sdk/nvidia/inc/class/clcab5.h
+  2022      src/common/sdk/nvidia/inc/alloc/alloc_channel.h
+  1993-2024 src/common/sdk/nvidia/inc/nvos.h
+  2022      src/common/sdk/nvidia/inc/ctrl/ctrl0050.h
+  2006-2018 src/common/sdk/nvidia/inc/ctrl/ctrl0080/ctrl0080dma.h
+  2006-2024 src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080fifo.h
+  2014-2024 src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080ce.h
+  2015-2023 src/common/sdk/nvidia/inc/ctrl/ctrlc36f.h
+  2024      src/common/inc/swref/published/blackwell/gb202/dev_ce.h
+  2024      src/common/inc/swref/published/blackwell/gb202/dev_vm.h
+  2003-2022 src/common/inc/swref/published/hopper/gh100/dev_mmu.h
+  2023-2024 src/nvidia/src/kernel/gpu/fifo/arch/blackwell/kernel_fifo_gb202.c
+  2020-2024 src/nvidia/src/kernel/gpu/fifo/kernel_channel.c
+  2020-2024 src/nvidia/src/kernel/mem_mgr/video_mem.c
+  2008-2025 src/nvidia/src/kernel/vgpu/rpc.c
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+Ampere and Ada copy engine classes, GPFIFO, VER2 mappings and work submission were
+checked against these MIT files from the same release.
+
+  2021-2022 src/nvidia/generated/g_gpu_class_list.c
+  2020-2022 src/common/sdk/nvidia/inc/class/clc56f.h
+  2003-2023 src/common/inc/swref/published/turing/tu102/dev_vm.h
+  2018-2024 src/nvidia/src/kernel/gpu/ce/arch/ampere/kernel_ce_ga102.c
+  2021-2024 src/nvidia/src/kernel/gpu/fifo/arch/ampere/kernel_fifo_ga100.c
+  2014-2022 src/nvidia/src/kernel/gpu/mmu/arch/ampere/kern_gmmu_fmt_ga10x.c
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+  2020      src/common/sdk/nvidia/inc/class/clc7b5.h
+  2003-2016 kernel-open/nvidia-uvm/hwref/turing/tu102/dev_mmu.h
+  2017-2024 kernel-open/nvidia-uvm/uvm_turing_mmu.c
+  2017-2024 kernel-open/nvidia-uvm/uvm_volta_mmu.c
+
+Copyright (c) NVIDIA Corporation.
+
+The R570 graphics context setup also uses these MIT ABI references.
+
+  2006-2022 src/common/sdk/nvidia/inc/ctrl/ctrl0080/ctrl0080fifo.h
+  2006-2025 src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h
+  2020-2025 src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080internal.h
+  2014-2023 src/common/sdk/nvidia/inc/ctrl/ctrl90f1.h
+  2013-2024 src/nvidia/src/kernel/mem_mgr/gpu_vaspace.c
+  2014-2019 src/nvidia/inc/libraries/mmu/gmmu_fmt.h
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+  2020      src/common/sdk/nvidia/inc/class/clc6b5.h
+  2020-2024 kernel-open/nvidia-uvm/uvm_hopper_ce.c
+
+Copyright (c) NVIDIA Corporation.
+
+Ampere selects C7C0 and Ada selects C9C0 from NVIDIA open-gpu-kernel-modules 570.190.
+
+  2020-2022 src/common/sdk/nvidia/inc/class/clc7c0.h
+  2003-2022 src/common/sdk/nvidia/inc/class/clc9c0.h
+  2004-2024 src/common/inc/swref/published/nv_arch.h
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+Ampere and Ada launch methods, QMD version 3.0 fields and dispatch setup were verified
+against the following MIT files in Mesa 25.1.9.
+
+https://archive.mesa3d.org/mesa-25.1.9.tar.xz
+
+  2020 src/nouveau/headers/nvidia/classes/clc7c0qmd.h
+  2023 src/nouveau/headers/nvidia/classes/clc9c0.h
+  2023 src/nouveau/headers/nvidia/classes/clc9c0qmd.h
+
+Copyright (c) NVIDIA CORPORATION. All rights reserved.
+
+  2024 src/nouveau/compiler/nak/qmd.rs
+Copyright (c) Collabora, Ltd.
+
+  2022 src/nouveau/vulkan/nvk_cmd_dispatch.c
+Copyright (c) Collabora Ltd. and Red Hat Inc.
+
+The reserved console region and raster observation use these MIT references
+from NVIDIA open-gpu-kernel-modules 570.190.
+
+  1993-2024 src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr.c
+  1999-2024 src/nvidia/arch/nvalloc/unix/src/osinit.c
+  2004-2024 src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c
+  2006-2024 src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080fb.h
+  2008-2025 src/nvidia/src/kernel/vgpu/rpc.c
+  2003-2023 src/common/inc/swref/published/turing/tu102/dev_bus.h
+  2022-2023 src/common/inc/swref/published/ada/ad102/dev_bus.h
+  2023-2024 src/common/inc/swref/published/disp/v05_01/dev_disp.h
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+The R570.190 extended guest handshake uses the v25.1B wire record documented
+in the MIT interface definitions from the same release.
+The OS error log uses the first word of the v17.00 record in the same sources.
+
+  2008-2025 src/nvidia/generated/g_rpc-structures.h
+  2019-2024 src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+The Blackwell compute command encoder uses method and descriptor definitions
+from these MIT-licensed NVIDIA open-gpu-doc files.
+
+https://github.com/NVIDIA/open-gpu-doc/tree/9fdf5c4062007929d9f4e6cbad9c9771fe61b880
+
+  2025      classes/compute/clcec0.h
+  2025      classes/compute/clcec0qmd.h
+
+Copyright (c) 2025 NVIDIA CORPORATION. All rights reserved.
+
+The class ID also matches the MIT file src/common/sdk/nvidia/inc/class/clcec0.h
+in NVIDIA open-gpu-kernel-modules 570.190.
+
+Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+The Blackwell coherent-system-memory boot setup and firmware fingerprints
+were cross-checked with tinygrad's MIT-licensed NV_FLCN_COT and NV_GSP.
+The same revision's NVIDIA queue code was checked for method and doorbell use
+and its native context setup for R570 channel and context sequencing.
+
+https://github.com/tinygrad/tinygrad/blob/c7e030726128997280bef5e7c5a25ffec5cd6616/tinygrad/runtime/support/nv/ip.py
+https://github.com/tinygrad/tinygrad/blob/c7e030726128997280bef5e7c5a25ffec5cd6616/tinygrad/runtime/ops_nv.py
+
+Copyright (c) 2024, the tiny corp
+
+The Turing boot and submission paths were checked against these MIT
+interfaces and implementations in NVIDIA open-gpu-kernel-modules 570.190.
+
+  2017-2024 src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c
+  2021-2022 src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_falcon_tu102.c
+  2017-2024 src/nvidia/src/kernel/gpu/falcon/arch/turing/kernel_falcon_tu102.c
+  2015-2021 src/nvidia/src/kernel/gpu/mem_sys/arch/pascal/kern_mem_sys_gp102.c
+  2003-2022 src/common/inc/swref/published/pascal/gp102/dev_fb.h
+  2003-2022 src/common/inc/swref/published/turing/tu102/dev_falcon_v4.h
+  2003-2022 src/common/inc/swref/published/turing/tu102/dev_riscv_pri.h
+  2003-2022 src/common/inc/swref/published/turing/tu102/dev_fbif_v4.h
+  2013-2019 src/nvidia/arch/nvalloc/common/inc/rmflcnbl.h
+  2021-2024 src/nvidia/src/kernel/gpu/fifo/arch/turing/kernel_fifo_tu102.c
+  2020-2022 src/common/sdk/nvidia/inc/class/clc46f.h
+  2003-2022 src/common/sdk/nvidia/inc/class/clc5c0.h
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+  2020      src/common/sdk/nvidia/inc/class/clc5b5.h
+
+Copyright (c) 2020, NVIDIA CORPORATION. All rights reserved.
+
+The Turing QMD v2.2 fields were checked against classes/compute/clc3c0qmd.h
+from the NVIDIA open-gpu-doc revision above and the matching NVIDIA header
+distributed in Mesa 25.1.9 at src/nouveau/headers/nvidia/classes/clc3c0qmd.h.
+The existing Mesa references above also cover QMD v2.2 and Turing launch.
+
+Copyright (c) 2016 NVIDIA Corporation
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The signed firmware containers are separate inputs governed by their own terms.

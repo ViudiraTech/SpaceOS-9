@@ -1,8 +1,12 @@
 [Unit]
 Description=SpaceOS configuration daemon (uxconfd)
+After=local-fs.target
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/uxconfd
 Restart=always
 RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

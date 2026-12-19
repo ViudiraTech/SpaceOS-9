@@ -20,12 +20,28 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_RAM_INO: AtomicU64 = AtomicU64::new(100);
 
+const XATTR_CREATE: u32 = 1;
+const XATTR_REPLACE: u32 = 2;
+const XATTR_NAME_MAX: usize = 255;
+const XATTR_SIZE_MAX: usize = 64 * 1024;
+
+fn validate_xattr_name(name: &str) -> Result<(), VfsError> {
+    if name.is_empty() || name.as_bytes().contains(&0) {
+        return Err(VfsError::InvalidArgument);
+    }
+    if name.len() > XATTR_NAME_MAX {
+        return Err(VfsError::Range);
+    }
+    Ok(())
+}
+
 fn alloc_ino() -> u64 {
     NEXT_RAM_INO.fetch_add(1, Ordering::Relaxed)
 }
 
 enum RamNodeData {
-    Regular(Vec<u8>),
+    Regular(Arc<crate::ipc::memfd::MemFd>),
+    Socket,
     Directory(BTreeMap<String, Arc<dyn Inode>>),
     Symlink(String),
 }
@@ -36,9 +52,19 @@ pub struct RamInode {
     mode: SpinLock<u32>,
     owner: SpinLock<(u32, u32)>,
     data: SpinLock<RamNodeData>,
+    xattrs: SpinLock<BTreeMap<String, Vec<u8>>>,
 }
 
 impl RamInode {
+    // Like Linux shmem, ordinary I/O and MAP_SHARED use the same pages.
+    fn shmem(&self) -> Result<Arc<crate::ipc::memfd::MemFd>, VfsError> {
+        match &*self.data.lock() {
+            RamNodeData::Regular(file) => Ok(file.clone()),
+            RamNodeData::Directory(_) => Err(VfsError::IsADirectory),
+            _ => Err(VfsError::InvalidArgument),
+        }
+    }
+
     pub fn new_dir(mode: u32) -> Arc<Self> {
         Arc::new(Self {
             ino: alloc_ino(),
@@ -46,6 +72,7 @@ impl RamInode {
             owner: SpinLock::new((0, 0)),
             mode: SpinLock::new(mode),
             data: SpinLock::new(RamNodeData::Directory(BTreeMap::new())),
+            xattrs: SpinLock::new(BTreeMap::new()),
         })
     }
 
@@ -55,7 +82,12 @@ impl RamInode {
             kind: InodeKind::Regular,
             owner: SpinLock::new((0, 0)),
             mode: SpinLock::new(mode),
-            data: SpinLock::new(RamNodeData::Regular(Vec::new())),
+            data: SpinLock::new(RamNodeData::Regular(
+                crate::ipc::memfd::MemFd::create(String::new(), 0)
+                    .expect("valid shmem flags")
+                    .0,
+            )),
+            xattrs: SpinLock::new(BTreeMap::new()),
         })
     }
 
@@ -65,7 +97,8 @@ impl RamInode {
             kind: InodeKind::Socket,
             owner: SpinLock::new((0, 0)),
             mode: SpinLock::new(mode),
-            data: SpinLock::new(RamNodeData::Regular(Vec::new())),
+            data: SpinLock::new(RamNodeData::Socket),
+            xattrs: SpinLock::new(BTreeMap::new()),
         })
     }
 
@@ -76,6 +109,7 @@ impl RamInode {
             owner: SpinLock::new((0, 0)),
             mode: SpinLock::new(0o777),
             data: SpinLock::new(RamNodeData::Symlink(String::from(target))),
+            xattrs: SpinLock::new(BTreeMap::new()),
         })
     }
 }
@@ -113,7 +147,8 @@ impl Inode for RamInode {
     fn metadata(&self) -> Result<Stat, VfsError> {
         let mode = *self.mode.lock();
         let size = match &*self.data.lock() {
-            RamNodeData::Regular(bytes) => bytes.len() as u64,
+            RamNodeData::Regular(file) => file.metadata()?.size,
+            RamNodeData::Socket => 0,
             RamNodeData::Directory(children) => (children.len() * 64) as u64,
             RamNodeData::Symlink(target) => target.len() as u64,
         };
@@ -125,52 +160,26 @@ impl Inode for RamInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        match &*self.data.lock() {
-            RamNodeData::Regular(bytes) => {
-                if offset >= bytes.len() as u64 || buf.is_empty() {
-                    return Ok(0);
-                }
-                let start = offset as usize;
-                let count = (bytes.len() - start).min(buf.len());
-                buf[..count].copy_from_slice(&bytes[start..start + count]);
-                Ok(count)
-            }
-            RamNodeData::Directory(_) => Err(VfsError::IsADirectory),
-            RamNodeData::Symlink(_) => Err(VfsError::InvalidArgument),
-        }
+        self.shmem()?.read_at(offset, buf)
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
-        match &mut *self.data.lock() {
-            RamNodeData::Regular(bytes) => {
-                let start = offset as usize;
-                let end = start.checked_add(buf.len()).ok_or(VfsError::NoSpace)?;
-                if end > 64 * 1024 * 1024 {
-                    return Err(VfsError::NoSpace);
-                }
-                if end > bytes.len() {
-                    bytes.resize(end, 0);
-                }
-                bytes[start..end].copy_from_slice(buf);
-                Ok(buf.len())
-            }
-            RamNodeData::Directory(_) => Err(VfsError::IsADirectory),
-            RamNodeData::Symlink(_) => Err(VfsError::InvalidArgument),
-        }
+        self.shmem()?.write_at(offset, buf)
     }
 
     fn truncate(&self, size: u64) -> Result<(), VfsError> {
-        match &mut *self.data.lock() {
-            RamNodeData::Regular(bytes) => {
-                if size > 64 * 1024 * 1024 {
-                    return Err(VfsError::NoSpace);
-                }
-                bytes.resize(size as usize, 0);
-                Ok(())
-            }
-            RamNodeData::Directory(_) => Err(VfsError::IsADirectory),
-            RamNodeData::Symlink(_) => Err(VfsError::InvalidArgument),
-        }
+        self.shmem()?.truncate(size)
+    }
+
+    fn mmap(
+        &self,
+        space: &mut crate::user::UserAddressSpace,
+        address: u64,
+        length: u64,
+        offset: u64,
+        prot: u32,
+    ) -> Result<(), VfsError> {
+        self.shmem()?.mmap(space, address, length, offset, prot)
     }
 
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>, VfsError> {
@@ -215,6 +224,18 @@ impl Inode for RamInode {
 
     fn mkdir(&self, name: &str, mode: u32) -> Result<Arc<dyn Inode>, VfsError> {
         self.create(name, InodeKind::Directory, mode)
+    }
+
+    fn mknod_device(
+        &self,
+        name: &str,
+        kind: InodeKind,
+        mode: u32,
+        rdev: u64,
+    ) -> Result<Arc<dyn Inode>, VfsError> {
+        let node: Arc<dyn Inode> = super::special::SpecialInode::new(kind, mode, rdev)?;
+        self.insert_node(name, node.clone())?;
+        Ok(node)
     }
 
     fn unlink(&self, name: &str) -> Result<(), VfsError> {
@@ -375,10 +396,55 @@ impl Inode for RamInode {
             _ => Err(VfsError::NotADirectory),
         }
     }
+
+    fn getxattr(&self, name: &str) -> Result<Vec<u8>, VfsError> {
+        validate_xattr_name(name)?;
+        self.xattrs
+            .lock()
+            .get(name)
+            .cloned()
+            .ok_or(VfsError::NoData)
+    }
+
+    fn setxattr(&self, name: &str, value: &[u8], flags: u32) -> Result<(), VfsError> {
+        validate_xattr_name(name)?;
+        if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0
+            || (flags & XATTR_CREATE != 0 && flags & XATTR_REPLACE != 0)
+        {
+            return Err(VfsError::InvalidArgument);
+        }
+        if value.len() > XATTR_SIZE_MAX {
+            return Err(VfsError::NoSpace);
+        }
+        let mut xattrs = self.xattrs.lock();
+        let exists = xattrs.contains_key(name);
+        if flags & XATTR_CREATE != 0 && exists {
+            return Err(VfsError::AlreadyExists);
+        }
+        if flags & XATTR_REPLACE != 0 && !exists {
+            return Err(VfsError::NoData);
+        }
+        xattrs.insert(String::from(name), value.to_vec());
+        Ok(())
+    }
+
+    fn listxattr(&self) -> Result<Vec<String>, VfsError> {
+        Ok(self.xattrs.lock().keys().cloned().collect())
+    }
+
+    fn removexattr(&self, name: &str) -> Result<(), VfsError> {
+        validate_xattr_name(name)?;
+        self.xattrs
+            .lock()
+            .remove(name)
+            .map(|_| ())
+            .ok_or(VfsError::NoData)
+    }
 }
 
 pub struct RamFs {
     root: Arc<RamInode>,
+    tmpfs: bool,
 }
 
 impl Default for RamFs {
@@ -391,13 +457,21 @@ impl RamFs {
     pub fn new() -> Self {
         Self {
             root: RamInode::new_dir(0o755),
+            tmpfs: false,
+        }
+    }
+
+    pub fn new_tmpfs() -> Self {
+        Self {
+            root: RamInode::new_dir(0o755),
+            tmpfs: true,
         }
     }
 }
 
 impl FileSystem for RamFs {
     fn fs_type(&self) -> &'static str {
-        "ramfs"
+        if self.tmpfs { "tmpfs" } else { "ramfs" }
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {
@@ -407,7 +481,7 @@ impl FileSystem for RamFs {
     fn statfs(&self) -> Result<StatFs, VfsError> {
         let pmm_stats = crate::mm::pmm::stats();
         Ok(StatFs {
-            magic: RAMFS_MAGIC,
+            magic: if self.tmpfs { 0x0102_1994 } else { RAMFS_MAGIC },
             block_size: 4096,
             total_blocks: pmm_stats.frames as u64,
             free_blocks: pmm_stats.free as u64,

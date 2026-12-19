@@ -24,13 +24,16 @@ const PR_GET_SECCOMP: u64 = 21;
 const PR_SET_SECCOMP: u64 = 22;
 const PR_CAPBSET_READ: u64 = 23;
 const PR_CAPBSET_DROP: u64 = 24;
+const PR_GET_SECUREBITS: u64 = 27;
+const PR_SET_SECUREBITS: u64 = 28;
+const PR_GET_KEEPCAPS: u64 = 7;
+const PR_SET_KEEPCAPS: u64 = 8;
 const PR_SET_CHILD_SUBREAPER: u64 = 36;
 const PR_GET_CHILD_SUBREAPER: u64 = 37;
 const PR_SET_NO_NEW_PRIVS: u64 = 38;
 const PR_GET_NO_NEW_PRIVS: u64 = 39;
 const PR_GET_TID_ADDRESS: u64 = 40;
-
-const CAP_LAST_CAP: u64 = 40;
+const PR_CAP_AMBIENT: u64 = 47;
 
 fn current() -> Result<sched::TaskRef, i64> {
     sched::current().ok_or(-abi::ESRCH)
@@ -92,14 +95,13 @@ pub fn prctl(option: u64, argument: u64, _third: u64, _fourth: u64, _fifth: u64)
         PR_GET_SECCOMP => 0,
         // SECCOMP_MODE_STRICT/FILTER require a seccomp subsystem.
         PR_SET_SECCOMP => crate::seccomp::legacy(argument, _third),
-        PR_CAPBSET_READ => {
-            if argument > CAP_LAST_CAP {
-                -abi::EINVAL
-            } else {
-                1
-            }
-        }
-        PR_CAPBSET_DROP => -abi::EINVAL,
+        PR_GET_KEEPCAPS => crate::sched::cap::prctl_get_keepcaps(),
+        PR_SET_KEEPCAPS => crate::sched::cap::prctl_set_keepcaps(argument),
+        PR_CAPBSET_READ => crate::sched::cap::prctl_capbset_read(argument),
+        PR_CAPBSET_DROP => crate::sched::cap::prctl_capbset_drop(argument),
+        PR_GET_SECUREBITS => crate::sched::cap::prctl_get_securebits(),
+        PR_SET_SECUREBITS => crate::sched::cap::prctl_set_securebits(argument),
+        PR_CAP_AMBIENT => crate::sched::cap::prctl_cap_ambient(argument, _third),
         PR_SET_CHILD_SUBREAPER => match argument {
             0 | 1 => {
                 task.set_child_subreaper(argument == 1);

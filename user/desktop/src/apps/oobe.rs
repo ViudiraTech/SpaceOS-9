@@ -286,10 +286,13 @@ impl Oobe {
         }
         let state: u16 = event.state.into();
         let sym = self.screen.x.key_symbol(event.detail, state);
-        if let Some(reply) =
-            self.ime
-                .key_event(self.screen.window, false, sym, state, u16::from(event.detail))
-        {
+        if let Some(reply) = self.ime.key_event(
+            self.screen.window,
+            false,
+            sym,
+            state,
+            u16::from(event.detail),
+        ) {
             self.apply_ime_reply(reply);
         }
     }
@@ -757,75 +760,45 @@ impl Oobe {
         let is_win98 = theme.is_win98();
         let layout = self.layout();
         self.screen.draw_background();
-        let rail = Rect::new(layout.card.x, layout.card.y, RAIL_WIDTH, layout.card.h);
-        if is_win98 {
-            self.screen.canvas.fill(layout.card, theme.panel);
-            ui::window_outer_bevel(&mut self.screen.canvas, &theme, layout.card);
-            let tb = Rect::new(layout.card.x + 3, layout.card.y + 3, layout.card.w - 6, 22);
-            self.screen
-                .canvas
-                .horizontal_gradient(tb, theme.titlebar, theme.titlebar_hi);
-            self.screen.text.draw(
-                &mut self.screen.canvas,
-                "SpaceOS 安装向导",
-                (tb.x + 8) as f32,
-                (tb.y + 15) as f32,
-                11.5,
-                theme.titlebar_text,
-                Face::Bold,
-            );
-            let sep_x = rail.right() - 1;
-            self.screen.canvas.fill(
-                Rect::new(sep_x, tb.bottom() + 6, 1, layout.card.h - 36),
-                theme.bevel_shadow,
-            );
-            self.screen.canvas.fill(
-                Rect::new(sep_x + 1, tb.bottom() + 6, 1, layout.card.h - 36),
-                theme.bevel_light,
-            );
-        } else if theme.is_vortexglass() {
-            self.screen
-                .canvas
-                .rounded_drop_shadow(layout.card, 14, 18, 2, 0.42);
-            self.screen
-                .canvas
-                .rounded_rect(layout.card, 12, theme.window, 0.95);
-            self.screen
-                .canvas
-                .rounded_rect(rail, 12, theme.window_alt, 0.95);
-            let rail_top = crate::draw::mix(theme.window_alt, theme.accent, 0.18);
-            self.screen.canvas.with_clip(rail.inset(1), |c| {
-                c.fill_gradient_v(rail.inset(1), rail_top, theme.window_alt, 0.95, 0.95);
-            });
-            self.screen.canvas.rounded_border(
-                layout.card.inset(1),
-                11,
-                0xffffff,
-                if theme.is_dark() { 0.22 } else { 0.78 },
-                1,
-            );
-            self.screen
-                .canvas
-                .rounded_border(layout.card, 12, theme.aero_hover_border(), 0.78, 1);
-            self.screen.canvas.fill(
-                Rect::new(rail.right() - 1, rail.y + 1, 1, rail.h - 2),
-                theme.window_border,
-            );
+        self.screen.draw_topbar_bg();
+        let top_h = self.screen.topbar_height();
+        let (bar_fg, bar_muted) = self.screen.topbar_colors();
+        draw_logo(&mut self.screen, 12, (top_h - 18) / 2, 18);
+        self.screen.text.draw(
+            &mut self.screen.canvas,
+            "SpaceOS 9 · 首次设置",
+            36.0,
+            (top_h / 2 + 4) as f32,
+            11.5,
+            bar_fg,
+            Face::Bold,
+        );
+        let (clk, dt) = self.screen.format_clock();
+        let top_right = if dt.is_empty() {
+            clk
         } else {
-            self.screen
-                .canvas
-                .rounded_rect(layout.card, 12, theme.window, 0.97);
-            self.screen
-                .canvas
-                .rounded_border(layout.card, 12, theme.window_border, 1.0, 1);
-            self.screen
-                .canvas
-                .rounded_rect(rail, 12, theme.window_alt, 0.96);
-            self.screen.canvas.fill(
-                Rect::new(rail.right() - 1, rail.y + 1, 1, rail.h - 2),
-                theme.window_border,
-            );
-        }
+            format!("{dt}  {clk}")
+        };
+        self.screen.text.draw_right(
+            &mut self.screen.canvas,
+            &top_right,
+            (self.screen.width - 14) as f32,
+            (top_h / 2 + 4) as f32,
+            10.5,
+            bar_muted,
+            Face::Ui,
+        );
+
+        let _content = self
+            .screen
+            .draw_themed_card(layout.card, RAIL_WIDTH, "SpaceOS 安装向导");
+        let hdr_offset = self.screen.card_header_height();
+        let rail = Rect::new(
+            layout.card.x,
+            layout.card.y + hdr_offset,
+            RAIL_WIDTH,
+            (layout.card.h - hdr_offset).max(1),
+        );
 
         draw_logo(&mut self.screen, rail.x + 28, rail.y + 30, 40);
         self.screen.text.draw(
@@ -861,24 +834,8 @@ impl Oobe {
             let active = index == self.step;
             let done = index < self.step;
             let hovered = self.hover == Focus::Step(index);
-            let win98_act = is_win98 && active;
-            let row_fg = if is_win98 {
-                ui::list_item_bg(&mut self.screen.canvas, &theme, row, active, hovered)
-            } else {
-                if active || hovered {
-                    self.screen.canvas.rounded_rect(
-                        row,
-                        8,
-                        if active {
-                            theme.accent_soft
-                        } else {
-                            theme.panel_hover
-                        },
-                        1.0,
-                    );
-                }
-                if active { theme.text } else { theme.text_dim }
-            };
+            let row_fg = ui::list_item_bg(&mut self.screen.canvas, &theme, row, active, hovered);
+            let win98_act = active && (is_win98 || theme.skin().is_some());
             if is_win98 {
                 let b = Rect::new(row.x + 11, row.y + 14, 22, 22);
                 self.screen.canvas.fill(
@@ -1406,6 +1363,17 @@ fn choice(screen: &mut Screen, rect: Rect, label: &str, active: bool, hover: boo
             ui::raised_bevel(&mut screen.canvas, &theme, rect);
             theme.text
         }
+    } else if theme.skin().is_some() {
+        let fg = ui::list_item_bg(&mut screen.canvas, &theme, rect, active, hover);
+        if !active && !hover {
+            if let Some(skin) = theme.skin() {
+                let r = skin.controls.list_item_radius.clamp(2, 8);
+                skin.controls
+                    .button_normal
+                    .paint(&mut screen.canvas, rect, [r; 4]);
+            }
+        }
+        fg
     } else {
         screen.canvas.rounded_rect(
             rect,
@@ -1422,7 +1390,11 @@ fn choice(screen: &mut Screen, rect: Rect, label: &str, active: bool, hover: boo
         if active {
             screen.canvas.rounded_border(rect, 6, theme.accent, 0.9, 1);
         }
-        if active { theme.text } else { theme.text_dim }
+        if active {
+            theme.text
+        } else {
+            theme.text_dim
+        }
     };
     let shown = screen
         .text

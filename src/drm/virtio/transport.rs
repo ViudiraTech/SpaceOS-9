@@ -584,86 +584,23 @@ fn configure_irq(device: &DeviceInfo, caps: &[pci::Capability]) -> Result<bool, 
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = caps;
-        let source = pci_irq(device)?;
+        let resolved = pci::resolve_irq(device).map_err(|_| VfsError::NotSupported)?;
+        let token = 0x7669_7274_0000_0000usize
+            | (usize::from(device.address.bus()) << 16)
+            | (usize::from(device.address.device()) << 8)
+            | usize::from(device.address.function());
         #[cfg(target_arch = "aarch64")]
         {
-            crate::arch::gic::request(source, irq, false).map_err(|_| VfsError::IoError)?;
-            crate::arch::gic::set_mask(source, false).map_err(|_| VfsError::IoError)?;
+            crate::arch::gic::request_shared(resolved.irq, irq, token, resolved.edge)
+                .map_err(|_| VfsError::IoError)?;
+            crate::arch::gic::set_mask(resolved.irq, false).map_err(|_| VfsError::IoError)?;
         }
         #[cfg(target_arch = "riscv64")]
         {
-            crate::arch::plic::request(source, irq).map_err(|_| VfsError::IoError)?;
-            crate::arch::plic::set_mask(source, false).map_err(|_| VfsError::IoError)?;
+            crate::arch::plic::request_shared(resolved.irq, irq, token)
+                .map_err(|_| VfsError::IoError)?;
+            crate::arch::plic::set_mask(resolved.irq, false).map_err(|_| VfsError::IoError)?;
         }
         Ok(false)
     }
-}
-#[cfg(not(target_arch = "x86_64"))]
-fn pci_irq(device: &DeviceInfo) -> Result<u32, VfsError> {
-    let address = crate::boot::dtb_address().ok_or(VfsError::NotSupported)?;
-    let fdt =
-        crate::hardware::fdt::Fdt::from_boot_address(address).map_err(|_| VfsError::IoError)?;
-    let host = fdt
-        .find_compatible("pci-host-ecam-generic")
-        .ok_or(VfsError::NoDevice)?;
-    let mask = host
-        .property("interrupt-map-mask")
-        .ok_or(VfsError::NotSupported)?
-        .value;
-    let map = host
-        .property("interrupt-map")
-        .ok_or(VfsError::NotSupported)?
-        .value;
-    fn cell(b: &[u8], i: usize) -> Result<u32, VfsError> {
-        Ok(u32::from_be_bytes(
-            b.get(i * 4..i * 4 + 4)
-                .ok_or(VfsError::IoError)?
-                .try_into()
-                .unwrap(),
-        ))
-    }
-    let key = [
-        (device.address.bus() as u32) << 16
-            | (device.address.device() as u32) << 11
-            | (device.address.function() as u32) << 8,
-        0,
-        0,
-        device.interrupt_pin as u32,
-    ];
-    let mut index = 0;
-    while index * 4 < map.len() {
-        let phandle = cell(map, index + 4)?;
-        let parent = fdt.find_by_phandle(phandle).ok_or(VfsError::IoError)?;
-        let ac = parent.cell("#address-cells").unwrap_or(0) as usize;
-        let ic = parent.cell("#interrupt-cells").ok_or(VfsError::IoError)? as usize;
-        if ac > 4 || ic == 0 || ic > 4 {
-            return Err(VfsError::IoError);
-        }
-        let matches = (0..4).all(|i| {
-            cell(map, index + i)
-                .ok()
-                .zip(cell(mask, i).ok())
-                .is_some_and(|(v, m)| v & m == key[i] & m)
-        });
-        let start = index + 5 + ac;
-        let next = start + ic;
-        if next * 4 > map.len() {
-            return Err(VfsError::IoError);
-        }
-        if matches {
-            return if ic == 1 {
-                cell(map, start)
-            } else if ic == 3 {
-                match cell(map, start)? {
-                    0 => Ok(cell(map, start + 1)? + 32),
-                    1 => Ok(cell(map, start + 1)? + 16),
-                    _ => Err(VfsError::NotSupported),
-                }
-            } else {
-                Err(VfsError::NotSupported)
-            };
-        }
-        index = next;
-    }
-    Err(VfsError::NotSupported)
 }

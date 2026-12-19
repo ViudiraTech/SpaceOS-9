@@ -523,7 +523,11 @@ fn draw_viewer(
                     false,
                 );
                 if i == 6 || !theme.is_dark() {
-                    if i == 6 { 0xffffff } else { theme.text }
+                    if i == 6 {
+                        0xffffff
+                    } else {
+                        theme.text
+                    }
                 } else {
                     0xf1f7ff
                 }
@@ -553,8 +557,14 @@ fn draw_viewer(
         );
         if i > 0 {
             if is_win98 {
-                canvas.fill(Rect::new(bx, tb_r.y + 6, 1, tb_r.h - 12), theme.bevel_shadow);
-                canvas.fill(Rect::new(bx + 1, tb_r.y + 6, 1, tb_r.h - 12), theme.bevel_light);
+                canvas.fill(
+                    Rect::new(bx, tb_r.y + 6, 1, tb_r.h - 12),
+                    theme.bevel_shadow,
+                );
+                canvas.fill(
+                    Rect::new(bx + 1, tb_r.y + 6, 1, tb_r.h - 12),
+                    theme.bevel_light,
+                );
             } else {
                 canvas.fill(Rect::new(bx, tb_r.y + 8, 1, tb_r.h - 16), 0x27272a);
             }

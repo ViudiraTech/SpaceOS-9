@@ -49,6 +49,7 @@ struct Interest {
     events: u32,
     data: u64,
     enabled: bool,
+    pending_edges: u32,
     last_ready: u32,
     last_read_generation: u64,
 }
@@ -122,6 +123,7 @@ impl EpollInstance {
                     events,
                     data,
                     enabled: true,
+                    pending_edges: 0,
                     last_ready: 0,
                     last_read_generation: 0,
                 });
@@ -139,6 +141,7 @@ impl EpollInstance {
                 interest.events = events;
                 interest.data = data;
                 interest.enabled = true;
+                interest.pending_edges = 0;
                 interest.last_ready = 0;
                 interest.last_read_generation = 0;
                 Ok(())
@@ -167,9 +170,22 @@ impl EpollInstance {
             .retain(|interest| fd_table_has(&table, &interest.file));
     }
 
-    fn ready_mask(interest: &Interest) -> u32 {
-        let available = interest.file.inode.poll();
-        available & (interest.events | EPOLLERR | EPOLLHUP)
+    // A parent epoll polling a child must see the same ready list as
+    // epoll_wait, without consuming its edges. A poll method may itself
+    // acknowledge an event (e.g. /proc/self/mountinfo).
+    fn ready_mask(interest: &mut Interest) -> u32 {
+        let ready = interest.file.inode.poll() & (interest.events | EPOLLERR | EPOLLHUP);
+        if interest.events & EPOLLET == 0 {
+            return ready;
+        }
+        let generation = interest.file.inode.poll_read_generation();
+        interest.pending_edges |= ready & !interest.last_ready;
+        if generation != interest.last_read_generation {
+            interest.pending_edges |= ready & EPOLLIN;
+        }
+        interest.last_ready = ready;
+        interest.last_read_generation = generation;
+        interest.pending_edges
     }
 
     pub fn wait(&self, events_pointer: u64, maxevents: u32, timeout_ms: i64) -> i64 {
@@ -200,23 +216,8 @@ impl EpollInstance {
                     if !interest.enabled {
                         continue;
                     }
-                    let ready = Self::ready_mask(interest);
-                    if ready == 0 {
-                        interest.last_ready = 0;
-                        continue;
-                    }
-                    let report = if interest.events & EPOLLET != 0 {
-                        let generation = interest.file.inode.poll_read_generation();
-                        let mut novel = ready & !interest.last_ready;
-                        if generation != interest.last_read_generation {
-                            novel |= ready & EPOLLIN;
-                        }
-                        interest.last_ready = ready;
-                        interest.last_read_generation = generation;
-                        novel
-                    } else {
-                        ready
-                    };
+                    let report = Self::ready_mask(interest);
+                    interest.pending_edges = 0;
                     if report == 0 {
                         continue;
                     }
@@ -319,8 +320,8 @@ impl Inode for EpollInstance {
 
     fn poll(&self) -> u32 {
         self.prune();
-        let interests = self.interests.lock();
-        for interest in interests.iter() {
+        let mut interests = self.interests.lock();
+        for interest in interests.iter_mut() {
             if !interest.enabled {
                 continue;
             }

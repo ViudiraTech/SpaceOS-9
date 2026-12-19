@@ -709,7 +709,11 @@ fn draw_browser(
     let body_top = content.y + TOOLBAR_H;
     let body_bottom = (content.bottom() - STATUS_H).max(body_top);
     let body_h = body_bottom - body_top;
-    ui::sidebar_surface(canvas, theme, Rect::new(content.x, body_top, SIDEBAR_W, body_h));
+    ui::sidebar_surface(
+        canvas,
+        theme,
+        Rect::new(content.x, body_top, SIDEBAR_W, body_h),
+    );
     text.draw(
         canvas,
         "位置",
@@ -723,7 +727,13 @@ fn draw_browser(
     for (i, place) in state.places.iter().enumerate() {
         let r = place_rect(content, i);
         let active = state.current == place.path;
-        let fg = ui::list_item_bg(canvas, theme, r, active, state.hover == HoverTarget::Place(i));
+        let fg = ui::list_item_bg(
+            canvas,
+            theme,
+            r,
+            active,
+            state.hover == HoverTarget::Place(i),
+        );
         icons::draw(canvas, place.icon, r.x + 10, r.y + 7, 16, None);
         text.draw(
             canvas,

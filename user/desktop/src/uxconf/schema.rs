@@ -136,6 +136,7 @@ pub fn channel_defaults(channel: &str) -> Vec<(&'static str, Value)> {
             ("/clock-seconds", Value::Bool(false)),
             ("/clock-show-date", Value::Bool(true)),
             ("/timezone", Value::String("UTC".to_string())),
+            ("/ntp", Value::Bool(true)),
         ],
         "network" => vec![
             ("/address", Value::String("10.0.2.15".to_string())),

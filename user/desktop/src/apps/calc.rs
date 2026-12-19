@@ -451,13 +451,7 @@ fn draw_calc(
             };
 
             let surf_fg = ui::action_button_surface(
-                canvas,
-                theme,
-                btn_r,
-                is_accent,
-                is_hover,
-                is_pressed,
-                false,
+                canvas, theme, btn_r, is_accent, is_hover, is_pressed, false,
             );
             let shift = ui::button_press_offset(theme, is_pressed);
             let fg = if !is_accent && is_func {

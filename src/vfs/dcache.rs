@@ -11,8 +11,8 @@
 //! Per-mount dentry and inode caches.
 //!
 //! The cache follows the Linux VFS model at the level this kernel needs:
-//! positive and negative dentries keyed by `(mount, parent inode, name)`,
-//! inode identity keyed by `(mount, inode number)`, least-recently-used
+//! positive and negative dentries keyed by `(superblock, parent inode, name)`,
+//! inode identity keyed by `(superblock, inode number)`, least-recently-used
 //! shrinking, and explicit invalidation when namespaces change.  Filesystem
 //! I/O never runs while the cache lock is held; evicted inodes are dropped
 //! after the lock is released.
@@ -292,6 +292,29 @@ pub fn invalidate_path_prefix(mount: u64, path: &str) {
     drop(removed);
 }
 
+/// Drop every dentry whose parent is directory `parent` of superblock
+/// `mount`: the directory is gone and its inode number may be reused.
+pub fn invalidate_children(mount: u64, parent: u64) {
+    let removed = with_cache(|cache| {
+        let keys: Vec<DentryKey> = cache
+            .dentries
+            .keys()
+            .filter(|key| key.mount == mount && key.parent == parent)
+            .cloned()
+            .collect();
+        let mut removed = Vec::new();
+        for key in keys {
+            if let Some(entry) = cache.dentries.remove(&key) {
+                cache.dentry_lru.remove(&entry.tick);
+                removed.push(entry);
+            }
+        }
+        removed
+    });
+    drop(removed);
+}
+
+/// Drop every dentry and inode cached for superblock `mount`.
 pub fn invalidate_mount(mount: u64) {
     let mut removed = with_cache(|cache| {
         let keys: Vec<DentryKey> = cache

@@ -111,6 +111,11 @@ pub fn atomic_write_file(path: &Path, content: &str) -> Result<(), ConfError> {
             .map_err(|e| ConfError::Io(format!("{}: {e}", tmp_path.display())))?;
         let _ = file.sync_all();
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
+    }
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         ConfError::Io(format!("rename -> {}: {e}", path.display()))

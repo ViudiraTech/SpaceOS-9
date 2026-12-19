@@ -274,6 +274,20 @@ config MODULE_E1000E
 	help
 	  Build e1000e.ko for 82574L and related PCIe adapters.
 
+config MODULE_R8169
+	bool "Realtek RTL8169/8168/8111/8125/8126 PCIe Ethernet"
+	depends on PCI
+	default y
+	help
+	  Build r8169.ko for Realtek gigabit/2.5G/5G PCIe adapters.
+
+config MODULE_IGC
+	bool "Intel I225/I226 2.5GbE PCIe Ethernet"
+	depends on PCI
+	default y
+	help
+	  Build igc.ko for Intel I225/I226 2.5GbE adapters.
+
 endmenu
 
 menu "Sound drivers"
@@ -306,6 +320,15 @@ config MODULE_SIMPLEFB
 	  dumb buffers, damage clipping, format conversion and simulated
 	  vblank events, like Linux simpledrm. It steps aside (-EBUSY) when a
 	  native GPU driver owns the display. Uses only the module HAL.
+
+config MODULE_XJGPU
+	bool "XJ380m-gpu bare-metal/SVGA GPU driver suite (x86_64)"
+	depends on MODULES && PCI && ARCH_X86_64
+	default y
+	help
+	  Build xjgpu.ko (Apache-2.0, XINGJI Studio XJ380m-gpu): hardware DRM/KMS
+	  drivers for VMware SVGA/SVGA3D, Intel Gen9.5/Skylake/Haswell, AMD Vega10,
+	  and NVIDIA Turing/Ampere/Ada/Blackwell. Skips VirtIO GPU (1af4).
 
 endmenu
 

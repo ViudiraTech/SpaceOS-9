@@ -10,14 +10,18 @@
 
 //! ACPI table discovery and validated hardware-description views.
 
+pub mod aml;
 mod fadt;
 mod madt;
 mod mcfg;
+pub mod power;
 mod rsdp;
 mod sdt;
 mod srat;
 
-pub use fadt::Fadt;
+pub use fadt::{
+    Fadt, GAS_PCI_CONFIG, GAS_SYSTEM_IO, GAS_SYSTEM_MEMORY, GenericAddress,
+};
 pub use madt::Madt;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use madt::MadtEntry;
@@ -25,6 +29,7 @@ pub use mcfg::{Mcfg, PciSegment};
 pub use sdt::Table;
 pub use srat::Srat;
 
+use alloc::vec::Vec;
 use rsdp::Rsdp;
 use sdt::{HEADER_SIZE, read_table};
 
@@ -108,5 +113,12 @@ impl Acpi {
 
     pub fn srat(&self) -> Result<Option<Srat>, AcpiError> {
         self.table(b"SRAT")?.map(Srat::new).transpose()
+    }
+
+    pub fn ssdts(&self) -> Vec<Table> {
+        self.tables()
+            .filter_map(Result::ok)
+            .filter(|table| table.signature() == b"SSDT")
+            .collect()
     }
 }

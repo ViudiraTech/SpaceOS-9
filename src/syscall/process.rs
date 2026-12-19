@@ -151,6 +151,7 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     UserAddressSpace::activate_shared(&space);
     // The new image no longer borrows a vfork parent's address space.
     task.complete_vfork();
+    task.set_syscall_frame(0);
     drop(old);
     // enter_user_mode never returns, so anything still owned by this frame would
     // never be dropped; a leaked space would keep every page of this image alive.
@@ -481,6 +482,14 @@ const CLONE_VFORK: u64 = 0x0000_4000;
 const CLONE_PARENT: u64 = 0x0000_8000;
 const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_NEWNS: u64 = 0x0002_0000;
+const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+const CLONE_NEWUTS: u64 = 0x0400_0000;
+const CLONE_NEWIPC: u64 = 0x0800_0000;
+const CLONE_NEWUSER: u64 = 0x1000_0000;
+const CLONE_NEWPID: u64 = 0x2000_0000;
+const CLONE_NEWNET: u64 = 0x4000_0000;
+const CLONE_NEW_OTHER: u64 =
+    CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
 // SysV semaphore operations are not implemented, so there can be no undo
 // list to share yet. Keep this flag accepted for pthread implementations.
 const CLONE_SYSVSEM: u64 = 0x0004_0000;
@@ -505,21 +514,33 @@ const CLONE_KNOWN: u64 = CLONE_VM
     | CLONE_DETACHED
     | CLONE_CHILD_SETTID
     | CLONE_NEWNS
+    | CLONE_NEW_OTHER
     | 0xff;
 
-/// `unshare(2)` for the namespaces P3 sandbox needs. Mount namespace
-/// unsharing implies CLONE_FS, matching Linux.
+/// `unshare(2)` for mount, UTS, IPC, net, PID, user, and cgroup namespaces.
+/// Mount namespace unsharing implies CLONE_FS, matching Linux.
 pub fn unshare(flags: u64) -> i64 {
     const CLONE_FILES: u64 = 0x0000_0400;
     const CLONE_NEWNS: u64 = 0x0002_0000;
-    if flags & !(CLONE_NEWNS | CLONE_FS | CLONE_FILES) != 0 {
+    let supported = CLONE_NEWNS | CLONE_NEW_OTHER | CLONE_FS | CLONE_FILES;
+    if flags & !supported != 0 {
         return -abi::EINVAL;
     }
     let Some(task) = crate::sched::current() else {
         return -abi::ESRCH;
     };
-    if task.credentials().euid != 0 {
+    let ns_other = flags & CLONE_NEW_OTHER;
+    if flags & CLONE_NEWNS != 0
+        && (flags & CLONE_NEWUSER == 0)
+        && !crate::sched::cap::current_capable(crate::sched::cap::CAP_SYS_ADMIN)
+    {
         return -abi::EPERM;
+    }
+    if ns_other != 0 {
+        match crate::sched::ns::unshare_namespaces(ns_other) {
+            Ok(proxy) => task.set_ns_proxy(Arc::new(proxy)),
+            Err(error) => return error.to_errno(),
+        }
     }
     if flags & CLONE_NEWNS != 0 {
         let ns = crate::vfs::copy_mount_namespace(&task.mount_namespace());
@@ -539,10 +560,20 @@ pub fn unshare(flags: u64) -> i64 {
     0
 }
 
-/// Linux clone with process and thread semantics.  CLONE_VFORK is reported as
-/// unimplemented rather than silently emulated with different semantics.
-#[cfg(target_arch = "x86_64")]
+/// Linux clone with process and thread semantics across x86_64, aarch64 and riscv64.
 pub fn clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> i64 {
+    clone_inner(flags, stack, parent_tid, child_tid, tls, None, None)
+}
+
+fn clone_inner(
+    flags: u64,
+    stack: u64,
+    parent_tid: u64,
+    child_tid: u64,
+    tls: u64,
+    pidfd_out: Option<u64>,
+    override_cg: Option<Arc<crate::vfs::cgroup::CgroupNode>>,
+) -> i64 {
     if flags & !CLONE_KNOWN != 0 {
         return -abi::ENOSYS;
     }
@@ -627,10 +658,10 @@ pub fn clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) 
 
     let mut child_context = context;
     if stack != 0 {
-        child_context.rsp = stack;
+        child_context.set_stack(stack);
     }
     if flags & CLONE_SETTLS != 0 {
-        child_context.fs_base = tls;
+        child_context.set_tls(tls);
     }
     let child_context = alloc::boxed::Box::new(child_context);
 
@@ -650,6 +681,34 @@ pub fn clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) 
     let child_space_for_tid = child_space.clone();
 
     let vfork_done = (flags & CLONE_VFORK != 0).then(|| Arc::new(crate::sched::Completion::new()));
+    let child_cg = override_cg.unwrap_or_else(|| parent.cgroup());
+    if let Err(error) = crate::vfs::cgroup::check_and_charge_pid(&child_cg) {
+        return error.to_errno();
+    }
+    let parent_creds = parent.credentials();
+    let child_ns_proxy = if flags & CLONE_NEW_OTHER != 0 {
+        match crate::sched::ns::clone_namespaces(
+            &parent.ns_proxy(),
+            flags & CLONE_NEW_OTHER,
+            parent_creds.euid,
+            parent_creds.egid,
+        ) {
+            Ok(proxy) => Arc::new(proxy),
+            Err(error) => {
+                crate::vfs::cgroup::uncharge_pid(&child_cg);
+                return error.to_errno();
+            }
+        }
+    } else {
+        let parent_proxy = parent.ns_proxy();
+        if Arc::ptr_eq(&parent_proxy.pid, &parent_proxy.pid_for_children) {
+            parent_proxy
+        } else {
+            let mut next = (*parent_proxy).clone();
+            next.pid = parent_proxy.pid_for_children.clone();
+            Arc::new(next)
+        }
+    };
     let spec = crate::sched::UserTaskSpec {
         vfork_done: vfork_done.clone(),
         tgid,
@@ -659,10 +718,13 @@ pub fn clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) 
         sid: parent_stats.sid,
         exit_signal,
         clear_child_tid: cleared_tid,
-        creds: parent.credentials(),
+        creds: parent_creds,
         groups: parent.groups(),
         comm: parent.comm(),
         no_new_privs: parent.no_new_privs(),
+        caps: parent.caps(),
+        ns_proxy: child_ns_proxy,
+        cgroup: child_cg.clone(),
         fd_table: files,
         files_shared,
         fs,
@@ -689,17 +751,43 @@ pub fn clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) 
             // space (page tables and private pages) allocated forever. The
             // task's own reference keeps the space alive.
             drop(child_space_for_tid);
+            let ctx = *child_context;
+            drop(child_context);
             // SAFETY: the child owns this address space and the captured user
             // context; it never returns to kernel mode here.
-            unsafe { crate::arch::syscall::enter_user_context(&child_context) }
+            unsafe { crate::arch::syscall::enter_user_context(&ctx) }
         },
         0,
         crate::sched::CpuMask::all(),
         spec,
     );
     match result {
-        Ok(_) => {
+        Ok(child) => {
             crate::syscall::inherit_limits(parent_stats.tgid, tgid);
+            if let Some(pidfd_ptr) = pidfd_out {
+                let inode = crate::vfs::fd::PidFdInode::new(child.downgrade());
+                let file = Arc::new(crate::vfs::fd::OpenFile::new(
+                    inode,
+                    alloc::string::String::from("anon_inode:[pidfd]"),
+                    abi::O_RDWR,
+                ));
+                let fd = parent.files().lock().alloc_fd(
+                    0,
+                    crate::vfs::fd::FdEntry {
+                        file,
+                        cloexec: true,
+                    },
+                );
+                match fd {
+                    Ok(fd) => {
+                        if let Err(error) = uaccess::write_value(pidfd_ptr, &(fd as i32)) {
+                            let _ = parent.files().lock().close(fd);
+                            return error.to_errno();
+                        }
+                    }
+                    Err(error) => return error.to_errno(),
+                }
+            }
             if let Some(done) = &vfork_done {
                 // The parent stays suspended until the child gives the address
                 // space back, by exec or by exit (both complete `vfork_done`).
@@ -707,7 +795,10 @@ pub fn clone(flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) 
             }
             ltid as i64
         }
-        Err(_) => -abi::ENOMEM,
+        Err(_) => {
+            crate::vfs::cgroup::uncharge_pid(&child_cg);
+            -abi::ENOMEM
+        }
     }
 }
 
@@ -818,6 +909,92 @@ pub fn getsid(pid: i64) -> i64 {
 const P_ALL: u32 = 0;
 const P_PID: u32 = 1;
 const P_PGID: u32 = 2;
+const P_PIDFD: u32 = 3;
+const PIDFD_NONBLOCK: u32 = abi::O_NONBLOCK;
+const CLONE_PIDFD: u64 = 0x0000_1000;
+const CLONE_INTO_CGROUP: u64 = 0x0000_0002_0000_0000;
+
+fn pidfd_from_fd(fd: i32) -> Result<Arc<crate::vfs::fd::PidFdInode>, i64> {
+    if fd < 0 {
+        return Err(-abi::EBADF);
+    }
+    let entry = crate::vfs::current_fd_table()
+        .lock()
+        .get(fd as usize)
+        .ok_or(-abi::EBADF)?;
+    let any: Arc<dyn core::any::Any + Send + Sync> = entry.file.inode.clone();
+    any.downcast::<crate::vfs::fd::PidFdInode>()
+        .map_err(|_| -abi::EBADF)
+}
+
+pub fn pidfd_open(pid: i64, flags: u32) -> i64 {
+    if pid <= 0 || (flags & !PIDFD_NONBLOCK) != 0 {
+        return -abi::EINVAL;
+    }
+    let Some(task) = crate::sched::find_tgid(pid as u64) else {
+        return -abi::ESRCH;
+    };
+    let inode = crate::vfs::fd::PidFdInode::new(task.downgrade());
+    let file = Arc::new(crate::vfs::fd::OpenFile::new(
+        inode,
+        alloc::string::String::from("anon_inode:[pidfd]"),
+        abi::O_RDWR | (flags & PIDFD_NONBLOCK),
+    ));
+    let tbl = crate::vfs::current_fd_table();
+    let res = tbl.lock().alloc_fd(
+        0,
+        crate::vfs::fd::FdEntry {
+            file,
+            cloexec: true,
+        },
+    );
+    match res {
+        Ok(fd) => fd as i64,
+        Err(e) => e.to_errno(),
+    }
+}
+
+pub fn pidfd_send_signal(pidfd: i32, sig: i32, _info: u64, flags: u32) -> i64 {
+    if flags != 0 || sig < 0 || sig > crate::signal::SIGRTMAX as i32 {
+        return -abi::EINVAL;
+    }
+    let pidfd_inode = match pidfd_from_fd(pidfd) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let Some(target) = pidfd_inode.target().upgrade() else {
+        return -abi::ESRCH;
+    };
+    let tstats = target.stats();
+    if matches!(
+        tstats.state,
+        crate::sched::TaskState::Zombie | crate::sched::TaskState::Dead
+    ) {
+        return -abi::ESRCH;
+    }
+    if let Some(current) = crate::sched::current() {
+        let cc = current.credentials();
+        let tc = target.credentials();
+        if cc.euid != 0
+            && cc.euid != tc.uid
+            && cc.euid != tc.suid
+            && cc.uid != tc.uid
+            && cc.uid != tc.suid
+            && current.stats().tgid != tstats.tgid
+        {
+            return -abi::EPERM;
+        }
+    }
+    if sig == 0 {
+        return 0;
+    }
+    let signal = crate::signal::Signal::user(sig as u32, crate::signal::current_pid());
+    if crate::signal::send_to_process(tstats.tgid, signal) {
+        0
+    } else {
+        -abi::ESRCH
+    }
+}
 const WSTOPPED: u32 = 2;
 const WEXITED: u32 = 4;
 const WNOWAIT: u32 = 0x0100_0000;
@@ -840,7 +1017,7 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
     }
     if options & !(WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT) != 0
         || options & (WSTOPPED | WEXITED | WCONTINUED) == 0
-        || idtype > P_PGID
+        || idtype > P_PIDFD
     {
         return -abi::EINVAL;
     }
@@ -852,7 +1029,20 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
     };
     let parent = current.stats().tgid;
     let caller_pgid = current.stats().pgid;
-    let selector_pid = if idtype == P_PID { id as u64 } else { 0 };
+    let selector_pid = if idtype == P_PID {
+        id as u64
+    } else if idtype == P_PIDFD {
+        let pidfd_inode = match pidfd_from_fd(id as i32) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        match pidfd_inode.target_tgid() {
+            Some(tgid) => tgid,
+            None => return -abi::ECHILD,
+        }
+    } else {
+        0
+    };
     let selector_pgid = if idtype == P_PGID {
         if id == 0 { caller_pgid } else { id as u64 }
     } else {
@@ -861,7 +1051,7 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
     let matches = |tgid: u64, pgid: u64| -> bool {
         match idtype {
             P_ALL => true,
-            P_PID => tgid == selector_pid,
+            P_PID | P_PIDFD => tgid == selector_pid,
             _ => pgid == selector_pgid,
         }
     };
@@ -985,39 +1175,71 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-pub fn clone3(_args: u64, _size: u64) -> i64 {
-    -abi::ENOSYS
-}
-
 /// `clone3(2)` over the classic entry point. `args` is `struct clone_args`.
-#[cfg(target_arch = "x86_64")]
 pub fn clone3(args: u64, size: u64) -> i64 {
     if !(64..=4096).contains(&size) {
         return -abi::EINVAL;
     }
-    let raw: [u64; 8] = match uaccess::read_value(args) {
-        Ok(raw) => raw,
-        Err(error) => return error.to_errno(),
+    let mut buf = [0u8; 88];
+    let copy_len = (size as usize).min(buf.len());
+    if let Err(error) = uaccess::read(args, &mut buf[..copy_len]) {
+        return error.to_errno();
+    }
+    let field = |idx: usize| -> u64 {
+        let off = idx * 8;
+        u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
     };
-    let [
-        flags,
-        pidfd,
-        child_tid,
-        parent_tid,
-        exit_signal,
-        stack,
-        stack_size,
-        tls,
-    ] = raw;
-    if pidfd != 0 || exit_signal > 64 || flags & 0xff != 0 {
+    let flags = field(0);
+    let pidfd = field(1);
+    let child_tid = field(2);
+    let parent_tid = field(3);
+    let exit_signal = field(4);
+    let stack = field(5);
+    let stack_size = field(6);
+    let tls = field(7);
+    let set_tid_size = field(9);
+    let cgroup_fd = field(10);
+    if exit_signal > 64 || flags & 0xff != 0 || set_tid_size != 0 {
         return -abi::EINVAL;
     }
     if (stack == 0) != (stack_size == 0) {
         return -abi::EINVAL;
     }
+    let want_pidfd = (flags & CLONE_PIDFD) != 0;
+    if want_pidfd && (pidfd == 0 || (flags & (CLONE_DETACHED | CLONE_THREAD)) != 0) {
+        return -abi::EINVAL;
+    }
+    let override_cg = if (flags & CLONE_INTO_CGROUP) != 0 {
+        if copy_len < 88 {
+            return -abi::EINVAL;
+        }
+        let fd = cgroup_fd as i32;
+        if fd < 0 {
+            return -abi::EBADF;
+        }
+        let entry = match crate::vfs::current_fd_table().lock().get(fd as usize) {
+            Some(e) => e,
+            None => return -abi::EBADF,
+        };
+        let any: Arc<dyn core::any::Any + Send + Sync> = entry.file.inode.clone();
+        match any.downcast::<crate::vfs::cgroup::CgroupDirInode>() {
+            Ok(dir) => Some(dir.node()),
+            Err(_) => return -abi::EBADF,
+        }
+    } else {
+        None
+    };
     let top = stack.saturating_add(stack_size);
-    clone(flags | exit_signal, top, parent_tid, child_tid, tls)
+    let clean_flags = flags & !(CLONE_PIDFD | CLONE_INTO_CGROUP);
+    clone_inner(
+        clean_flags | exit_signal,
+        top,
+        parent_tid,
+        child_tid,
+        tls,
+        want_pidfd.then_some(pidfd),
+        override_cg,
+    )
 }
 
 struct IntervalTimer {

@@ -9,7 +9,7 @@
  */
 
 //! Standalone network management daemon (`/usr/bin/NetworkManager`) supervised
-//! by `systemg` (`NetworkManager.service`).
+//! by `systemd` (`NetworkManager.service`).
 //!
 //! Responsibilities:
 //! - Brings `lo` online and tracks Ethernet links via `NETLINK_ROUTE` multicast events.
@@ -50,7 +50,7 @@ fn print_usage() {
     println!(
         "Usage: NetworkManager [OPTIONS]\n\n\
          Options:\n  \
-           -n, --no-daemon            Run in foreground (default under systemg)\n  \
+           -n, --no-daemon            Run in foreground (default under systemd)\n  \
            --socket <PATH>            Override AF_UNIX control socket (default: /run/NetworkManager/nm.sock)\n  \
            --profiles-dir <DIR>       Override keyfile directory (default: /etc/NetworkManager/system-connections)\n  \
            -V, --version              Print version information\n  \
@@ -59,7 +59,7 @@ fn print_usage() {
 }
 
 fn main() -> ExitCode {
-    // `uxconfd.service` is supervised by `systemg`; never spawn an unmanaged copy.
+    // `uxconfd.service` is supervised by `systemd`; never spawn an unmanaged copy.
     std::env::set_var("UXCONF_NO_AUTOSPAWN", "1");
     let mut socket_override: Option<PathBuf> = None;
     let mut profiles_override: Option<PathBuf> = None;

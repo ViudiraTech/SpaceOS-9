@@ -48,9 +48,14 @@ pub const SO_SNDBUF: i32 = 7;
 pub const SO_RCVBUF: i32 = 8;
 pub const SO_PASSCRED: i32 = 16;
 pub const SO_PEERCRED: i32 = 17;
+pub const SO_TIMESTAMP: i32 = 29;
 pub const SO_ACCEPTCONN: i32 = 30;
+pub const SO_SNDBUFFORCE: i32 = 32;
+pub const SO_RCVBUFFORCE: i32 = 33;
+pub const SO_TIMESTAMPNS: i32 = 35;
 pub const SO_PROTOCOL: i32 = 38;
 pub const SO_DOMAIN: i32 = 39;
+pub const SO_PEERGROUPS: i32 = 59;
 
 const STREAM_CAPACITY: usize = 64 * 1024;
 const DEFAULT_BUFFER: usize = 212_992;
@@ -227,6 +232,9 @@ struct Packet {
     source: UnixAddress,
     credentials: Credentials,
     descriptors: Vec<Arc<OpenFile>>,
+    /// CLOCK_REALTIME stamp taken at enqueue when the receiver had
+    /// SO_TIMESTAMP{,NS} enabled (Linux `__net_timestamp`).
+    stamp_us: Option<u64>,
 }
 
 struct State {
@@ -251,7 +259,16 @@ struct State {
     sndbuf: usize,
     rcvbuf: usize,
     error: i32,
+    /// `sk_max_ack_backlog` of a datagram socket: receive-queue length
+    /// limit, sampled from `net.unix.max_dgram_qlen` at creation.
+    max_dgram_qlen: usize,
+    /// Generic SOL_SOCKET options that AF_UNIX stores and reports but which
+    /// have no protocol effect (Linux `sock_setsockopt` common fields).
+    sockopts: alloc::collections::BTreeMap<i32, i32>,
 }
+
+/// `/proc/sys/net/unix/max_dgram_qlen` (Linux default 10).
+pub static MAX_DGRAM_QLEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(10);
 
 impl State {
     fn pending_bytes(&self) -> usize {
@@ -298,6 +315,8 @@ impl UnixSocket {
                 sndbuf: DEFAULT_BUFFER,
                 rcvbuf: DEFAULT_BUFFER,
                 error: 0,
+                max_dgram_qlen: MAX_DGRAM_QLEN.load(Ordering::Relaxed) as usize,
+                sockopts: alloc::collections::BTreeMap::new(),
             }),
             events: core::sync::atomic::AtomicU64::new(0),
             wait: crate::sched::WaitQueue::new(),
@@ -567,6 +586,7 @@ impl UnixSocket {
                     .clone()
                     .unwrap_or(UnixAddress::Unnamed);
                 target.enqueue_packet(
+                    self as *const Self,
                     bytes,
                     descriptors,
                     credentials.unwrap_or_else(current_credentials),
@@ -622,7 +642,7 @@ impl UnixSocket {
                     target.stream.data.extend(bytes[..count].iter().copied());
                     target.read_generation = target.read_generation.wrapping_add(1);
                     target.stream.produced = target.stream.produced.saturating_add(count as u64);
-                    if !descriptors.is_empty() || credentials.is_some() {
+                    if !descriptors.is_empty() || credentials.is_some() || target.passcred {
                         let offset = target.stream.produced;
                         // With SO_PASSCRED the receiver wants credentials on
                         // every message, even when the sender did not pass
@@ -653,8 +673,10 @@ impl UnixSocket {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_packet(
         &self,
+        sender: *const UnixSocket,
         bytes: &[u8],
         descriptors: &[Arc<OpenFile>],
         credentials: Credentials,
@@ -674,16 +696,32 @@ impl UnixSocket {
                 if state.read_shutdown || state.peer_gone {
                     return Err(VfsError::BrokenPipe);
                 }
+                // Linux unix_dgram_sendmsg(): a datagram receiver that is not
+                // connected back to the sender accepts at most
+                // max_dgram_qlen queued messages (unix_recvq_full()).
+                let connected_back = state
+                    .peer
+                    .as_ref()
+                    .is_some_and(|peer| core::ptr::eq(peer.as_ptr(), sender));
+                let qlen_full = state.kind == SocketKind::Dgram
+                    && !connected_back
+                    && state.packets.len() > state.max_dgram_qlen;
                 if state.kind == SocketKind::Dgram || state.kind == SocketKind::Seqpacket {
-                    if state.packets.is_empty()
-                        || state.packet_bytes.saturating_add(cost) <= state.rcvbuf
+                    if !qlen_full
+                        && (state.packets.is_empty()
+                            || state.packet_bytes.saturating_add(cost) <= state.rcvbuf)
                     {
                         state.packet_bytes += cost;
+                        let stamp_us = state
+                            .sockopts
+                            .contains_key(&SO_TIMESTAMP)
+                            .then(crate::time::realtime_micros);
                         state.packets.push_back(Packet {
                             data: bytes.to_vec(),
                             source: source.clone(),
                             credentials,
                             descriptors: descriptors.to_vec(),
+                            stamp_us,
                         });
                         state.read_generation = state.read_generation.wrapping_add(1);
                         drop(state);
@@ -727,6 +765,7 @@ impl UnixSocket {
             .clone()
             .unwrap_or(UnixAddress::Unnamed);
         target.enqueue_packet(
+            Arc::as_ptr(self),
             bytes,
             descriptors,
             credentials.unwrap_or_else(current_credentials),
@@ -854,6 +893,7 @@ impl UnixSocket {
                             source: Some(front.source.clone()),
                             truncated,
                             full_len,
+                            stamp_us: front.stamp_us,
                             ..Received::default()
                         });
                     }
@@ -868,6 +908,7 @@ impl UnixSocket {
                         source: Some(packet.source),
                         truncated,
                         full_len,
+                        stamp_us: packet.stamp_us,
                         ..Received::default()
                     });
                 }
@@ -945,6 +986,37 @@ impl UnixSocket {
     pub fn set_passcred(&self, enable: bool) -> Result<(), VfsError> {
         self.state.lock().passcred = enable;
         Ok(())
+    }
+
+    pub fn set_sockopt(&self, name: i32, value: i32) {
+        self.state.lock().sockopts.insert(name, value);
+    }
+
+    /// Linux `sock_set_timestamp()`: SO_TIMESTAMP enables timeval stamps,
+    /// SO_TIMESTAMPNS enables timespec stamps, 0 disables both.
+    pub fn set_timestamping(&self, nanoseconds: bool, enable: bool) {
+        let mut state = self.state.lock();
+        state.sockopts.remove(&SO_TIMESTAMP);
+        state.sockopts.remove(&SO_TIMESTAMPNS);
+        if enable {
+            state.sockopts.insert(SO_TIMESTAMP, 1);
+            if nanoseconds {
+                state.sockopts.insert(SO_TIMESTAMPNS, 1);
+            }
+        }
+    }
+
+    /// `None` when timestamps are off, `Some(true)` for timespec stamps.
+    pub fn timestamping(&self) -> Option<bool> {
+        let state = self.state.lock();
+        state
+            .sockopts
+            .contains_key(&SO_TIMESTAMP)
+            .then(|| state.sockopts.contains_key(&SO_TIMESTAMPNS))
+    }
+
+    pub fn sockopt(&self, name: i32) -> i32 {
+        self.state.lock().sockopts.get(&name).copied().unwrap_or(0)
     }
 
     pub fn passcred(&self) -> bool {
@@ -1041,6 +1113,8 @@ pub struct Received {
     pub truncated: bool,
     pub full_len: usize,
     pub eof: bool,
+    /// Arrival time for SCM_TIMESTAMP{,NS}, in microseconds of CLOCK_REALTIME.
+    pub stamp_us: Option<u64>,
 }
 
 impl Inode for UnixSocket {

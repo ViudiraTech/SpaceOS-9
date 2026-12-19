@@ -121,20 +121,28 @@ fn resource_of(fb: &Framebuffer) -> Result<Arc<super::Resource>, VfsError> {
 
 impl Gpu {
     /// Transfer `clips` (framebuffer pixels) of a guest-backed resource to
-    /// the host and flush their union. Many clips become one transfer of the
-    /// bounding box; each RESOURCE_FLUSH makes the host present again, so a
-    /// single flush matters more than the area.
-    fn flush(
+    /// the host and flush their union (Linux `virtio_gpu_primary_plane_update`).
+    /// Host-only blobs (`VIRTGPU_BLOB_MEM_HOST3D = 2`) have no guest pages to
+    /// transfer via `TRANSFER_TO_HOST_2D`, but still need `RESOURCE_FLUSH` so
+    /// the host presents updated scanout damage.
+    fn transfer_clips(
         &self,
         fb: &Framebuffer,
         resource: &super::Resource,
         clips: &[Rect],
-    ) -> Result<(), VfsError> {
+    ) -> Result<Option<Rect>, VfsError> {
         let bounds = Rect::new(0, 0, fb.width, fb.height);
         let clips: Vec<Rect> = clips.iter().filter_map(|c| c.intersect(&bounds)).collect();
         let Some(union) = clips.iter().copied().reduce(|a, b| a.union(&b)) else {
-            return Ok(());
+            return Ok(None);
         };
+        // Only dumb/2D guest-memory buffers need TRANSFER_TO_HOST_2D on scanout
+        // (Linux virtio_gpu_primary_plane_update checks `if (bo->dumb)`).
+        // 3D VirGL and host3d blob resources already hold rendered pixels on
+        // the host GPU and only need SET_SCANOUT + RESOURCE_FLUSH.
+        if !resource.dumb || resource.pages.is_empty() {
+            return Ok(Some(union));
+        }
         let transfers: &[Rect] = if clips.len() > 32 {
             core::slice::from_ref(&union)
         } else {
@@ -142,8 +150,12 @@ impl Gpu {
         };
         let mut pending = Vec::with_capacity(transfers.len());
         for clip in transfers {
-            let offset = (clip.y1 as u64)
-                .checked_mul(fb.pitch as u64)
+            let offset = (fb.offset as u64)
+                .checked_add(
+                    (clip.y1 as u64)
+                        .checked_mul(fb.pitch as u64)
+                        .ok_or(VfsError::InvalidArgument)?,
+                )
                 .and_then(|value| value.checked_add(clip.x1 as u64 * 4))
                 .ok_or(VfsError::InvalidArgument)?;
             let words = [
@@ -175,20 +187,34 @@ impl Gpu {
         for request in pending {
             self.transport.wait(&request)?;
         }
-        if resource.blob_mem == 0 {
-            self.call(
-                0x104,
+        Ok(Some(union))
+    }
+
+    fn resource_flush(&self, resource_id: u32, rect: Rect) -> Result<(), VfsError> {
+        self.call(
+            0x104,
+            0,
+            &[
+                rect.x1 as u32,
+                rect.y1 as u32,
+                (rect.x2 - rect.x1) as u32,
+                (rect.y2 - rect.y1) as u32,
+                resource_id,
                 0,
-                &[
-                    union.x1 as u32,
-                    union.y1 as u32,
-                    (union.x2 - union.x1) as u32,
-                    (union.y2 - union.y1) as u32,
-                    resource.id,
-                    0,
-                ],
-                24,
-            )?;
+            ],
+            24,
+        )?;
+        Ok(())
+    }
+
+    fn flush(
+        &self,
+        fb: &Framebuffer,
+        resource: &super::Resource,
+        clips: &[Rect],
+    ) -> Result<(), VfsError> {
+        if let Some(union) = self.transfer_clips(fb, resource, clips)? {
+            self.resource_flush(resource.id, union)?;
         }
         Ok(())
     }
@@ -239,9 +265,9 @@ impl drm::Driver for Gpu {
         if self.scanouts.lock()[pipe] == Some(scanout) {
             return self.flush(fb, &resource, update.damage);
         }
-        // New image or position: upload it whole, then point the scanout
-        // at it.
-        self.flush(fb, &resource, &[Rect::new(0, 0, fb.width, fb.height)])?;
+        // New image or position: upload guest backing if any, bind scanout
+        // (SET_SCANOUT or SET_SCANOUT_BLOB), then flush once to present.
+        let _ = self.transfer_clips(fb, &resource, &[Rect::new(0, 0, fb.width, fb.height)])?;
         let (x, y) = (source.x1 as u32, source.y1 as u32);
         let (w, h) = (
             (source.x2 - source.x1) as u32,
@@ -272,8 +298,8 @@ impl drm::Driver for Gpu {
             self.call(0x10d, 0, &words, 24)?;
         } else {
             self.call(0x103, 0, &[x, y, w, h, pipe as u32, resource.id], 24)?;
-            self.call(0x104, 0, &[x, y, w, h, resource.id, 0], 24)?;
         }
+        self.resource_flush(resource.id, source)?;
         self.scanouts.lock()[pipe] = Some(scanout);
         Ok(())
     }

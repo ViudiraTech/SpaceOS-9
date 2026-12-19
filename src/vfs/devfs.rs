@@ -23,6 +23,116 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub struct KmsgInode;
 
+/// `kernel.printk_devkmsg`: how writes to /dev/kmsg from user space are
+/// admitted (Linux `devkmsg_log`).
+const DEVKMSG_ON: u8 = 0;
+const DEVKMSG_OFF: u8 = 1;
+const DEVKMSG_RATELIMIT: u8 = 2;
+static DEVKMSG: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(DEVKMSG_RATELIMIT);
+/// Set when `printk.devkmsg=` was given on the command line; the sysctl is
+/// then read-only, as in Linux.
+static DEVKMSG_LOCKED: AtomicBool = AtomicBool::new(false);
+
+fn devkmsg_parse(value: &str) -> Option<u8> {
+    match value {
+        "on" => Some(DEVKMSG_ON),
+        "off" => Some(DEVKMSG_OFF),
+        "ratelimit" => Some(DEVKMSG_RATELIMIT),
+        _ => None,
+    }
+}
+
+/// Apply `printk.devkmsg=` from the kernel command line.
+pub fn devkmsg_setup_cmdline() {
+    if let Some(value) = crate::boot::cmdline()
+        .split_ascii_whitespace()
+        .find_map(|w| w.strip_prefix("printk.devkmsg="))
+        && let Some(mode) = devkmsg_parse(value)
+    {
+        DEVKMSG.store(mode, Ordering::Release);
+        DEVKMSG_LOCKED.store(true, Ordering::Release);
+    }
+}
+
+pub fn devkmsg_sysctl() -> &'static str {
+    match DEVKMSG.load(Ordering::Acquire) {
+        DEVKMSG_ON => "on",
+        DEVKMSG_OFF => "off",
+        _ => "ratelimit",
+    }
+}
+
+pub fn set_devkmsg_sysctl(value: &str) -> Result<(), VfsError> {
+    let mode = devkmsg_parse(value).ok_or(VfsError::InvalidArgument)?;
+    if DEVKMSG_LOCKED.load(Ordering::Acquire) {
+        // Locked by the command line: only re-writing the same value passes.
+        return if mode == DEVKMSG.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(VfsError::InvalidArgument)
+        };
+    }
+    DEVKMSG.store(mode, Ordering::Release);
+    Ok(())
+}
+
+/// Per-open ratelimit state (Linux `DEFAULT_RATELIMIT_INTERVAL` 5 s,
+/// `DEFAULT_RATELIMIT_BURST` 10, reported on release of the window).
+struct Ratelimit {
+    begin_us: u64,
+    printed: u32,
+    missed: u32,
+}
+
+const RATELIMIT_INTERVAL_US: u64 = 5_000_000;
+const RATELIMIT_BURST: u32 = 10;
+
+impl Ratelimit {
+    const fn new() -> Self {
+        Self { begin_us: 0, printed: 0, missed: 0 }
+    }
+    fn admit(&mut self) -> bool {
+        let now = crate::time::uptime_micros().max(1);
+        if self.begin_us == 0 || now.saturating_sub(self.begin_us) >= RATELIMIT_INTERVAL_US {
+            if self.missed != 0 {
+                let comm = crate::sched::current()
+                    .map(|t| {
+                        let raw = t.comm();
+                        let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+                        String::from_utf8_lossy(&raw[..end]).into_owned()
+                    })
+                    .unwrap_or_default();
+                crate::printk::record_with_facility(
+                    0,
+                    crate::printk::Level::Warn,
+                    format_args!("{}: {} output lines suppressed due to ratelimiting", comm, self.missed),
+                );
+            }
+            self.begin_us = now;
+            self.printed = 0;
+            self.missed = 0;
+        }
+        if self.printed < RATELIMIT_BURST {
+            self.printed += 1;
+            true
+        } else {
+            self.missed += 1;
+            false
+        }
+    }
+}
+
+/// Linux `devkmsg_write()` admission: `on` logs everything, `off` drops
+/// silently, `ratelimit` drops beyond the per-open burst. Dropped writes
+/// still report the full length.
+fn devkmsg_admit(limit: &crate::sync::SpinLock<Ratelimit>) -> bool {
+    match DEVKMSG.load(Ordering::Acquire) {
+        DEVKMSG_ON => true,
+        DEVKMSG_OFF => false,
+        _ => limit.lock().admit(),
+    }
+}
+
 impl Inode for KmsgInode {
     fn metadata(&self) -> Result<Stat, VfsError> {
         let mut s = Stat::simple(19, InodeKind::CharDevice, 0o666, 0);
@@ -36,6 +146,7 @@ impl Inode for KmsgInode {
         Ok(Some(Arc::new(KmsgSession {
             cursor: AtomicU64::new(oldest),
             nonblock: AtomicBool::new(nonblock),
+            limit: crate::sync::SpinLock::new(Ratelimit::new()),
         })))
     }
 
@@ -44,11 +155,15 @@ impl Inode for KmsgInode {
         let session = KmsgSession {
             cursor: AtomicU64::new(oldest),
             nonblock: AtomicBool::new(true),
+            limit: crate::sync::SpinLock::new(Ratelimit::new()),
         };
         session.read_at(0, buf)
     }
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+        if DEVKMSG.load(Ordering::Acquire) == DEVKMSG_OFF {
+            return Ok(buf.len());
+        }
         kmsg_write(buf)
     }
 
@@ -60,6 +175,7 @@ impl Inode for KmsgInode {
 pub struct KmsgSession {
     cursor: AtomicU64,
     nonblock: AtomicBool,
+    limit: crate::sync::SpinLock<Ratelimit>,
 }
 
 impl Inode for KmsgSession {
@@ -112,6 +228,12 @@ impl Inode for KmsgSession {
     }
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if !devkmsg_admit(&self.limit) {
+            return Ok(buf.len());
+        }
         kmsg_write(buf)
     }
 
@@ -372,6 +494,8 @@ impl Inode for DevRootInode {
             }
             "ttyS0" => Ok(Arc::new(ConsoleInode::with_ino(18))),
             "kmsg" => Ok(Arc::new(KmsgInode)),
+            "fuse" => Ok(super::fuse::dev_inode()),
+            "net" => Ok(Arc::new(NetDirInode)),
             _ => {
                 if let Some((dev_id, dev)) = block::find_device(name) {
                     Ok(Arc::new(BlockDevInode { dev_id, dev }))
@@ -396,7 +520,7 @@ impl Inode for DevRootInode {
         });
         for (idx, name) in [
             "null", "zero", "full", "random", "urandom", "console", "tty", "tty0", "ttyS0", "ptmx",
-            "tty1", "tty2", "tty3", "tty4", "tty5", "tty6", "tty7", "tty8", "kmsg",
+            "tty1", "tty2", "tty3", "tty4", "tty5", "tty6", "tty7", "tty8", "kmsg", "fuse",
         ]
         .iter()
         .enumerate()
@@ -414,7 +538,48 @@ impl Inode for DevRootInode {
                 kind: InodeKind::BlockDevice,
             });
         }
+        entries.push(DirEntry {
+            ino: 1999,
+            name: String::from("net"),
+            kind: InodeKind::Directory,
+        });
         Ok(entries)
+    }
+}
+
+struct NetDirInode;
+
+impl Inode for NetDirInode {
+    fn metadata(&self) -> Result<Stat, VfsError> {
+        Ok(Stat::simple(1999, InodeKind::Directory, 0o755, 0))
+    }
+
+    fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>, VfsError> {
+        if name == "tun" {
+            Ok(crate::net::tun::new_inode())
+        } else {
+            Err(VfsError::NotFound)
+        }
+    }
+
+    fn readdir(&self) -> Result<Vec<DirEntry>, VfsError> {
+        Ok(alloc::vec![
+            DirEntry {
+                ino: 1999,
+                name: String::from("."),
+                kind: InodeKind::Directory,
+            },
+            DirEntry {
+                ino: 1,
+                name: String::from(".."),
+                kind: InodeKind::Directory,
+            },
+            DirEntry {
+                ino: 1998,
+                name: String::from("tun"),
+                kind: InodeKind::CharDevice,
+            },
+        ])
     }
 }
 

@@ -134,6 +134,32 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
             if(font)
             {
                 web_color color = el_parent->css().get_color();
+                if(color.alpha == 0)
+                {
+                    // Support background-clip: text + color: transparent by sampling the ancestor gradient.
+                    element::ptr cur = el_parent;
+                    for(int depth = 0; cur && depth < 4; ++depth, cur = cur->parent())
+                    {
+                        if(cur->css().get_bg().has_text_clip())
+                        {
+                            float    t  = 0.35f;
+                            position bp = cur->get_placement();
+                            if(bp.width > 1_px)
+                            {
+                                float cx = (ri->pos().x + ri->pos().width * 0.5_px).value();
+                                t        = (cx - bp.x.value()) / bp.width.value();
+                                if(t < 0.0f)
+                                    t = 0.0f;
+                                if(t > 1.0f)
+                                    t = 1.0f;
+                            }
+                            if(cur->css().get_bg().get_representative_color(color, t))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
                 doc->container()->draw_text(hdc, m_use_transformed ? m_transformed_text.c_str() : m_text.c_str(), font,
                                             color, pos);
             }

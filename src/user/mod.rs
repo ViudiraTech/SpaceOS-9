@@ -120,7 +120,6 @@ pub fn p3_syscall_self_test() -> Result<(), &'static str> {
 
 /// Print every user task with its state and the syscall it is blocked in, so
 /// a hung self-test names the wait it is stuck on.
-#[cfg(target_arch = "x86_64")]
 fn dump_user_tasks() {
     for stats in crate::sched::task_list() {
         if !stats.user {
@@ -151,4 +150,20 @@ pub fn fork_wait_self_test() -> Result<(), &'static str> {
     }
     dump_user_tasks();
     Err("fork/wait4 user self-test failed or timed out")
+}
+
+/// AArch64 / RISC-V 64 end-to-end Linux ABI test: clone + COW fault + wait4,
+/// rt_sigaction + kernel sigtramp + rt_sigreturn, synchronous SIGSEGV recovery,
+/// and CONFIG_CLONE_BACKWARDS thread + TLS + CLONE_CHILD_CLEARTID.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn clone_signal_self_test() -> Result<(), &'static str> {
+    crate::syscall::set_last_user_exit_code(-1);
+    let pid = spawn_user_elf(test_binaries::CLONE_SIGNAL_TEST_ELF, "clone_signal")?;
+    if crate::syscall::wait_user_exit_code(42, SELF_TEST_TIMEOUT_MICROS) {
+        let _ = crate::sched::take_zombie(pid);
+        crate::verbose::log(format_args!("clone/COW/signal/TLS user self-test passed"));
+        return Ok(());
+    }
+    dump_user_tasks();
+    Err("clone/signal user self-test failed or timed out")
 }

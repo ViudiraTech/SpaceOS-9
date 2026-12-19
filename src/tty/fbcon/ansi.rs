@@ -90,11 +90,27 @@ impl FbConsole {
 
     fn set_graphics(&mut self, index: usize, values: &[u16]) {
         let terminal = &mut self.terminals[index];
-        for &value in values {
+        let mut params = values.iter().copied();
+        while let Some(value) = params.next() {
             match value {
                 0 => {
                     terminal.foreground = DEFAULT_FOREGROUND;
                     terminal.background = DEFAULT_BACKGROUND;
+                }
+                38 | 48 => {
+                    if params.next() == Some(2)
+                        && let (Some(r), Some(g), Some(b)) =
+                            (params.next(), params.next(), params.next())
+                    {
+                        let rgb = (u32::from(r.min(255)) << 16)
+                            | (u32::from(g.min(255)) << 8)
+                            | u32::from(b.min(255));
+                        if value == 38 {
+                            terminal.foreground = rgb;
+                        } else {
+                            terminal.background = rgb;
+                        }
+                    }
                 }
                 30..=37 => terminal.foreground = PALETTE[usize::from(value - 30)],
                 40..=47 => terminal.background = PALETTE[usize::from(value - 40)],

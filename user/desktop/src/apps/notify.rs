@@ -112,7 +112,14 @@ fn draw_notify(
         );
     }
 
-    icons::draw(canvas, Icon::Notify, content.x + 16, content.y + 16, 32, None);
+    icons::draw(
+        canvas,
+        Icon::Notify,
+        content.x + 16,
+        content.y + 16,
+        32,
+        None,
+    );
     let max_w = (content.w - 72) as f32;
     let shown_title = text.truncate(title, max_w, 13.5, Face::Bold);
     text.draw(

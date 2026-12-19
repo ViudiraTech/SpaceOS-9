@@ -5,7 +5,7 @@ use crate::net::{
 use crate::pages::PageThemeColors;
 use crate::storage::BrowserStorage;
 use spui_ui::app::{App, UiEvent};
-use spui_ui::draw::Rect;
+use spui_ui::draw::{Canvas, Rect};
 use spui_ui::icons::{self, Icon};
 use spui_ui::text::{Face, TextRenderer};
 use spui_ui::theme::Theme;
@@ -156,6 +156,11 @@ struct TabState {
     loading: bool,
     pending_nav_req: Option<u64>,
     alert_banner: Option<(i32, String)>,
+    page_cache: Option<Canvas>,
+    cache_scroll_x: i32,
+    cache_scroll_y: i32,
+    cache_gen: u64,
+    cache_bg: u32,
 }
 
 impl TabState {
@@ -192,6 +197,11 @@ impl TabState {
             loading: false,
             pending_nav_req: None,
             alert_banner: None,
+            page_cache: None,
+            cache_scroll_x: i32::MIN,
+            cache_scroll_y: i32::MIN,
+            cache_gen: 0,
+            cache_bg: 0,
         }
     }
 
@@ -582,6 +592,38 @@ impl BrowserState {
             norm
         };
 
+        // Same-document #fragment navigation: update URL/history and scroll without reloading.
+        if let Some(hash_pos) = target_url.find('#') {
+            let cur_base = self.tabs[tab_idx]
+                .url
+                .split('#')
+                .next()
+                .unwrap_or("");
+            if cur_base == &target_url[..hash_pos] && !cur_base.is_empty() {
+                let hash_str = &target_url[hash_pos..];
+                let tab = &mut self.tabs[tab_idx];
+                tab.url = target_url.clone();
+                if push_history {
+                    if tab.hist_idx + 1 < tab.history.len() {
+                        tab.history.truncate(tab.hist_idx + 1);
+                    }
+                    if tab.history.last().map(|s| s.as_str()) != Some(&target_url) {
+                        tab.history.push(target_url.clone());
+                    }
+                    tab.hist_idx = tab.history.len().saturating_sub(1);
+                }
+                if tab_idx == self.active_tab {
+                    self.omnibox.set(&target_url, false);
+                }
+                let escaped = hash_str.replace('\\', "\\\\").replace('"', "\\\"");
+                let _ = tab.page.eval(
+                    &format!("location.hash = \"{escaped}\""),
+                    text.as_deref_mut(),
+                );
+                return;
+            }
+        }
+
         let tab_id = self.tabs[tab_idx].id;
         let nav_gen = self.fetch_pool.begin_navigation(tab_id);
         self.tabs[tab_idx].nav_gen = nav_gen;
@@ -847,6 +889,8 @@ impl BrowserState {
         let new_title: String;
         let cur_url: String;
         let cursor: CursorKind;
+        let scroll_to: Option<(i32, i32)>;
+        let _clipboard: Option<String>;
 
         {
             let tab = &mut self.tabs[self.active_tab];
@@ -858,9 +902,20 @@ impl BrowserState {
                 .drain(..)
                 .map(|a| (a.kind, a.message))
                 .collect();
+            scroll_to = host.pending_scroll_to.take();
+            _clipboard = host.pending_clipboard.take();
             new_title = host.title.clone();
             cur_url = host.page_url.clone();
             cursor = host.cursor;
+        }
+
+        if let Some((sx, sy)) = scroll_to {
+            let tab = &mut self.tabs[self.active_tab];
+            let max_y = (tab.page.doc_height() - vp.h).max(0);
+            let max_x = (tab.page.doc_width() - vp.w).max(0);
+            tab.scroll_x = sx.clamp(0, max_x);
+            tab.vscroll.snap_to(sy.clamp(0, max_y) as f32);
+            changed = true;
         }
 
         if !new_title.is_empty() && new_title != self.tabs[self.active_tab].title {
@@ -1278,17 +1333,96 @@ fn render_browser(app: &mut App, st: &mut BrowserState, layout: &LayoutRects) ->
         );
     }
 
-    // 4. Web Page Viewport + Scrollbar
+    // 4. Web Page Viewport + Scrollbar (offscreen surface cache + vertical scroll-blit)
     let page_bg = st.theme_palette.bg & 0x00ff_ffff;
     canvas.fill(layout.viewport_frame, theme.window);
     ui::input_frame(canvas, theme, layout.viewport_frame, false);
-    canvas.fill(layout.viewport, page_bg);
 
     let scroll_x = st.current_tab().scroll_x;
     let scroll_y = st.current_tab().vscroll.offset_i32();
-    st.tabs[st.active_tab]
-        .page
-        .draw(canvas, Some(text), layout.viewport, scroll_x, scroll_y);
+    let vp = layout.viewport;
+    if vp.w > 0 && vp.h > 0 {
+        let tab = &mut st.tabs[st.active_tab];
+        let vw = vp.w as usize;
+        let vh = vp.h as usize;
+        let cur_gen = tab.page.content_gen();
+        let canvas_is_argb = canvas.is_argb();
+        let need_alloc = match tab.page_cache.as_ref() {
+            Some(c) => c.width != vw || c.height != vh || c.is_argb() != canvas_is_argb,
+            None => true,
+        };
+        if need_alloc {
+            let mut c = Canvas::new(vw, vh, if canvas_is_argb { 0xff00_0000 | page_bg } else { page_bg });
+            c.set_argb(canvas_is_argb);
+            tab.page_cache = Some(c);
+            tab.cache_gen = 0;
+        }
+        let cache = tab.page_cache.as_mut().unwrap();
+        let cache_bounds = Rect::new(0, 0, vp.w, vp.h);
+        if tab.cache_gen == cur_gen
+            && tab.cache_bg == page_bg
+            && tab.cache_scroll_x == scroll_x
+            && tab.cache_scroll_y == scroll_y
+        {
+            // Fast path 1: exact cache hit (0ms page draw)
+        } else if tab.cache_gen == cur_gen
+            && tab.cache_bg == page_bg
+            && tab.cache_scroll_x == scroll_x
+            && (scroll_y - tab.cache_scroll_y).abs() < vp.h
+            && scroll_y != tab.cache_scroll_y
+            && !tab.page.has_viewport_fixed()
+        {
+            // Fast path 2: vertical scroll-blit + repaint only the newly exposed horizontal strip
+            let dy = scroll_y - tab.cache_scroll_y;
+            let shift_rows = dy.unsigned_abs() as usize;
+            let total_px = vw * vh;
+            let shift_px = shift_rows * vw;
+            let buf = cache.pixels_mut();
+            let strip = if dy > 0 {
+                buf.copy_within(shift_px..total_px, 0);
+                Rect::new(0, vp.h - dy, vp.w, dy)
+            } else {
+                buf.copy_within(0..(total_px - shift_px), shift_px);
+                Rect::new(0, 0, vp.w, -dy)
+            };
+            cache.fill(strip, page_bg);
+            tab.page.draw_clipped(
+                cache,
+                Some(text),
+                cache_bounds,
+                strip,
+                scroll_x,
+                scroll_y,
+            );
+            tab.cache_scroll_y = scroll_y;
+        } else {
+            // Full viewport repaint into offscreen surface
+            cache.fill(cache_bounds, page_bg);
+            tab.page.draw(cache, Some(text), cache_bounds, scroll_x, scroll_y);
+            tab.cache_gen = cur_gen;
+            tab.cache_bg = page_bg;
+            tab.cache_scroll_x = scroll_x;
+            tab.cache_scroll_y = scroll_y;
+        }
+
+        // Blit cached page surface directly into window canvas
+        let vis = vp.intersect(canvas.bounds());
+        if !vis.is_empty() {
+            let dst_stride = canvas.width;
+            let src_px = cache.pixels();
+            let dst_px = canvas.pixels_mut();
+            let copy_w = vis.w as usize;
+            let src_x0 = (vis.x - vp.x) as usize;
+            let dst_x0 = vis.x as usize;
+            for py in vis.y..vis.bottom() {
+                let sy = (py - vp.y) as usize;
+                let s_off = sy * vw + src_x0;
+                let d_off = (py as usize) * dst_stride + dst_x0;
+                dst_px[d_off..d_off + copy_w].copy_from_slice(&src_px[s_off..s_off + copy_w]);
+            }
+            canvas.mark_dirty(vis);
+        }
+    }
     let doc_h = st.tabs[st.active_tab].page.doc_height().max(layout.viewport.h) as f32;
     let vp_h = layout.viewport.h.max(1) as f32;
     st.tabs[st.active_tab].vscroll.draw_v(

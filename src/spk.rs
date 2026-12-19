@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::SpinLock;
 
 pub const NAME: &str = "SpaceKernel";
-pub const VERSION: &str = "3.0";
+pub const VERSION: &str = "6.0";
 pub const DISTRO_NAME: &str = "SpaceOS";
 pub const DISTRO_VERSION: &str = "9";
 pub const DISTRO_ID: &str = "spaceos9";

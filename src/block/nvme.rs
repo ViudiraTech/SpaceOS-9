@@ -1,7 +1,7 @@
 /*
  *
  *       src/block/nvme.rs
- *       PCIe NVMe 1.4 controller driver with Admin/IO Queue Pairs and PRP DMA
+ *       PCIe NVMe 1.4 multi-queue controller driver with MSI-X IRQ completion and PRP DMA
  *
  *       2026/10/23 By JiTianYu391
  *       Copyright (C) 2026 ViudiraTech.
@@ -10,28 +10,37 @@
 
 //! Industrial-grade NVMe (Non-Volatile Memory Express) driver.
 //!
-//! Implements Admin & I/O Submission/Completion Queue Pairs, Phase Tag tracking,
-//! Doorbell strides, Identify Controller/Namespace, and PRP1/PRP2 DMA transfers.
+//! Implements Admin & Multi-I/O Submission/Completion Queue Pairs (up to 8 per-CPU
+//! queues with per-queue locks and DMA pages), MSI-X interrupt-driven completion
+//! with automatic early-boot/fallback polling, Phase Tag tracking, Doorbell
+//! strides, Identify Controller/Namespace, and PRP1 DMA transfers.
 
 use super::{BlockDevice, BlockDeviceInfo, BlockDeviceKind, BlockError};
+#[cfg(target_arch = "x86_64")]
+use crate::sync::SpinLock;
 use crate::{
-    kinfo, kwarn,
+    boot, kinfo, kwarn,
     mm::{pmm, vmm},
     pci,
+    sched::{WaitQueueHead, WaitResult},
     sync::Mutex,
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 // NVMe Controller Register Offsets (BAR0)
 const NVME_REG_CAP: usize = 0x00; // 64-bit Controller Capabilities
 const NVME_REG_VS: usize = 0x08; // 32-bit Version
 const NVME_REG_INTMS: usize = 0x0C; // 32-bit Interrupt Mask Set
+const NVME_REG_INTMC: usize = 0x10; // 32-bit Interrupt Mask Clear
 const NVME_REG_CC: usize = 0x14; // 32-bit Controller Configuration
 const NVME_REG_CSTS: usize = 0x1C; // 32-bit Controller Status
 const NVME_REG_AQA: usize = 0x24; // 32-bit Admin Queue Attributes
 const NVME_REG_ASQ: usize = 0x28; // 64-bit Admin Submission Queue Base Address
 const NVME_REG_ACQ: usize = 0x30; // 64-bit Admin Completion Queue Base Address
 const NVME_REG_DBS: usize = 0x1000; // Doorbell Registers Start
+
+const BAR0_MAP_SIZE: usize = 0x4000;
 
 // Controller Configuration (CC) & Status (CSTS) bits
 const NVME_CC_EN: u32 = 1 << 0;
@@ -44,6 +53,10 @@ const NVME_CSTS_CFS: u32 = 1 << 1;
 const NVME_ADMIN_CREATE_SQ: u8 = 0x01;
 const NVME_ADMIN_CREATE_CQ: u8 = 0x05;
 const NVME_ADMIN_IDENTIFY: u8 = 0x06;
+const NVME_ADMIN_SET_FEATURES: u8 = 0x09;
+
+// Feature Identifiers
+const NVME_FEAT_NUM_QUEUES: u32 = 0x07;
 
 // NVM I/O Opcodes
 const NVME_IO_FLUSH: u8 = 0x00;
@@ -51,7 +64,62 @@ const NVME_IO_WRITE: u8 = 0x01;
 const NVME_IO_READ: u8 = 0x02;
 
 const COMMAND_TIMEOUT_MICROS: u64 = 30_000_000;
+const FAST_SPIN_ITERS: u32 = 64;
+const IRQ_WAIT_SLICE_MICROS: u64 = 50_000;
 const QUEUE_DEPTH: usize = 64; // 64 entries: SQ = 4096 B (1 page), CQ = 1024 B (1 page)
+const MAX_IO_QUEUES: usize = 8;
+
+#[cfg(target_arch = "x86_64")]
+const PCI_CAP_ID_MSIX: u8 = 0x11;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IrqMode {
+    Msix { vectors: usize },
+    Poll,
+}
+
+impl IrqMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Msix { .. } => "msix",
+            Self::Poll => "poll",
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+struct MsixRoute {
+    vector: u32,
+    wait_queue: Arc<WaitQueueHead>,
+    irq_epoch: Arc<AtomicU32>,
+}
+
+#[cfg(target_arch = "x86_64")]
+static MSIX_ROUTES: SpinLock<Vec<MsixRoute>> = SpinLock::new(Vec::new());
+
+#[cfg(target_arch = "x86_64")]
+fn nvme_msix_irq(vector: u32) {
+    let routes = MSIX_ROUTES.lock();
+    for route in routes.iter() {
+        if route.vector == vector {
+            route.irq_epoch.fetch_add(1, Ordering::Release);
+            route.wait_queue.wake_all();
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn register_msix_route(
+    vector: u8,
+    wait_queue: Arc<WaitQueueHead>,
+    irq_epoch: Arc<AtomicU32>,
+) {
+    MSIX_ROUTES.lock().push(MsixRoute {
+        vector: u32::from(vector),
+        wait_queue,
+        irq_epoch,
+    });
+}
 
 /// 64-byte NVMe Submission Queue Entry (SQE).
 #[repr(C)]
@@ -86,6 +154,7 @@ struct NvmeCompletion {
 
 struct QueuePair {
     qid: u16,
+    depth: u16,
     sq_phys: u64,
     sq_virt: usize,
     cq_phys: u64,
@@ -94,20 +163,35 @@ struct QueuePair {
     cq_head: u16,
     phase: u16,
     next_cid: u16,
+    wait_queue: Arc<WaitQueueHead>,
+    irq_epoch: Arc<AtomicU32>,
+    irq_enabled: bool,
+}
+
+impl Drop for QueuePair {
+    fn drop(&mut self) {
+        let _ = pmm::free(self.sq_phys, 1);
+        let _ = pmm::free(self.cq_phys, 1);
+    }
 }
 
 impl QueuePair {
-    fn allocate(qid: u16) -> Option<Self> {
+    fn allocate(qid: u16, depth: u16) -> Option<Self> {
         let sq_phys = pmm::alloc(1)?;
-        let cq_phys = pmm::alloc(1)?;
-        let sq_virt = pmm::phys_to_virt(sq_phys) as usize;
-        let cq_virt = pmm::phys_to_virt(cq_phys) as usize;
+        let Some(cq_phys) = pmm::alloc(1) else {
+            let _ = pmm::free(sq_phys, 1);
+            return None;
+        };
+        let sq_virt = pmm::phys_to_virt(sq_phys);
+        let cq_virt = pmm::phys_to_virt(cq_phys);
+        // SAFETY: freshly allocated, exclusively owned 4 KiB DMA pages.
         unsafe {
             core::ptr::write_bytes(sq_virt as *mut u8, 0, 4096);
             core::ptr::write_bytes(cq_virt as *mut u8, 0, 4096);
         }
         Some(Self {
             qid,
+            depth,
             sq_phys,
             sq_virt,
             cq_phys,
@@ -116,6 +200,9 @@ impl QueuePair {
             cq_head: 0,
             phase: 1,
             next_cid: 1,
+            wait_queue: Arc::new(WaitQueueHead::new()),
+            irq_epoch: Arc::new(AtomicU32::new(0)),
+            irq_enabled: false,
         })
     }
 
@@ -131,53 +218,104 @@ impl QueuePair {
 
         let sq_ptr = self.sq_virt as *mut NvmeCommand;
         let cq_ptr = self.cq_virt as *const NvmeCompletion;
+        let cq_head = self.cq_head as usize;
+        let expected_phase = self.phase;
 
+        // SAFETY: `sq_tail < self.depth <= 64`, within the 1-page SQ buffer.
         unsafe {
             sq_ptr.add(self.sq_tail as usize).write_volatile(cmd);
         }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        fence(Ordering::SeqCst);
 
-        self.sq_tail = (self.sq_tail + 1) % (QUEUE_DEPTH as u16);
-        let sq_db_offset = NVME_REG_DBS + (2 * (self.qid as usize)) * db_stride;
+        self.sq_tail = (self.sq_tail + 1) % self.depth;
+        let sq_db_offset = NVME_REG_DBS + (2 * usize::from(self.qid)) * db_stride;
+        // SAFETY: doorbell offset was verified to fit within the mapped BAR0 region.
         unsafe {
             ((mmio_base + sq_db_offset) as *mut u32).write_volatile(u32::from(self.sq_tail));
         }
 
-        // Poll Completion Queue Entry for matching Phase Tag
-        // A flush can take as long as the host's fsync, so the limit is wall
-        // time. Spin briefly for the fast read case, then let other tasks run.
+        // Wait for Completion Queue Entry with matching Phase Tag.
+        // Spin briefly for sub-10us NVMe latency before sleeping on the MSI-X
+        // wait queue or falling back to bounded polling during early boot.
         let mut cqe = NvmeCompletion::default();
         let mut completed = false;
-        let started = crate::time::uptime_micros();
-        let mut spins = 0u32;
-        while crate::time::uptime_micros().saturating_sub(started) < COMMAND_TIMEOUT_MICROS {
-            cqe = unsafe { cq_ptr.add(self.cq_head as usize).read_volatile() };
-            if (cqe.status & 1) == self.phase {
+        for _ in 0..FAST_SPIN_ITERS {
+            // SAFETY: `cq_head < self.depth <= 64`, within the 1-page CQ buffer.
+            cqe = unsafe { cq_ptr.add(cq_head).read_volatile() };
+            if (cqe.status & 1) == expected_phase {
                 completed = true;
                 break;
             }
-            spins += 1;
-            // Interrupts off means a spin lock is held somewhere up the stack;
-            // whoever needs that lock could then stop this CPU from ever
-            // scheduling the task back.
-            if spins > 2000 && crate::sched::current().is_some() && crate::arch::irqs_enabled() {
-                crate::sched::yield_now();
-            } else {
-                core::hint::spin_loop();
+            core::hint::spin_loop();
+        }
+
+        if !completed {
+            let started = crate::time::uptime_micros();
+            let deadline = started.saturating_add(COMMAND_TIMEOUT_MICROS);
+            let mut spins = 0u32;
+            loop {
+                // SAFETY: `cq_head < self.depth <= 64`, within the 1-page CQ buffer.
+                cqe = unsafe { cq_ptr.add(cq_head).read_volatile() };
+                if (cqe.status & 1) == expected_phase {
+                    completed = true;
+                    break;
+                }
+                let now = crate::time::uptime_micros();
+                if now >= deadline {
+                    break;
+                }
+                if self.irq_enabled
+                    && crate::sched::current().is_some()
+                    && crate::arch::irqs_enabled()
+                {
+                    let slice_deadline = deadline.min(now.saturating_add(IRQ_WAIT_SLICE_MICROS));
+                    let result = self.wait_queue.wait_event(
+                        || {
+                            // SAFETY: `cq_head < self.depth <= 64`.
+                            (unsafe { cq_ptr.add(cq_head).read_volatile().status } & 1)
+                                == expected_phase
+                        },
+                        false,
+                        Some(slice_deadline),
+                    );
+                    if result == WaitResult::Ready {
+                        // SAFETY: `cq_head < self.depth <= 64`.
+                        cqe = unsafe { cq_ptr.add(cq_head).read_volatile() };
+                        completed = true;
+                        break;
+                    }
+                } else {
+                    spins = spins.saturating_add(1);
+                    // Interrupts off means a spin lock is held somewhere up the stack;
+                    // whoever needs that lock could stop this CPU from scheduling back.
+                    if spins > 2000
+                        && crate::sched::current().is_some()
+                        && crate::arch::irqs_enabled()
+                    {
+                        crate::sched::yield_now();
+                    } else {
+                        core::hint::spin_loop();
+                    }
+                }
             }
         }
+
         if !completed {
             return Err(BlockError::Timeout);
         }
 
-        // Advance CQ Head and flip Phase Tag on wrap-around
+        // Ensure DMA payload written by the controller is observed after the CQE phase bit.
+        fence(Ordering::Acquire);
+
+        // Advance CQ Head and flip Phase Tag on wrap-around.
         self.cq_head += 1;
-        if self.cq_head as usize >= QUEUE_DEPTH {
+        if self.cq_head >= self.depth {
             self.cq_head = 0;
             self.phase ^= 1;
         }
 
-        let cq_db_offset = NVME_REG_DBS + (2 * (self.qid as usize) + 1) * db_stride;
+        let cq_db_offset = NVME_REG_DBS + (2 * usize::from(self.qid) + 1) * db_stride;
+        // SAFETY: doorbell offset fits within the mapped BAR0 region.
         unsafe {
             ((mmio_base + cq_db_offset) as *mut u32).write_volatile(u32::from(self.cq_head));
         }
@@ -202,18 +340,54 @@ impl QueuePair {
     }
 }
 
-struct NvmeControllerState {
-    mmio_base: usize,
-    db_stride: usize,
-    admin_qp: QueuePair,
-    io_qp: QueuePair,
+struct IoQueue {
+    qp: QueuePair,
     dma_page_phys: u64,
     dma_page_virt: usize,
 }
 
+impl IoQueue {
+    fn allocate(qid: u16, depth: u16) -> Option<Self> {
+        let qp = QueuePair::allocate(qid, depth)?;
+        let dma_page_phys = pmm::alloc(1)?;
+        let dma_page_virt = pmm::phys_to_virt(dma_page_phys);
+        // SAFETY: freshly allocated, exclusively owned 4 KiB DMA page.
+        unsafe {
+            core::ptr::write_bytes(dma_page_virt as *mut u8, 0, 4096);
+        }
+        Some(Self {
+            qp,
+            dma_page_phys,
+            dma_page_virt,
+        })
+    }
+}
+
+impl Drop for IoQueue {
+    fn drop(&mut self) {
+        let _ = pmm::free(self.dma_page_phys, 1);
+    }
+}
+
+struct NvmeController {
+    mmio_base: usize,
+    db_stride: usize,
+    _admin_qp: Mutex<QueuePair>,
+    io_queues: Vec<Mutex<IoQueue>>,
+    _irq_mode: IrqMode,
+}
+
+impl NvmeController {
+    #[inline]
+    fn queue_for_current_cpu(&self) -> &Mutex<IoQueue> {
+        let cpu = crate::arch::current_cpu_index().unwrap_or(0);
+        &self.io_queues[cpu % self.io_queues.len()]
+    }
+}
+
 pub struct NvmeNamespace {
     info: BlockDeviceInfo,
-    ctrl: Arc<Mutex<NvmeControllerState>>,
+    ctrl: Arc<NvmeController>,
     nsid: u32,
     lba_shift: u8,
 }
@@ -238,8 +412,12 @@ impl BlockDevice for NvmeNamespace {
             return Err(BlockError::OutOfRange);
         }
 
-        let mut ctrl = self.ctrl.lock();
+        let mut ioq = self.ctrl.queue_for_current_cpu().lock();
         let max_blocks_per_page = (4096 / block_size).max(1);
+        let mmio = self.ctrl.mmio_base;
+        let stride = self.ctrl.db_stride;
+        let dma_phys = ioq.dma_page_phys;
+        let dma_virt = ioq.dma_page_virt;
         let mut done = 0usize;
 
         while done < count {
@@ -250,21 +428,20 @@ impl BlockDevice for NvmeNamespace {
             let cmd = NvmeCommand {
                 cdw0: u32::from(NVME_IO_READ),
                 nsid: self.nsid,
-                prp1: ctrl.dma_page_phys,
+                prp1: dma_phys,
                 cdw10: cur_lba as u32,
                 cdw11: (cur_lba >> 32) as u32,
                 cdw12: (batch as u32) - 1, // 0-based NLB
                 ..NvmeCommand::default()
             };
 
-            let mmio = ctrl.mmio_base;
-            let stride = ctrl.db_stride;
-            ctrl.io_qp.submit_and_wait(mmio, stride, cmd)?;
+            ioq.qp.submit_and_wait(mmio, stride, cmd)?;
 
             let off = done * block_size;
+            // SAFETY: `dma_virt` is exclusively owned under `ioq` and `bytes <= 4096`.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    ctrl.dma_page_virt as *const u8,
+                    dma_virt as *const u8,
                     buf[off..off + bytes].as_mut_ptr(),
                     bytes,
                 );
@@ -289,8 +466,12 @@ impl BlockDevice for NvmeNamespace {
             return Err(BlockError::OutOfRange);
         }
 
-        let mut ctrl = self.ctrl.lock();
+        let mut ioq = self.ctrl.queue_for_current_cpu().lock();
         let max_blocks_per_page = (4096 / block_size).max(1);
+        let mmio = self.ctrl.mmio_base;
+        let stride = self.ctrl.db_stride;
+        let dma_phys = ioq.dma_page_phys;
+        let dma_virt = ioq.dma_page_virt;
         let mut done = 0usize;
 
         while done < count {
@@ -299,10 +480,11 @@ impl BlockDevice for NvmeNamespace {
             let cur_lba = lba + done as u64;
             let off = done * block_size;
 
+            // SAFETY: `dma_virt` is exclusively owned under `ioq` and `bytes <= 4096`.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     buf[off..off + bytes].as_ptr(),
-                    ctrl.dma_page_virt as *mut u8,
+                    dma_virt as *mut u8,
                     bytes,
                 );
             }
@@ -310,31 +492,29 @@ impl BlockDevice for NvmeNamespace {
             let cmd = NvmeCommand {
                 cdw0: u32::from(NVME_IO_WRITE),
                 nsid: self.nsid,
-                prp1: ctrl.dma_page_phys,
+                prp1: dma_phys,
                 cdw10: cur_lba as u32,
                 cdw11: (cur_lba >> 32) as u32,
                 cdw12: (batch as u32) - 1,
                 ..NvmeCommand::default()
             };
 
-            let mmio = ctrl.mmio_base;
-            let stride = ctrl.db_stride;
-            ctrl.io_qp.submit_and_wait(mmio, stride, cmd)?;
+            ioq.qp.submit_and_wait(mmio, stride, cmd)?;
             done += batch;
         }
         Ok(())
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        let mut ctrl = self.ctrl.lock();
+        let mut ioq = self.ctrl.queue_for_current_cpu().lock();
         let cmd = NvmeCommand {
             cdw0: u32::from(NVME_IO_FLUSH),
             nsid: self.nsid,
             ..NvmeCommand::default()
         };
-        let mmio = ctrl.mmio_base;
-        let stride = ctrl.db_stride;
-        ctrl.io_qp.submit_and_wait(mmio, stride, cmd)?;
+        let mmio = self.ctrl.mmio_base;
+        let stride = self.ctrl.db_stride;
+        ioq.qp.submit_and_wait(mmio, stride, cmd)?;
         Ok(())
     }
 }
@@ -366,8 +546,95 @@ unsafe fn write_u64(mmio: usize, offset: usize, val: u64) {
     }
 }
 
+/// Probe and enable PCI MSI-X on `x86_64`, programming up to `desired_vectors`
+/// table entries (vector 0 for Admin CQ, vectors `1..` for I/O CQs).
+/// Returns the APIC vector numbers programmed into MSI-X entries `0..N`.
+#[cfg(target_arch = "x86_64")]
+fn setup_msix(dev: &pci::DeviceInfo, desired_vectors: usize) -> Option<Vec<u8>> {
+    let caps = pci::standard_capabilities(dev.address).ok()?;
+    let cap = caps.iter().find(|c| c.id == PCI_CAP_ID_MSIX)?;
+    let cap_off = u16::from(cap.offset);
+
+    let (control, table_reg) = {
+        let cfg = pci::config_for(dev.address).ok()?;
+        (cfg.read_u16(cap_off + 2).ok()?, cfg.read_u32(cap_off + 4).ok()?)
+    };
+
+    let table_size = usize::from(control & 0x07FF) + 1;
+    let want = desired_vectors.min(table_size);
+    if want == 0 {
+        return None;
+    }
+
+    let bir = (table_reg & 0x7) as usize;
+    let table_offset = u64::from(table_reg & !0x7);
+    let bar_base = match dev.bars.get(bir).copied().flatten() {
+        Some(pci::Bar::Memory64 { base, .. }) if base != 0 => base,
+        Some(pci::Bar::Memory32 { base, .. }) if base != 0 => u64::from(base),
+        _ => return None,
+    };
+
+    let table_phys = bar_base.checked_add(table_offset)?;
+    let table_bytes = want.checked_mul(16)?;
+    let table_virt = vmm::map_device_range(table_phys, table_bytes).ok()? as usize;
+
+    let mut messages = Vec::with_capacity(want);
+    for _ in 0..want {
+        match crate::arch::apic::request_msi(nvme_msix_irq) {
+            Ok(msg) => messages.push(msg),
+            Err(_) => break,
+        }
+    }
+    if messages.is_empty() {
+        return None;
+    }
+
+    let mut cfg = pci::config_for(dev.address).ok()?;
+    // Disable legacy INTx while MSI-X is active (PCI Command bit 10).
+    if let Ok(cmd) = cfg.read_u16(0x04) {
+        let _ = cfg.write_u16(0x04, cmd | 0x0406);
+    }
+    // Enable MSI-X with Function Mask set while programming entries.
+    if cfg.write_u16(cap_off + 2, control | 0xC000).is_err() {
+        for msg in messages {
+            let _ = crate::arch::apic::release_msi(msg);
+        }
+        return None;
+    }
+
+    for (index, msg) in messages.iter().enumerate() {
+        let entry = index * 16;
+        // SAFETY: `table_virt` covers `want * 16` bytes of the device MSI-X table.
+        unsafe {
+            write_u32(table_virt, entry + 12, 1); // mask vector
+            write_u64(table_virt, entry, msg.address);
+            write_u32(table_virt, entry + 8, msg.data);
+            fence(Ordering::SeqCst);
+            write_u32(table_virt, entry + 12, 0); // unmask vector
+        }
+    }
+
+    // Clear Function Mask and leave MSI-X enabled.
+    if cfg
+        .write_u16(cap_off + 2, (control | 0x8000) & !0x4000)
+        .is_err()
+    {
+        for msg in messages {
+            let _ = crate::arch::apic::release_msi(msg);
+        }
+        return None;
+    }
+
+    Some(messages.into_iter().map(|m| m.vector).collect())
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn setup_msix(_dev: &pci::DeviceInfo, _desired_vectors: usize) -> Option<Vec<u8>> {
+    None
+}
+
 fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<dyn BlockDevice>>> {
-    // Enable PCI Memory Space (bit 1) and Bus Master (bit 2)
+    // Enable PCI Memory Space (bit 1) and Bus Master (bit 2).
     if let Ok(mut cfg) = pci::config_for(dev.address)
         && let Ok(cmd) = cfg.read_u16(0x04)
     {
@@ -383,7 +650,7 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
         return None;
     }
 
-    let Ok(mmio_u64) = vmm::map_device_range(bar0_phys, 0x4000) else {
+    let Ok(mmio_u64) = vmm::map_device_range(bar0_phys, BAR0_MAP_SIZE) else {
         kwarn!("NVMe: failed to map BAR0 at {:#x}", bar0_phys);
         return None;
     };
@@ -399,11 +666,13 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
             kwarn!("NVMe: controller requires minimum page size > 4 KiB");
             return None;
         }
+        let mqes = ((cap & 0xFFFF) as usize).saturating_add(1);
+        let queue_depth = QUEUE_DEPTH.min(mqes).max(2) as u16;
 
-        // Mask all interrupts (polling completion queues for deterministic latency)
+        // Mask all interrupts during controller reset and early admin bring-up.
         write_u32(mmio, NVME_REG_INTMS, u32::MAX);
 
-        // Disable controller if currently enabled
+        // Disable controller if currently enabled.
         let cc = read_u32(mmio, NVME_REG_CC);
         if (cc & NVME_CC_EN) != 0 {
             write_u32(mmio, NVME_REG_CC, cc & !NVME_CC_EN);
@@ -421,19 +690,26 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
             return None;
         }
 
-        let mut admin_qp = QueuePair::allocate(0)?;
-        let io_qp = QueuePair::allocate(1)?;
-        let dma_page_phys = pmm::alloc(1)?;
-        let dma_page_virt = pmm::phys_to_virt(dma_page_phys) as usize;
-        core::ptr::write_bytes(dma_page_virt as *mut u8, 0, 4096);
+        let mut admin_qp = QueuePair::allocate(0, queue_depth)?;
+        let admin_dma_phys = pmm::alloc(1)?;
+        let admin_dma_virt = pmm::phys_to_virt(admin_dma_phys);
+        core::ptr::write_bytes(admin_dma_virt as *mut u8, 0, 4096);
 
-        // Program Admin Queue Attributes (AQA) and Base Addresses (ASQ, ACQ)
-        let q_attr = ((QUEUE_DEPTH as u32 - 1) << 16) | (QUEUE_DEPTH as u32 - 1);
+        struct AdminDmaGuard(u64);
+        impl Drop for AdminDmaGuard {
+            fn drop(&mut self) {
+                let _ = pmm::free(self.0, 1);
+            }
+        }
+        let _admin_dma_guard = AdminDmaGuard(admin_dma_phys);
+
+        // Program Admin Queue Attributes (AQA) and Base Addresses (ASQ, ACQ).
+        let q_attr = ((u32::from(queue_depth) - 1) << 16) | (u32::from(queue_depth) - 1);
         write_u32(mmio, NVME_REG_AQA, q_attr);
         write_u64(mmio, NVME_REG_ASQ, admin_qp.sq_phys);
         write_u64(mmio, NVME_REG_ACQ, admin_qp.cq_phys);
 
-        // Enable controller with 64B IOSQES and 16B IOCQES
+        // Enable controller with 64B IOSQES and 16B IOCQES.
         let new_cc = NVME_CC_EN | NVME_CC_IOSQES_64 | NVME_CC_IOCQES_16;
         write_u32(mmio, NVME_REG_CC, new_cc);
 
@@ -455,11 +731,11 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
             return None;
         }
 
-        // 1. Admin Identify Controller (CNS = 0x01)
+        // 1. Admin Identify Controller (CNS = 0x01).
         let id_ctrl_cmd = NvmeCommand {
             cdw0: u32::from(NVME_ADMIN_IDENTIFY),
             nsid: 0,
-            prp1: dma_page_phys,
+            prp1: admin_dma_phys,
             cdw10: 1, // CNS = 0x01 (Identify Controller)
             ..NvmeCommand::default()
         };
@@ -471,7 +747,7 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
             return None;
         }
 
-        let id_data = core::slice::from_raw_parts(dma_page_virt as *const u8, 4096);
+        let id_data = core::slice::from_raw_parts(admin_dma_virt as *const u8, 4096);
         let serial = String::from(core::str::from_utf8(&id_data[4..24]).unwrap_or("").trim());
         let model = {
             let s = core::str::from_utf8(&id_data[24..64]).unwrap_or("").trim();
@@ -483,8 +759,120 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
         };
         let nn = u32::from_le_bytes(id_data[516..520].try_into().unwrap());
 
+        // 2. Request Multi-I/O Queue count via Set Features (FID = 0x07, Number of Queues).
+        let max_db_queues = ((BAR0_MAP_SIZE - NVME_REG_DBS) / (2 * db_stride)).saturating_sub(1);
+        let desired_queues = boot::cpu_count()
+            .clamp(1, MAX_IO_QUEUES)
+            .min(max_db_queues.max(1));
+        let req_zero_based = (desired_queues - 1) as u32;
+        let set_queues_cmd = NvmeCommand {
+            cdw0: u32::from(NVME_ADMIN_SET_FEATURES),
+            cdw10: NVME_FEAT_NUM_QUEUES,
+            cdw11: (req_zero_based << 16) | req_zero_based,
+            ..NvmeCommand::default()
+        };
+        let num_queues = match admin_qp.submit_and_wait(mmio, db_stride, set_queues_cmd) {
+            Ok(result) => {
+                let alloc_sq = (result & 0xFFFF) as usize + 1;
+                let alloc_cq = ((result >> 16) & 0xFFFF) as usize + 1;
+                desired_queues
+                    .min(alloc_sq)
+                    .min(alloc_cq)
+                    .clamp(1, MAX_IO_QUEUES)
+            }
+            Err(_) => 1,
+        };
+
+        // 3. Configure MSI-X interrupt vectors (1 for Admin CQ + 1 per I/O CQ,
+        //    sharing vector 0 when fewer vectors are available).
+        let msix_vectors = setup_msix(dev, 1 + num_queues);
+        let irq_mode = if let Some(ref vectors) = msix_vectors {
+            #[cfg(target_arch = "x86_64")]
+            register_msix_route(
+                vectors[0],
+                admin_qp.wait_queue.clone(),
+                admin_qp.irq_epoch.clone(),
+            );
+            admin_qp.irq_enabled = true;
+            // Unmask controller interrupts (INTMC = 0x0010).
+            write_u32(mmio, NVME_REG_INTMC, u32::MAX);
+            IrqMode::Msix {
+                vectors: vectors.len(),
+            }
+        } else {
+            IrqMode::Poll
+        };
+
+        // 4. Create 1..=num_queues I/O Completion/Submission Queue pairs.
+        let mut io_queues: Vec<Mutex<IoQueue>> = Vec::with_capacity(num_queues);
+        for qid in 1..=num_queues {
+            let Some(mut ioq) = IoQueue::allocate(qid as u16, queue_depth) else {
+                if qid == 1 {
+                    return None;
+                }
+                break;
+            };
+
+            let cq_cdw11 = if let Some(ref vectors) = msix_vectors {
+                let iv = if qid < vectors.len() { qid } else { 0 };
+                #[cfg(target_arch = "x86_64")]
+                register_msix_route(
+                    vectors[iv],
+                    ioq.qp.wait_queue.clone(),
+                    ioq.qp.irq_epoch.clone(),
+                );
+                ioq.qp.irq_enabled = true;
+                // [31:16] IV, bit 1 = IEN (Interrupts Enabled), bit 0 = PC (Physically Contiguous).
+                ((iv as u32) << 16) | (1 << 1) | 1
+            } else {
+                1 // PC = 1
+            };
+
+            let create_cq_cmd = NvmeCommand {
+                cdw0: u32::from(NVME_ADMIN_CREATE_CQ),
+                prp1: ioq.qp.cq_phys,
+                cdw10: ((u32::from(queue_depth) - 1) << 16) | (qid as u32),
+                cdw11: cq_cdw11,
+                ..NvmeCommand::default()
+            };
+            if admin_qp
+                .submit_and_wait(mmio, db_stride, create_cq_cmd)
+                .is_err()
+            {
+                kwarn!("NVMe: Create I/O Completion Queue qid={} failed", qid);
+                if qid == 1 {
+                    return None;
+                }
+                break;
+            }
+
+            let create_sq_cmd = NvmeCommand {
+                cdw0: u32::from(NVME_ADMIN_CREATE_SQ),
+                prp1: ioq.qp.sq_phys,
+                cdw10: ((u32::from(queue_depth) - 1) << 16) | (qid as u32),
+                cdw11: ((qid as u32) << 16) | 1, // CQID = qid | PC = 1
+                ..NvmeCommand::default()
+            };
+            if admin_qp
+                .submit_and_wait(mmio, db_stride, create_sq_cmd)
+                .is_err()
+            {
+                kwarn!("NVMe: Create I/O Submission Queue qid={} failed", qid);
+                if qid == 1 {
+                    return None;
+                }
+                break;
+            }
+
+            io_queues.push(Mutex::new(ioq));
+        }
+
+        if io_queues.is_empty() {
+            return None;
+        }
+
         kinfo!(
-            "NVMe: nvme{} {} {:04x}:{:04x} '{}' serial='{}' version={}.{}.{} namespaces={}",
+            "NVMe: nvme{} {} {:04x}:{:04x} '{}' serial='{}' version={}.{}.{} namespaces={} queues={} irq={}",
             ctrl_index,
             dev.address,
             dev.vendor_id,
@@ -494,72 +882,37 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
             vs >> 16,
             (vs >> 8) & 0xFF,
             vs & 0xFF,
-            nn
+            nn,
+            io_queues.len(),
+            irq_mode.as_str()
         );
 
-        // 2. Admin Create I/O Completion Queue (QID = 1)
-        let create_cq_cmd = NvmeCommand {
-            cdw0: u32::from(NVME_ADMIN_CREATE_CQ),
-            prp1: io_qp.cq_phys,
-            cdw10: ((QUEUE_DEPTH as u32 - 1) << 16) | 1, // QSIZE | QID=1
-            cdw11: 1,                                    // PC = 1 (Physically Contiguous)
-            ..NvmeCommand::default()
-        };
-        if admin_qp
-            .submit_and_wait(mmio, db_stride, create_cq_cmd)
-            .is_err()
-        {
-            kwarn!("NVMe: Create I/O Completion Queue failed");
-            return None;
-        }
-
-        // 3. Admin Create I/O Submission Queue (QID = 1, CQID = 1)
-        let create_sq_cmd = NvmeCommand {
-            cdw0: u32::from(NVME_ADMIN_CREATE_SQ),
-            prp1: io_qp.sq_phys,
-            cdw10: ((QUEUE_DEPTH as u32 - 1) << 16) | 1, // QSIZE | QID=1
-            cdw11: (1 << 16) | 1,                        // CQID = 1 | PC = 1
-            ..NvmeCommand::default()
-        };
-        if admin_qp
-            .submit_and_wait(mmio, db_stride, create_sq_cmd)
-            .is_err()
-        {
-            kwarn!("NVMe: Create I/O Submission Queue failed");
-            return None;
-        }
-
-        let ctrl_state = Arc::new(Mutex::new(NvmeControllerState {
+        let ctrl = Arc::new(NvmeController {
             mmio_base: mmio,
             db_stride,
-            admin_qp,
-            io_qp,
-            dma_page_phys,
-            dma_page_virt,
-        }));
+            _admin_qp: Mutex::new(admin_qp),
+            io_queues,
+            _irq_mode: irq_mode,
+        });
 
         let mut namespaces: Vec<Arc<dyn BlockDevice>> = Vec::new();
         let max_ns = nn.min(16);
         for nsid in 1..=max_ns {
-            let mut ctrl_guard = ctrl_state.lock();
-            core::ptr::write_bytes(ctrl_guard.dma_page_virt as *mut u8, 0, 4096);
+            core::ptr::write_bytes(admin_dma_virt as *mut u8, 0, 4096);
             let id_ns_cmd = NvmeCommand {
                 cdw0: u32::from(NVME_ADMIN_IDENTIFY),
                 nsid,
-                prp1: ctrl_guard.dma_page_phys,
+                prp1: admin_dma_phys,
                 cdw10: 0, // CNS = 0x00 (Identify Namespace)
                 ..NvmeCommand::default()
             };
-            let m = ctrl_guard.mmio_base;
-            let s = ctrl_guard.db_stride;
-            if ctrl_guard
-                .admin_qp
-                .submit_and_wait(m, s, id_ns_cmd)
-                .is_err()
             {
-                continue;
+                let mut admin = ctrl._admin_qp.lock();
+                if admin.submit_and_wait(mmio, db_stride, id_ns_cmd).is_err() {
+                    continue;
+                }
             }
-            let ns_data = core::slice::from_raw_parts(ctrl_guard.dma_page_virt as *const u8, 4096);
+            let ns_data = core::slice::from_raw_parts(admin_dma_virt as *const u8, 4096);
             let nsze = u64::from_le_bytes(ns_data[0..8].try_into().unwrap());
             if nsze == 0 {
                 continue;
@@ -569,7 +922,6 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
             let lbads = ns_data[lbaf_offset + 2];
             let lba_shift = if (9..=12).contains(&lbads) { lbads } else { 9 };
             let block_size = 1usize << lba_shift;
-            drop(ctrl_guard);
 
             let name = format!("nvme{}n{}", ctrl_index, nsid);
             kinfo!(
@@ -591,7 +943,7 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
                     read_only: false,
                     removable: false,
                 },
-                ctrl: ctrl_state.clone(),
+                ctrl: ctrl.clone(),
                 nsid,
                 lba_shift,
             });

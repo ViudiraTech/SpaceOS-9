@@ -17,10 +17,10 @@ use crate::apps::settings::{
     search_settings, Page as SettingsPage, SettingsHost, SettingsRenderStyle, SettingsState,
 };
 use crate::ddm::wire::PowerAction;
+use crate::desktop_entries::{builtin_apps, AppCategory, ResolvedApp};
 use crate::draw::{mix, BlurScratch, Canvas, Rect};
 use crate::icons::{self, Icon};
 use crate::netmgr::NetStatus;
-use crate::desktop_entries::{builtin_apps, AppCategory, ResolvedApp};
 use crate::shell::{now_local, session_identity};
 use crate::text::{Face, TextRenderer};
 use crate::theme::Theme;
@@ -1364,7 +1364,11 @@ impl StartScreenState {
                     if active { 0.9 } else { 0.6 },
                     1,
                 );
-                if active { 0xffffff } else { theme.text }
+                if active {
+                    0xffffff
+                } else {
+                    theme.text
+                }
             };
             text.draw_centered(
                 canvas,
@@ -1959,8 +1963,7 @@ impl StartScreenState {
                 let ry = y + 38 + slot as i32 * 38;
                 let r = Rect::new(right_x, ry, col_w, 34);
                 let target = StartHit::SearchSetting(slot);
-                let row_fg =
-                    ui::list_item_bg(canvas, theme, r, self.hover == Some(target), false);
+                let row_fg = ui::list_item_bg(canvas, theme, r, self.hover == Some(target), false);
                 let badge = Rect::new(r.x + 6, r.y + 7, 72, 20);
                 canvas.rounded_rect(badge, if is_win98 { 0 } else { 3 }, theme.accent_soft, 1.0);
                 text.draw_centered(
@@ -2343,7 +2346,14 @@ impl StartScreenState {
                 let hov_m = self.hover == Some(StartHit::AudioTileMute);
                 let bar_rad = if theme.is_win98() { 0 } else { 4 };
                 if theme.is_win98() {
-                    canvas.fill(mute_r, if hov_m { theme.panel_hover } else { theme.panel });
+                    canvas.fill(
+                        mute_r,
+                        if hov_m {
+                            theme.panel_hover
+                        } else {
+                            theme.panel
+                        },
+                    );
                     if cfg.sound_muted {
                         ui::sunken_bevel(canvas, theme, mute_r);
                     } else {
@@ -2682,7 +2692,11 @@ impl StartScreenState {
                 } else if self.hover == Some(target) {
                     canvas.rounded_rect(r, ctrl_r, theme.panel_hover, 1.0);
                 }
-                if active { theme.text } else { theme.text_dim }
+                if active {
+                    theme.text
+                } else {
+                    theme.text_dim
+                }
             };
             icons::draw(canvas, *icon, r.x + 10, r.y + (r.h - 18) / 2, 18, None);
             text.draw(
@@ -2963,7 +2977,11 @@ impl StartScreenState {
                 } else if active {
                     canvas.rounded_rect(row, theme.radius_control(), theme.accent_soft, 1.0);
                 }
-                if active { theme.accent } else { theme.text }
+                if active {
+                    theme.accent
+                } else {
+                    theme.text
+                }
             };
             text.draw(
                 canvas,
@@ -3026,7 +3044,7 @@ impl StartScreenState {
         );
         text.draw(
             canvas,
-            "将通过 systemg PID 1 依次停止服务、清理挂载并安全断电。",
+            "将通过 systemd PID 1 依次停止服务、清理挂载并安全断电。",
             (card.x + 24) as f32,
             (card.y + title_y + 28) as f32,
             11.5,
@@ -3146,7 +3164,13 @@ fn draw_xj380_card(
     }
     let ctrl_r = theme.radius_control();
     if theme.is_vortexglass() {
-        canvas.rounded_drop_shadow(rect, ctrl_r, if hovered { 8 } else { 4 }, 2, if hovered { 0.34 } else { 0.20 });
+        canvas.rounded_drop_shadow(
+            rect,
+            ctrl_r,
+            if hovered { 8 } else { 4 },
+            2,
+            if hovered { 0.34 } else { 0.20 },
+        );
         let base = if theme.is_dark() {
             mix(0x162436, accent, if hovered { 0.26 } else { 0.14 })
         } else {
@@ -3174,7 +3198,11 @@ fn draw_xj380_card(
         canvas.rounded_border(
             rect,
             ctrl_r,
-            if hovered { theme.aero_hover_border() } else { theme.panel_border },
+            if hovered {
+                theme.aero_hover_border()
+            } else {
+                theme.panel_border
+            },
             if hovered { 0.96 } else { 0.72 },
             1,
         );
@@ -3351,7 +3379,11 @@ pub fn build_start_backdrop(
         c.fill_alpha(
             bounds,
             scrim,
-            if config.mode == ThemeMode::Dark { 0.56 } else { 0.62 },
+            if config.mode == ThemeMode::Dark {
+                0.56
+            } else {
+                0.62
+            },
         );
         crate::vortex::blit_aero_sheen(&mut c, bounds, 0, 0, None, 0.35);
         return c.pixels()[..len].to_vec();

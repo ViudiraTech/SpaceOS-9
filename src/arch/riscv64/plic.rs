@@ -227,6 +227,33 @@ pub fn release(source: u32) -> Result<(), IrqError> {
     irq::unregister(source)
 }
 
+/// Register a shared PLIC interrupt (e.g. PCI INTx).
+pub fn request_shared(source: u32, handler: Handler, token: usize) -> Result<(), IrqError> {
+    let _ = current_context()?;
+    if source == 0 || source as usize >= SOURCE_COUNT.load(Ordering::Relaxed) {
+        return Err(IrqError::Invalid);
+    }
+    let first = irq::register_shared(source, handler, token)?;
+    if first {
+        set_priority(source, 1)?;
+        if let Err(error) = set_mask(source, false) {
+            let _ = irq::unregister_shared(source, token);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Release a shared PLIC interrupt; masks the source only when the last sharer leaves.
+pub fn release_shared(source: u32, token: usize) -> Result<(), IrqError> {
+    let last = irq::unregister_shared(source, token)?;
+    if last {
+        set_mask(source, true)?;
+        set_priority(source, 0)?;
+    }
+    Ok(())
+}
+
 pub fn claim(context: usize) -> u32 {
     if !ready() || !valid_context(context, PLIC_SIZE.load(Ordering::Relaxed)) {
         return 0;

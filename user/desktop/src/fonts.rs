@@ -170,8 +170,7 @@ pub fn scan(sysroot: &Path) -> Vec<Family> {
                 if entry.bold.is_none() {
                     entry.bold = Some(reference);
                 }
-            } else if entry.regular.index != reference.index
-                || entry.regular.path != reference.path
+            } else if entry.regular.index != reference.index || entry.regular.path != reference.path
             {
                 // keep the first regular face discovered
             }
@@ -224,8 +223,14 @@ mod tests {
                 bold: None,
             },
         ];
-        assert_eq!(resolve(&families, "dejavu sans").unwrap().name, "DejaVu Sans");
-        assert_eq!(resolve(&families, "CJK SC").unwrap().name, "Noto Sans CJK SC");
+        assert_eq!(
+            resolve(&families, "dejavu sans").unwrap().name,
+            "DejaVu Sans"
+        );
+        assert_eq!(
+            resolve(&families, "CJK SC").unwrap().name,
+            "Noto Sans CJK SC"
+        );
         assert!(resolve(&families, "  ").is_none());
         assert!(resolve(&families, "Comic").is_none());
     }

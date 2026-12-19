@@ -23,23 +23,36 @@ pub fn mknodat(dirfd: i32, pointer: u64, mode: u32, rdev: u64) -> i64 {
         let path = path_at(dirfd, pointer)?;
         let (parent, name) = vfs::split_parent_name(&path).ok_or(VfsError::InvalidArgument)?;
         let (parent, _) = vfs::lookup_abs(&parent, true)?;
-        match mode & vfs::abi::S_IFMT {
+        if parent.lookup(&name).is_ok() {
+            return Err(VfsError::AlreadyExists);
+        }
+        if vfs::path_read_only(&path) {
+            return Err(VfsError::ReadOnlyFs);
+        }
+        let perm = mode & 0o7777 & !vfs::current_umask();
+        let created = match mode & vfs::abi::S_IFMT {
             vfs::abi::S_IFCHR | vfs::abi::S_IFBLK => {
+                // Linux vfs_mknod(): device nodes need CAP_MKNOD.
+                if !crate::sched::cap::current_capable(crate::sched::cap::CAP_MKNOD) {
+                    return Err(VfsError::NotPermitted);
+                }
                 let kind = if mode & vfs::abi::S_IFMT == vfs::abi::S_IFCHR {
                     InodeKind::CharDevice
                 } else {
                     InodeKind::BlockDevice
                 };
-                let node = crate::device::alias(rdev, kind, mode)?;
-                parent.insert_node(&name, node)?;
+                // The filesystem stores type + rdev; opening the node is
+                // routed to the owning driver by the VFS.
+                parent.mknod_device(&name, kind, perm, rdev)?
             }
-            0 | vfs::abi::S_IFREG => {
-                parent.create(&name, InodeKind::Regular, mode & 0o7777)?;
-            }
-            vfs::abi::S_IFIFO => {
-                parent.create(&name, InodeKind::Fifo, mode & 0o7777)?;
-            }
-            _ => return Err(VfsError::NotSupported),
+            0 | vfs::abi::S_IFREG => parent.create(&name, InodeKind::Regular, perm)?,
+            vfs::abi::S_IFIFO => parent.create(&name, InodeKind::Fifo, perm)?,
+            vfs::abi::S_IFSOCK => parent.create(&name, InodeKind::Socket, perm)?,
+            _ => return Err(VfsError::InvalidArgument),
+        };
+        if let Some(task) = crate::sched::current() {
+            let cred = task.credentials();
+            let _ = created.chown(cred.fsuid, cred.fsgid);
         }
         Ok(())
     })())
@@ -49,13 +62,17 @@ pub fn fchmod(fd: i32, mode: u32) -> i64 {
 }
 pub fn fchmodat(dirfd: i32, pointer: u64, mode: u32, flags: u32) -> i64 {
     result((|| {
-        if flags & !vfs::abi::AT_SYMLINK_NOFOLLOW != 0 {
+        if flags & !(vfs::abi::AT_SYMLINK_NOFOLLOW | vfs::abi::AT_EMPTY_PATH) != 0 {
             return Err(VfsError::InvalidArgument);
         }
-        let path = path_at(dirfd, pointer)?;
-        vfs::lookup_abs(&path, flags & vfs::abi::AT_SYMLINK_NOFOLLOW == 0)?
-            .0
-            .chmod(mode)
+        super::fsops::resolve(
+            dirfd,
+            pointer,
+            flags & vfs::abi::AT_EMPTY_PATH != 0,
+            flags & vfs::abi::AT_SYMLINK_NOFOLLOW == 0,
+        )?
+        .0
+        .chmod(mode)
     })())
 }
 pub fn fchown(fd: i32, uid: u32, gid: u32) -> i64 {
@@ -69,11 +86,15 @@ pub fn fchown(fd: i32, uid: u32, gid: u32) -> i64 {
 }
 pub fn fchownat(dirfd: i32, pointer: u64, uid: u32, gid: u32, flags: u32) -> i64 {
     result((|| {
-        if flags & !vfs::abi::AT_SYMLINK_NOFOLLOW != 0 {
+        if flags & !(vfs::abi::AT_SYMLINK_NOFOLLOW | vfs::abi::AT_EMPTY_PATH) != 0 {
             return Err(VfsError::InvalidArgument);
         }
-        let path = path_at(dirfd, pointer)?;
-        let inode = vfs::lookup_abs(&path, flags & vfs::abi::AT_SYMLINK_NOFOLLOW == 0)?.0;
+        let (inode, _) = super::fsops::resolve(
+            dirfd,
+            pointer,
+            flags & vfs::abi::AT_EMPTY_PATH != 0,
+            flags & vfs::abi::AT_SYMLINK_NOFOLLOW == 0,
+        )?;
         let stat = inode.metadata()?;
         inode.chown(
             if uid == u32::MAX { stat.uid } else { uid },
