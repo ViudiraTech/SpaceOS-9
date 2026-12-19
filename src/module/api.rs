@@ -311,6 +311,14 @@ pub static EXPORTS: &[Export] = &[
     export!("spk_mutex_lock", crate::hal::sync::spk_mutex_lock),
     export!("spk_mutex_unlock", crate::hal::sync::spk_mutex_unlock),
     export!(
+        "spk_nouveau_register",
+        crate::module::nouveau::spk_nouveau_register
+    ),
+    export!(
+        "spk_nouveau_unregister",
+        crate::module::nouveau::spk_nouveau_unregister
+    ),
+    export!(
         "spk_wait_for_completion_timeout",
         crate::hal::sync::spk_wait_for_completion_timeout
     ),

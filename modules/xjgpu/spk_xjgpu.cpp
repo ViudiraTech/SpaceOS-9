@@ -40,6 +40,7 @@
 #include "nvidia/boot.h"
 #include "nvidia/compute_pixels.h"
 #include "nvidia/copy_backend.h"
+#include "nvidia/nouveau_hw.h"
 #include "nvidia/probe.h"
 #include "svga/vmware_backend.h"
 #include "svga/vmware_svga.h"
@@ -1613,6 +1614,14 @@ bool probe_nvidia()
         if (!g_state.name) g_state.name = "XJ380m-gpu NVIDIA GSP";
         g_state.mode_width  = g_fbc.horizontal_resolution;
         g_state.mode_height = g_fbc.vertical_resolution;
+        GpuPciDevice              nv_pci{};
+        gpu::nvidia::GspSession  *nv_session = nullptr;
+        gpu::nvidia::BootRegisters nv_io{};
+        if (gpu::nvidia::get_active_gsp(nv_pci, nv_session, nv_io))
+        {
+            gpu::nvidia::nouveau_hw_register(nv_pci, *nv_session, nv_io,
+                                             g_state.mode_width, g_state.mode_height);
+        }
         return true;
     }
     ready.renderer->stop();
@@ -1633,6 +1642,8 @@ void cleanup_all()
         spk_msleep(10);
 
     release_scanout_surface();
+
+    gpu::nvidia::nouveau_hw_unregister();
 
     if (g_state.has_driver && g_state.driver_ops.single.quiesce)
         g_state.driver_ops.single.quiesce(g_state.driver_ctx);

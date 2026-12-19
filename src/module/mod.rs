@@ -17,6 +17,7 @@
 pub mod api;
 mod elf;
 pub mod hw;
+pub mod nouveau;
 #[cfg(feature = "boot-self-test")]
 pub mod self_test;
 mod sysfs;

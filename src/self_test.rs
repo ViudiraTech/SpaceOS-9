@@ -89,6 +89,7 @@ pub fn spawn_late() {
             crate::net::nat::self_test();
             crate::net::wireless::self_test();
             let gpu_status = crate::drm::virtio::self_test::run();
+            crate::drm::nouveau::self_test::run();
             let drm_status = crate::drm::self_test::run();
             #[cfg(all(feature = "sound", feature = "sound-dummy"))]
             let sound_status = crate::sound::self_test::run_late();

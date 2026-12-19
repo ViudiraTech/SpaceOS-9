@@ -355,11 +355,17 @@ test-drm-abi:
 	build/drm-abi-probe > build/drm-abi-probe.out
 	python3 tools/check_drm_abi.py build/drm-abi-probe.out
 
+test-nouveau-abi:
+	mkdir -p build
+	gcc tools/nouveau_abi_probe.c -o build/nouveau-abi-probe
+	build/nouveau-abi-probe > build/nouveau-abi-probe.out
+	python3 tools/check_nouveau_abi.py build/nouveau-abi-probe.out
+
 # Boot a release kernel with spbench as PID 1 and print BENCH results.
 bench:
 	python3 tools/bench.py --arch $(ARCH) --cpus $(CPUS)
 
-test-host: test-sched-model test-subsystem-model test-drm-abi
+test-host: test-sched-model test-subsystem-model test-drm-abi test-nouveau-abi
 
 test-single: iso
 	python3 tools/check_no_simd.py $(ARCH) $(KERNEL)

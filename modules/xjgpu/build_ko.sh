@@ -79,6 +79,7 @@ nvidia/firmware.cpp
 nvidia/gr_channel.cpp
 nvidia/gr_probe.cpp
 nvidia/gsp_queue.cpp
+nvidia/nouveau_hw.cpp
 nvidia/probe.cpp
 nvidia/scanout.cpp
 svga/svga_command.cpp

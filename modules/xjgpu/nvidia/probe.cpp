@@ -13,6 +13,8 @@ namespace gpu::nvidia {
 namespace {
 GpuPciDevice candidate;
 GspSession session;
+BootRegisters active_registers;
+bool gsp_active;
 NvidiaCopyBackend renderer;
 Scanout output;
 GopBarBinding hybrid_gop;
@@ -132,6 +134,8 @@ void start_copy(const BootRegisters &registers, bool copy_mappable)
         return;
     }
     BootResult graphics{};
+    active_registers = registers;
+    gsp_active = session.can_submit();
     session.hybrid_gop = hybrid_gop;
     const CopyProbeResult copy = install_renderer
                                ? renderer.initialize(registers, session, &graphics, output)
@@ -522,6 +526,16 @@ G2DStatus take_renderer(ReadyRenderer &ready)
     if (!__atomic_load_n(&startup_finished, __ATOMIC_ACQUIRE)) return G2D_PENDING;
     ready = prepared;
     return ready.renderer ? G2D_OK : G2D_UNSUPPORTED;
+}
+
+bool get_active_gsp(GpuPciDevice &pci, GspSession *&out_session, BootRegisters &io)
+{
+    if (!__atomic_load_n(&startup_finished, __ATOMIC_ACQUIRE) || !gsp_active || !session.can_submit())
+        return false;
+    pci         = candidate;
+    out_session = &session;
+    io          = active_registers;
+    return true;
 }
 
 bool start_display_restart()

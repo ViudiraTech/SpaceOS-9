@@ -31,6 +31,7 @@ pub mod file;
 pub mod gem;
 pub mod ioctl;
 pub mod kms;
+pub mod nouveau;
 #[cfg(feature = "boot-self-test")]
 pub mod self_test;
 pub mod syncobj;
