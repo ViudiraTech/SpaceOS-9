@@ -161,7 +161,7 @@ export SPK_REPO_KEY
 export SPK_REPO_PUBLIC
 export SPK_SECURITY
 
-.PHONY: bench desktop desktop-iso desktop-spui desktop-store desktop-askpass desktop-spime desktop-browser musl-sysroot desktop-rootfs desktop-run release-try all all-packages kernel modules iso rootfs-image busybox run debug test test-single test-modules test-host test-sched-model test-subsystem-model test-drm-abi check fmt menuconfig defconfig olddefconfig deps limine clean help packages repo image p5-isos
+.PHONY: bench desktop desktop-iso desktop-spui desktop-store desktop-askpass desktop-spime desktop-browser musl-sysroot desktop-rootfs desktop-run release-try all all-packages kernel modules iso rootfs-image busybox run debug test test-single test-modules test-host test-sched-model test-subsystem-model test-futex-model test-drm-abi check fmt menuconfig defconfig olddefconfig deps limine clean help packages repo image p5-isos
 all: release-try
 
 # Packaging needs the musl target, BusyBox/musl sources and a CA bundle.
@@ -349,6 +349,11 @@ test-subsystem-model:
 	rustc --edition=2024 --test tools/subsystem_model_test.rs -o build/subsystem-model-test
 	build/subsystem-model-test
 
+test-futex-model:
+	mkdir -p build
+	rustc --edition=2024 --test tools/futex_model_test.rs -o build/futex-model-test
+	build/futex-model-test
+
 test-drm-abi:
 	mkdir -p build
 	gcc tools/drm_abi_probe.c -o build/drm-abi-probe
@@ -365,7 +370,7 @@ test-nouveau-abi:
 bench:
 	python3 tools/bench.py --arch $(ARCH) --cpus $(CPUS)
 
-test-host: test-sched-model test-subsystem-model test-drm-abi test-nouveau-abi
+test-host: test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi
 
 test-single: iso
 	python3 tools/check_no_simd.py $(ARCH) $(KERNEL)

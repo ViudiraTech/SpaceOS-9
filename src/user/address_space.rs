@@ -1055,6 +1055,46 @@ impl UserAddressSpace {
         self.copy_pages(address, src.as_ptr() as *mut u8, src.len(), true)
     }
 
+    /// Atomically replace the aligned `u32` at `address` with `update(old)`
+    /// and return the old value. The update runs on the HHDM alias of the
+    /// resident frame, so it is atomic with respect to user threads on other
+    /// CPUs that access the same physical page.
+    pub fn atomic_update_u32(
+        &mut self,
+        address: u64,
+        mut update: impl FnMut(u32) -> u32,
+    ) -> Result<u32, VfsError> {
+        if address & 3 != 0 {
+            return Err(VfsError::InvalidArgument);
+        }
+        self.ensure_writable(address, 4)?;
+        self.validate(address, 4, true)?;
+        let m = self
+            .mapped_frames
+            .get(&(address & !4095))
+            .ok_or(VfsError::Fault)?;
+        // SAFETY: the frame is retained by this locked address space, the
+        // address is 4-byte aligned so the word lies inside one page, and
+        // user threads only ever touch it through atomic-compatible accesses.
+        let word = unsafe {
+            core::sync::atomic::AtomicU32::from_ptr(
+                (m.kernel as *mut u8).add(address as usize & 4095) as *mut u32,
+            )
+        };
+        let mut old = word.load(core::sync::atomic::Ordering::Relaxed);
+        loop {
+            match word.compare_exchange_weak(
+                old,
+                update(old),
+                core::sync::atomic::Ordering::SeqCst,
+                core::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(previous) => return Ok(previous),
+                Err(current) => old = current,
+            }
+        }
+    }
+
     /// Loader-only initialization through HHDM, without making RX mappings writable.
     pub fn initialize(&self, address: u64, src: &[u8]) -> Result<(), VfsError> {
         if !Self::valid_range(address, src.len()) {
