@@ -4,7 +4,7 @@
  *       Targeted readiness wakeups for poll, select, epoll and blocking I/O
  *
  *       2026/10/31 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

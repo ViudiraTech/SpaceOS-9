@@ -2,7 +2,7 @@
 #       tools/build_userland.sh
 #       Build splibc and the static SpaceOS-9 userland
 #       2026/10/25 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 set -eu
 
 CC=${CC:-clang}

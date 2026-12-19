@@ -4,7 +4,7 @@
  *       Creative Sound Blaster 16 ISA driver
  *
  *       2026/11/11 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  * Programming follows Creative's SB16 DSP documentation (reset handshake,
  * 0x41/0x42 sample-rate commands with high byte first, B6/BE auto-init

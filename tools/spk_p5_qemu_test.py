@@ -4,7 +4,7 @@
 #       P5 offline-repository and ISO verification matrix
 #
 #       2026/11/23 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 """Boot the P5 image, verify the embedded repo and run offline transactions."""

@@ -4,7 +4,7 @@
  *       Boot self-test for the Linux-ABI nouveau DRM stack
  *
  *       2026/12/18 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

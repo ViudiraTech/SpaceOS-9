@@ -1,0 +1,11 @@
+SpaceOS-9
+Copyright (C) 2026 ViudiraTech.
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+"SpaceOS", "SpaceOS-9", "SpaceKernel", "SPK" and the SpaceOS logo are
+trademarks of ViudiraTech and are not licensed under the Apache License.
+
+Third-party components keep their own licenses and notices, including
+modules/xjgpu (see modules/xjgpu/LICENSE and NOTICE files) and the fonts
+and packages under packages/ (see their LICENSE/COPYRIGHT files).

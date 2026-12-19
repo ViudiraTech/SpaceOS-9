@@ -698,7 +698,7 @@ app.use("/spaceos/repo", express.static("/data/spaceos/repo", {
   - `index.json`：sha256 `22771ac7c32ec83eecbe5a0ee7d0bb9647b553f734d5a78563a28868e8385d07`
   - `index.json.sig`：sha256 `94c70a9bc082eddf2c1384a2db2cb407e0d3be6216a0833436b44a93cbd05b2e`
   - `/bin/sh`、`/lib/libc.musl-x86_64.so.1` 改为符号链接；解包体积 10.20 MiB → 8.48 MiB
-  - license：`LicenseRef-Proprietary AND GPL-2.0-only AND MIT AND MPL-2.0`；包内新增 `/usr/share/doc/base/THIRD_PARTY_NOTICES.md`
+  - license：`Apache-2.0 AND GPL-2.0-only AND MIT AND MPL-2.0`；包内新增 `/usr/share/doc/base/THIRD_PARTY_NOTICES.md`
   - 旧 `base-1.0.0-1` 已从生产仓库删除；`SOURCE_DATE_EPOCH=1764000000`
 
 - 2026-11-21：`base 1.0.0-3` 修正 spk 属主/setuid 安装；生产索引替换 1.0.0-2。

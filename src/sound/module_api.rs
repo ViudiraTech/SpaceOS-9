@@ -4,7 +4,7 @@
  *       Linux-shaped snd_* C ABI exported to loadable sound drivers
  *
  *       2026/11/10 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

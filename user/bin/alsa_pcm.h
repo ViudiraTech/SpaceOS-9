@@ -3,7 +3,7 @@
  *       Minimal Linux ALSA PCM UAPI subset for SpaceOS-9 userland
  *
  *       2026/11/11 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 #ifndef SPACEOS_ALSA_PCM_H
 #define SPACEOS_ALSA_PCM_H

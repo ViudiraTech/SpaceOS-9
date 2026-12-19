@@ -2,7 +2,7 @@
  *       user/test/include/test_syscall.h
  *       Minimal freestanding Linux x86_64 syscall surface for kernel tests
  *       2026/10/25 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 #ifndef SPACEOS_TEST_SYSCALL_H

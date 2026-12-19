@@ -3,7 +3,7 @@
 #       Shared SPUI 4.0 X11, canvas, typography, theme and immediate-mode UI toolkit
 #
 #       2026/11/14 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 [package]
@@ -11,7 +11,7 @@ name = "spui_ui"
 version = "4.0.0"
 edition = "2021"
 description = "Shared SPUI windowing, Canvas, TTF text, SVG/PNG/JPEG, Theme and UI toolkit"
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 
 [dependencies]
 spime = { path = "../spime" }

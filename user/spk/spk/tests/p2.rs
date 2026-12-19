@@ -3,7 +3,7 @@
 //       P2: holds, multi-repo, transaction plans, conflict boundaries
 //
 //       2026/11/21 By JiTianYu391
-//       Copyright (C) 2026 ViudiraTech.
+//       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 //
 
 use std::fs;

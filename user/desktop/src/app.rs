@@ -4,7 +4,7 @@
  *       Application window lifecycle, 8-edge resize, SHM present and uxconfd live sync
  *
  *       2026/10/30 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

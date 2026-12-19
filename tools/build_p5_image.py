@@ -4,7 +4,7 @@
 #       Build the P5 ext4 rootfs, FAT32 ISO rootfs and local-repo layout
 #
 #       2026/11/23 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 """Create a reproducible P5 root filesystem and signed local repository."""

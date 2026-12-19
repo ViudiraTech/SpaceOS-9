@@ -3,7 +3,7 @@
  *       Verify script sandbox denials from inside an .INSTALL script
  *
  *       2026/11/22 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 #include "test_syscall.h"

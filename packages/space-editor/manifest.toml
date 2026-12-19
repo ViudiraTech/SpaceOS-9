@@ -3,7 +3,7 @@
 #       SpaceEditor: WYSIWYG paginated word processor for SpaceOS-9
 #
 #       2026/11/22 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 name = "space-editor"
@@ -14,7 +14,7 @@ arch = "x86_64"
 abi = "spaceos-1"
 summary = "SpaceEditor：所见即所得 A4 分页文档编辑器"
 description = "基于 SPUI 4.0 构建的原生所见即所得文字处理软件。支持 A4/Letter 分页排版、标题大纲、丰富字体与配色、原生表格与图片嵌入，并支持与主流办公套件互通的 .docx（OOXML）以及 Markdown、HTML 与纯文本格式。"
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 url = "https://github.com/ViudiraTech/SpaceOS-9"
 packager = "SpaceOS Build <build@spaceos>"
 build_date = 0

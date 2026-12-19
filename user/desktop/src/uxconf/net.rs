@@ -4,7 +4,7 @@
  *       NetworkManager core: NETLINK_ROUTE, RFC 2131 DHCPv4 T1/T2 engine, keyfiles & IPC
  *
  *       2026/11/06 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

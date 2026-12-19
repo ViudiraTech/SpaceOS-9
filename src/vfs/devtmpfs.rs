@@ -2,7 +2,7 @@
  *       src/vfs/devtmpfs.rs
  *       Shared kernel-populated mutable device filesystem
  *       2026/10/24 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 use super::{FileSystem, Inode, StatFs, VfsError};
 use alloc::sync::Arc;

@@ -7,7 +7,7 @@
 - `spk`, `spk-sandbox`, `systemg`
 - Copyright (C) 2026 ViudiraTech.
 - Source-available; this repository does not grant an open-source license.
-- License identifier: `LicenseRef-Proprietary`.
+- License identifier: `Apache-2.0`.
 
 ## BusyBox 1.36.1
 

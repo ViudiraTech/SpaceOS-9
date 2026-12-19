@@ -707,7 +707,7 @@ doas spk install foo
 
 - `license` 使用 SPDX 表达式。
 - 包含第三方二进制时，增加 `THIRD_PARTY_NOTICES.md` 并在描述中说明。
-- 不要把 GPL/MPL 组件标成单一 Proprietary；参考 `packages/base` 的写法。
+- 不要把 GPL/MPL 组件只标成 Apache-2.0；参考 `packages/base` 的写法。
 
 ### 10.3 路径
 

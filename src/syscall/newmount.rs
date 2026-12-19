@@ -2,7 +2,7 @@
  *       src/syscall/newmount.rs
  *       Linux file-descriptor based mount API
  *       2026/12/18 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 //! `fsopen(2)`, `fsconfig(2)`, `fsmount(2)`, `fspick(2)`, `move_mount(2)`,

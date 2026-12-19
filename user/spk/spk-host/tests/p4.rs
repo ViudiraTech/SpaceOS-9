@@ -3,7 +3,7 @@
 //       Dual-signature index format (rotation support, not enabled in production)
 //
 //       2026/11/23 By JiTianYu391
-//       Copyright (C) 2026 ViudiraTech.
+//       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 //
 
 use std::collections::{BTreeMap, BTreeSet};

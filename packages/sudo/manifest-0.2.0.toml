@@ -3,7 +3,7 @@
 #       SpaceOS-9 setuid sudo / doas
 #
 #       2026/11/21 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 name = "sudo"
@@ -14,7 +14,7 @@ arch = "x86_64"
 abi = "spaceos-1"
 summary = "SpaceOS-9 sudo and doas"
 description = "Setuid sudo/doas with shadow authentication, tickets, sudoers/doas.conf, lecture and audit."
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 url = "https://github.com/ViudiraTech/SpaceOS-9"
 packager = "SpaceOS Build <build@spaceos>"
 build_date = 0

@@ -4,7 +4,7 @@
  *       IPv6 protocol family (RFC 8200 / RFC 4861 / RFC 4443)
  *
  *       2026/11/6 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

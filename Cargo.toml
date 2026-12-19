@@ -3,13 +3,14 @@
 #       Kernel package, dependencies and build profiles
 #
 #       2026/9/30 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 [package]
 name = "spacekernel"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 
 [features]
 boot-self-test = []

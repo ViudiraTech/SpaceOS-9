@@ -4,7 +4,7 @@
 #       Build spbench into a FAT32 rootfs, boot it as PID 1 and collect results
 #
 #       2026/11/15 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 """Run the SpaceOS-9 Linux-ABI benchmark under QEMU.

@@ -3,7 +3,7 @@
 #       Reproducibly build the SpaceOS base, hello and sudo packages
 #
 #       2026/11/23 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)

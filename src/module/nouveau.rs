@@ -4,7 +4,7 @@
  *       C ABI bridge letting loadable GPU modules register a nouveau backend
  *
  *       2026/12/18 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

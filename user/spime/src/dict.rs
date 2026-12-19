@@ -5,7 +5,7 @@
  *       `spime.lm` (`SPIMELM` v1) with safe bounds checking and offline fallback.
  *
  *       2026/11/20 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

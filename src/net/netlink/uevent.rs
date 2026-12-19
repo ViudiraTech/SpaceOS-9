@@ -4,7 +4,7 @@
  *       NETLINK_KOBJECT_UEVENT: kernel device events on multicast group 1
  *
  *       2026/11/6 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

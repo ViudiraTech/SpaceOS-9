@@ -2,7 +2,7 @@
  *       src/user/elf_format.rs
  *       Bounds-checked ELF64 parsing and immutable load planning
  *       2026/10/24 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 //! Pure parsing: no pointer casts, allocation of physical pages or mutations.

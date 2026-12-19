@@ -4,7 +4,7 @@
  *       SSE2 streaming acceleration and bulk memory operations for fbcon
  *
  *       2026/10/11 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

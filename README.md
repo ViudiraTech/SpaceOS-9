@@ -56,15 +56,13 @@ make release-try           # 生成 build/spacekernel-release-try.iso 与 rootfs
 
 `make test` 的 x86_64 项使用 VirtIO GPU/Venus 设备；如果宿主机没有 `/dev/dri/renderD128`，可用 `tools/qemu_test.py --gpu 2d` 运行无 3D 的显示链路测试。
 
-## 使用与授权
+## 许可证
 
-**Copyright (C) 2026 ViudiraTech. All rights reserved.**
+SpaceOS-9 以 [Apache License 2.0](LICENSE) 开源。欢迎 fork、修改、分发，也欢迎提交 Pull Request；提交的贡献默认按同一许可证授权（见 Apache-2.0 第 5 条）。
 
-本仓库为公开源码仓库，用于开发、构建、验证与安全审计。仓库未附带开源许可证；公开可见不代表授予复制、修改、分发、再许可或商业使用的权利。
+SpaceOS、SpaceOS-9、SpaceKernel、SPK 名称与 Logo 归 ViudiraTech 所有，Apache-2.0 不授予商标使用权（见第 6 条）。第三方组件（包括构建时获取的 Limine、musl、BusyBox 等，以及 `modules/xjgpu`、`packages/` 下的字体等）遵循各自许可证；本仓库不包含 Limine、musl、BusyBox 的源码或二进制。
 
-SpaceOS、SpaceOS-9、SpaceKernel、SPK 名称与 Logo 归 ViudiraTech 所有。第三方组件（包括构建时获取的 Limine、musl、BusyBox 等）遵循各自许可证；本仓库不包含这些第三方源码或二进制。
-
-如需合作、商用授权或安全报告，请通过项目维护者的私有渠道联系。
+安全问题请通过项目维护者的私有渠道报告。
 
 ## 文档
 
@@ -77,4 +75,4 @@ SpaceOS、SpaceOS-9、SpaceKernel、SPK 名称与 Logo 归 ViudiraTech 所有。
 
 ---
 
-Copyright (C) 2026 ViudiraTech. All rights reserved.
+Copyright (C) 2026 ViudiraTech. Licensed under the Apache License 2.0.

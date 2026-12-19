@@ -2,7 +2,7 @@
  *       src/vfs/pseudofs.rs
  *       securityfs, pstore and bpf pseudo filesystems
  *       2026/12/18 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 //! Small kernel-API filesystems that Linux user space mounts at boot:

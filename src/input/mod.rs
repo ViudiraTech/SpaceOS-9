@@ -4,7 +4,7 @@
  *       Linux input core and evdev character devices
  *
  *       2026/10/30 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

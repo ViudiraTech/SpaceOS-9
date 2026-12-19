@@ -3,7 +3,7 @@
 #       SpaceOS-9 base meta package
 #
 #       2026/11/21 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 name = "base"
@@ -14,7 +14,7 @@ arch = "x86_64"
 abi = "spaceos-1"
 summary = "SpaceOS-9 base meta package"
 description = "Depends on base-core; desktop images satisfy base-core with spk-runtime instead of installing the P5 minimal userland."
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 url = "https://github.com/ViudiraTech/SpaceOS-9"
 packager = "SpaceOS Build <build@spaceos>"
 build_date = 0

@@ -4,7 +4,7 @@
  *       Linux FUSE v7.31 ABI (/dev/fuse character device and FuseFs filesystem)
  *
  *       2026/12/18 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

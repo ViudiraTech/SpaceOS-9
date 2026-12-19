@@ -3,7 +3,7 @@
 //       P0 integration tests: pack, index, sign, verify, tamper and safety
 //
 //       2026/11/20 By JiTianYu391
-//       Copyright (C) 2026 ViudiraTech.
+//       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 //
 
 use std::fs;
@@ -31,7 +31,7 @@ arch = "{arch}"
 abi = "spaceos-1"
 summary = "{name} package"
 description = "P0 integration test package"
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 url = "https://github.com/ViudiraTech/SpaceKernel"
 packager = "SpaceOS Build <build@spaceos>"
 build_date = 0

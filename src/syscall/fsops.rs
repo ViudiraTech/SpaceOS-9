@@ -2,7 +2,7 @@
  *       src/syscall/fsops.rs
  *       copy_file_range(2) and name_to_handle_at(2)
  *       2026/12/18 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 use crate::{

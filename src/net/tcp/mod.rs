@@ -5,7 +5,7 @@
  *       Timestamps, RFC 2018 SACK, and Reno / CUBIC / BBR congestion control
  *
  *       2026/11/6 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

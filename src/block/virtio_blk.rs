@@ -4,7 +4,7 @@
  *       Modern VirtIO 1.0 PCI block device driver with split virtqueue and IRQ completion
  *
  *       2026/12/18 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

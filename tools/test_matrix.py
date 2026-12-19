@@ -5,7 +5,7 @@
 #       print a summary derived from real exit codes and QEMU result files.
 #
 #       2026/10/25 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 """Run the host model checks and the three-architecture QEMU boot matrix."""

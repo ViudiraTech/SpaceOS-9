@@ -4,7 +4,7 @@
 #       SPUI user session started by DDM after authentication
 #
 #       2026/11/01 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 # DDM has already started Xorg, created the per-user Xauthority file and set

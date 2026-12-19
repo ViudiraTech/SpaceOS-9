@@ -3,7 +3,7 @@
 #       SpaceOS-9 native package manager workspace (spk, spk-host, spk-core)
 #
 #       2026/11/20 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 [workspace]
@@ -13,7 +13,7 @@ members = ["spk-core", "spk-host", "spk"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 repository = "https://github.com/ViudiraTech/SpaceKernel"
 
 [workspace.dependencies]

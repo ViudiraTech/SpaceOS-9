@@ -4,7 +4,7 @@
  *       Line-framed AF_UNIX IPC wire protocol for uxconfd and clients
  *
  *       2026/11/01 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

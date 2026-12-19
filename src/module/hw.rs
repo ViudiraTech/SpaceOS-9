@@ -4,7 +4,7 @@
  *       Hardware C ABI for loadable modules: PCI, DMA, MMIO, IRQ, timers
  *
  *       2026/11/6 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

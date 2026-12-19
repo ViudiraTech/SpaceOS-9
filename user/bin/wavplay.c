@@ -4,7 +4,7 @@
  *       SpaceOS-9 low-latency PCM WAV sound effect player
  *
  *       2026/11/13 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  * Designed specifically for short system sound effects: parses standard RIFF
  * 16-bit PCM WAV headers with zero decoding overhead and writes directly to

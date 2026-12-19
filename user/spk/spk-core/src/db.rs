@@ -3,7 +3,7 @@
 //       Frozen /var/lib/spk state schemas
 //
 //       2026/11/20 By JiTianYu391
-//       Copyright (C) 2026 ViudiraTech.
+//       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 //
 
 //! State-file schemas from plan section 6. P0 freezes the JSON shapes; the

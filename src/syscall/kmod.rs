@@ -4,7 +4,7 @@
  *       init_module(2), finit_module(2) and delete_module(2)
  *
  *       2026/11/6 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

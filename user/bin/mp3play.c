@@ -3,7 +3,7 @@
  *       SpaceOS-9 MP3 music player
  *
  *       2026/11/11 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  * MP3 decoding is provided by minimp3 (CC0, https://github.com/lieff/minimp3).
  * Audio is written through the Linux ALSA PCM ABI implemented by the kernel

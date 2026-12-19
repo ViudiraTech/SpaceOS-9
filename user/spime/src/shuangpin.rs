@@ -5,7 +5,7 @@
  *       Xiaohe (小鹤), Ziranma (自然码), Microsoft (微软), Sogou (搜狗), and ABC (智能ABC).
  *
  *       2026/11/20 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

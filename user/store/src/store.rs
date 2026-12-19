@@ -3,7 +3,7 @@
 //       Space 商店: window, navigation, views and transaction overlays
 //
 //       2026/11/22 By JiTianYu391
-//       Copyright (C) 2026 ViudiraTech.
+//       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 //
 // The store is a pure spk front end: every read goes through `spk ... --json`
 // and every change goes through a queued `spk` transaction. Nothing here
