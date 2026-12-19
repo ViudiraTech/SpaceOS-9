@@ -825,6 +825,10 @@ pub const SYS_PWRITEV2: u64 = 328;
 #[cfg(not(target_arch = "x86_64"))]
 pub const SYS_PWRITEV2: u64 = 287;
 #[cfg(target_arch = "x86_64")]
+pub const SYS_FADVISE64: u64 = 221;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_FADVISE64: u64 = 223;
+#[cfg(target_arch = "x86_64")]
 pub const SYS_READAHEAD: u64 = 187;
 #[cfg(not(target_arch = "x86_64"))]
 pub const SYS_READAHEAD: u64 = 213;
@@ -1007,6 +1011,7 @@ pub const SYS_FSCONFIG: u64 = 431;
 pub const SYS_FSMOUNT: u64 = 432;
 pub const SYS_FSPICK: u64 = 433;
 pub const SYS_MOUNT_SETATTR: u64 = 442;
+pub const SYS_OPEN_TREE_ATTR: u64 = 467;
 
 pub const SYS_SETXATTRAT: u64 = 463;
 

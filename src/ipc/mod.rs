@@ -867,6 +867,56 @@ pub fn sendmsg(fd: u64, message: u64, flags: u64) -> i64 {
     }
 }
 
+/// Send one message built in kernel memory, as `writev(2)` on a socket does:
+/// Linux's `sock_write_iter()` hands the whole iovec to a single
+/// `sock_sendmsg()`, so a datagram socket gets one datagram for all of it.
+pub fn send_buffer(fd: u64, payload: &[u8], flags: u64) -> i64 {
+    if let Some(socket) = netlink::instance(fd) {
+        return match socket.send(&[], payload) {
+            Ok(count) => count as i64,
+            Err(error) => error.to_errno(),
+        };
+    }
+    if let Some(socket) = crate::net::socket::InetSocket::instance(fd) {
+        return match socket.send(payload, None, flags) {
+            Ok(count) => count as i64,
+            Err(error) => error.to_errno(),
+        };
+    }
+    let socket = match socket_inode(fd) {
+        Ok(socket) => socket,
+        Err(error) => return error.to_errno(),
+    };
+    let control = SendControl {
+        descriptors: Vec::new(),
+        credentials: None,
+    };
+    match send_with_control(&socket, None, payload, &control, flags) {
+        Ok(count) => count as i64,
+        Err(error) => error.to_errno(),
+    }
+}
+
+/// Receive one message into kernel memory for `readv(2)` on a socket
+/// (`sock_read_iter()` → one `sock_recvmsg()`); bytes of a datagram beyond
+/// `capacity` are discarded, as for `read(2)`. `None` for netlink sockets,
+/// whose receive path writes user memory directly.
+pub fn recv_buffer(fd: u64, capacity: usize, flags: u64) -> Option<Result<Vec<u8>, VfsError>> {
+    if netlink::instance(fd).is_some() {
+        return None;
+    }
+    if let Some(socket) = crate::net::socket::InetSocket::instance(fd) {
+        return Some(
+            socket
+                .receive(capacity, flags)
+                .map(|received| received.data),
+        );
+    }
+    Some(socket_inode(fd).and_then(|socket| {
+        receive_into(&socket, capacity.min(MAX_IOV_TOTAL), flags).map(|received| received.bytes)
+    }))
+}
+
 pub fn sendto(
     fd: u64,
     buffer: u64,

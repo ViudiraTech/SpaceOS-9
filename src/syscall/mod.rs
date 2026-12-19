@@ -180,6 +180,74 @@ pub fn current_syscall(tid: u64) -> Option<(u64, u64, u64)> {
     })
 }
 
+/// Kernel command line syscall tracing, a debugging aid for finding which
+/// call a userspace error message or hang hides:
+/// `syscall.trace_errno=<n>` logs every call that fails with errno `n`;
+/// `syscall.trace_pid=<pid>` logs every call the process makes (strace-like).
+static TRACE_ERRNO: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
+static TRACE_PID: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
+
+fn trace_setting(slot: &core::sync::atomic::AtomicI64, key: &str) -> i64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut value = slot.load(Relaxed);
+    if value == -1 {
+        value = crate::boot::cmdline()
+            .split_whitespace()
+            .find_map(|arg| arg.strip_prefix(key))
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        slot.store(value, Relaxed);
+    }
+    value
+}
+
+/// With `syscall.trace_pid`, also note entry, so a call that blocks shows.
+fn trace_enter(num: u64) {
+    let pid = trace_setting(&TRACE_PID, "syscall.trace_pid=");
+    if pid <= 0 {
+        return;
+    }
+    if let Some(task) = sched::current() {
+        let stats = task.stats();
+        if stats.tgid == pid as u64 {
+            crate::kinfo!("trace: [{}/{}] enter {}", stats.tgid, stats.tid, num);
+        }
+    }
+}
+
+fn trace_syscall(num: u64, args: [u64; 6], result: i64) {
+    let errno = trace_setting(&TRACE_ERRNO, "syscall.trace_errno=");
+    let pid = trace_setting(&TRACE_PID, "syscall.trace_pid=");
+    if errno <= 0 && pid <= 0 {
+        return;
+    }
+    let Some(task) = sched::current() else {
+        return;
+    };
+    let stats = task.stats();
+    if !((errno > 0 && result == -errno) || (pid > 0 && stats.tgid == pid as u64)) {
+        return;
+    }
+    let len = stats
+        .comm
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(stats.comm.len());
+    let comm = String::from_utf8_lossy(&stats.comm[..len]);
+    crate::kinfo!(
+        "trace: {}[{}/{}] syscall {}({:#x}, {:#x}, {:#x}, {:#x}) = {}",
+        comm,
+        stats.tgid,
+        stats.tid,
+        num,
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        result
+    );
+}
+
 pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
     let slot = sched::current().map_or(0, |task| task.tid() as usize % CURRENT_SLOTS);
     CURRENT_ARG[slot][0].store(arg0, core::sync::atomic::Ordering::Relaxed);
@@ -189,8 +257,10 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         CURRENT_NR[slot].store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
         return result;
     }
+    trace_enter(num);
     let result = dispatch_inner(num, arg0, arg1, arg2, arg3, arg4, arg5);
     CURRENT_NR[slot].store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+    trace_syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5], result);
     // Data transfer announces itself per object. These rarer calls change
     // connection state or signals for tasks this path cannot identify.
     if matches!(
@@ -400,6 +470,9 @@ fn dispatch_inner(
             arg5 as u32,
         ),
         SYS_OPEN_TREE => newmount::open_tree(arg0 as i32, arg1, arg2 as u32),
+        SYS_OPEN_TREE_ATTR => {
+            newmount::open_tree_attr(arg0 as i32, arg1, arg2 as u32, arg3, arg4 as usize)
+        }
         SYS_MOVE_MOUNT => newmount::move_mount(arg0 as i32, arg1, arg2 as i32, arg3, arg4 as u32),
         SYS_FSOPEN => newmount::fsopen(arg0, arg1 as u32),
         SYS_FSCONFIG => newmount::fsconfig(arg0 as i32, arg1 as u32, arg2, arg3, arg4 as i32),
@@ -523,7 +596,8 @@ fn dispatch_inner(
         SYS_PREADV2 => linux::preadv2(arg0 as i32, arg1, arg2, arg3, arg4, arg5 as u32),
         SYS_PWRITEV2 => linux::pwritev2(arg0 as i32, arg1, arg2, arg3, arg4, arg5 as u32),
         SYS_FALLOCATE => linux::fallocate(arg0 as i32, arg1 as u32, arg2 as i64, arg3 as i64),
-        SYS_READAHEAD => 0,
+        SYS_READAHEAD => linux::readahead(arg0 as i32, arg1 as i64, arg2 as usize),
+        SYS_FADVISE64 => linux::fadvise64(arg0 as i32, arg1 as i64, arg2 as i64, arg3 as i32),
         SYS_CLOSE_RANGE => linux::close_range(arg0 as u32, arg1 as u32, arg2 as u32),
         SYS_FACCESSAT2 => sys_faccessat(arg0 as i32, arg1 as *const u8, arg2 as u32, arg3 as u32),
         SYS_CAPGET => linux::capget(arg0, arg1),
@@ -991,10 +1065,41 @@ fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, pos: u64) -> i64 {
     }
 }
 
-fn sys_readv(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
-    if let Err(e) = get_open_file(fd) {
-        return e.to_errno();
+/// Read and validate a user iovec array like Linux `import_iovec()`:
+/// `EINVAL` past `UIO_MAXIOV` or when the total exceeds `ssize_t`, and the
+/// total is clamped to `MAX_RW_COUNT`. Empty vectors are dropped.
+fn read_user_iovecs(
+    iov_ptr: *const IoVec,
+    iovcnt: usize,
+) -> Result<alloc::vec::Vec<(u64, usize)>, i64> {
+    const MAX_RW_COUNT: usize = 0x7fff_f000;
+    if iovcnt > 1024 {
+        return Err(-abi::EINVAL);
     }
+    let mut result = alloc::vec::Vec::with_capacity(iovcnt);
+    let mut total = 0usize;
+    for i in 0..iovcnt {
+        let address = (iov_ptr as u64)
+            .checked_add((i * core::mem::size_of::<IoVec>()) as u64)
+            .ok_or(-abi::EFAULT)?;
+        let iov = uaccess::read_value::<IoVec>(address).map_err(|e| e.to_errno())?;
+        if iov.iov_len > i64::MAX as u64 {
+            return Err(-abi::EINVAL);
+        }
+        let length = (iov.iov_len as usize).min(MAX_RW_COUNT - total);
+        if length != 0 {
+            result.push((iov.iov_base, length));
+            total += length;
+        }
+    }
+    Ok(result)
+}
+
+fn sys_readv(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
+    let entry = match get_open_file(fd) {
+        Ok(entry) => entry,
+        Err(e) => return e.to_errno(),
+    };
     if iovcnt > 1024 {
         return -abi::EINVAL;
     }
@@ -1003,6 +1108,36 @@ fn sys_readv(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
     }
     if iov_ptr.is_null() {
         return -abi::EFAULT;
+    }
+    if entry
+        .file
+        .inode
+        .metadata()
+        .is_ok_and(|m| m.kind == vfs::InodeKind::Socket)
+    {
+        let iovecs = match read_user_iovecs(iov_ptr, iovcnt) {
+            Ok(iovecs) => iovecs,
+            Err(errno) => return errno,
+        };
+        let capacity = iovecs.iter().map(|(_, length)| length).sum::<usize>();
+        if let Some(received) = crate::ipc::recv_buffer(fd as u64, capacity, 0) {
+            let bytes = match received {
+                Ok(bytes) => bytes,
+                Err(e) => return e.to_errno(),
+            };
+            let mut copied = 0usize;
+            for (base, length) in iovecs {
+                if copied >= bytes.len() {
+                    break;
+                }
+                let chunk = length.min(bytes.len() - copied);
+                if let Err(e) = uaccess::write(base, &bytes[copied..copied + chunk]) {
+                    return e.to_errno();
+                }
+                copied += chunk;
+            }
+            return copied as i64;
+        }
     }
     let mut total = 0i64;
     for i in 0..iovcnt {
@@ -1046,6 +1181,33 @@ fn sys_writev(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
     }
     if iov_ptr.is_null() {
         return -abi::EFAULT;
+    }
+    if entry
+        .file
+        .inode
+        .metadata()
+        .is_ok_and(|m| m.kind == vfs::InodeKind::Socket)
+    {
+        let iovecs = match read_user_iovecs(iov_ptr, iovcnt) {
+            Ok(iovecs) => iovecs,
+            Err(errno) => return errno,
+        };
+        // Bound the kernel copy; a stream socket reports the short write and
+        // no datagram socket accepts a message this large anyway.
+        const SOCKET_WRITEV_MAX: usize = 4 << 20;
+        let mut payload = alloc::vec::Vec::new();
+        for (base, length) in iovecs {
+            let start = payload.len();
+            let length = length.min(SOCKET_WRITEV_MAX - start);
+            if length == 0 {
+                break;
+            }
+            payload.resize(start + length, 0);
+            if let Err(e) = uaccess::read(base, &mut payload[start..]) {
+                return e.to_errno();
+            }
+        }
+        return crate::ipc::send_buffer(fd as u64, &payload, 0);
     }
     if entry
         .file

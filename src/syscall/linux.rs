@@ -965,6 +965,107 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, length: i64) -> i64 {
     })())
 }
 
+const POSIX_FADV_NORMAL: i32 = 0;
+const POSIX_FADV_RANDOM: i32 = 1;
+const POSIX_FADV_SEQUENTIAL: i32 = 2;
+const POSIX_FADV_WILLNEED: i32 = 3;
+const POSIX_FADV_DONTNEED: i32 = 4;
+const POSIX_FADV_NOREUSE: i32 = 5;
+/// Upper bound on bytes one WILLNEED request pulls into the page cache, so
+/// a "whole file" hint on a huge file cannot monopolise the caller.
+const FADVISE_WILLNEED_MAX: u64 = 16 << 20;
+
+/// The `struct file` a read-ahead hint applies to: `fdget()` refuses
+/// O_PATH descriptors just like a closed one.
+fn advice_file(fd: i32) -> Result<FdEntry, VfsError> {
+    let entry = super::get_open_file(fd)?;
+    if entry.file.flags() & abi::O_PATH != 0 {
+        return Err(VfsError::BadFileDescriptor);
+    }
+    Ok(entry)
+}
+
+/// Linux `generic_fadvise()` for SpaceKernel files.
+///
+/// FIFOs are `ESPIPE`; a negative length or unknown advice is `EINVAL`.
+/// Only regular files sit in the unified page cache, so only they act on
+/// the hint: WILLNEED reads `[offset, offset + len)` (len 0 = to EOF,
+/// bounded by `FADVISE_WILLNEED_MAX`) through the file's own read path,
+/// which populates the page cache like `force_page_cache_readahead()`.
+/// Every other file behaves like Linux's `noop_backing_dev_info` case: the
+/// advice is validated and then ignored. NORMAL/RANDOM/SEQUENTIAL/NOREUSE
+/// tune per-file readahead state SpaceKernel does not keep, and DONTNEED
+/// only ever drops clean, unmapped pages, which the LRU reclaims anyway;
+/// all are accepted without side effects, as hints are allowed to be.
+fn vfs_fadvise(entry: &FdEntry, offset: i64, len: i64, advice: i32) -> Result<(), VfsError> {
+    let meta = entry.file.inode.metadata()?;
+    if meta.kind == InodeKind::Fifo {
+        return Err(VfsError::IllegalSeek);
+    }
+    if len < 0 {
+        return Err(VfsError::InvalidArgument);
+    }
+    if !matches!(
+        advice,
+        POSIX_FADV_NORMAL
+            | POSIX_FADV_RANDOM
+            | POSIX_FADV_SEQUENTIAL
+            | POSIX_FADV_WILLNEED
+            | POSIX_FADV_DONTNEED
+            | POSIX_FADV_NOREUSE
+    ) {
+        return Err(VfsError::InvalidArgument);
+    }
+    if advice != POSIX_FADV_WILLNEED || meta.kind != InodeKind::Regular || offset < 0 {
+        return Ok(());
+    }
+    let start = offset as u64;
+    if start >= meta.size || !entry.file.can_read() {
+        return Ok(());
+    }
+    let end = if len == 0 {
+        meta.size
+    } else {
+        start.saturating_add(len as u64).min(meta.size)
+    };
+    let end = end.min(start.saturating_add(FADVISE_WILLNEED_MAX));
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut position = start;
+    while position < end {
+        let chunk = ((end - position) as usize).min(buffer.len());
+        match entry.file.pread(position, &mut buffer[..chunk]) {
+            Ok(0) => break,
+            Ok(read) => position += read as u64,
+            // Read-ahead is best effort: an I/O error surfaces on the real read.
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// fadvise64(2) / fadvise64_64: `ksys_fadvise64_64()`.
+pub fn fadvise64(fd: i32, offset: i64, len: i64, advice: i32) -> i64 {
+    status((|| vfs_fadvise(&advice_file(fd)?, offset, len, advice))())
+}
+
+/// readahead(2): `ksys_readahead()`. The descriptor must be open for
+/// reading, and only regular files and block devices support read-ahead.
+pub fn readahead(fd: i32, offset: i64, count: usize) -> i64 {
+    status((|| {
+        let entry = advice_file(fd)?;
+        if !entry.file.can_read() {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        let kind = entry.file.inode.metadata()?.kind;
+        if !matches!(kind, InodeKind::Regular | InodeKind::BlockDevice) {
+            return Err(VfsError::InvalidArgument);
+        }
+        // `count` is a size_t passed to vfs_fadvise() as loff_t, so a huge
+        // count turns negative and fails there with EINVAL, as on Linux.
+        vfs_fadvise(&entry, offset, count as i64, POSIX_FADV_WILLNEED)
+    })())
+}
+
 pub fn statx(dirfd: i32, pointer: u64, flags: u32, _mask: u32, buffer: u64) -> i64 {
     const AT_EMPTY_PATH: u32 = 0x1000;
     const STATX_BASIC_STATS: u32 = 0x7FF;

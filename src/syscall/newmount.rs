@@ -466,8 +466,18 @@ pub fn fsmount(fd: i32, flags: u32, attr_flags: u64) -> i64 {
     })())
 }
 
-pub fn open_tree(dirfd: i32, path: u64, flags: u32) -> i64 {
-    status((|| {
+/// What `open_tree(2)` hands out, before it is installed in the fd table.
+struct OpenedTree {
+    inode: Arc<dyn Inode>,
+    resolved: String,
+    cloexec: bool,
+    /// The detached copy for OPEN_TREE_CLONE; `None` for a plain O_PATH open.
+    clone: Option<Arc<MountFile>>,
+}
+
+/// Linux `vfs_open_tree()`.
+fn open_tree_object(dirfd: i32, path: u64, flags: u32) -> Result<OpenedTree, VfsError> {
+    {
         if flags
             & !(OPEN_TREE_CLONE
                 | abi::O_CLOEXEC
@@ -489,7 +499,12 @@ pub fn open_tree(dirfd: i32, path: u64, flags: u32) -> i64 {
         let cloexec = flags & abi::O_CLOEXEC != 0;
         if flags & OPEN_TREE_CLONE == 0 {
             // Without OPEN_TREE_CLONE this is open(O_PATH) of the object.
-            return install(inode, resolved, abi::O_PATH, cloexec);
+            return Ok(OpenedTree {
+                inode,
+                resolved,
+                cloexec,
+                clone: None,
+            });
         }
         require_admin()?;
         let tree = vfs::clone_tree(&resolved, flags & AT_RECURSIVE != 0)?;
@@ -499,7 +514,44 @@ pub fn open_tree(dirfd: i32, path: u64, flags: u32) -> i64 {
             attached: SpinLock::new(None),
         });
         // Lookups through the clone see the same objects as the source.
-        install(mount, resolved, abi::O_PATH, cloexec)
+        Ok(OpenedTree {
+            inode: mount.clone(),
+            resolved,
+            cloexec,
+            clone: Some(mount),
+        })
+    }
+}
+
+pub fn open_tree(dirfd: i32, path: u64, flags: u32) -> i64 {
+    status((|| {
+        let opened = open_tree_object(dirfd, path, flags)?;
+        install(opened.inode, opened.resolved, abi::O_PATH, opened.cloexec)
+    })())
+}
+
+/// open_tree_attr(2) (Linux 6.15): `open_tree()` that applies a
+/// `struct mount_attr` to the opened mount before returning its descriptor,
+/// as `mount_setattr()` would through that descriptor. A null attribute
+/// pointer with a non-zero size is EINVAL; an all-zero attribute is a no-op.
+pub fn open_tree_attr(dirfd: i32, path: u64, flags: u32, uattr: u64, size: usize) -> i64 {
+    status((|| {
+        if uattr == 0 && size != 0 {
+            return Err(VfsError::InvalidArgument);
+        }
+        let opened = open_tree_object(dirfd, path, flags)?;
+        if uattr != 0
+            && let Some(change) = read_mount_attr(uattr, size)?
+        {
+            let recursive = flags & AT_RECURSIVE != 0;
+            match &opened.clone {
+                Some(mount) => mount.apply(change, recursive),
+                None => {
+                    vfs::mount_setattr_path(&opened.resolved, change.set, change.clear, recursive)?
+                }
+            }
+        }
+        install(opened.inode, opened.resolved, abi::O_PATH, opened.cloexec)
     })())
 }
 
@@ -566,57 +618,72 @@ struct MountAttr {
 
 unsafe impl crate::user::uaccess::UserPod for MountAttr {}
 
+/// Mount flags a `struct mount_attr` sets and clears.
+#[derive(Clone, Copy)]
+struct AttrChange {
+    set: u64,
+    clear: u64,
+}
+
+impl MountFile {
+    /// Apply `change` to the detached tree: its root, or every mount in it.
+    fn apply(&self, change: AttrChange, recursive: bool) {
+        if let Some(tree) = self.tree.lock().as_mut() {
+            for (index, m) in tree.iter_mut().enumerate() {
+                if index == 0 || recursive {
+                    m.flags = (m.flags & !change.clear) | change.set;
+                }
+            }
+        }
+    }
+}
+
+/// Linux `wants_mount_setattr()` + `build_mount_kattr()`: read and check a
+/// user `struct mount_attr` of `size` bytes. `None` when it changes nothing.
+fn read_mount_attr(uattr: u64, size: usize) -> Result<Option<AttrChange>, VfsError> {
+    if size > 4096 {
+        return Err(VfsError::TooBig);
+    }
+    if size < core::mem::size_of::<MountAttr>() {
+        return Err(VfsError::InvalidArgument);
+    }
+    require_admin()?;
+    if size > core::mem::size_of::<MountAttr>() {
+        // Larger, newer structures must have zeroed tails.
+        let tail = uaccess::read_vec(
+            uattr + core::mem::size_of::<MountAttr>() as u64,
+            size - core::mem::size_of::<MountAttr>(),
+            4096,
+        )?;
+        if tail.iter().any(|b| *b != 0) {
+            return Err(VfsError::TooBig);
+        }
+    }
+    let attr: MountAttr = uaccess::read_value(uattr)?;
+    if attr.attr_set == 0 && attr.attr_clr == 0 && attr.propagation == 0 {
+        return Ok(None);
+    }
+    check_mount_attr(&attr)?;
+    let set = attr_to_ms(attr.attr_set);
+    let mut clear = attr_to_ms(attr.attr_clr & !MOUNT_ATTR__ATIME);
+    if attr.attr_clr & MOUNT_ATTR__ATIME != 0 {
+        clear |= abi::MS_NOATIME | abi::MS_STRICTATIME;
+    }
+    Ok(Some(AttrChange { set, clear }))
+}
+
 pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, uattr: u64, size: usize) -> i64 {
     status((|| {
-        require_admin()?;
         if flags & !(abi::AT_EMPTY_PATH | abi::AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_RECURSIVE)
             != 0
         {
             return Err(VfsError::InvalidArgument);
         }
-        if size < core::mem::size_of::<MountAttr>() {
-            return Err(VfsError::InvalidArgument);
-        }
-        if size > core::mem::size_of::<MountAttr>() {
-            // Larger, newer structures must have zeroed tails.
-            let tail = uaccess::read_vec(
-                uattr + core::mem::size_of::<MountAttr>() as u64,
-                size - core::mem::size_of::<MountAttr>(),
-                4096,
-            )?;
-            if tail.iter().any(|b| *b != 0) {
-                return Err(VfsError::TooBig);
-            }
-        }
-        let attr: MountAttr = uaccess::read_value(uattr)?;
-        validate_attr(attr.attr_set)?;
-        if attr.attr_clr
-            & !(MOUNT_ATTR_RDONLY
-                | MOUNT_ATTR_NOSUID
-                | MOUNT_ATTR_NODEV
-                | MOUNT_ATTR_NOEXEC
-                | MOUNT_ATTR__ATIME
-                | MOUNT_ATTR_NODIRATIME
-                | MOUNT_ATTR_IDMAP
-                | MOUNT_ATTR_NOSYMFOLLOW)
-            != 0
-            || attr.attr_set & attr.attr_clr & !MOUNT_ATTR__ATIME != 0
-        {
-            return Err(VfsError::InvalidArgument);
-        }
-        if attr.propagation != 0
-            && !matches!(
-                attr.propagation,
-                p if p == abi::MS_PRIVATE || p == abi::MS_SLAVE || p == abi::MS_SHARED || p == abi::MS_UNBINDABLE
-            )
-        {
-            return Err(VfsError::InvalidArgument);
-        }
-        let set = attr_to_ms(attr.attr_set);
-        let mut clear = attr_to_ms(attr.attr_clr & !MOUNT_ATTR__ATIME);
-        if attr.attr_clr & MOUNT_ATTR__ATIME != 0 {
-            clear |= abi::MS_NOATIME | abi::MS_STRICTATIME;
-        }
+        // As on Linux, an attribute that changes nothing returns before the
+        // path is even looked up.
+        let Some(change) = read_mount_attr(uattr, size)? else {
+            return Ok(0);
+        };
         let recursive = flags & AT_RECURSIVE != 0;
         let (inode, resolved) = fsops::resolve(
             dirfd,
@@ -629,16 +696,40 @@ pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, uattr: u64, size: usize)
                 .ok()
                 .and_then(|e| downcast::<MountFile>(&e.file.inode))
                 .filter(|_| flags & abi::AT_EMPTY_PATH != 0)
-        }) && let Some(tree) = mount.tree.lock().as_mut()
+        }) && mount.tree.lock().is_some()
         {
-            for (index, m) in tree.iter_mut().enumerate() {
-                if index == 0 || recursive {
-                    m.flags = (m.flags & !clear) | set;
-                }
-            }
+            mount.apply(change, recursive);
             return Ok(0);
         }
-        vfs::mount_setattr_path(&resolved, set, clear, recursive)?;
+        vfs::mount_setattr_path(&resolved, change.set, change.clear, recursive)?;
         Ok(0)
     })())
+}
+
+/// The checks of Linux `build_mount_kattr()` that this VFS can honor.
+fn check_mount_attr(attr: &MountAttr) -> Result<(), VfsError> {
+    validate_attr(attr.attr_set)?;
+    if attr.attr_clr
+        & !(MOUNT_ATTR_RDONLY
+            | MOUNT_ATTR_NOSUID
+            | MOUNT_ATTR_NODEV
+            | MOUNT_ATTR_NOEXEC
+            | MOUNT_ATTR__ATIME
+            | MOUNT_ATTR_NODIRATIME
+            | MOUNT_ATTR_IDMAP
+            | MOUNT_ATTR_NOSYMFOLLOW)
+        != 0
+        || attr.attr_set & attr.attr_clr & !MOUNT_ATTR__ATIME != 0
+    {
+        return Err(VfsError::InvalidArgument);
+    }
+    if attr.propagation != 0
+        && !matches!(
+            attr.propagation,
+            p if p == abi::MS_PRIVATE || p == abi::MS_SLAVE || p == abi::MS_SHARED || p == abi::MS_UNBINDABLE
+        )
+    {
+        return Err(VfsError::InvalidArgument);
+    }
+    Ok(())
 }
