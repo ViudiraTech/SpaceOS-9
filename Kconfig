@@ -186,6 +186,8 @@ endif # SOUND
 
 endmenu
 
+endmenu
+
 menu "File systems"
 
 config VFS
