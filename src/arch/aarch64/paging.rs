@@ -145,6 +145,15 @@ pub fn tlb_shootdown_root(_root: u64, virtual_address: u64, pages: usize) {
     tlb_shootdown(virtual_address, pages);
 }
 
+/// Make descriptors just written where nothing was mapped usable on every
+/// PE. Descriptors that generate a Translation fault are never cached in a
+/// TLB, so completing the stores for the inner-shareable table walkers is
+/// enough.
+pub fn publish_new_mapping(_virtual_address: u64, _pages: usize) {
+    // SAFETY: barriers only.
+    unsafe { asm!("dsb ish", "isb", options(nostack)) }
+}
+
 pub fn tlb_shootdown(virtual_address: u64, pages: usize) {
     if pages == 0 || pages > 32 {
         flush_table(virtual_address);

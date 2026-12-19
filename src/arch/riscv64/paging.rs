@@ -100,6 +100,12 @@ pub fn tlb_shootdown_root(_root: u64, virtual_address: u64, pages: usize) {
     tlb_shootdown(virtual_address, pages);
 }
 
+/// RISC-V lets a hart cache invalid PTEs (without Svvptc), so a mapping
+/// that replaces an invalid entry still needs SFENCE.VMA on every hart.
+pub fn publish_new_mapping(virtual_address: u64, pages: usize) {
+    tlb_shootdown(virtual_address, pages);
+}
+
 pub fn tlb_shootdown(virtual_address: u64, pages: usize) {
     let (start, size) = if pages == 0 {
         (0usize, usize::MAX)

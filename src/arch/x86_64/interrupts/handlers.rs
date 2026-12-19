@@ -167,7 +167,18 @@ pub(super) extern "x86-interrupt" fn nmi(frame: InterruptStackFrame) {
 }
 
 pub(super) extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, code: u64) -> ! {
-    fatal("#DF double fault", frame, Some(code))
+    // A kernel stack overflow faults on its guard page, and pushing the #PF
+    // frame onto the same stack faults again: report CR2 so the overflowing
+    // stack can be identified (CR2 just below a stack's base).
+    let cr2 = Cr2::read().map(|address| address.as_u64()).unwrap_or(0);
+    arch::disable_interrupts();
+    printk::emergency(format_args!(
+        "#DF double fault (cr2={cr2:#x}, rsp={:#x}; cr2 just below a kernel stack means it overflowed) code={code:#x} frame={frame:#?}",
+        frame.stack_pointer.as_u64()
+    ));
+    loop {
+        arch::halt();
+    }
 }
 
 pub(super) extern "x86-interrupt" fn machine_check(frame: InterruptStackFrame) -> ! {

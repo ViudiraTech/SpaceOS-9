@@ -16,13 +16,11 @@ use crate::{
     sync::{Mutex, SpinLock},
 };
 use alloc::{
-    alloc::{alloc, dealloc},
     boxed::Box,
     sync::{Arc, Weak},
     vec::Vec,
 };
 use core::{
-    alloc::Layout,
     cell::UnsafeCell,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -606,20 +604,65 @@ pub(crate) struct Task {
     pub(crate) thread_signals: Arc<SpinLock<ThreadSignals>>,
 }
 
+/// A task's kernel stack: `STACK_SIZE` bytes mapped in the kernel VMM slot
+/// directly above an unmapped guard page. Overflowing it faults on the guard
+/// page (a double fault, reported with CR2) instead of silently overwriting
+/// a neighbouring allocation such as another task's saved user registers;
+/// Linux's CONFIG_VMAP_STACK does the same.
 pub(crate) struct KernelStack {
     base: *mut u8,
 }
 // SAFETY: stacks move only as inactive owned allocations; switch handoff keeps
 // the source runqueue locked until the outgoing stack is no longer executing.
 unsafe impl Send for KernelStack {}
+
+const STACK_PAGES: usize = STACK_SIZE / crate::mm::pmm::PAGE_SIZE as usize;
+/// Stacks of exited tasks, still mapped, reused as they are (like Linux's
+/// per-CPU cache of vmapped stacks). Reusing a mapping needs no TLB work;
+/// past this many, a stack is unmapped and its address range retired, so a
+/// translation another CPU might still cache can never name a new frame.
+const STACK_CACHE_LIMIT: usize = 64;
+static STACK_CACHE: SpinLock<Vec<u64>> = SpinLock::new(Vec::new());
+
 impl KernelStack {
     fn new() -> Result<Self, &'static str> {
-        let layout = Layout::from_size_align(STACK_SIZE, 16).unwrap();
-        // SAFETY: valid layout, allocation failure is returned to the caller.
-        let base = unsafe { alloc(layout) };
-        if base.is_null() {
-            return Err("kernel stack allocation failed");
-        }
+        use crate::mm::{pmm, vmm};
+        let page = pmm::PAGE_SIZE;
+        let base = match STACK_CACHE.lock().pop() {
+            Some(base) => base,
+            None => {
+                // One unmapped guard page below the stack.
+                let base = vmm::reserve(STACK_PAGES + 1)
+                    .map_err(|_| "kernel stack address space exhausted")?
+                    .base()
+                    + page;
+                for index in 0..STACK_PAGES {
+                    let mapped =
+                        pmm::alloc(1)
+                            .ok_or(vmm::MapError::OutOfMemory)
+                            .and_then(|frame| {
+                                vmm::map_kernel_new(
+                                    base + index as u64 * page,
+                                    frame,
+                                    1,
+                                    crate::arch::paging::KernelProt::ReadWrite,
+                                )
+                                .inspect_err(|_| {
+                                    let _ = pmm::free(frame, 1);
+                                })
+                            });
+                    if mapped.is_err() {
+                        if index > 0 {
+                            // Frees the frames mapped so far.
+                            let _ = vmm::unmap(base, index);
+                        }
+                        return Err("kernel stack allocation failed");
+                    }
+                }
+                base
+            }
+        };
+        let base = base as *mut u8;
         // SAFETY: the bottom word is reserved exclusively for overflow checking.
         unsafe {
             (base as *mut u64).write(STACK_CANARY);
@@ -641,12 +684,18 @@ impl KernelStack {
 impl Drop for KernelStack {
     fn drop(&mut self) {
         self.check();
-        // SAFETY: retirement runs on another stack; this is the original layout.
-        unsafe {
-            dealloc(self.base, Layout::from_size_align(STACK_SIZE, 16).unwrap());
+        // Retirement runs on another stack.
+        let base = self.base as u64;
+        let mut cache = STACK_CACHE.lock();
+        if cache.len() < STACK_CACHE_LIMIT {
+            cache.push(base);
+            return;
         }
+        drop(cache);
+        let _ = crate::mm::vmm::unmap(base, STACK_PAGES);
     }
 }
+
 impl Task {
     pub fn cpu(&self) -> usize {
         self.on_cpu

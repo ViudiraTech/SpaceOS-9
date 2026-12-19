@@ -135,6 +135,14 @@ fn flush_local(vaddr: u64, pages: usize) {
 }
 
 /// Invalidate a range on every CPU (kernel mappings are global).
+/// Make leaves just installed where nothing was mapped usable on every CPU.
+/// x86 never caches a translation whose P flag is 0 (Intel SDM 4.10.2.3), and
+/// paging-structure caches only hold present entries, so no CPU can hold a
+/// stale entry for the range: ordering the PTE stores is enough.
+pub fn publish_new_mapping(_virtual_address: u64, _pages: usize) {
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
 pub fn tlb_shootdown(virtual_address: u64, pages: usize) {
     shootdown(virtual_address, pages, None);
 }

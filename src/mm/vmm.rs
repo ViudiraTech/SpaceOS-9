@@ -92,6 +92,22 @@ pub fn init() {
         })
         .expect("no free kernel virtual slot");
     let base = geometry.slot_base(slot);
+    // Publish the slot's next-level table now. User address spaces copy the
+    // kernel half of the root when they are created, so a link added to the
+    // root later (a module or kernel stack mapped after the first process)
+    // would be missing from every existing address space. Everything below
+    // this table is shared, so later mappings appear everywhere.
+    let slot_table = pmm::alloc(1).expect("kernel slot table allocation failed");
+    // SAFETY: the frame is private until linked below; `target` is the new
+    // root and `slot` indexes one of its 512 entries.
+    unsafe {
+        core::ptr::write_bytes(
+            pmm::phys_to_virt(slot_table) as *mut u8,
+            0,
+            PAGE_SIZE as usize,
+        );
+        target.add(slot).write_volatile(arch::pte_table(slot_table));
+    }
     state.geometry = geometry;
     state.root = root;
     state.base = base;
@@ -245,6 +261,32 @@ pub fn map_kernel(
     pages: usize,
     prot: arch::paging::KernelProt,
 ) -> Result<(), MapError> {
+    map_kernel_inner(virtual_address, physical, pages, prot)?;
+    arch::tlb_shootdown(virtual_address, pages);
+    Ok(())
+}
+
+/// `map_kernel` for a range that is known to be unmapped (freshly reserved,
+/// or unmapped with a completed shootdown). No CPU can cache a translation
+/// for it, so only the architecture's publication barrier is needed instead
+/// of an IPI shootdown; installing over a present leaf still fails.
+pub fn map_kernel_new(
+    virtual_address: u64,
+    physical: u64,
+    pages: usize,
+    prot: arch::paging::KernelProt,
+) -> Result<(), MapError> {
+    map_kernel_inner(virtual_address, physical, pages, prot)?;
+    arch::publish_new_mapping(virtual_address, pages);
+    Ok(())
+}
+
+fn map_kernel_inner(
+    virtual_address: u64,
+    physical: u64,
+    pages: usize,
+    prot: arch::paging::KernelProt,
+) -> Result<(), MapError> {
     if pages == 0 {
         return Err(MapError::OutOfRange);
     }
@@ -282,7 +324,6 @@ pub fn map_kernel(
         return Err(MapError::InvalidPhysicalAddress);
     }
     drop(state);
-    arch::tlb_shootdown(virtual_address, pages);
     Ok(())
 }
 
