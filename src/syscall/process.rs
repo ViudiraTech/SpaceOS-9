@@ -160,6 +160,9 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     drop(task);
     unsafe {
         crate::user::process::install_tls(tls_tp);
+        // See fpu::enable_user: no interrupt may run between opening the
+        // gate and the return to user mode.
+        arch::disable_interrupts();
         let _ = crate::fpu::enable_user();
         arch::enter_user_mode(pc, sp)
     }

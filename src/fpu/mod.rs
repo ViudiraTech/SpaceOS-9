@@ -327,6 +327,12 @@ pub unsafe fn switch(previous: &mut State, next: &State) -> Result<(), Error> {
 /// # Safety
 /// Only the currently restored task may execute with the gate open. All kernel
 /// entry paths must close it, and scheduling must preserve that task first.
+///
+/// Call it with interrupts disabled, as the last step before returning to
+/// user mode. Interrupt entry closes the gate (`disable_current`) and only
+/// reopens it when it interrupted user mode, so an interrupt taken in kernel
+/// mode after this call returns with the gate closed, and the task's first
+/// FP/SIMD instruction in user mode then traps (#NM on x86) as fatal.
 pub unsafe fn enable_user() -> Result<(), Error> {
     if config().ok_or(Error::NotReady)?.format == Format::Unavailable {
         return Err(Error::Unsupported);

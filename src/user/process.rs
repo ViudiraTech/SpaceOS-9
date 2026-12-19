@@ -99,6 +99,9 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
             // SAFETY: the scheduler installed and activated this address space.
             unsafe {
                 install_tls(tls_tp);
+                // See fpu::enable_user: no interrupt may run between opening
+                // the gate and the return to user mode.
+                arch::disable_interrupts();
                 let _ = crate::fpu::enable_user();
                 arch::enter_user_mode(entry_va, user_sp);
             }
@@ -159,6 +162,9 @@ pub fn spawn_user_elf(data: &[u8], name: &str) -> Result<u64, &'static str> {
             // scheduler before this closure runs.
             unsafe {
                 install_tls(tls_tp);
+                // See fpu::enable_user: no interrupt may run between opening
+                // the gate and the return to user mode.
+                arch::disable_interrupts();
                 let _ = crate::fpu::enable_user();
                 arch::enter_user_mode(entry_va, user_sp);
             }
