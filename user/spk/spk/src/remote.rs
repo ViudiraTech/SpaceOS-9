@@ -38,6 +38,9 @@ pub struct RemoteOptions {
     pub allow_unsigned: bool,
     /// Ignore the sync TTL and revalidate every repository now.
     pub refresh: bool,
+    /// How long a downloaded index stays authoritative, in seconds; `None`
+    /// takes `SPK_SYNC_TTL_SECONDS` or the default, `Some(0)` always syncs.
+    pub sync_ttl: Option<u64>,
 }
 
 /// How long a downloaded index stays authoritative. pacman makes the user ask
@@ -613,7 +616,7 @@ pub fn sync_repo(
     let security = SecurityState::load(&root.join("security.json"))?;
     if !options.offline && !options.refresh {
         if let Some(old) = &old {
-            let ttl = sync_ttl();
+            let ttl = options.sync_ttl.unwrap_or_else(sync_ttl);
             if ttl > 0 && now().saturating_sub(old.meta.fetched_at) < ttl {
                 return Ok(RemoteSync {
                     dir: old.dir.clone(),

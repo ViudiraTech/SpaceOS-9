@@ -1,0 +1,14 @@
+#
+#       user/editor/.cargo/config.toml
+#       Test environment for the editor crate
+#
+#       2026/12/19 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
+#
+
+# Font lookups in tests resolve /usr paths under the staged desktop rootfs
+# (make desktop-rootfs). Set here rather than by the test with
+# std::env::set_var, which would race with tests running in parallel. An
+# SPUI_SYSROOT already in the environment wins.
+[env]
+SPUI_SYSROOT = { value = "../../build/rootfs/stage", relative = true }

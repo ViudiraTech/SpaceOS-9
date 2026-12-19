@@ -9,7 +9,7 @@
 [package]
 name = "space_editor"
 version = "1.0.0"
-edition = "2021"
+edition = "2024"
 description = "SpaceEditor: WYSIWYG A4 word processor for SpaceOS-9"
 license = "Apache-2.0"
 

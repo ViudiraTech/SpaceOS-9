@@ -551,15 +551,21 @@ fn main() -> ExitCode {
         Err(error) => localize_clap_error(lang_hint, error),
     };
     let json = cli.json;
-    if cli.no_progress_bar || cli.json {
-        std::env::set_var("SPK_NO_PROGRESS", "1");
-    } else {
-        std::env::remove_var("SPK_NO_PROGRESS");
-    }
-    if cli.progress_json {
-        std::env::set_var("SPK_PROGRESS_JSON", "1");
-    } else {
-        std::env::remove_var("SPK_PROGRESS_JSON");
+    // The progress mode is passed through the environment so the hooks and
+    // helpers spk runs inherit it as well.
+    // SAFETY: only argument parsing has run so far; spk starts its worker
+    // and download threads inside `run`, so no other thread exists yet.
+    unsafe {
+        if cli.no_progress_bar || cli.json {
+            std::env::set_var("SPK_NO_PROGRESS", "1");
+        } else {
+            std::env::remove_var("SPK_NO_PROGRESS");
+        }
+        if cli.progress_json {
+            std::env::set_var("SPK_PROGRESS_JSON", "1");
+        } else {
+            std::env::remove_var("SPK_PROGRESS_JSON");
+        }
     }
     let lang = Lang::detect_for(&cli.root, cli.lang.as_deref());
     match run(cli) {

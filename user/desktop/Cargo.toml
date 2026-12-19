@@ -9,7 +9,7 @@
 [package]
 name = "spui"
 version = "4.0.0"
-edition = "2021"
+edition = "2024"
 default-run = "spui"
 description = "SpaceOS-9 SPUI desktop environment and uxconfd daemon"
 license = "Apache-2.0"

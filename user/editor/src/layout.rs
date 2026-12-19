@@ -930,12 +930,8 @@ mod tests {
 
     #[test]
     fn paginated_layout_breaks_pages_and_hit_tests_accurately() {
-        if std::env::var_os("SPUI_SYSROOT").is_none() {
-            let candidate = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/rootfs/stage");
-            if candidate.is_dir() {
-                std::env::set_var("SPUI_SYSROOT", candidate);
-            }
-        }
+        // The fonts come from the desktop rootfs stage; `.cargo/config.toml`
+        // points SPUI_SYSROOT there for `cargo test` run in this crate.
         let mut text = TextRenderer::load().expect("load test fonts");
         let mut doc = Document::demo_document();
         // Append extra paragraphs to guarantee multi-page layout.

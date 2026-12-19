@@ -16,6 +16,7 @@
 
 pub mod client;
 pub mod daemon;
+pub mod localtime;
 pub mod net;
 pub mod protocol;
 pub mod schema;

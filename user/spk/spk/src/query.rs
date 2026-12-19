@@ -641,6 +641,7 @@ mod tests {
                 offline: true,
                 allow_unsigned: false,
                 refresh: false,
+                sync_ttl: None,
             },
         )
         .unwrap();

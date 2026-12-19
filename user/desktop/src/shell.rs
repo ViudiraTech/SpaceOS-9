@@ -50,10 +50,6 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::protocol::Event;
 
-extern "C" {
-    fn tzset();
-}
-
 const MENU_WIDTH: i32 = 380;
 const MENU_HEIGHT: i32 = 530;
 const VORTEX_MENU_WIDTH: i32 = 448;
@@ -471,37 +467,19 @@ pub fn session_identity() -> String {
 }
 
 pub fn now_local() -> (i32, i32, i32, i32, i32, i32, i32) {
-    // SAFETY: `localtime_r` writes into stack-owned zeroed `libc::tm` with no shared state.
-    unsafe {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&stamp, &mut tm);
-        (
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec,
-            tm.tm_wday,
-        )
-    }
+    let t = uxconf::localtime::now();
+    (t.year, t.month, t.day, t.hour, t.minute, t.second, t.weekday)
 }
 
 /// Follow the desktop's time zone in this process. The system zone
-/// (/etc/localtime) belongs to systemd-timedated; uxconfd sets it there.
+/// (/etc/localtime) belongs to the init's time service; uxconfd sets it
+/// there. The zone's rule is evaluated in Rust rather than through `TZ`,
+/// because changing the environment races with this process's threads.
 fn apply_timezone(tz: &str) {
     if tz.is_empty() || tz.contains("..") || tz.starts_with('/') {
         return;
     }
-    let posix_tz = uxconf::posix_tz_for_zone(tz);
-    std::env::set_var("TZ", &posix_tz);
-    // SAFETY: `tzset` refreshes libc's timezone state from `TZ` / `/etc/localtime` in this single-threaded process.
-    unsafe {
-        tzset();
-    }
+    uxconf::localtime::set_desktop_zone(tz);
 }
 
 fn apply_display_mode(mode_arg: &str) {
