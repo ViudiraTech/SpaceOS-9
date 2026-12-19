@@ -100,19 +100,21 @@ pub fn init() {
         serial = true;
     }
 
+    // `splash` (the parameter distributions pass for a graphical boot)
+    // replaces the scrolling text with the boot splash and its log panel.
+    // Enable it before the framebuffer console exists: its first redraw then
+    // paints the whole splash (logo included) instead of the text console.
+    // The framebuffer may still be missing here: a GPU driver installs its
+    // console later (`install_gpu_console`) and then paints the splash.
+    if vt.is_some() && boot::cmdline().split_ascii_whitespace().any(|w| w == "splash") {
+        super::fbcon::splash::enable();
+    }
     // Allocate terminal buffers before taking the console lock. Nothing in
     // the allocator may call printk while a terminal lock is held.
     let framebuffer = vt
         .and_then(|_| boot::framebuffer())
         .and_then(|framebuffer| FbConsole::new(framebuffer).ok());
     let unavailable = vt.is_some() && framebuffer.is_none();
-    // `splash` (the parameter distributions pass for a graphical boot)
-    // replaces the scrolling text with the boot splash and its log panel.
-    // The framebuffer may still be missing here: a GPU driver installs its
-    // console later (`install_gpu_console`) and then paints the splash.
-    if vt.is_some() && boot::cmdline().split_ascii_whitespace().any(|w| w == "splash") {
-        super::fbcon::splash::enable();
-    }
     if unavailable {
         serial = true;
     }
