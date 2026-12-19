@@ -4,7 +4,7 @@
  *       x86 interrupt controllers: LAPIC, I/O APIC, legacy PIC and timer
  *
  *       2026/9/30 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

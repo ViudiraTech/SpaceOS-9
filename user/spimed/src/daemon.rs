@@ -5,7 +5,7 @@
  *       pure-Rust XIM X11 protocol server, live `uxconfd` settings, and candidate popup UI.
  *
  *       2026/11/20 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

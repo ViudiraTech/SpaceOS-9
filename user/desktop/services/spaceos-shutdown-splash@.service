@@ -3,7 +3,7 @@
 #       Kernel splash for the poweroff, reboot and halt transactions
 #
 #       2026/12/18 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 # Instantiated as poweroff, reboot or halt and pulled in by the matching
 # target, like plymouth-poweroff.service. The kernel keeps the splash hidden

@@ -3,7 +3,7 @@
 #       hello 0.2 upgrade fixture
 #
 #       2026/11/20 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 name = "hello"
@@ -14,7 +14,7 @@ arch = "x86_64"
 abi = "spaceos-1"
 summary = "Hello world for SpaceOS-9 (v2)"
 description = "Second hello version used by the spk upgrade, downgrade and crash-recovery tests."
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 url = "https://github.com/ViudiraTech/SpaceKernel"
 packager = "SpaceOS Build <build@spaceos>"
 build_date = 0

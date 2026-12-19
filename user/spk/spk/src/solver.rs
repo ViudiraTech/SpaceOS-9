@@ -3,7 +3,7 @@
 //       Backtracking dependency solver for install, upgrade and downgrade
 //
 //       2026/11/20 By JiTianYu391
-//       Copyright (C) 2026 ViudiraTech.
+//       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 //
 
 use std::collections::{BTreeMap, BTreeSet};

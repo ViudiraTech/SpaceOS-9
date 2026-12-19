@@ -3,7 +3,7 @@
 #       SpaceOS graphical authentication helper for sudo -A
 #
 #       2026/11/22 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 name = "spui-askpass"
@@ -14,7 +14,7 @@ arch = "x86_64"
 abi = "spaceos-1"
 summary = "SpaceOS 图形管理员授权弹窗（spui-askpass）"
 description = "面向 sudo -A 与桌面管理工具的独立图形认证助手，提供账号识别、权限命令预览与安全密码输入。"
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 url = "https://github.com/ViudiraTech/SpaceOS-9"
 packager = "SpaceOS Build <build@spaceos>"
 build_date = 0

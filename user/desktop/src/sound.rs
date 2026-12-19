@@ -4,7 +4,7 @@
  *       SPUI 4.0 ALSA hardware mixer controller and system sound effect engine
  *
  *       2026/11/13 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

@@ -5,7 +5,7 @@
 #       and bigram language model (`spime.lm`).
 #
 #       2026/11/20 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 """Compile `/usr/share/spime/spime.dict` and `spime.lm` from CC-BY-4.0 / MIT lexicons."""
 

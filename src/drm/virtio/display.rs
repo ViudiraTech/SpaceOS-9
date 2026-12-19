@@ -4,7 +4,7 @@
  *       virtio-gpu scanouts, damage transfer and the hardware cursor
  *
  *       2026/10/24 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

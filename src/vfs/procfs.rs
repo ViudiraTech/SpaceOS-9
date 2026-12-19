@@ -2,7 +2,7 @@
  *       src/vfs/procfs.rs
  *       Identity-bound process views and per-open telemetry snapshots
  *       2026/10/24 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 use super::{
     DirEntry, FileSystem, Inode, InodeKind, Stat, StatFs, VfsError,

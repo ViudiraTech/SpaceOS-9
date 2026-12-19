@@ -4,7 +4,7 @@
  *       SPUI client re-exports for SpaceOS NetworkManager
  *
  *       2026/11/06 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

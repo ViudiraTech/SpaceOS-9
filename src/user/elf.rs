@@ -2,7 +2,7 @@
  *       src/user/elf.rs
  *       Transactional ELF64 mapping and interpreter handoff
  *       2026/10/24 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 use super::{
     address_space::UserAddressSpace,

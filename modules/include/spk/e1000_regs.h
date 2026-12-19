@@ -4,7 +4,7 @@
  *       Register, bit and descriptor definitions shared by e1000/e1000e
  *
  *       2026/11/6 By JiTianyu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  * Offsets and bit values follow the Intel 8254x/82574 documentation and the
  * definitions used by Linux's drivers/net/ethernet/intel/{e1000,e1000e}.

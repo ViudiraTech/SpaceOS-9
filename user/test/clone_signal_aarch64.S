@@ -9,7 +9,7 @@
  *            CLONE_SETTLS + CLONE_CHILD_SETTID + CLONE_CHILD_CLEARTID
  *
  *       2026/12/13 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 .global _start

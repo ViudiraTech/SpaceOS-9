@@ -3,7 +3,7 @@
 //       Reusable card and chrome primitives for Space 商店
 //
 //       2026/11/22 By JiTianYu391
-//       Copyright (C) 2026 ViudiraTech.
+//       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 //
 // Every surface here is built from spui_ui primitives and the active theme;
 // nothing inspects which skin is loaded.

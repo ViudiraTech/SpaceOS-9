@@ -3,7 +3,7 @@
 #       SPUI 4.0 desktop environment and uxconf configuration subsystem
 #
 #       2026/11/01 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 [package]
@@ -12,7 +12,7 @@ version = "4.0.0"
 edition = "2021"
 default-run = "spui"
 description = "SpaceOS-9 SPUI desktop environment and uxconfd daemon"
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 
 [lib]
 name = "uxconf"

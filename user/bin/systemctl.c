@@ -4,7 +4,7 @@
  *       Command-line client for the systemg service manager
  *
  *       2026/11/01 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

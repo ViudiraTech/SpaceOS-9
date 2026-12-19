@@ -4,7 +4,7 @@
  *       cfg80211 / nl80211 IEEE 802.11 wireless subsystem over NETLINK_GENERIC
  *
  *       2026/12/18 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

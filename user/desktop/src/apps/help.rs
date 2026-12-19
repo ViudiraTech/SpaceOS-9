@@ -4,7 +4,7 @@
  *       SPUI 4.0 Help & System Manual: offline guide, shortcut index and architecture overview
  *
  *       2026/11/01 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

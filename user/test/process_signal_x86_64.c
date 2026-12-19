@@ -2,7 +2,7 @@
  *       user/test/process_signal_x86_64.c
  *       Threads, signals, process groups and cross-process kill
  *       2026/10/25 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 #include "include/test_syscall.h"

@@ -4,7 +4,7 @@
  *       Shared 8254x/82574 implementation for the e1000 and e1000e modules
  *
  *       2026/11/6 By JiTianyu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  * Included by exactly one .c per module; every symbol is static, so the two
  * drivers can coexist in one kernel.
@@ -47,7 +47,7 @@
  *       8254x (82540EM) gigabit Ethernet driver
  *
  *       2026/11/6 By JiTianyu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  * Modelled on drivers/net/ethernet/intel/e1000/e1000_main.c and e1000_hw.c:
  * legacy 16-byte descriptor rings, EERD NVM access, one NAPI instance, a

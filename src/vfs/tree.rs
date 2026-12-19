@@ -2,7 +2,7 @@
  *       src/vfs/tree.rs
  *       Stable virtual directories, symlinks, attributes and open snapshots
  *       2026/10/24 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 use super::{DirEntry, Inode, InodeKind, Stat, VfsError};
 use crate::sync::SpinLock;

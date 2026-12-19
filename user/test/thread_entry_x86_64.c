@@ -2,7 +2,7 @@
  *       user/test/thread_entry_x86_64.c
  *       CLONE_THREAD child entry with a fresh stack
  *       2026/10/25 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 #include "include/test_syscall.h"

@@ -4,7 +4,7 @@
  *       POSIX path normalization and parent/basename splitting
  *
  *       2026/10/23 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

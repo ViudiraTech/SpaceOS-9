@@ -4,7 +4,7 @@
 #       Uniform debug/release SMP scheduler validation for all kernel architectures
 #
 #       2026/9/30 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 """Run identical boot/algorithm/scheduler tests, recording every case and failure."""

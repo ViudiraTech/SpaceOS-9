@@ -4,7 +4,7 @@
  *       ext4 on-disk constants, field accessors and metadata checksums
  *
  *       2026/10/30 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

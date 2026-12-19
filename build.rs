@@ -4,7 +4,7 @@
  *       Locate module artifacts for boot self-tests
  *
  *       2026/11/6 By JiTianyu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

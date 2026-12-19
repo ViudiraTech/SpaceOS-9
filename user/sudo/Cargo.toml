@@ -3,7 +3,7 @@
 #       SpaceOS-9 setuid sudo / doas
 #
 #       2026/11/21 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 [package]
@@ -11,7 +11,7 @@ name = "sudo"
 version = "0.1.0"
 edition = "2021"
 description = "SpaceOS-9 setuid sudo and doas"
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 
 [lib]
 name = "sudo_core"

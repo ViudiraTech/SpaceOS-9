@@ -2,7 +2,7 @@
  *       src/vfs/special.rs
  *       Character/block special-file inodes for in-memory filesystems
  *       2026/12/18 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 //! A special file created by `mknod(2)` on tmpfs/ramfs/devtmpfs carries only

@@ -4,7 +4,7 @@
 #       Prepare Alpine musl C/C++ static sysroot in build/musl-sysroot
 #
 #       2026/11/14 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 """Download and unpack Alpine musl + libstdc++ headers/static archives for C++ FFI."""

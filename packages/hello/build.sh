@@ -3,7 +3,7 @@
 #       Stage hello 0.1 or 0.2 for spk-host pack
 #
 #       2026/11/20 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)

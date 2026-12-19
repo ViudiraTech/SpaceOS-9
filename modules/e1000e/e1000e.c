@@ -4,7 +4,7 @@
  *       82574L and related PCI Express gigabit Ethernet driver module
  *
  *       2026/11/6 By JiTianyu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  * The e1000e parts differ from e1000 in NVM/PHY defaults and interrupt
  * capability: MSI-X is tried first, then MSI, then INTx. The descriptor rings

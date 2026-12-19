@@ -4,7 +4,7 @@
  *       Intel High Definition Audio controller driver
  *
  *       2026/11/11 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  * Register, verb and stream-format definitions follow the Intel High
  * Definition Audio Specification 1.0a and the Linux HDA register/verb headers.

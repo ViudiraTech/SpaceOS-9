@@ -4,7 +4,7 @@
  *       IPv4 receive path: validation, local delivery, forwarding
  *
  *       2026/11/6 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

@@ -2,7 +2,7 @@
  *       src/drm/virtio/self_test.rs
  *       Real queue, Linux ioctl, GEM lifetime and VirGL readback checks
  *       2026/10/24 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 use super::*;
 use crate::{drm::syncobj::fd_inode, sync::Mutex};

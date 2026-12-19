@@ -4,7 +4,7 @@
  *       Device Tree PCI INTx routing (`of_irq_parse_pci` + standard bridge swizzle)
  *
  *       2026/12/13 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

@@ -3,7 +3,7 @@
 #       SpaceOS-9 system-wide graphical authentication helper (spui-askpass)
 #
 #       2026/11/22 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 [package]
@@ -11,7 +11,7 @@ name = "spui_askpass"
 version = "1.0.0"
 edition = "2021"
 description = "SpaceOS-9 graphical authentication helper (spui-askpass) for sudo -A and desktop apps"
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 
 [[bin]]
 name = "spui-askpass"

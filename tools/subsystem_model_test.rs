@@ -2,7 +2,7 @@
  *       tools/subsystem_model_test.rs
  *       Adversarial ELF parsing regression tests using the kernel parser
  *       2026/10/24 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 extern crate alloc;
 #[path="../src/user/elf_format.rs"]mod elf;

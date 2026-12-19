@@ -3,7 +3,7 @@
 //       Discover installed font families for the configurable font roles
 //
 //       2026/11/22 By JiTianYu391
-//       Copyright (C) 2026 ViudiraTech.
+//       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 //
 // SpaceOS has no fontconfig: the renderer loads what it needs directly. This
 // module walks /usr/share/fonts, reads each face's family/subfamily names and

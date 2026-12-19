@@ -2,7 +2,7 @@
  *       user/test/user_x86_64.ld
  *       Fixed-address user test layout: text 0x200000, data 0x201000
  *       2026/10/25 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 ENTRY(_start)

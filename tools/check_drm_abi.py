@@ -4,7 +4,7 @@
 #       Compare the kernel's DRM ioctl tables with the host Linux UAPI
 #
 #       2026/11/15 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 # Usage: check_drm_abi.py <drm_abi_probe output>
 #

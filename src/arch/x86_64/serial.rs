@@ -4,7 +4,7 @@
  *       x86-64 early serial console access
  *
  *       2026/9/30 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

@@ -3,7 +3,7 @@
 //       File-level transaction planning, journaled apply, database commit
 //
 //       2026/11/20 By JiTianYu391
-//       Copyright (C) 2026 ViudiraTech.
+//       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 //
 
 use std::cell::RefCell;

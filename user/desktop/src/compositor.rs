@@ -3,7 +3,7 @@
  *       user/desktop/src/compositor.rs
  *       VortexGlass 4.0 X11 software compositor, DWM glass blur, tweens, Flip 3D & Live Thumbnails
  *
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

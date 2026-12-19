@@ -4,7 +4,7 @@
  *       SPUI DDM greeter: theme-adaptive full-screen login, session picker and power actions
  *
  *       2026/11/01 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

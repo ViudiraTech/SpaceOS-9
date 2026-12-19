@@ -5,7 +5,7 @@
 #       SIGKILL + repair, dependency/file conflicts and -Rs cleanup.
 #
 #       2026/11/20 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 """Build a minimal ext4 rootfs and run the spk P1 matrix in QEMU.

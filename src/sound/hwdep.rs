@@ -4,7 +4,7 @@
  *       ALSA hardware-dependent device interface (/dev/snd/hwC*D*)
  *
  *       2026/11/10 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

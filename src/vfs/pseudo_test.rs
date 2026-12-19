@@ -2,7 +2,7 @@
  *       src/vfs/pseudo_test.rs
  *       Device publication, namespace mutation and procfs lifetime checks
  *       2026/10/24 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 use super::*;
 use alloc::{format, sync::Arc};

@@ -4,7 +4,7 @@
  *       Raw IPv4 sockets (SOCK_RAW), used by ping and diagnostic tools
  *
  *       2026/11/6 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

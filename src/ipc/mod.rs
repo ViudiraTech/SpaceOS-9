@@ -2,7 +2,7 @@
  *       src/ipc/mod.rs
  *       Core IPC objects: eventfd and AF_UNIX socket system calls
  *       2026/10/25 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
 
 //! Core IPC objects.  This module owns the Linux syscall surface for `eventfd2`

@@ -4,7 +4,7 @@
  *       Profile and analyze systemg system and service manager performance
  *
  *       2026/11/05 By JiTianYu391
- *       Copyright (C) 2026 ViudiraTech.
+ *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 

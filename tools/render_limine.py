@@ -4,7 +4,7 @@
 #       Render the checked-in Limine template from a Kconfig generated .config
 #
 #       2026/9/30 By JiTianYu391
-#       Copyright (C) 2026 ViudiraTech.
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
 #
 
 """Render the checked-in Limine template from a Kconfig generated .config."""
