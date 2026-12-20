@@ -18,6 +18,7 @@
 
 #define CLONE_NEWNS 0x00020000
 #define MS_RDONLY 1
+#define MS_REMOUNT 32
 #define MS_BIND 4096
 #define PR_SET_NO_NEW_PRIVS 38
 #define SECCOMP_SET_MODE_FILTER 1
@@ -81,8 +82,25 @@ int main(void) {
         fail("bind mount failed\n");
     }
 
+    /* Linux do_loopback inherits the source mount flags. MS_RDONLY only
+     * changes the bind mount when combined with MS_REMOUNT. */
+    i64 fd = sys_openat(AT_FDCWD, "/p3dst/hello.txt", O_WRONLY, 0);
+    if (fd < 0) {
+        fail("initial bind did not inherit write access\n");
+    }
+    sys_close(fd);
+    if (syscall6(SYS_MOUNT, 0, (i64)"/p3dst", 0,
+                 MS_REMOUNT | MS_BIND | MS_RDONLY, 0, 0) != 0) {
+        fail("read-only bind remount failed\n");
+    }
+    fd = sys_openat(AT_FDCWD, "/p3src/hello.txt", O_WRONLY, 0);
+    if (fd < 0) {
+        fail("bind remount made source read-only\n");
+    }
+    sys_close(fd);
+
     char buffer[16];
-    i64 fd = sys_openat(AT_FDCWD, "/p3dst/hello.txt", 0, 0);
+    fd = sys_openat(AT_FDCWD, "/p3dst/hello.txt", 0, 0);
     if (fd < 0) {
         fail("read bind mount failed\n");
     }
