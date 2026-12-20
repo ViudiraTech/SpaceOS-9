@@ -470,7 +470,9 @@ pub fn session_identity() -> String {
 
 pub fn now_local() -> (i32, i32, i32, i32, i32, i32, i32) {
     let t = uxconf::localtime::now();
-    (t.year, t.month, t.day, t.hour, t.minute, t.second, t.weekday)
+    (
+        t.year, t.month, t.day, t.hour, t.minute, t.second, t.weekday,
+    )
 }
 
 /// Follow the desktop's time zone in this process. The system zone
@@ -2261,7 +2263,10 @@ impl Shell {
     }
 
     fn event_loop(&mut self) -> Result<()> {
-        const FRAME_BUDGET: Duration = Duration::from_millis(16);
+        // Count capture, composition and the KMS submit against this frame,
+        // rather than adding another whole interval after rendering finishes.
+        const FRAME_BUDGET: Duration = Duration::from_micros(16_667);
+        let mut last_tick = self.last_composite;
         let mut comp_animating = false;
         while self.running {
             let reload_stamp = crate::theme::theme_reload_stamp();
@@ -2288,7 +2293,10 @@ impl Shell {
             if raw.is_empty() {
                 let ux_fd = self.watch.as_ref().map(UxConfWatch::as_raw_fd);
                 let mut timeout = if was_animating {
-                    16
+                    FRAME_BUDGET
+                        .saturating_sub(last_tick.elapsed())
+                        .as_micros()
+                        .div_ceil(1000) as i32
                 } else if self.config.clock_seconds {
                     200
                 } else {
@@ -2313,8 +2321,8 @@ impl Shell {
                         };
                         let rem = budget
                             .saturating_sub(now_idle.duration_since(self.last_composite))
-                            .as_millis()
-                            .clamp(1, 16) as i32;
+                            .as_micros()
+                            .div_ceil(1000) as i32;
                         timeout = timeout.min(rem);
                     }
                     for cw in self.comps.values() {
@@ -2394,12 +2402,14 @@ impl Shell {
             // Coalesce burst MotionNotify, ConfigureNotify, geometry ConfigureRequest,
             // and XInput2/XFixes hardware cursor events cleanly.
             let mut cursor_moved = false;
+            let mut pointer = None;
             let mut cursor_shape_dirty = false;
             let mut events: Vec<Event> = Vec::with_capacity(raw.len());
             for ev in raw {
                 match &ev {
                     Event::XinputRawMotion(_) => {
                         cursor_moved = true;
+                        pointer = None;
                         continue;
                     }
                     Event::XfixesCursorNotify(_) => {
@@ -2408,6 +2418,7 @@ impl Shell {
                     }
                     Event::MotionNotify(curr) => {
                         cursor_moved = true;
+                        pointer = Some((curr.root_x, curr.root_y));
                         if let Some(slot) = events
                             .iter_mut()
                             .rev()
@@ -2512,7 +2523,9 @@ impl Shell {
                         }
                     }
                 } else if cursor_moved {
-                    if let Some((rx, ry, _)) = self.x.query_pointer_root() {
+                    if let Some((rx, ry)) =
+                        pointer.or_else(|| self.x.query_pointer_root().map(|(x, y, _)| (x, y)))
+                    {
                         if let Some(ref mut d) = self.comp.direct {
                             if d.move_cursor(i32::from(rx), i32::from(ry)) {
                                 cursor_dirty_frame = true;
@@ -2526,6 +2539,7 @@ impl Shell {
             }
 
             let now = Instant::now();
+            last_tick = now;
             // Trigger taskbar live thumbnail card after 90ms dwell over a window button.
             if self.comp.active && self.comp.thumb.is_none() {
                 if let Some((idx, ts)) = self.comp.thumb_hover_start {
@@ -8121,7 +8135,7 @@ impl Shell {
         if self.comp.is_direct_gpu() {
             self.comp.dirty.clear();
             if self.composite_frame_gpu(now) {
-                self.last_composite = Instant::now();
+                self.last_composite = now;
                 return self.x.flush();
             }
             // Fall through cleanly to CPU compositor if a direct flip failed.
@@ -8228,7 +8242,7 @@ impl Shell {
         self.comp.canvas = Some(dst);
         dirty_rects.clear();
         self.dirty_rects_buf = dirty_rects;
-        self.last_composite = Instant::now();
+        self.last_composite = now;
         flush_res
     }
 

@@ -72,6 +72,8 @@ const DRM_IOCTL_MODE_SETCRTC: libc::Ioctl = drm_ioc(IOC_RW, 0xa2, 104);
 const DRM_IOCTL_MODE_GETCONNECTOR: libc::Ioctl = drm_ioc(IOC_RW, 0xa7, 80);
 const DRM_IOCTL_MODE_RMFB: libc::Ioctl = drm_ioc(IOC_RW, 0xaf, 4);
 const DRM_IOCTL_MODE_PAGE_FLIP: libc::Ioctl = drm_ioc(IOC_RW, 0xb0, 24);
+const DRM_IOCTL_MODE_CREATE_DUMB: libc::Ioctl = drm_ioc(IOC_RW, 0xb2, 32);
+const DRM_IOCTL_MODE_CURSOR2: libc::Ioctl = drm_ioc(IOC_RW, 0xbb, 36);
 const DRM_IOCTL_MODE_ADDFB2: libc::Ioctl = drm_ioc(IOC_RW, 0xb8, 104);
 
 const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
@@ -1515,11 +1517,10 @@ struct ScanoutFb {
     fb_id: u32,
 }
 
-/// GPU-composited ARGB cursor sprite synced from `XFixesGetCursorImage`.
-/// Rendered directly onto the 3D scanout backbuffer as the top-most quad so it
-/// matches Xorg `SWcursor = true` cleanly on every QEMU display (`gtk,gl=on`,
-/// `sdl,gl=on`, `egl-headless`, VNC, and screenshots) with zero double-cursors.
+/// XFixes supplies the sprite. Prefer the KMS cursor plane and retain a
+/// textured-quad fallback for displays without a usable cursor queue.
 struct GpuCursor {
+    plane: Option<GpuResource>,
     tex: GpuTex,
     w: u32,
     h: u32,
@@ -1532,6 +1533,87 @@ struct GpuCursor {
 }
 
 impl GpuCursor {
+    fn create_plane(fd: i32) -> std::io::Result<GpuResource> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Dumb {
+            height: u32,
+            width: u32,
+            bpp: u32,
+            flags: u32,
+            handle: u32,
+            pitch: u32,
+            size: u64,
+        }
+        let mut dumb = Dumb {
+            height: CURSOR_SIZE,
+            width: CURSOR_SIZE,
+            bpp: 32,
+            ..Default::default()
+        };
+        ioctl_raw(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut dumb)?;
+        let size = (CURSOR_SIZE * CURSOR_SIZE * 4) as usize;
+        if dumb.pitch != CURSOR_SIZE * 4 || dumb.size < size as u64 {
+            let _ = ioctl_raw(
+                fd,
+                DRM_IOCTL_GEM_CLOSE,
+                &mut DrmGemClose {
+                    handle: dumb.handle,
+                    pad: 0,
+                },
+            );
+            return Err(std::io::Error::other("unsupported cursor stride"));
+        }
+        let (map_ptr, map_len) = map_bo(fd, dumb.handle, size)?;
+        Ok(GpuResource {
+            bo_handle: dumb.handle,
+            res_id: 0,
+            width: CURSOR_SIZE,
+            height: CURSOR_SIZE,
+            stride: dumb.pitch,
+            map_ptr,
+            map_len,
+        })
+    }
+
+    fn disable_plane(&mut self, fd: i32, crtc: u32) {
+        if let Some(bo) = self.plane.take() {
+            let _ = ioctl_raw(
+                fd,
+                DRM_IOCTL_MODE_CURSOR2,
+                &mut [1, crtc, 0, 0, 0, 0, 0, 0, 0],
+            );
+            bo.release(fd);
+        }
+    }
+
+    /// Returns true only when the primary plane must be redrawn.
+    fn present(&mut self, fd: i32, crtc: u32, shape: bool) -> bool {
+        let Some(bo) = &mut self.plane else {
+            return true;
+        };
+        if shape {
+            bo.pixels_u32_mut()
+                .copy_from_slice(self.tex.res.pixels_u32_mut());
+        }
+        let mut args = [
+            if shape { 3 } else { 2 },
+            crtc,
+            self.x as u32,
+            self.y as u32,
+            CURSOR_SIZE,
+            CURSOR_SIZE,
+            bo.bo_handle,
+            self.hot_x as u32,
+            self.hot_y as u32,
+        ];
+        if ioctl_raw(fd, DRM_IOCTL_MODE_CURSOR2, &mut args).is_ok() {
+            return false;
+        }
+        self.disable_plane(fd, crtc);
+        true
+    }
+
     fn fill_fallback_arrow(buf: &mut [u32], stride: usize) -> (u32, u32, i32, i32) {
         // Crisp 18x22 dark arrow with white border (KDE Breeze aesthetic).
         const ROWS: [&str; 22] = [
@@ -1589,6 +1671,7 @@ impl GpuCursor {
         let sview = alloc_h();
         cmd.create_sampler_view(sview, res.res_id, VIRGL_FORMAT_B8G8R8A8_UNORM);
         Ok(Self {
+            plane: None,
             tex: GpuTex {
                 res,
                 sview,
@@ -2209,6 +2292,13 @@ impl DirectCompositor {
                 .xfixes_select_cursor_input(x.root, xfixes::CursorNotifyMask::DISPLAY_CURSOR);
             self.sync_cursor_image(x);
         }
+        if std::env::var_os("SPUI_SOFTWARE_CURSOR").is_none() {
+            let fd = self.drm_fd.as_raw_fd();
+            self.cursor.plane = GpuCursor::create_plane(fd).ok();
+            if !self.cursor.present(fd, self.crtc_id, true) {
+                eprintln!("spui: KMS cursor plane enabled");
+            }
+        }
         if x.conn
             .xinput_xi_query_version(2, 0)
             .ok()
@@ -2236,7 +2326,8 @@ impl DirectCompositor {
         let Ok(reply) = cookie.reply() else {
             return false;
         };
-        self.cursor.update_from_xfixes(
+        let old_serial = self.cursor.last_serial;
+        let changed = self.cursor.update_from_xfixes(
             self.drm_fd.as_raw_fd(),
             &reply.cursor_image,
             reply.width,
@@ -2246,7 +2337,13 @@ impl DirectCompositor {
             reply.x,
             reply.y,
             reply.cursor_serial,
-        )
+        );
+        changed
+            && self.cursor.present(
+                self.drm_fd.as_raw_fd(),
+                self.crtc_id,
+                old_serial != self.cursor.last_serial || old_serial == 0,
+            )
     }
 
     pub fn move_cursor(&mut self, ptr_x: i32, ptr_y: i32) -> bool {
@@ -2255,7 +2352,8 @@ impl DirectCompositor {
         }
         self.cursor.x = ptr_x;
         self.cursor.y = ptr_y;
-        true
+        self.cursor
+            .present(self.drm_fd.as_raw_fd(), self.crtc_id, false)
     }
 
     pub fn cursor_synced(&self) -> bool {
@@ -2277,6 +2375,7 @@ impl DirectCompositor {
 
     fn release_inner(&mut self) {
         let fd = self.drm_fd.as_raw_fd();
+        self.cursor.disable_plane(fd, self.crtc_id);
         // RMFB on the current primary plane disables the CRTC. Hand it back
         // to the X server before removing either leased framebuffer, even
         // when the next RandR request turns out to be a no-op.
@@ -3049,22 +3148,17 @@ impl DirectCompositor {
                     // Determine whether any lower window overlaps this window's glass region:
                     // if none, sample cached `desktop_blur` directly (0 extra passes!);
                     // otherwise run localized Dual-Kawase blur directly from `backbuffer` (true live multi-layer blur!).
+                    let glass_region = if w.is_max {
+                        Rect::new(0, w.rect.y, sw as i32, w.glass_top.max(1))
+                    } else {
+                        frame_rect
+                    };
                     let has_lower = scene.windows[..idx].iter().any(|prev| {
-                        !prev.peeking_out && !prev.rect.expand(20).intersect(frame_rect).is_empty()
+                        !prev.peeking_out
+                            && !prev.rect.expand(44).intersect(glass_region).is_empty()
                     });
                     let blur_sv = if has_lower {
-                        if w.is_max {
-                            // Maximized window only shows glass on its titlebar strip.
-                            let top_strip = Rect::new(0, w.rect.y, sw as i32, w.glass_top.max(1));
-                            self.emit_kawase_pyramid(back_sview, half_b_surf, top_strip, back_surf);
-                        } else {
-                            self.emit_kawase_pyramid(
-                                back_sview,
-                                half_b_surf,
-                                frame_rect,
-                                back_surf,
-                            );
-                        }
+                        self.emit_kawase_pyramid(back_sview, half_b_surf, glass_region, back_surf);
                         half_b_sview
                     } else {
                         desk_blur_sview
@@ -3342,7 +3436,7 @@ impl DirectCompositor {
         }
 
         // 8. Top-most GPU-composited ARGB cursor (crisp KDE Breeze / app cursor on every display).
-        if self.cursor.w > 0 && self.cursor.h > 0 {
+        if self.cursor.plane.is_none() && self.cursor.w > 0 && self.cursor.h > 0 {
             let cw = self.cursor.w;
             let ch = self.cursor.h;
             let cr = Rect::new(
