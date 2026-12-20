@@ -25,7 +25,7 @@ use std::ffi::CString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use uxconf::CursorStyle;
+use uxconf::{CursorStyle, TerminalPalette};
 
 const PAD_X: i32 = 10;
 const PAD_Y: i32 = 8;
@@ -44,28 +44,81 @@ enum ColorSpec {
     Rgb(u32),
 }
 
+struct Colors {
+    theme: Theme,
+    ansi: [u32; 16],
+}
+
+impl Colors {
+    fn new(mut theme: Theme, palette: TerminalPalette) -> Self {
+        let (bg, fg, accent, ansi) = match palette {
+            TerminalPalette::Desktop => (
+                theme.input_bg,
+                theme.text,
+                theme.accent,
+                std::array::from_fn(|i| ansi_256_color(i as u8, theme.is_dark())),
+            ),
+            TerminalPalette::Graphite => (
+                0x1b2225,
+                0xe6e5dd,
+                0x6cd7bc,
+                [
+                    0x323c41, 0xf38b86, 0x90c886, 0xe6c083, 0x82b5e5, 0xc7a3da, 0x70c8c5, 0xd2d3c9,
+                    0x87959c, 0xffa79e, 0xb1e6a7, 0xfbdd9d, 0xaccfff, 0xdfbdea, 0x97e5dd, 0xfff9ed,
+                ],
+            ),
+            TerminalPalette::Paper => (
+                0xf9f5e9,
+                0x292821,
+                0x285f97,
+                [
+                    0x302d29, 0x992f31, 0x326335, 0x87490d, 0x244d88, 0x763c73, 0x006165, 0x59544c,
+                    0x716961, 0xb93230, 0x327842, 0x955706, 0x2765ac, 0x974092, 0x00777b, 0x191814,
+                ],
+            ),
+            TerminalPalette::Classic => (
+                0,
+                0xffffff,
+                0xffffff,
+                [
+                    0x000000, 0xcc0000, 0x00bb00, 0xbbbb00, 0x4466ee, 0xbb00bb, 0x00bbbb, 0xbbbbbb,
+                    0x808080, 0xff5555, 0x55ff55, 0xffff55, 0x7799ff, 0xff55ff, 0x55ffff, 0xffffff,
+                ],
+            ),
+        };
+        if palette != TerminalPalette::Desktop {
+            theme.titlebar = crate::draw::mix(bg, accent, 0.12);
+            theme.titlebar_hi = crate::draw::mix(bg, accent, 0.2);
+            theme.titlebar_inactive = bg;
+            theme.titlebar_inactive_hi = bg;
+            theme.titlebar_text = fg;
+            theme.titlebar_inactive_text = crate::draw::mix(fg, bg, 0.3);
+            theme.scrollbar_track = bg;
+            theme.scrollbar_thumb = crate::draw::mix(bg, fg, 0.38);
+            theme.selection_bg = crate::draw::mix(bg, accent, 0.38);
+            theme.selection_text = fg;
+        }
+        theme.input_bg = bg;
+        theme.text = fg;
+        theme.accent = accent;
+        Self { theme, ansi }
+    }
+}
+
 impl ColorSpec {
-    fn resolve(self, theme: &Theme, bold_bright: bool) -> u32 {
+    fn resolve(self, colors: &Colors, bold_bright: bool) -> u32 {
         match self {
-            Self::DefaultFg => {
-                if theme.is_dark() {
-                    0xe4e4e7
-                } else {
-                    0x18181b
-                }
-            }
-            Self::DefaultBg => {
-                if theme.is_dark() {
-                    0x141417
-                } else {
-                    0xffffff
-                }
-            }
+            Self::DefaultFg => colors.theme.text,
+            Self::DefaultBg => colors.theme.input_bg,
             Self::Ansi(mut idx) => {
                 if bold_bright && idx < 8 {
                     idx += 8;
                 }
-                ansi_256_color(idx, theme.is_dark())
+                colors
+                    .ansi
+                    .get(idx as usize)
+                    .copied()
+                    .unwrap_or_else(|| ansi_256_color(idx, colors.theme.is_dark()))
             }
             Self::Rgb(rgb) => rgb & 0x00ff_ffff,
         }
@@ -1343,6 +1396,8 @@ pub fn run(argument: Option<&str>) -> Result<()> {
     let (init_cols, init_rows) = calc_grid(app.content(), metrics.cell_w, metrics.cell_h);
     let mut vt = VtTerm::new(init_cols, init_rows, app.config.term_scrollback_lines);
     let mut term_scroll = ui::SmoothScroll::new("term_scroll");
+    let mut selection: Option<(usize, usize)> = None;
+    let mut selecting = false;
     let mut last_bell = Instant::now() - Duration::from_secs(1);
 
     let workdir = argument
@@ -1393,6 +1448,8 @@ pub fn run(argument: Option<&str>) -> Result<()> {
                             break;
                         }
                         Ok(n) => {
+                            selection = None;
+                            selecting = false;
                             vt.feed(&read_buf[..n]);
                             fed_bytes = true;
                             if !vt.pending_reply.is_empty() {
@@ -1465,6 +1522,8 @@ pub fn run(argument: Option<&str>) -> Result<()> {
                     app.needs_redraw = true;
                 }
                 UiEvent::Configure { .. } => {
+                    selection = None;
+                    selecting = false;
                     let was_at_bottom = term_is_at_bottom(&vt, &term_scroll, metrics.cell_h);
                     let (cols, rows) = calc_grid(content, metrics.cell_w, metrics.cell_h);
                     if cols != vt.cols || rows != vt.rows {
@@ -1488,6 +1547,10 @@ pub fn run(argument: Option<&str>) -> Result<()> {
                     app.needs_redraw = true;
                 }
                 UiEvent::Motion { x, y, .. } => {
+                    if selecting && let Some((_, end)) = &mut selection {
+                        *end = cell_index(&vt, content, &term_scroll, metrics, x, y);
+                        app.needs_redraw = true;
+                    }
                     if term_scroll.handle_motion(x, y) {
                         app.needs_redraw = true;
                     }
@@ -1510,6 +1573,17 @@ pub fn run(argument: Option<&str>) -> Result<()> {
                                 CursorKind::Text
                             },
                         );
+                        app.needs_redraw = true;
+                    } else if button == 1 {
+                        selecting = down && content.contains(x, y);
+                        if selecting {
+                            let at = cell_index(&vt, content, &term_scroll, metrics, x, y);
+                            selection = Some((at, at));
+                        } else if let Some((a, b)) = selection
+                            && a != b
+                        {
+                            app.offer_selection(selected_text(&vt, a, b), false)?;
+                        }
                         app.needs_redraw = true;
                     }
                 }
@@ -1540,6 +1614,15 @@ pub fn run(argument: Option<&str>) -> Result<()> {
                 }
                 UiEvent::Preedit(_) => app.needs_redraw = true,
                 UiEvent::Key(key) => {
+                    if key.control()
+                        && key.shift()
+                        && matches!(key.sym, 67 | 99)
+                        && let Some((a, b)) = selection
+                        && a != b
+                    {
+                        app.offer_selection(selected_text(&vt, a, b), true)?;
+                        continue;
+                    }
                     if key.shift() && key.is_page_up() {
                         sync_term_scroll(&mut vt, &mut term_scroll, content, metrics.cell_h, false);
                         let step =
@@ -1574,10 +1657,14 @@ pub fn run(argument: Option<&str>) -> Result<()> {
         }
 
         if app.needs_redraw {
+            let colors = Colors::new(app.theme, app.config.term_palette);
             let caret = draw_terminal(
                 &mut app.canvas,
                 &mut app.text,
-                &app.theme,
+                &colors,
+                selection
+                    .filter(|(a, b)| a != b)
+                    .map(|(a, b)| a.min(b)..=a.max(b)),
                 &vt,
                 &mut term_scroll,
                 metrics,
@@ -1588,18 +1675,51 @@ pub fn run(argument: Option<&str>) -> Result<()> {
             if let Some(c) = caret {
                 app.set_ime_spot(c);
             }
-            app.draw_chrome();
+            app.draw_chrome_with(&colors.theme);
             app.present()?;
         }
     }
     Ok(())
 }
 
+fn cell_index(
+    vt: &VtTerm,
+    body: Rect,
+    scroll: &ui::SmoothScroll,
+    m: TermMetrics,
+    x: i32,
+    y: i32,
+) -> usize {
+    let row = ((y - body.y - PAD_Y + scroll.offset_i32()) / m.cell_h)
+        .clamp(0, (vt.scrollback.len() + vt.rows - 1) as i32) as usize;
+    let col = ((x - body.x - PAD_X) / m.cell_w).clamp(0, vt.cols as i32 - 1) as usize;
+    let cont = vt.global_row(row).get(col).is_some_and(|c| c.wide_cont);
+    row * vt.cols + col.saturating_sub(usize::from(cont))
+}
+
+fn selected_text(vt: &VtTerm, a: usize, b: usize) -> String {
+    let (start, end) = (a.min(b), a.max(b));
+    let mut out = String::new();
+    for row in start / vt.cols..=end / vt.cols {
+        if row != start / vt.cols {
+            out.push('\n');
+        }
+        for (i, c) in vt.global_row(row).iter().take(vt.cols).enumerate() {
+            if (start..=end).contains(&(row * vt.cols + i)) && !c.wide_cont {
+                out.push(c.ch);
+            }
+        }
+        out.truncate(out.trim_end_matches(' ').len());
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_terminal(
     canvas: &mut Canvas,
     text: &mut TextRenderer,
-    theme: &Theme,
+    colors: &Colors,
+    selection: Option<std::ops::RangeInclusive<usize>>,
     vt: &VtTerm,
     scroll: &mut ui::SmoothScroll,
     metrics: TermMetrics,
@@ -1612,7 +1732,8 @@ fn draw_terminal(
     let font_px = metrics.font_px;
     let w = canvas.width as i32;
     let h = canvas.height as i32;
-    let default_bg = ColorSpec::DefaultBg.resolve(theme, false);
+    let theme = &colors.theme;
+    let default_bg = theme.input_bg;
     let body = content_rect(theme, w, h);
     canvas.fill(body, default_bg);
     if theme.is_win98() {
@@ -1656,9 +1777,9 @@ fn draw_terminal(
             while col < vt.cols && col < line.len() {
                 let cell = line[col];
                 let cell_bg = if cell.inverse {
-                    cell.fg.resolve(theme, cell.bold)
+                    cell.fg.resolve(colors, cell.bold)
                 } else {
-                    cell.bg.resolve(theme, false)
+                    cell.bg.resolve(colors, false)
                 };
                 if cell_bg != default_bg {
                     let start = col;
@@ -1666,9 +1787,9 @@ fn draw_terminal(
                     while col < vt.cols && col < line.len() {
                         let next = line[col];
                         let next_bg = if next.inverse {
-                            next.fg.resolve(theme, next.bold)
+                            next.fg.resolve(colors, next.bold)
                         } else {
-                            next.bg.resolve(theme, false)
+                            next.bg.resolve(colors, false)
                         };
                         if next_bg != cell_bg {
                             break;
@@ -1693,13 +1814,29 @@ fn draw_terminal(
             let baseline = row_y as f32 + metrics.baseline_off;
             let mut buf = [0u8; 4];
             for (c_idx, cell) in line.iter().take(vt.cols).enumerate() {
+                let selected = selection
+                    .as_ref()
+                    .is_some_and(|s| s.contains(&(row_idx * vt.cols + c_idx)));
+                if selected && !cell.wide_cont {
+                    c.fill(
+                        Rect::new(
+                            origin_x + c_idx as i32 * cell_w,
+                            row_y,
+                            cell_w * char_display_width(cell.ch) as i32,
+                            cell_h,
+                        ),
+                        theme.selection_bg,
+                    );
+                }
                 if cell.wide_cont || cell.ch == ' ' {
                     continue;
                 }
-                let mut fg = if cell.inverse {
-                    cell.bg.resolve(theme, false)
+                let mut fg = if selected {
+                    theme.selection_text
+                } else if cell.inverse {
+                    cell.bg.resolve(colors, false)
                 } else {
-                    cell.fg.resolve(theme, cell.bold)
+                    cell.fg.resolve(colors, cell.bold)
                 };
                 if cell.dim {
                     fg = crate::draw::mix(fg, default_bg, 0.38);
@@ -1756,7 +1893,7 @@ fn draw_terminal(
                                     cx as f32,
                                     cy as f32 + metrics.baseline_off,
                                     font_px,
-                                    0xffffff,
+                                    default_bg,
                                     Face::Mono,
                                 );
                             }
@@ -1807,6 +1944,19 @@ fn draw_terminal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_switch_preserves_extended_colors_and_wide_selection() {
+        for palette in TerminalPalette::ALL {
+            let colors = Colors::new(Theme::dark(), palette);
+            assert_ne!(colors.theme.text, colors.theme.input_bg);
+            assert_eq!(ColorSpec::Ansi(196).resolve(&colors, false), 0xff0000);
+            assert_eq!(ColorSpec::Rgb(0x123456).resolve(&colors, true), 0x123456);
+        }
+        let mut vt = VtTerm::new(40, 10, 100);
+        vt.feed("Hi世界\r\nnext".as_bytes());
+        assert_eq!(selected_text(&vt, 43, 2), "世界\nnext");
+    }
 
     #[test]
     fn vt_ansi_colors_cursor_and_split_utf8() {

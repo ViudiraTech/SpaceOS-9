@@ -118,6 +118,7 @@ pub fn channel_defaults(channel: &str) -> Vec<(&'static str, Value)> {
             ("/theme", Value::String("modern-glass".to_string())),
         ],
         "terminal" => vec![
+            ("/palette", Value::String("desktop".to_string())),
             ("/font-size", Value::Int(14)),
             ("/cursor-style", Value::String("block".to_string())),
             ("/scrollback-lines", Value::Int(1000)),

@@ -386,7 +386,7 @@ pub const SETTING_ITEMS: &[SettingSearchItem] = &[
         category: "应用程序",
         title: "终端设置",
         subtitle: "字体大小、光标样式 (块状/竖线/下划线) 与回滚行数",
-        keywords: "terminal cursor scrollback font 终端 光标 回滚",
+        keywords: "terminal palette cursor scrollback font 终端 主题 配色 石墨 米白 黑底 光标 回滚",
     },
     SettingSearchItem {
         page: Page::Applications,
@@ -609,6 +609,7 @@ enum HitTarget {
     ImeCnPunct,
     ImeMixedEnglish,
     TermFontSize(usize),
+    TermPalette(usize),
     TermCursorStyle(usize),
     TermScrollback(usize),
     FilesShowHidden,
@@ -2484,6 +2485,10 @@ impl SettingsState {
             HitTarget::ImeMixedEnglish => {
                 let next = !host.config().ime_mixed_english;
                 host.set_config_property("input", "/ime/mixed-english", Value::Bool(next));
+            }
+            HitTarget::TermPalette(i) => {
+                let palette = uxconf::TerminalPalette::ALL[i];
+                host.set_config_property("terminal", "/palette", Value::String(palette.key().into()));
             }
             HitTarget::TermFontSize(i) => {
                 host.set_config_property(
@@ -5267,7 +5272,7 @@ impl SettingsState {
 
                 Page::Applications => {
                     y = draw_section_heading(canvas, text, theme, content_x, y, "终端");
-                    let c1 = Rect::new(content_x, y, card_w, ROW_H * 3);
+                    let c1 = Rect::new(content_x, y, card_w, ROW_H * 4);
                     ui::card(canvas, theme, c1);
                     let tf_idx =
                         nearest_preset_index(&CODE_FONT_SIZES, i64::from(cfg.term_font_size));
@@ -5330,6 +5335,14 @@ impl SettingsState {
                         sb_idx,
                         HitTarget::TermScrollback,
                         hover,
+                    );
+                    draw_row_divider(canvas, theme, content_x, card_w, y + ROW_H * 3);
+                    draw_segmented_row(
+                        canvas, text, theme, viewport, hits, content_x, card_w, y + ROW_H * 3,
+                        "终端配色", "文字、光标和选区颜色", 280,
+                        &["跟随桌面", "石墨青", "米白", "经典黑"],
+                        uxconf::TerminalPalette::ALL.iter().position(|p| *p == cfg.term_palette).unwrap_or(0),
+                        HitTarget::TermPalette, hover,
                     );
                     y += c1.h + 16;
 

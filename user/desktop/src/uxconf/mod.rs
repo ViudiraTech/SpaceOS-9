@@ -787,6 +787,27 @@ impl CompositorQuality {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalPalette {
+    Desktop,
+    Graphite,
+    Paper,
+    Classic,
+}
+
+impl TerminalPalette {
+    pub const ALL: [Self; 4] = [Self::Desktop, Self::Graphite, Self::Paper, Self::Classic];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Graphite => "graphite",
+            Self::Paper => "paper",
+            Self::Classic => "classic",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorStyle {
     Block,
     Beam,
@@ -1119,6 +1140,7 @@ pub struct DesktopConfig {
     pub sound_theme: String,
     // terminal
     pub term_font_size: i32,
+    pub term_palette: TerminalPalette,
     pub term_cursor_style: CursorStyle,
     pub term_scrollback_lines: usize,
     // files
@@ -1207,6 +1229,7 @@ impl Default for DesktopConfig {
             sound_event_volume: true,
             sound_theme: "modern-glass".to_string(),
             term_font_size: 14,
+            term_palette: TerminalPalette::Desktop,
             term_cursor_style: CursorStyle::Block,
             term_scrollback_lines: 1000,
             files_show_hidden: false,
@@ -1560,6 +1583,12 @@ impl DesktopConfig {
                     if !trimmed.is_empty() && trimmed.len() <= 32 {
                         self.sound_theme = trimmed.to_string();
                     }
+                }
+            }
+            ("terminal", "/palette") => {
+                if let Some(s) = value.as_str() {
+                    self.term_palette = TerminalPalette::ALL.into_iter()
+                        .find(|p| p.key() == s).unwrap_or(TerminalPalette::Desktop);
                 }
             }
             ("terminal", "/font-size") => {

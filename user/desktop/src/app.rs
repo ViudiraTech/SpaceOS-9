@@ -132,6 +132,7 @@ pub struct AnimFloat {
 }
 
 pub struct App {
+    selections: HashMap<u32, String>,
     pub x: X,
     pub win: Window,
     pub icon: Icon,
@@ -301,6 +302,7 @@ impl App {
         };
         x.flush()?;
         Ok(Self {
+            selections: HashMap::new(),
             x,
             win,
             icon,
@@ -841,8 +843,87 @@ impl App {
         Ok((events, extra_ready))
     }
 
+    pub fn offer_selection(&mut self, text: String, clipboard: bool) -> Result<()> {
+        let atom = if clipboard {
+            self.x.conn.intern_atom(false, b"CLIPBOARD")?.reply()?.atom
+        } else {
+            u32::from(x11rb::protocol::xproto::AtomEnum::PRIMARY)
+        };
+        self.x
+            .conn
+            .set_selection_owner(self.win, atom, x11rb::CURRENT_TIME)?;
+        self.selections.insert(atom, text);
+        self.x.flush()
+    }
+
     fn translate(&mut self, event: Event, events: &mut Vec<UiEvent>) -> Result<()> {
         match event {
+            Event::SelectionClear(e) => {
+                self.selections.remove(&e.selection);
+            }
+            Event::SelectionRequest(e) => {
+                use x11rb::protocol::xproto::{
+                    AtomEnum, PropMode, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT,
+                };
+                use x11rb::wrapper::ConnectionExt as _;
+                let target_list = self.x.conn.intern_atom(false, b"TARGETS")?.reply()?.atom;
+                let utf8 = self
+                    .x
+                    .conn
+                    .intern_atom(false, b"UTF8_STRING")?
+                    .reply()?
+                    .atom;
+                let mut property = if e.property == 0 {
+                    e.target
+                } else {
+                    e.property
+                };
+                match self.selections.get(&e.selection) {
+                    Some(_) if e.target == target_list => {
+                        self.x.conn.change_property32(
+                            PropMode::REPLACE,
+                            e.requestor,
+                            property,
+                            AtomEnum::ATOM,
+                            &[target_list, utf8],
+                        )?;
+                    }
+                    Some(text) if e.target == utf8 => {
+                        self.x.conn.change_property8(
+                            PropMode::REPLACE,
+                            e.requestor,
+                            property,
+                            utf8,
+                            &[],
+                        )?;
+                        for part in text.as_bytes().chunks(64 * 1024) {
+                            self.x.conn.change_property8(
+                                PropMode::APPEND,
+                                e.requestor,
+                                property,
+                                utf8,
+                                part,
+                            )?;
+                        }
+                    }
+                    _ => property = 0,
+                }
+                self.x.conn.send_event(
+                    false,
+                    e.requestor,
+                    EventMask::NO_EVENT,
+                    SelectionNotifyEvent {
+                        response_type: SELECTION_NOTIFY_EVENT,
+                        sequence: 0,
+                        time: e.time,
+                        requestor: e.requestor,
+                        selection: e.selection,
+                        target: e.target,
+                        property,
+                    },
+                )?;
+                self.x.flush()?;
+            }
             Event::Expose(e) if e.window == self.win => {
                 // With a server-side backing pixmap Xorg has already repainted
                 // the exposed rectangle before delivering this event. Handling
@@ -1427,11 +1508,15 @@ impl App {
     }
 
     pub fn draw_chrome(&mut self) {
+        self.draw_chrome_with(&self.theme.clone());
+    }
+
+    pub fn draw_chrome_with(&mut self, theme: &Theme) {
         let buttons_left = self.buttons_left();
         ui::titlebar(
             &mut self.canvas,
             &mut self.text,
-            &self.theme,
+            theme,
             self.width as i32,
             self.icon,
             &self.title,
@@ -1440,7 +1525,7 @@ impl App {
             buttons_left,
             self.caption_hover,
         );
-        ui::window_border(&mut self.canvas, &self.theme, self.active, self.maximized);
+        ui::window_border(&mut self.canvas, theme, self.active, self.maximized);
     }
 
     pub fn present(&mut self) -> Result<()> {
