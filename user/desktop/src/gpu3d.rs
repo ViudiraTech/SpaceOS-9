@@ -1872,6 +1872,33 @@ pub struct DirectCompositor {
     last_status_write: Instant,
 }
 
+// Xorg's modesetting driver completes RRFreeLease by revoking the DRM
+// lease. Closing its last fd first can remove the lessee before that ioctl.
+fn terminate_lease(x: &X, id: randr::Lease) {
+    let result = x
+        .conn
+        .randr_free_lease(id, 1)
+        .map_err(x11rb::errors::ReplyError::from)
+        .and_then(|cookie| cookie.check());
+    if let Err(err) = result {
+        eprintln!("spui: RandR lease {id} termination failed: {err}");
+    }
+}
+
+struct PendingLease<'a> {
+    x: &'a X,
+    id: randr::Lease,
+    fd: Option<OwnedFd>,
+}
+
+impl Drop for PendingLease<'_> {
+    fn drop(&mut self) {
+        if self.fd.is_some() {
+            terminate_lease(self.x, self.id);
+        }
+    }
+}
+
 impl DirectCompositor {
     /// Attempt to acquire a RandR 1.6 DRM Lease from Xorg and initialize the
     /// zero-readback VirGL 3D Direct-Scanout compositor.
@@ -1920,14 +1947,18 @@ impl DirectCompositor {
             }
         };
         if lease_reply.nfd == 0 {
-            let _ = x.conn.randr_free_lease(lease_id, 1);
+            terminate_lease(x, lease_id);
             return None;
         }
-        let drm_fd: OwnedFd = lease_reply.master_fd.into();
+        let lease = PendingLease {
+            x,
+            id: lease_id,
+            fd: Some(lease_reply.master_fd.into()),
+        };
         let width = u32::from(x.width.max(1));
         let height = u32::from(x.height.max(1));
 
-        match Self::init_on_leased_fd(x, drm_fd, lease_id, width, height) {
+        match Self::init_on_leased_fd(lease, width, height) {
             Ok(mut comp) => {
                 comp.setup_input_and_cursor(x);
                 IS_ACTIVE.store(true, Ordering::Release);
@@ -1940,8 +1971,6 @@ impl DirectCompositor {
             }
             Err(err) => {
                 eprintln!("spui: gpu3d Direct-Scanout init failed: {err}; falling back to CPU");
-                let _ = x.conn.randr_free_lease(lease_id, 1);
-                let _ = x.flush();
                 IS_ACTIVE.store(false, Ordering::Release);
                 write_runtime_status(false, None);
                 None
@@ -1950,13 +1979,11 @@ impl DirectCompositor {
     }
 
     fn init_on_leased_fd(
-        _x: &X,
-        drm_fd: OwnedFd,
-        lease_id: randr::Lease,
+        mut lease: PendingLease<'_>,
         width: u32,
         height: u32,
     ) -> std::io::Result<Self> {
-        let fd = drm_fd.as_raw_fd();
+        let fd = lease.fd.as_ref().unwrap().as_raw_fd();
         if query_driver_name(fd).as_deref() != Some("virtio_gpu") {
             return Err(std::io::Error::other("leased drm device is not virtio_gpu"));
         }
@@ -2251,9 +2278,9 @@ impl DirectCompositor {
         wait_bo_raw(fd, scan1.tex.res.bo_handle)?;
 
         Ok(Self {
-            drm_fd,
+            drm_fd: lease.fd.take().unwrap(),
             previous_crtc: (crtc_info.mode_valid != 0 && crtc_info.fb_id != 0).then_some(crtc_info),
-            lease_id,
+            lease_id: lease.id,
             crtc_id,
             connector_id,
             mode,
@@ -2367,8 +2394,7 @@ impl DirectCompositor {
     /// Release all KMS/VirGL resources and return display ownership cleanly to Xorg.
     pub fn release(mut self, x: &X) {
         self.release_inner();
-        let _ = x.conn.randr_free_lease(self.lease_id, 1);
-        let _ = x.flush();
+        terminate_lease(x, self.lease_id);
         IS_ACTIVE.store(false, Ordering::Release);
         write_runtime_status(false, None);
     }

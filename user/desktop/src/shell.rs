@@ -1789,7 +1789,9 @@ impl Shell {
 
     fn restore_mode(&mut self, previous: &str) -> Result<()> {
         if !self.switch_mode(previous)? {
-            let _ = Command::new("/usr/bin/xrandr").arg("--auto").status();
+            // RandR hides leased outputs as disconnected. --auto would
+            // disable them and shrink the root window to the minimum size.
+            eprintln!("spui: could not restore {previous}, keeping current geometry");
             let geo = self.x.conn.get_geometry(self.x.root)?.reply()?;
             self.handle_screen_resize(geo.width, geo.height)?;
             self.comp.ensure_direct_lease(&self.x);
@@ -1815,7 +1817,7 @@ impl Shell {
         }
         if !self.switch_mode(mode)? {
             self.restore_mode(&previous)?;
-            self.show_toast("无法切换分辨率", "输出未启用或不支持该模式，已还原");
+            self.show_toast("无法切换分辨率", "请检查显示输出和支持的分辨率");
             return Ok(());
         }
         let deadline = Instant::now() + Duration::from_secs(15);
