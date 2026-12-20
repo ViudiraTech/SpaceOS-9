@@ -659,7 +659,13 @@ pub fn unregister(id: u64) -> Result<(), VfsError> {
         .ok_or(VfsError::NotFound)?;
     let device = m.records.remove(index);
     device.active.store(false, Ordering::Release);
-    let _ = m.devices.remove(&device.name);
+    if let Some((parent_path, _)) = device.path.rsplit_once('/')
+        && let Some(parent) = m.records.iter().find(|d| d.path == parent_path)
+    {
+        let _ = parent.directory.remove(&device.name);
+    } else {
+        let _ = m.devices.remove(&device.name);
+    }
     if device.node.is_some()
         && !m
             .records
@@ -744,6 +750,8 @@ fn publish_legacy(name: &str, kind: InodeKind, backend: Arc<dyn Inode>) {
         "tty"
     };
     let mut attrs: Vec<(&str, Arc<dyn Inode>)> = Vec::new();
+    let mut parent = None;
+    let mut properties = Vec::new();
     if let Some((id, b)) = crate::block::find_device(name) {
         attrs.push((
             "size",
@@ -780,12 +788,28 @@ fn publish_legacy(name: &str, kind: InodeKind, backend: Arc<dyn Inode>) {
                 }),
             ));
         }
-        if let Some(parent_disk) = name
-            .strip_suffix("p1")
-            .or_else(|| name.strip_suffix('1').filter(|p| !p.ends_with('m')))
-        {
-            attrs.push(("partition", Attribute::text("1\n")));
-            attrs.push(("device", Symlink::new(&format!("../{}", parent_disk))));
+        // Linux add_disk publishes the queue on the whole disk. A
+        // partition lives below it and shares that queue, even for
+        // digit-ending disk names such as nvme0n1.
+        if let Some((disk, number)) = b.partition() {
+            parent = records()
+                .into_iter()
+                .find(|d| d.subsystem == "block" && d.name == disk);
+            attrs.push(("partition", Attribute::text(format!("{number}\n"))));
+            properties.push((String::from("DEVTYPE"), String::from("partition")));
+            properties.push((String::from("PARTN"), format!("{number}")));
+        } else {
+            let queue = Directory::new(0o555, false);
+            queue
+                .insert(
+                    "logical_block_size",
+                    Attribute::text(format!("{}\n", b.info().block_size)),
+                )
+                .expect("new block queue");
+            attrs.push(("queue", queue));
+            attrs.push(("slaves", Directory::new(0o555, false)));
+            attrs.push(("holders", Directory::new(0o555, false)));
+            properties.push((String::from("DEVTYPE"), String::from("disk")));
         }
     }
     if name == "console" {
@@ -809,7 +833,15 @@ fn publish_legacy(name: &str, kind: InodeKind, backend: Arc<dyn Inode>) {
             }),
         ));
     }
-    if let Err(error) = register(name, subsystem, Some(name), Some(backend), attrs) {
+    if let Err(error) = register_inner(
+        name,
+        subsystem,
+        Some(name),
+        Some(backend),
+        attrs,
+        parent.as_ref(),
+        properties,
+    ) {
         crate::kwarn!("devtmpfs: failed to publish {name}: {error:?}");
     }
 }

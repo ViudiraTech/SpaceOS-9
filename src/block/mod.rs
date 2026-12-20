@@ -85,6 +85,10 @@ impl BlockDeviceInfo {
 
 pub trait BlockDevice: Send + Sync {
     fn info(&self) -> BlockDeviceInfo;
+    /// Parent name and one-based MBR/GPT slot, not the discovery order.
+    fn partition(&self) -> Option<(String, usize)> {
+        None
+    }
     fn read_blocks(&self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), BlockError>;
     fn write_blocks(&self, lba: u64, count: usize, buf: &[u8]) -> Result<(), BlockError>;
     fn flush(&self) -> Result<(), BlockError>;

@@ -18,6 +18,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 pub struct PartitionDevice {
     parent: Arc<dyn BlockDevice>,
     info: BlockDeviceInfo,
+    number: usize,
     start_lba: u64,
     sector_count: u64,
     part_type: u8,
@@ -26,7 +27,7 @@ pub struct PartitionDevice {
 impl PartitionDevice {
     pub fn new(
         parent: Arc<dyn BlockDevice>,
-        name: String,
+        number: usize,
         start_lba: u64,
         sector_count: u64,
         part_type: u8,
@@ -39,7 +40,7 @@ impl PartitionDevice {
             format!("{} ({})", label, parent_info.model)
         };
         let info = BlockDeviceInfo {
-            name,
+            name: format_partition_name(&parent_info.name, number),
             model,
             serial: parent_info.serial,
             kind: BlockDeviceKind::Partition,
@@ -50,6 +51,7 @@ impl PartitionDevice {
         };
         Self {
             parent,
+            number,
             info,
             start_lba,
             sector_count,
@@ -67,6 +69,10 @@ impl PartitionDevice {
 }
 
 impl BlockDevice for PartitionDevice {
+    fn partition(&self) -> Option<(String, usize)> {
+        Some((self.parent.info().name, self.number))
+    }
+
     fn info(&self) -> BlockDeviceInfo {
         self.info.clone()
     }
@@ -182,7 +188,7 @@ pub fn probe_partitions(disk: &Arc<dyn BlockDevice>) -> Vec<Arc<dyn BlockDevice>
         );
         let part = Arc::new(PartitionDevice::new(
             disk.clone(),
-            part_name,
+            i + 1,
             start_lba,
             sector_count,
             part_type,
@@ -270,7 +276,7 @@ fn parse_gpt(
             );
             let part = Arc::new(PartitionDevice::new(
                 disk.clone(),
-                part_name,
+                part_idx,
                 first_lba,
                 count,
                 0xEE,
