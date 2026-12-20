@@ -168,7 +168,7 @@ fn init_empty() {
     let btf_dir = Directory::new(0o755, false);
     let _ = btf_dir.insert(
         "vmlinux",
-        Attribute::new(0o444, || Ok(crate::bpf::btf::vmlinux_btf())),
+        crate::vfs::tree::Snapshot::new(crate::vfs::tree::ino(), crate::bpf::btf::vmlinux_btf()),
     );
     sys.lookup("kernel")
         .unwrap()

@@ -1003,11 +1003,11 @@ fn btf_load(attr: &Attr) -> Result<i64, Errno> {
     }
     let raw = uaccess::read_vec(btf_ptr, btf_size, btf::MAX_BTF_SIZE).map_err(verr)?;
     let mut log = verifier::Log::new(if log_buf != 0 { log_level } else { 0 });
-    let result = btf::validate_btf_with_log(&raw, &mut log);
+    let result = btf::parse_types(&raw, &mut log);
     let log_status = finalize_log(&log, log_buf, log_size);
-    let type_count = result?;
+    let types = result?;
     log_status?;
-    let obj = btf::BpfBtf::register(raw, type_count);
+    let obj = btf::BpfBtf::register(raw, types);
     btf_fd_install(obj)
 }
 
@@ -1070,7 +1070,7 @@ fn obj_info(attr: &Attr, uattr: u64) -> Result<i64, Errno> {
     } else if let Some(map) = downcast::<MapFile>(&file.inode) {
         map_info(&map.map, pointer, user_len)?
     } else if let Some(btf_file) = downcast::<BtfFile>(&file.inode) {
-        btf_info(&btf_file.btf, pointer, user_len)?
+        return btf_info(&btf_file.btf, pointer, user_len, uattr);
     } else if let Some(link_file) = downcast::<LinkFile>(&file.inode) {
         link_info(&link_file.link, pointer, user_len)?
     } else {
@@ -1080,9 +1080,14 @@ fn obj_info(attr: &Attr, uattr: u64) -> Result<i64, Errno> {
     Ok(0)
 }
 
-fn btf_info(btf_obj: &btf::BpfBtf, pointer: u64, user_len: usize) -> Result<usize, Errno> {
+fn btf_info(
+    btf_obj: &btf::BpfBtf,
+    pointer: u64,
+    user_len: usize,
+    uattr: u64,
+) -> Result<i64, Errno> {
     const BTF_INFO_SIZE: usize = 32;
-    let (input, len) = read_info(pointer, user_len, BTF_INFO_SIZE)?;
+    let (input, len) = read_info(pointer, user_len.min(BTF_INFO_SIZE), BTF_INFO_SIZE)?;
     let mut info = alloc::vec![0u8; BTF_INFO_SIZE];
     let user_btf = get64(&input, 0);
     let user_btf_size = get32(&input, 8) as usize;
@@ -1099,16 +1104,26 @@ fn btf_info(btf_obj: &btf::BpfBtf, pointer: u64, user_len: usize) -> Result<usiz
     put64(&mut info, 16, user_name);
     put32(&mut info, 24, name_len as u32);
     put32(&mut info, 28, u32::from(btf_obj.id == btf::VMLINUX_BTF_ID));
-    if user_btf != 0 && user_btf_size != 0 {
+    if user_btf_size != 0 {
         let copy = btf_obj.raw.len().min(user_btf_size);
         uaccess::write(user_btf, &btf_obj.raw[..copy]).map_err(verr)?;
     }
-    if user_name != 0 && user_name_len != 0 {
-        let copy = (name_len + 1).min(user_name_len);
+    if (user_name == 0) != (user_name_len == 0) {
+        return Err(abi::EINVAL);
+    }
+    if user_name_len != 0 {
+        let copy = name_len.min(user_name_len - 1);
         uaccess::write(user_name, &btf_obj.name[..copy]).map_err(verr)?;
+        uaccess::write(user_name.checked_add(copy as u64).ok_or(abi::EFAULT)?, &[0])
+            .map_err(verr)?;
     }
     uaccess::write(pointer, &info[..len]).map_err(verr)?;
-    Ok(len)
+    uaccess::write_value(uattr + 4, &(len as u32)).map_err(verr)?;
+    if user_name_len != 0 && user_name_len <= name_len {
+        Err(abi::ENOSPC)
+    } else {
+        Ok(0)
+    }
 }
 
 fn link_info(link: &lsm::BpfLink, pointer: u64, user_len: usize) -> Result<usize, Errno> {

@@ -68,21 +68,37 @@ pub struct BpfBtf {
     pub id: u32,
     pub raw: Vec<u8>,
     pub type_count: u32,
+    types: Vec<TypeMeta>,
     pub name: [u8; 64],
 }
 
 impl BpfBtf {
-    pub fn register(raw: Vec<u8>, type_count: u32) -> Arc<Self> {
+    pub(super) fn register(raw: Vec<u8>, types: Vec<TypeMeta>) -> Arc<Self> {
         let obj = Arc::new(Self {
             id: NEXT_BTF_ID.fetch_add(1, Ordering::Relaxed),
             raw,
-            type_count,
+            type_count: types.len() as u32,
+            types,
             name: [0; 64],
         });
         let mut table = BTFS.lock();
         table.retain(|_, w| w.strong_count() != 0);
         table.insert(obj.id, Arc::downgrade(&obj));
         obj
+    }
+
+    pub fn is_func(&self, id: u32) -> bool {
+        self.types
+            .get(id.wrapping_sub(1) as usize)
+            .is_some_and(|t| t.kind == BTF_KIND_FUNC)
+    }
+
+    pub fn type_size(&self, id: u32) -> Option<u32> {
+        self.types.get(id.wrapping_sub(1) as usize)?.size
+    }
+
+    pub fn string_offset_valid(&self, off: u32) -> bool {
+        off < r32(&self.raw, 20)
     }
 }
 
@@ -113,24 +129,136 @@ fn r32(b: &[u8], o: usize) -> u32 {
 }
 
 #[derive(Clone, Copy)]
-struct TypeMeta {
+pub(super) struct TypeMeta {
     kind: u32,
     size_or_type: u32,
     extra_off: usize,
     vlen: usize,
     kflag: bool,
+    size: Option<u32>,
 }
 
 fn btf_str_valid(strings: &[u8], off: usize) -> bool {
-    if off >= strings.len() {
-        return false;
-    }
-    strings[off..].contains(&0)
+    // The final byte of the string section has already been checked.
+    off < strings.len()
 }
 
-/// Full BTF header, metadata, and type-graph validation following
-/// `btf_parse_hdr`, `btf_check_all_metas`, and `btf_check_all_types`.
 pub fn validate_btf_with_log(raw: &[u8], log: &mut Log) -> Result<u32, Errno> {
+    parse_types(raw, log).map(|types| types.len() as u32)
+}
+
+fn identifier(strings: &[u8], offset: usize) -> bool {
+    let Some(name) = strings.get(offset..) else {
+        return false;
+    };
+    let Some(end) = name.iter().take(128).position(|&b| b == 0) else {
+        return false;
+    };
+    end != 0
+        && !name[0].is_ascii_digit()
+        && name[..end]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn base_type(metas: &[TypeMeta], mut id: u32) -> Option<TypeMeta> {
+    for _ in 0..32 {
+        let m = *metas.get(id.checked_sub(1)? as usize)?;
+        if !matches!(
+            m.kind,
+            BTF_KIND_CONST
+                | BTF_KIND_RESTRICT
+                | BTF_KIND_VOLATILE
+                | BTF_KIND_TYPEDEF
+                | BTF_KIND_TYPE_TAG
+        ) {
+            return Some(m);
+        }
+        id = m.size_or_type;
+    }
+    None
+}
+
+/// Resolve by-value dependencies without recursing on the kernel stack. A
+/// pointer breaks a struct cycle; an array element or a typedef does not.
+fn resolve_sizes(metas: &mut [TypeMeta], types: &[u8]) -> bool {
+    let mut visited = alloc::vec![false;metas.len()];
+    let mut pending = Vec::new();
+    for root in 0..metas.len() {
+        pending.push((root, 0usize));
+        while let Some((idx, member)) = pending.pop() {
+            if visited[idx] {
+                continue;
+            }
+            if pending.len() >= 32 {
+                return false;
+            }
+            let m = metas[idx];
+            let mut dep = |id: u32| -> Option<Option<u32>> {
+                let i = id.checked_sub(1)? as usize;
+                let t = metas.get(i)?;
+                if !visited[i] {
+                    pending.push((idx, member));
+                    pending.push((i, 0));
+                    return Some(None);
+                }
+                Some(t.size)
+            };
+            let size = match m.kind {
+                BTF_KIND_PTR => Some(8),
+                BTF_KIND_ARRAY => {
+                    let id = r32(types, m.extra_off);
+                    let Some(size) = dep(id) else {
+                        return false;
+                    };
+                    if !visited[(id - 1) as usize] {
+                        continue;
+                    }
+                    let Some(n) = size.and_then(|s| s.checked_mul(r32(types, m.extra_off + 8)))
+                    else {
+                        return false;
+                    };
+                    Some(n)
+                }
+                BTF_KIND_STRUCT | BTF_KIND_UNION if member < m.vlen => {
+                    let id = r32(types, m.extra_off + 12 * member + 4);
+                    let Some(size) = dep(id) else {
+                        return false;
+                    };
+                    if size.is_none() {
+                        if visited[(id - 1) as usize] {
+                            return false;
+                        }
+                        continue;
+                    }
+                    pending.push((idx, member + 1));
+                    continue;
+                }
+                BTF_KIND_CONST | BTF_KIND_RESTRICT | BTF_KIND_VOLATILE | BTF_KIND_TYPEDEF
+                | BTF_KIND_TYPE_TAG | BTF_KIND_VAR
+                    if m.size_or_type != 0 =>
+                {
+                    let Some(size) = dep(m.size_or_type) else {
+                        return false;
+                    };
+                    if !visited[(m.size_or_type - 1) as usize] {
+                        continue;
+                    }
+                    size
+                }
+                BTF_KIND_INT | BTF_KIND_FLOAT | BTF_KIND_ENUM | BTF_KIND_ENUM64
+                | BTF_KIND_STRUCT | BTF_KIND_UNION | BTF_KIND_DATASEC => Some(m.size_or_type),
+                _ => None,
+            };
+            metas[idx].size = size;
+            visited[idx] = true;
+        }
+    }
+    true
+}
+
+/// Validate the header, kind-specific records and their type graph.
+pub(super) fn parse_types(raw: &[u8], log: &mut Log) -> Result<Vec<TypeMeta>, Errno> {
     use core::fmt::Write;
     macro_rules! err {
         ($msg:expr $(, $arg:expr)*) => {{
@@ -153,6 +281,9 @@ pub fn validate_btf_with_log(raw: &[u8], log: &mut Log) -> Result<u32, Errno> {
     if hdr_len < BTF_HDR_MIN_LEN || hdr_len > raw.len() {
         err!("Invalid hdr_len {}", hdr_len);
     }
+    if hdr_len > BTF_HDR_LAYOUT_LEN && raw[BTF_HDR_LAYOUT_LEN..hdr_len].iter().any(|&b| b != 0) {
+        return Err(abi::E2BIG);
+    }
     let type_off = r32(raw, 8) as usize;
     let type_len = r32(raw, 12) as usize;
     let str_off = r32(raw, 16) as usize;
@@ -163,13 +294,31 @@ pub fn validate_btf_with_log(raw: &[u8], log: &mut Log) -> Result<u32, Errno> {
     if type_end > body.len() || str_end > body.len() || type_off % 4 != 0 || type_len % 4 != 0 {
         err!("Invalid type/string section bounds");
     }
+    let mut sections = [(type_off, type_len), (str_off, str_len), (0, 0)];
     if hdr_len >= BTF_HDR_LAYOUT_LEN {
         let layout_off = r32(raw, 24) as usize;
         let layout_len = r32(raw, 28) as usize;
         let layout_end = layout_off.checked_add(layout_len).ok_or(abi::EINVAL)?;
-        if layout_end > body.len() || layout_off % 4 != 0 || layout_len % 4 != 0 {
+        sections[2] = (layout_off, layout_len);
+        if layout_end > body.len()
+            || (layout_len != 0 && layout_off % 4 != 0)
+            || layout_len % 4 != 0
+        {
             err!("Invalid BTF layout section bounds");
         }
+    } else if str_end != body.len() {
+        err!("String section must end legacy BTF");
+    }
+    sections.sort_unstable();
+    let mut end = 0;
+    for (start, len) in sections {
+        if start != end {
+            err!("Gap or overlap in BTF sections");
+        }
+        end = start + len;
+    }
+    if end != body.len() || type_len == 0 {
+        err!("Invalid BTF sections");
     }
     if str_len == 0 || body[str_off] != 0 || body[str_end - 1] != 0 {
         err!("Invalid string section");
@@ -191,6 +340,47 @@ pub fn validate_btf_with_log(raw: &[u8], log: &mut Log) -> Result<u32, Errno> {
         let kind = (info >> 24) & 0x7f;
         let vlen = (info & 0x00ff_ffff) as usize;
         let kflag = (info >> 31) != 0;
+        if kind == BTF_KIND_UNKN
+            || (kflag
+                && !matches!(
+                    kind,
+                    BTF_KIND_STRUCT
+                        | BTF_KIND_UNION
+                        | BTF_KIND_ENUM
+                        | BTF_KIND_ENUM64
+                        | BTF_KIND_FWD
+                        | BTF_KIND_DECL_TAG
+                        | BTF_KIND_TYPE_TAG
+                ))
+            || (vlen != 0
+                && !matches!(
+                    kind,
+                    BTF_KIND_STRUCT
+                        | BTF_KIND_UNION
+                        | BTF_KIND_ENUM
+                        | BTF_KIND_ENUM64
+                        | BTF_KIND_FUNC
+                        | BTF_KIND_FUNC_PROTO
+                        | BTF_KIND_DATASEC
+                ))
+        {
+            err!("Invalid kind, kflag or vlen at {}", off);
+        }
+        let valid_name = match kind {
+            BTF_KIND_PTR | BTF_KIND_VOLATILE | BTF_KIND_CONST | BTF_KIND_RESTRICT
+            | BTF_KIND_ARRAY | BTF_KIND_FUNC_PROTO => name_off == 0,
+            BTF_KIND_STRUCT | BTF_KIND_UNION | BTF_KIND_ENUM | BTF_KIND_ENUM64 => {
+                name_off == 0 || identifier(strings, name_off)
+            }
+            BTF_KIND_FUNC | BTF_KIND_VAR | BTF_KIND_TYPEDEF | BTF_KIND_FWD => {
+                identifier(strings, name_off)
+            }
+            BTF_KIND_TYPE_TAG | BTF_KIND_DECL_TAG | BTF_KIND_DATASEC => strings[name_off] != 0,
+            _ => true,
+        };
+        if !valid_name || (matches!(kind, BTF_KIND_FWD | BTF_KIND_ARRAY) && size_or_type != 0) {
+            err!("Invalid name or type at {}", off);
+        }
         let extra_off = off + 12;
         let extra = match kind {
             BTF_KIND_UNKN | BTF_KIND_PTR | BTF_KIND_FWD | BTF_KIND_TYPEDEF | BTF_KIND_VOLATILE
@@ -213,6 +403,7 @@ pub fn validate_btf_with_log(raw: &[u8], log: &mut Log) -> Result<u32, Errno> {
             err!("Too many BTF types");
         }
         metas.push(TypeMeta {
+            size: None,
             kind,
             size_or_type,
             extra_off,
@@ -222,8 +413,19 @@ pub fn validate_btf_with_log(raw: &[u8], log: &mut Log) -> Result<u32, Errno> {
         off = next;
     }
 
+    if !resolve_sizes(&mut metas, types) {
+        err!("Invalid recursive or oversized BTF type");
+    }
     let nr_types = metas.len() as u32;
     let check_tid = |tid: u32| tid <= nr_types;
+    let ref_ok = |id: u32| {
+        id == 0
+            || (check_tid(id)
+                && !matches!(
+                    metas[(id - 1) as usize].kind,
+                    BTF_KIND_VAR | BTF_KIND_DECL_TAG | BTF_KIND_DATASEC
+                ))
+    };
     for (idx, meta) in metas.iter().enumerate() {
         let tid = idx as u32 + 1;
         match meta.kind {
@@ -237,7 +439,9 @@ pub fn validate_btf_with_log(raw: &[u8], log: &mut Log) -> Result<u32, Errno> {
                     || bits == 0
                     || bits > 128
                     || bit_off + bits > meta.size_or_type * 8
-                    || encoding & !0x07 != 0
+                    || data >> 28 != 0
+                    || bit_off + bits > 128
+                    || !matches!(encoding, 0 | 1 | 2 | 4)
                 {
                     err!("Invalid INT type [{}]", tid);
                 }
@@ -249,56 +453,86 @@ pub fn validate_btf_with_log(raw: &[u8], log: &mut Log) -> Result<u32, Errno> {
             }
             BTF_KIND_PTR | BTF_KIND_TYPEDEF | BTF_KIND_VOLATILE | BTF_KIND_CONST
             | BTF_KIND_RESTRICT | BTF_KIND_TYPE_TAG => {
-                if !check_tid(meta.size_or_type) {
+                if !ref_ok(meta.size_or_type) {
                     err!("Invalid target type {} in [{}]", meta.size_or_type, tid);
                 }
             }
             BTF_KIND_ARRAY => {
                 let elem = r32(types, meta.extra_off);
                 let index = r32(types, meta.extra_off + 4);
-                if !check_tid(elem) || !check_tid(index) {
+                if !ref_ok(elem)
+                    || !base_type(&metas, index).is_some_and(|m| {
+                        m.kind == BTF_KIND_INT
+                            && m.size_or_type <= 16
+                            && r32(types, m.extra_off) & 0x00ff_00ff == m.size_or_type * 8
+                    })
+                {
                     err!("Invalid ARRAY type refs in [{}]", tid);
                 }
             }
             BTF_KIND_STRUCT | BTF_KIND_UNION => {
+                let mut previous = 0;
                 for m in 0..meta.vlen {
                     let mo = meta.extra_off + m * 12;
                     let mname = r32(types, mo) as usize;
                     let mtype = r32(types, mo + 4);
                     let moff = r32(types, mo + 8);
-                    if !btf_str_valid(strings, mname) || !check_tid(mtype) {
+                    if (mname != 0 && !identifier(strings, mname)) || mtype == 0 || !ref_ok(mtype) {
                         err!("Invalid member {} in struct/union [{}]", m, tid);
                     }
-                    if meta.kflag {
-                        let bf_size = moff >> 24;
-                        let bit_off = moff & 0x00ff_ffff;
-                        if bf_size > 128 {
-                            err!("Invalid bitfield size {} in [{}]", bf_size, tid);
+                    let (bit, width) = if meta.kflag {
+                        (moff & 0x00ff_ffff, moff >> 24)
+                    } else {
+                        (moff, 0)
+                    };
+                    let Some(base) = base_type(&metas, mtype) else {
+                        err!("Invalid member type");
+                    };
+                    let bits = u64::from(base.size.ok_or(abi::EINVAL)?) * 8;
+                    let int = matches!(base.kind, BTF_KIND_INT | BTF_KIND_ENUM | BTF_KIND_ENUM64);
+                    let mut span = bits;
+                    if base.kind == BTF_KIND_INT {
+                        let data = r32(types, base.extra_off);
+                        span = u64::from((data & 255) + ((data >> 16) & 255));
+                        if meta.kflag && (span != bits || data & 0xff0000 != 0) {
+                            err!("Invalid bitfield base");
                         }
-                        let byte_off = (bit_off + bf_size.max(1) - 1) / 8;
-                        if meta.size_or_type != 0 && byte_off >= meta.size_or_type {
-                            err!("Member {} out of bounds in [{}]", m, tid);
-                        }
-                    } else if meta.size_or_type != 0 && moff / 8 > meta.size_or_type {
-                        err!("Member {} offset out of bounds in [{}]", m, tid);
                     }
+                    if bit < previous
+                        || (meta.kind == BTF_KIND_UNION && bit != 0)
+                        || (width != 0
+                            && (!int || u64::from(width) > bits || width + bit % 8 > 128))
+                        || (width == 0 && bit % 8 != 0 && (meta.kflag || base.kind != BTF_KIND_INT))
+                        || u64::from(bit) + if width == 0 { span } else { u64::from(width) }
+                            > u64::from(meta.size_or_type) * 8
+                    {
+                        err!("Invalid member layout {} in [{}]", m, tid);
+                    }
+                    previous = bit;
                 }
             }
             BTF_KIND_FUNC_PROTO => {
-                if !check_tid(meta.size_or_type) {
+                if !ref_ok(meta.size_or_type)
+                    || (meta.size_or_type != 0
+                        && metas[(meta.size_or_type - 1) as usize].size.is_none())
+                {
                     err!("Invalid FUNC_PROTO return type in [{}]", tid);
                 }
                 for p in 0..meta.vlen {
                     let po = meta.extra_off + p * 8;
                     let pname = r32(types, po) as usize;
                     let ptype = r32(types, po + 4);
-                    if !btf_str_valid(strings, pname) || !check_tid(ptype) {
+                    if (pname != 0 && !identifier(strings, pname))
+                        || !ref_ok(ptype)
+                        || (ptype == 0 && (p + 1 != meta.vlen || pname != 0))
+                        || (ptype != 0 && metas[(ptype - 1) as usize].size.is_none())
+                    {
                         err!("Invalid FUNC_PROTO param {} in [{}]", p, tid);
                     }
                 }
             }
             BTF_KIND_FUNC => {
-                if meta.vlen > 2 || meta.size_or_type == 0 || !check_tid(meta.size_or_type) {
+                if meta.vlen > 1 || meta.size_or_type == 0 || !check_tid(meta.size_or_type) {
                     err!("Invalid FUNC [{}]", tid);
                 }
                 if metas[meta.size_or_type as usize - 1].kind != BTF_KIND_FUNC_PROTO {
@@ -307,17 +541,31 @@ pub fn validate_btf_with_log(raw: &[u8], log: &mut Log) -> Result<u32, Errno> {
             }
             BTF_KIND_VAR => {
                 let linkage = r32(types, meta.extra_off);
-                if linkage > 2 || meta.size_or_type == 0 || !check_tid(meta.size_or_type) {
+                if linkage > 1
+                    || meta.size_or_type == 0
+                    || !ref_ok(meta.size_or_type)
+                    || meta.size.is_none()
+                {
                     err!("Invalid VAR [{}]", tid);
                 }
             }
             BTF_KIND_DATASEC => {
+                if meta.size_or_type == 0 {
+                    err!("Empty DATASEC");
+                }
+                let mut previous_end = 0;
                 for v in 0..meta.vlen {
                     let vo = meta.extra_off + v * 12;
                     let vtype = r32(types, vo);
                     let voff = r32(types, vo + 4);
                     let vsize = r32(types, vo + 8);
-                    if vtype == 0 || !check_tid(vtype) {
+                    if vtype == 0
+                        || !check_tid(vtype)
+                        || metas[(vtype - 1) as usize].kind != BTF_KIND_VAR
+                        || voff < previous_end
+                        || vsize == 0
+                        || metas[(vtype - 1) as usize].size.is_none_or(|s| s > vsize)
+                    {
                         err!("Invalid DATASEC entry {} in [{}]", v, tid);
                     }
                     if meta.size_or_type != 0 {
@@ -327,35 +575,46 @@ pub fn validate_btf_with_log(raw: &[u8], log: &mut Log) -> Result<u32, Errno> {
                         if end > meta.size_or_type {
                             err!("DATASEC entry out of bounds in [{}]", tid);
                         }
+                        previous_end = end;
                     }
                 }
             }
             BTF_KIND_DECL_TAG => {
                 let component_idx = r32(types, meta.extra_off) as i32;
-                if !check_tid(meta.size_or_type) || component_idx < -1 {
+                if meta.size_or_type == 0 || !check_tid(meta.size_or_type) || component_idx < -1 {
                     err!("Invalid DECL_TAG [{}]", tid);
                 }
-            }
-            BTF_KIND_ENUM => {
-                for e in 0..meta.vlen {
-                    let eo = meta.extra_off + e * 8;
-                    if !btf_str_valid(strings, r32(types, eo) as usize) {
-                        err!("Invalid ENUM name in [{}]", tid);
+                let target = metas[(meta.size_or_type - 1) as usize];
+                let count = match target.kind {
+                    BTF_KIND_STRUCT | BTF_KIND_UNION => target.vlen,
+                    BTF_KIND_FUNC => {
+                        metas
+                            .get(target.size_or_type.wrapping_sub(1) as usize)
+                            .ok_or(abi::EINVAL)?
+                            .vlen
                     }
+                    BTF_KIND_VAR | BTF_KIND_TYPEDEF => 0,
+                    _ => err!("Invalid DECL_TAG target"),
+                };
+                if component_idx >= 0 && component_idx as usize >= count {
+                    err!("Invalid DECL_TAG component");
                 }
             }
-            BTF_KIND_ENUM64 => {
+            BTF_KIND_ENUM | BTF_KIND_ENUM64 => {
+                if !matches!(meta.size_or_type, 1 | 2 | 4 | 8) {
+                    err!("Invalid enum size");
+                }
                 for e in 0..meta.vlen {
-                    let eo = meta.extra_off + e * 12;
-                    if !btf_str_valid(strings, r32(types, eo) as usize) {
-                        err!("Invalid ENUM64 name in [{}]", tid);
+                    let eo = meta.extra_off + e * if meta.kind == BTF_KIND_ENUM { 8 } else { 12 };
+                    if !identifier(strings, r32(types, eo) as usize) {
+                        err!("Invalid ENUM name in [{}]", tid);
                     }
                 }
             }
             _ => {}
         }
     }
-    Ok(nr_types)
+    Ok(metas)
 }
 
 pub fn validate_btf(raw: &[u8]) -> Result<u32, Errno> {
@@ -487,13 +746,14 @@ pub fn vmlinux_btf_obj() -> Arc<BpfBtf> {
     // 13: struct task_struct { unsigned int pid; unsigned int tgid; }
     b.add_struct("task_struct", 8, &[("pid", 11, 0), ("tgid", 11, 32)]);
     let blob = b.finish();
-    let type_count = validate_btf(&blob).expect("kernel vmlinux BTF valid");
+    let types = parse_types(&blob, &mut Log::new(0)).expect("kernel vmlinux BTF valid");
     let mut name = [0u8; 64];
     name[..7].copy_from_slice(b"vmlinux");
     let obj = Arc::new(BpfBtf {
         id: VMLINUX_BTF_ID,
         raw: blob,
-        type_count,
+        type_count: types.len() as u32,
+        types,
         name,
     });
     *guard = Some(obj.clone());
