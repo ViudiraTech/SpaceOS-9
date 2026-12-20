@@ -209,7 +209,7 @@ impl CpuQueue {
                     task.system_ns = task.system_ns.saturating_add(elapsed);
                     SYSTEM_NS[self.cpu].fetch_add(elapsed, Ordering::Relaxed);
                 }
-                crate::vfs::cgroup::account_cpu_usage(&task.cgroup, elapsed_us, is_user);
+                crate::vfs::cgroup::account_cpu_usage(&task.cgroup, elapsed_us, now, is_user);
             }
             if node.weight == 0 {
                 IDLE_NS[self.cpu].fetch_add(elapsed, Ordering::Relaxed);

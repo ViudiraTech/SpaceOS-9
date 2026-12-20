@@ -60,12 +60,14 @@ pub struct CgroupNode {
     // CPU controller state.
     cpu_weight: AtomicU32,
     cpu_quota_us: SpinLock<Option<u64>>,
+    bandwidth_enabled: AtomicBool,
     cpu_period_us: AtomicU64,
     cpu_usage_us: AtomicU64,
     cpu_user_us: AtomicU64,
     cpu_system_us: AtomicU64,
     window_start_us: AtomicU64,
     window_usage_us: AtomicU64,
+    nr_periods: AtomicU64,
     nr_throttled: AtomicU64,
     throttled_usec: AtomicU64,
     throttled_in_window: AtomicBool,
@@ -126,12 +128,14 @@ impl CgroupNode {
             procs: SpinLock::new(BTreeSet::new()),
             cpu_weight: AtomicU32::new(DEFAULT_CPU_WEIGHT),
             cpu_quota_us: SpinLock::new(None),
+            bandwidth_enabled: AtomicBool::new(false),
             cpu_period_us: AtomicU64::new(DEFAULT_CPU_PERIOD_US),
             cpu_usage_us: AtomicU64::new(0),
             cpu_user_us: AtomicU64::new(0),
             cpu_system_us: AtomicU64::new(0),
             window_start_us: AtomicU64::new(0),
             window_usage_us: AtomicU64::new(0),
+            nr_periods: AtomicU64::new(0),
             nr_throttled: AtomicU64::new(0),
             throttled_usec: AtomicU64::new(0),
             throttled_in_window: AtomicBool::new(false),
@@ -271,9 +275,9 @@ impl CgroupNode {
     }
 
     pub fn cpu_max(&self) -> (Option<u64>, u64) {
-        let quota = *self.cpu_quota_us.lock();
+        let quota = self.cpu_quota_us.lock();
         let period = self.cpu_period_us.load(Ordering::Acquire);
-        (quota, period)
+        (*quota, period)
     }
 
     pub fn set_cpu_max(&self, quota: Option<u64>, period: u64) -> Result<(), VfsError> {
@@ -281,12 +285,18 @@ impl CgroupNode {
             return Err(VfsError::InvalidArgument);
         }
         if let Some(q) = quota
-            && q == 0
+            && !(MIN_CPU_PERIOD_US..(1 << 44)).contains(&q)
         {
             return Err(VfsError::InvalidArgument);
         }
-        *self.cpu_quota_us.lock() = quota;
+        let mut current = self.cpu_quota_us.lock();
+        *current = quota;
         self.cpu_period_us.store(period, Ordering::Release);
+        self.window_start_us.store(0, Ordering::Relaxed);
+        self.window_usage_us.store(0, Ordering::Relaxed);
+        self.throttled_in_window.store(false, Ordering::Relaxed);
+        self.bandwidth_enabled
+            .store(quota.is_some(), Ordering::Release);
         Ok(())
     }
 
@@ -647,9 +657,8 @@ pub fn uncharge_memory(cg: &Arc<CgroupNode>, bytes: u64) {
     }
 }
 
-/// Charge `delta_us` of CPU execution time to `cg` and its ancestors without
-/// allocating or acquiring cgroup locks, for timer-interrupt accounting.
-pub fn account_cpu_usage(cg: &Arc<CgroupNode>, delta_us: u64, is_user: bool) {
+/// Allocation-free scheduler path. Unlimited groups need only atomic charges.
+pub fn account_cpu_usage(cg: &Arc<CgroupNode>, delta_us: u64, now_us: u64, is_user: bool) {
     if delta_us == 0 {
         return;
     }
@@ -661,6 +670,9 @@ pub fn account_cpu_usage(cg: &Arc<CgroupNode>, delta_us: u64, is_user: bool) {
         } else {
             node.cpu_system_us.fetch_add(delta_us, Ordering::Relaxed);
         }
+        if node.bandwidth_enabled.load(Ordering::Acquire) {
+            account_bandwidth(&node, delta_us, now_us);
+        }
         cur = node.parent();
     }
 }
@@ -668,33 +680,49 @@ pub fn account_cpu_usage(cg: &Arc<CgroupNode>, delta_us: u64, is_user: bool) {
 /// Charge `delta_us` of CPU execution time at timestamp `now_us` across `cg`
 /// and all ancestors, updating quota window accounting and throttle counters.
 pub fn account_cpu_time(cg: &Arc<CgroupNode>, delta_us: u64, now_us: u64) {
-    for node in ancestors(cg) {
-        node.cpu_usage_us.fetch_add(delta_us, Ordering::Relaxed);
-        node.cpu_user_us.fetch_add(delta_us, Ordering::Relaxed);
-        let period = node.cpu_period_us.load(Ordering::Acquire).max(1);
-        let start = node.window_start_us.load(Ordering::Acquire);
+    account_cpu_usage(cg, delta_us, now_us, true);
+}
 
-        let used = if start == 0 || now_us.saturating_sub(start) >= period {
-            node.window_start_us.store(now_us, Ordering::Release);
-            node.window_usage_us.store(delta_us, Ordering::Release);
-            node.throttled_in_window.store(false, Ordering::Release);
-            delta_us
+fn account_bandwidth(node: &CgroupNode, delta_us: u64, now_us: u64) {
+    // Serialize rollover with cpu.max and with other CPUs charging the
+    // same parent. Never call back into the scheduler under this lock.
+    let guard = node.cpu_quota_us.lock();
+    let Some(quota) = *guard else {
+        return;
+    };
+    let period = node.cpu_period_us.load(Ordering::Acquire);
+    let start = node.window_start_us.load(Ordering::Acquire);
+    let elapsed = now_us.saturating_sub(start) / period;
+    let used = if start == 0 || elapsed != 0 {
+        // As in do_sched_cfs_period_timer, stop after an idle period.
+        // Account timer overruns during a long uninterrupted charge.
+        let next = if start == 0 {
+            now_us.max(1)
         } else {
-            node.window_usage_us
-                .fetch_add(delta_us, Ordering::AcqRel)
-                .saturating_add(delta_us)
+            let active = elapsed.min(2 + delta_us / period);
+            node.nr_periods.fetch_add(active, Ordering::Relaxed);
+            if active < elapsed {
+                now_us
+            } else {
+                start + elapsed * period
+            }
         };
+        node.window_start_us.store(next, Ordering::Release);
+        node.window_usage_us.store(delta_us, Ordering::Release);
+        node.throttled_in_window.store(false, Ordering::Release);
+        delta_us
+    } else {
+        node.window_usage_us
+            .fetch_add(delta_us, Ordering::AcqRel)
+            .saturating_add(delta_us)
+    };
 
-        if let Some(quota) = *node.cpu_quota_us.lock()
-            && used >= quota
-            && !node.throttled_in_window.swap(true, Ordering::AcqRel)
-        {
-            node.nr_throttled.fetch_add(1, Ordering::Relaxed);
-            let win_start = node.window_start_us.load(Ordering::Acquire);
-            let elapsed = now_us.saturating_sub(win_start);
-            let remaining = period.saturating_sub(elapsed);
-            node.throttled_usec.fetch_add(remaining, Ordering::Relaxed);
-        }
+    if used >= quota && !node.throttled_in_window.swap(true, Ordering::AcqRel) {
+        node.nr_throttled.fetch_add(1, Ordering::Relaxed);
+        let win_start = node.window_start_us.load(Ordering::Acquire);
+        let elapsed = now_us.saturating_sub(win_start);
+        let remaining = period.saturating_sub(elapsed);
+        node.throttled_usec.fetch_add(remaining, Ordering::Relaxed);
     }
 }
 
@@ -900,8 +928,10 @@ impl CgroupFileInode {
                     let nr = self.node.nr_throttled();
                     let throttled = self.node.throttled_usec();
                     out.push_str(&format!(
-                        "nr_throttled {}\nthrottled_usec {}\n",
-                        nr, throttled
+                        "nr_periods {}\nnr_throttled {}\nthrottled_usec {}\n",
+                        self.node.nr_periods.load(Ordering::Acquire),
+                        nr,
+                        throttled
                     ));
                 }
                 out
@@ -1414,6 +1444,19 @@ pub fn self_test() {
     assert_eq!(root_dir.lookup("cpu.stat").err(), Some(VfsError::NotFound));
     let cpu_stat = grand_dir.lookup("cpu.stat").expect("grand cpu.stat");
     assert!(read_text(&cpu_stat).contains("usage_usec 11000\n"));
+    account_cpu_usage(&grand_node, 500, 1_106_000, false);
+    let parent_stat = child_dir.lookup("cpu.stat").unwrap();
+    assert!(read_text(&parent_stat).contains(
+        "usage_usec 11500\nuser_usec 11000\nsystem_usec 500\nnr_periods 1\nnr_throttled 1\n"
+    ));
+    assert_eq!(grand_node.nr_periods.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        child_node.set_cpu_max(Some(999), 100_000),
+        Err(VfsError::InvalidArgument)
+    );
+    child_node.set_cpu_max(None, 100_000).unwrap();
+    account_cpu_time(&grand_node, 500, 1_306_000);
+    assert!(read_text(&parent_stat).contains("nr_periods 1\n"));
 
     // 7. Clean up leaf & parent via rmdir and restore root subtree_control.
     drop(grand_dir);
