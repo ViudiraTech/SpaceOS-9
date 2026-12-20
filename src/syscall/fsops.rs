@@ -165,6 +165,7 @@ const AT_SYMLINK_FOLLOW: u32 = 0x400;
 /// `FILEID_INO64_GEN`: 64-bit inode number followed by a 32-bit generation.
 const FILEID_INO64_GEN: i32 = 0x81;
 const HANDLE_BYTES: u32 = 12;
+const FILEID_KERNFS: i32 = 0xfe;
 
 /// Linux `name_to_handle_at(2)`. Handles encode the inode number and a zero
 /// generation. procfs has no export operations, so like Linux it only
@@ -197,18 +198,24 @@ pub fn name_to_handle_at(dirfd: i32, pointer: u64, handle: u64, mount_id: u64, f
         if requested > MAX_HANDLE_SZ {
             return Err(VfsError::InvalidArgument);
         }
+        // Linux kernfs_encode_fh exports the node id as two u32 words.
+        let (size, kind) = if matches!(mount.fs_type, "cgroup2" | "sysfs") {
+            (8u32, FILEID_KERNFS)
+        } else {
+            (HANDLE_BYTES, FILEID_INO64_GEN)
+        };
         let mut header = [0u8; 8];
-        header[0..4].copy_from_slice(&HANDLE_BYTES.to_ne_bytes());
-        header[4..8].copy_from_slice(&FILEID_INO64_GEN.to_ne_bytes());
-        if requested < HANDLE_BYTES {
+        header[0..4].copy_from_slice(&size.to_ne_bytes());
+        header[4..8].copy_from_slice(&kind.to_ne_bytes());
+        if requested < size {
             // Report the size needed, as Linux does with EOVERFLOW.
-            uaccess::write_value(handle, &HANDLE_BYTES)?;
+            uaccess::write_value(handle, &size)?;
             return Err(VfsError::Overflow);
         }
         let mut body = [0u8; HANDLE_BYTES as usize];
         body[0..8].copy_from_slice(&meta.ino.to_ne_bytes());
         uaccess::write(handle, &header)?;
-        uaccess::write(handle + 8, &body)?;
+        uaccess::write(handle + 8, &body[..size as usize])?;
         if flags & AT_HANDLE_MNT_ID_UNIQUE != 0 {
             uaccess::write_value(mount_id, &mount.id)?;
         } else {

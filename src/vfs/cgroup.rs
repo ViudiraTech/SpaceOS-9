@@ -880,7 +880,12 @@ impl ControlFile {
 }
 
 fn cgroup_dir_ino(cg_id: u64) -> u64 {
-    0x4000_0000u64.saturating_add(cg_id.saturating_mul(32))
+    // kernfs_node.id is shared by stat, export handles and BPF helpers.
+    cg_id
+}
+
+fn control_ino(cg_id: u64, file: ControlFile) -> u64 {
+    (1 << 63) | (cg_id << 5) | file.ino_offset()
 }
 
 struct CgroupFileInode {
@@ -890,7 +895,7 @@ struct CgroupFileInode {
 
 impl CgroupFileInode {
     fn ino(&self) -> u64 {
-        cgroup_dir_ino(self.node.id).saturating_add(self.file.ino_offset())
+        control_ino(self.node.id, self.file)
     }
 
     fn render(&self) -> String {
@@ -1148,7 +1153,7 @@ impl Inode for CgroupDirInode {
             }
             if req == 0 || (avail & req) != 0 {
                 entries.push(DirEntry {
-                    ino: dir_ino.saturating_add(file.ino_offset()),
+                    ino: control_ino(self.node.id, file),
                     name: String::from(name),
                     kind: InodeKind::Regular,
                 });
