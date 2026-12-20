@@ -451,6 +451,40 @@ pub struct PipeEndInode {
     ino: u64,
 }
 
+impl PipeEndInode {
+    pub(crate) fn same_pipe(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    pub(crate) fn is_nonblock(&self) -> bool {
+        self.nonblock.load(Ordering::Acquire)
+    }
+
+    /// Returns `None` when no readers remain (broken pipe), otherwise free space.
+    pub(crate) fn available_write(&self) -> Option<usize> {
+        let pipe = self.shared.lock();
+        if pipe.readers == 0 {
+            None
+        } else {
+            Some(PIPE_CAPACITY.saturating_sub(pipe.queue.len()))
+        }
+    }
+
+    pub(crate) fn splice_read(&self, nonblock: bool, buf: &mut [u8]) -> Result<usize, VfsError> {
+        if self.is_writer {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        pipe_read(&self.shared, nonblock || self.is_nonblock(), buf)
+    }
+
+    pub(crate) fn splice_write(&self, nonblock: bool, buf: &[u8]) -> Result<usize, VfsError> {
+        if !self.is_writer {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        pipe_write(&self.shared, nonblock || self.is_nonblock(), buf)
+    }
+}
+
 impl Inode for PipeEndInode {
     fn metadata(&self) -> Result<Stat, VfsError> {
         let len = self.shared.lock().queue.len() as u64;

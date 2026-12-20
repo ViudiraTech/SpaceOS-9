@@ -1053,3 +1053,8 @@ pub const SYS_IOPRIO_SET: u64 = 30;
 pub const SYS_IOPRIO_GET: u64 = 252;
 #[cfg(not(target_arch = "x86_64"))]
 pub const SYS_IOPRIO_GET: u64 = 31;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SPLICE: u64 = 275;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_SPLICE: u64 = 76;

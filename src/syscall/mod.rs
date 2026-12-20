@@ -442,6 +442,14 @@ fn dispatch_inner(
         SYS_SETDOMAINNAME => system::setdomainname(arg0, arg1),
         SYS_PRCTL => prctl::prctl(arg0, arg1, arg2, arg3, arg4),
         SYS_SENDFILE => sys_sendfile(arg0 as i32, arg1 as i32, arg2, arg3 as usize),
+        SYS_SPLICE => sys_splice(
+            arg0 as i32,
+            arg1,
+            arg2 as i32,
+            arg3,
+            arg4 as usize,
+            arg5 as u32,
+        ),
         SYS_RT_SIGACTION => crate::signal::rt_sigaction(arg0, arg1, arg2, arg3),
         SYS_RT_SIGPROCMASK => crate::signal::rt_sigprocmask(arg0, arg1, arg2, arg3),
         SYS_RT_SIGPENDING => crate::signal::rt_sigpending(arg0, arg1),
@@ -1401,6 +1409,212 @@ fn sys_pipe2(pipefd_ptr: *mut i32, flags: u32) -> i64 {
         return e.to_errno();
     }
     0
+}
+
+/// Linux splice(2) (fs/splice.c `do_splice`): move data between two fds
+/// where at least one endpoint is a pipe, rejecting offsets on pipes with
+/// `ESPIPE` and `O_APPEND` on output with `EINVAL`.
+fn sys_splice(
+    fd_in: i32,
+    off_in_ptr: u64,
+    fd_out: i32,
+    off_out_ptr: u64,
+    len: usize,
+    flags: u32,
+) -> i64 {
+    const SPLICE_F_NONBLOCK: u32 = 2;
+    let input = match get_open_file(fd_in) {
+        Ok(entry) => entry,
+        Err(error) => return error.to_errno(),
+    };
+    let output = match get_open_file(fd_out) {
+        Ok(entry) => entry,
+        Err(error) => return error.to_errno(),
+    };
+    if !input.file.can_read() || !output.file.can_write() {
+        return -abi::EBADF;
+    }
+    let in_pipe =
+        (&*input.file.inode as &dyn core::any::Any).downcast_ref::<vfs::fd::PipeEndInode>();
+    let out_pipe =
+        (&*output.file.inode as &dyn core::any::Any).downcast_ref::<vfs::fd::PipeEndInode>();
+    if in_pipe.is_none() && out_pipe.is_none() {
+        return -abi::EINVAL;
+    }
+    if in_pipe.is_some() && off_in_ptr != 0 {
+        return -abi::ESPIPE;
+    }
+    if out_pipe.is_some() && off_out_ptr != 0 {
+        return -abi::ESPIPE;
+    }
+    if out_pipe.is_none() && (output.file.flags() & abi::O_APPEND) != 0 {
+        return -abi::EINVAL;
+    }
+    if let (Some(ip), Some(op)) = (in_pipe, out_pipe)
+        && ip.same_pipe(op)
+    {
+        return -abi::EINVAL;
+    }
+    let mut in_pos = if off_in_ptr == 0 {
+        None
+    } else {
+        match uaccess::read_value::<i64>(off_in_ptr) {
+            Ok(pos) if pos >= 0 => Some(pos as u64),
+            Ok(_) => return -abi::EINVAL,
+            Err(error) => return error.to_errno(),
+        }
+    };
+    let mut out_pos = if off_out_ptr == 0 {
+        None
+    } else {
+        match uaccess::read_value::<i64>(off_out_ptr) {
+            Ok(pos) if pos >= 0 => Some(pos as u64),
+            Ok(_) => return -abi::EINVAL,
+            Err(error) => return error.to_errno(),
+        }
+    };
+    if len == 0 {
+        return 0;
+    }
+    let nonblock = (flags & SPLICE_F_NONBLOCK) != 0;
+    let mut buffer = alloc::vec![0u8; 64 * 1024];
+    let mut total = 0usize;
+    let store_offsets = |in_pos: Option<u64>, out_pos: Option<u64>| -> i64 {
+        if let Some(pos) = in_pos
+            && let Err(error) = uaccess::write_value(off_in_ptr, &(pos as i64))
+        {
+            return error.to_errno();
+        }
+        if let Some(pos) = out_pos
+            && let Err(error) = uaccess::write_value(off_out_ptr, &(pos as i64))
+        {
+            return error.to_errno();
+        }
+        0
+    };
+    while total < len {
+        let mut want = (len - total).min(buffer.len());
+        if in_pipe.is_none()
+            && let Some(op) = out_pipe
+            && (nonblock || op.is_nonblock())
+        {
+            let avail = match op.available_write() {
+                None => {
+                    if total == 0 {
+                        crate::signal::raise_sigpipe();
+                        return -abi::EPIPE;
+                    }
+                    break;
+                }
+                Some(0) => {
+                    if total == 0 {
+                        return -abi::EAGAIN;
+                    }
+                    break;
+                }
+                Some(n) => n,
+            };
+            want = want.min(avail);
+        }
+        let read = if let Some(ip) = in_pipe {
+            match ip.splice_read(nonblock, &mut buffer[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) => {
+                    let stored = store_offsets(in_pos, out_pos);
+                    if stored != 0 {
+                        return stored;
+                    }
+                    return if total > 0 {
+                        total as i64
+                    } else {
+                        error.to_errno()
+                    };
+                }
+            }
+        } else if let Some(pos) = in_pos {
+            match input.file.pread(pos, &mut buffer[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) => {
+                    let stored = store_offsets(in_pos, out_pos);
+                    if stored != 0 {
+                        return stored;
+                    }
+                    return if total > 0 {
+                        total as i64
+                    } else {
+                        error.to_errno()
+                    };
+                }
+            }
+        } else {
+            match input.file.read(&mut buffer[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) => {
+                    let stored = store_offsets(in_pos, out_pos);
+                    if stored != 0 {
+                        return stored;
+                    }
+                    return if total > 0 {
+                        total as i64
+                    } else {
+                        error.to_errno()
+                    };
+                }
+            }
+        };
+        let mut written = 0usize;
+        let mut write_err = None;
+        while written < read {
+            let res = if let Some(op) = out_pipe {
+                op.splice_write(nonblock, &buffer[written..read])
+            } else if let Some(pos) = out_pos {
+                output
+                    .file
+                    .pwrite(pos.saturating_add(written as u64), &buffer[written..read])
+            } else {
+                output.file.write(&buffer[written..read])
+            };
+            match res {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(error) => {
+                    write_err = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(pos) = &mut in_pos {
+            *pos = pos.saturating_add(written as u64);
+        } else if in_pipe.is_none() && written < read {
+            let _ = input.file.seek(-((read - written) as i64), 1);
+        }
+        if let Some(pos) = &mut out_pos {
+            *pos = pos.saturating_add(written as u64);
+        }
+        total += written;
+        if let Some(error) = write_err {
+            let stored = store_offsets(in_pos, out_pos);
+            if stored != 0 {
+                return stored;
+            }
+            return if total > 0 {
+                total as i64
+            } else {
+                error.to_errno()
+            };
+        }
+        if written < read || (in_pipe.is_some() && read < want) {
+            break;
+        }
+    }
+    let stored = store_offsets(in_pos, out_pos);
+    if stored != 0 {
+        return stored;
+    }
+    total as i64
 }
 
 /// Linux sendfile(2): copy between file descriptors without bouncing through
