@@ -70,6 +70,7 @@ const BPF_PROG_QUERY: u32 = 16;
 const BPF_RAW_TRACEPOINT_OPEN: u32 = 17;
 const BPF_BTF_LOAD: u32 = 18;
 const BPF_BTF_GET_FD_BY_ID: u32 = 19;
+const BPF_MAP_FREEZE: u32 = 22;
 const BPF_BTF_GET_NEXT_ID: u32 = 23;
 const BPF_LINK_CREATE: u32 = 28;
 const BPF_LINK_UPDATE: u32 = 29;
@@ -193,6 +194,17 @@ fn dispatch(cmd: u32, uattr: u64, size: u32) -> Result<i64, Errno> {
         BPF_MAP_UPDATE_ELEM => map_update(&attr),
         BPF_MAP_DELETE_ELEM => map_delete(&attr),
         BPF_MAP_GET_NEXT_KEY => map_next_key(&attr),
+        BPF_MAP_FREEZE => {
+            attr.check(4)?;
+            let (map, file) = map_from_fd(attr.i32(0))?;
+            writable(&file)?;
+            let mut frozen = map.frozen.lock();
+            if *frozen {
+                return Err(abi::EPERM);
+            }
+            *frozen = true;
+            Ok(0)
+        }
         BPF_PROG_LOAD => prog_load(&attr),
         BPF_OBJ_PIN => obj_pin(&attr),
         BPF_OBJ_GET => obj_get(&attr),
@@ -463,16 +475,24 @@ fn map_create(attr: &Attr) -> Result<i64, Errno> {
     let btf_fd = attr.u32(48);
     let btf_key_type_id = attr.u32(52);
     let btf_value_type_id = attr.u32(56);
-    let btf_id = if btf_fd != 0 {
+    let btf = if btf_key_type_id != 0 || btf_value_type_id != 0 {
         let btf_obj = btf_from_fd(btf_fd as i32)?;
-        if btf_key_type_id > btf_obj.type_count || btf_value_type_id > btf_obj.type_count {
+        if btf_obj.id == btf::VMLINUX_BTF_ID {
+            return Err(abi::EACCES);
+        }
+        if (btf_key_type_id != 0 && btf_obj.type_size(btf_key_type_id) != Some(attr.u32(4)))
+            || (btf_value_type_id != 0
+                && (btf_obj.type_size(btf_value_type_id) != Some(attr.u32(8))
+                    || matches!(
+                        map_type,
+                        map::BPF_MAP_TYPE_ARRAY_OF_MAPS | map::BPF_MAP_TYPE_HASH_OF_MAPS
+                    )))
+        {
             return Err(abi::EINVAL);
         }
-        btf_obj.id
-    } else if btf_key_type_id != 0 || btf_value_type_id != 0 {
-        return Err(abi::EINVAL);
+        Some(btf_obj)
     } else {
-        0
+        None
     };
     // map_extra is only meaningful for bloom filters and arenas.
     if attr.u64(64) != 0 {
@@ -498,7 +518,10 @@ fn map_create(attr: &Attr) -> Result<i64, Errno> {
     } else {
         BpfMap::create(map_attr)?
     };
-    map.set_btf_ids(btf_id, btf_key_type_id, btf_value_type_id);
+    if let Some(obj) = btf {
+        map.set_btf_ids(obj.id, btf_key_type_id, btf_value_type_id);
+        *map.btf.lock() = Some(obj);
+    }
     prog::register_map(&map);
     map_fd_install(map, f_flags)
 }
@@ -546,9 +569,24 @@ fn map_update(attr: &Attr) -> Result<i64, Errno> {
     let key = uaccess::read_vec(attr.u64(8), map.key_size(), map.key_size()).map_err(verr)?;
     let value =
         uaccess::read_vec(attr.u64(16), map.value_size(), map.value_size()).map_err(verr)?;
-    if map.is_map_of_maps() {
-        let inner_fd = i32::from_le_bytes(value[..4].try_into().map_err(|_| abi::EINVAL)?);
-        let inner = map_from_fd(inner_fd)?.0;
+    let inner = if map.is_map_of_maps() {
+        if map.attr.map_type == map::BPF_MAP_TYPE_ARRAY_OF_MAPS {
+            if attr.u64(24) != map::BPF_ANY {
+                return Err(abi::EINVAL);
+            }
+            if get32(&key, 0) >= map.attr.max_entries {
+                return Err(abi::E2BIG);
+            }
+        }
+        Some(map_from_fd(get32(&value, 0) as i32)?.0)
+    } else {
+        None
+    };
+    let frozen = map.frozen.lock();
+    if *frozen {
+        return Err(abi::EPERM);
+    }
+    if let Some(inner) = inner {
         map.update_inner(&key, inner, attr.u64(24))?;
         return Ok(0);
     }
@@ -561,6 +599,10 @@ fn map_delete(attr: &Attr) -> Result<i64, Errno> {
     let (map, file) = map_from_fd(attr.i32(0))?;
     writable(&file)?;
     let key = uaccess::read_vec(attr.u64(8), map.key_size(), map.key_size()).map_err(verr)?;
+    let frozen = map.frozen.lock();
+    if *frozen {
+        return Err(abi::EPERM);
+    }
     map.delete(&key)?;
     Ok(0)
 }

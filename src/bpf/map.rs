@@ -256,6 +256,8 @@ pub struct BpfMap {
     pub id: u32,
     pub attr: MapAttr,
     pub inner_meta: Option<InnerMeta>,
+    pub(super) frozen: SpinLock<bool>,
+    pub(super) btf: SpinLock<Option<Arc<super::btf::BpfBtf>>>,
     pub btf_id: AtomicU32,
     pub btf_key_type_id: AtomicU32,
     pub btf_value_type_id: AtomicU32,
@@ -421,8 +423,13 @@ impl BpfMap {
             }
             _ => return Err(abi::EINVAL),
         };
+        // RDONLY/WRONLY describe the creating fd, not permanent map flags.
+        let mut attr = attr;
+        attr.map_flags &= !(BPF_F_RDONLY | BPF_F_WRONLY);
         Ok(Arc::new(Self {
             id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
+            frozen: SpinLock::new(false),
+            btf: SpinLock::new(None),
             attr,
             inner_meta,
             btf_id: AtomicU32::new(0),
