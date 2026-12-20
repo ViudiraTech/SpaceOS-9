@@ -266,6 +266,11 @@ pub trait Inode: Send + Sync + core::any::Any {
         0
     }
 
+    /// Sequence of write-space notifications, even while POLLOUT stays set.
+    fn poll_write_generation(&self) -> u64 {
+        0
+    }
+
     fn mmap(
         &self,
         _space: &mut crate::user::UserAddressSpace,

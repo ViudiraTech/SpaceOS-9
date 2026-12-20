@@ -11,7 +11,7 @@
 //! Epoll is implemented as a polled interest list.  Readiness is recomputed
 //! from each inode's `poll` on every wait, so no wakeup plumbing is required;
 //! level triggering reports every ready wait, edge triggering reports only
-//! newly-set bits (tracked per interest), and EPOLLONESHOT disables an
+//! newly-set bits and fresh I/O notifications, and EPOLLONESHOT disables an
 //! interest until `EPOLL_CTL_MOD` re-arms it.  An interest whose fd no longer
 //! refers to the registered open file is dropped, matching Linux's
 //! file-release cleanup.
@@ -52,6 +52,7 @@ struct Interest {
     pending_edges: u32,
     last_ready: u32,
     last_read_generation: u64,
+    last_write_generation: u64,
 }
 
 pub struct EpollInstance {
@@ -126,6 +127,7 @@ impl EpollInstance {
                     pending_edges: 0,
                     last_ready: 0,
                     last_read_generation: 0,
+                    last_write_generation: 0,
                 });
                 Ok(())
             }
@@ -144,6 +146,7 @@ impl EpollInstance {
                 interest.pending_edges = 0;
                 interest.last_ready = 0;
                 interest.last_read_generation = 0;
+                interest.last_write_generation = 0;
                 Ok(())
             }
             EPOLL_CTL_DEL => {
@@ -183,6 +186,11 @@ impl EpollInstance {
         if generation != interest.last_read_generation {
             interest.pending_edges |= ready & EPOLLIN;
         }
+        let writes = interest.file.inode.poll_write_generation();
+        if writes != interest.last_write_generation {
+            interest.pending_edges |= ready & EPOLLOUT;
+        }
+        interest.last_write_generation = writes;
         interest.last_ready = ready;
         interest.last_read_generation = generation;
         interest.pending_edges

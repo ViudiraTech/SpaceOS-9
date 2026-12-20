@@ -921,6 +921,36 @@ pub fn ipc_advanced() {
     assert_eq!(epoll_wait_call(ep2, 0x10100, 8, 1000), 1);
     assert_eq!(dispatch(SYS_READ, efd as u64, 0x10210, 8, 0, 0, 0), 8);
 
+    // A broker can wait for its peer to drain an FD-bearing message
+    // without ever filling the stream. EPOLLOUT must fire again on drain.
+    assert_eq!(dispatch(SYS_SOCKETPAIR, 1, 1, 0, 0x10300, 0, 0), 0);
+    let mut pair = [0u8; 8];
+    scratch.lock().read_bytes(0x10300, &mut pair).unwrap();
+    let tx = u32::from_ne_bytes(pair[..4].try_into().unwrap()) as u64;
+    let rx = u32::from_ne_bytes(pair[4..].try_into().unwrap()) as u64;
+    let queued = |fd, cmd| {
+        assert_eq!(dispatch(SYS_IOCTL, fd, cmd, 0x10310, 0, 0, 0), 0);
+        let mut value = [0u8; 4];
+        scratch.lock().read_bytes(0x10310, &mut value).unwrap();
+        i32::from_ne_bytes(value)
+    };
+    scratch
+        .lock()
+        .write_bytes(0x10020, &event_record(4 | 0x8000_0000, 0x56))
+        .unwrap();
+    assert_eq!(dispatch(SYS_EPOLL_CTL, ep2 as u64, 1, tx, 0x10020, 0, 0), 0);
+    assert_eq!(epoll_wait_call(ep2, 0x10100, 8, 0), 1);
+    assert_eq!(dispatch(SYS_WRITE, tx, 0x10200, 8, 0, 0, 0), 8);
+    assert!(queued(tx, 0x5411) > 0);
+    assert_eq!(queued(rx, 0x541b), 8);
+    assert_eq!(epoll_wait_call(ep2, 0x10100, 8, 0), 0);
+    assert_eq!(dispatch(SYS_READ, rx, 0x10210, 8, 0, 0, 0), 8);
+    assert_eq!(queued(tx, 0x5411), 0);
+    assert_eq!(epoll_wait_call(ep2, 0x10100, 8, 0), 1);
+    assert_eq!(epoll_wait_call(ep2, 0x10100, 8, 0), 0);
+    assert_eq!(dispatch(SYS_CLOSE, tx, 0, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(SYS_CLOSE, rx, 0, 0, 0, 0, 0), 0);
+
     // ONESHOT disables the interest until MOD re-arms it.
     let ep3 = dispatch(SYS_EPOLL_CREATE1, 0, 0, 0, 0, 0, 0);
     assert!(ep3 >= 0);

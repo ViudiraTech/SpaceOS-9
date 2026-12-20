@@ -280,6 +280,7 @@ pub struct UnixSocket {
     state: SpinLock<State>,
     /// Bumped by `notify` on every state change a blocked caller may await.
     events: core::sync::atomic::AtomicU64,
+    write_generation: core::sync::atomic::AtomicU64,
     /// Tasks blocked on this socket's state: readers and accepters on their
     /// own socket, writers on their own socket for space their peer frees,
     /// connecters on the listener for backlog space.
@@ -319,6 +320,7 @@ impl UnixSocket {
                 sockopts: alloc::collections::BTreeMap::new(),
             }),
             events: core::sync::atomic::AtomicU64::new(0),
+            write_generation: core::sync::atomic::AtomicU64::new(0),
             wait: crate::sched::WaitQueue::new(),
             nonblock: AtomicBool::new(nonblock),
             ino: vfs::tree::ino(),
@@ -827,18 +829,18 @@ impl UnixSocket {
                         }
                     }
                     if !peek {
-                        // Only a full queue can have a sender waiting on space.
-                        let was_full = state.stream.data.len() >= STREAM_CAPACITY;
                         for _ in 0..count {
                             state.stream.data.pop_front();
                         }
                         state.stream.consumed = state.stream.consumed.saturating_add(count as u64);
-                        if was_full {
-                            let peer = state.peer.as_ref().and_then(Weak::upgrade);
-                            drop(state);
-                            if let Some(peer) = peer {
-                                peer.notify();
-                            }
+                        // Like unix_write_space(), report progress even if the
+                        // sender never stopped being writable. EPOLLET clients
+                        // use this edge to recheck SIOCOUTQ after passing FDs.
+                        let peer = state.peer.as_ref().and_then(Weak::upgrade);
+                        drop(state);
+                        if let Some(peer) = peer {
+                            peer.write_generation.fetch_add(1, Ordering::Release);
+                            peer.notify();
                         }
                     }
                     return Ok(Received {
@@ -1167,12 +1169,25 @@ impl Inode for UnixSocket {
         self.state.lock().read_generation
     }
 
-    fn ioctl(&self, cmd: u64, _arg: u64) -> Result<u64, VfsError> {
+    fn poll_write_generation(&self) -> u64 {
+        self.write_generation.load(Ordering::Acquire)
+    }
+
+    fn ioctl(&self, cmd: u64, arg: u64) -> Result<u64, VfsError> {
+        const SIOCOUTQ: u64 = 0x5411;
         const FIONREAD: u64 = 0x541B;
-        match cmd {
-            FIONREAD => Ok(self.readable_bytes() as u64),
-            _ => Err(VfsError::InvalidArgument),
-        }
+        let bytes = match cmd {
+            FIONREAD => self.readable_bytes(),
+            SIOCOUTQ if self.kind() == SocketKind::Stream => {
+                // Streams charge queued bytes directly to the peer's receive
+                // buffer. Never hold both endpoints' locks at once.
+                let peer = self.state.lock().peer.as_ref().and_then(Weak::upgrade);
+                peer.map_or(0, |peer| peer.state.lock().pending_bytes())
+            }
+            _ => return Err(VfsError::InvalidArgument),
+        };
+        crate::user::uaccess::write_value(arg, &(bytes as i32))?;
+        Ok(0)
     }
 
     fn set_nonblock(&self, nonblock: bool) -> Result<(), VfsError> {
