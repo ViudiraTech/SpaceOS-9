@@ -469,6 +469,37 @@ fn udp_loopback() {
         .bind(&encode_sockaddr_in(Ipv4Addr::LOCALHOST, 23_457))
         .expect("udp bind sender");
     let destination = encode_sockaddr_in(Ipv4Addr::LOCALHOST, 23_456);
+    // SO_BINDTOIFINDEX accepts a non-existent positive index, but
+    // neither sending nor receiving may fall back to another interface.
+    use crate::vfs::VfsError;
+    use socket::{SO_BINDTOIFINDEX, SOL_SOCKET};
+    let bind_index = |sock: &UdpSocket, idx: i32| {
+        sock.setsockopt(SOL_SOCKET, SO_BINDTOIFINDEX, &idx.to_ne_bytes())
+    };
+    let lo = dev::by_name("lo").unwrap().ifindex() as i32;
+    assert!(matches!(
+        bind_index(&sender, -1),
+        Err(VfsError::InvalidArgument)
+    ));
+    bind_index(&sender, i32::MAX).unwrap();
+    assert!(matches!(
+        sender.send_to(b"wrong-link", Some(&destination), 0),
+        Err(VfsError::NetworkUnreachable)
+    ));
+    bind_index(&sender, lo).unwrap();
+    assert_eq!(
+        sender.getsockopt(SOL_SOCKET, SO_BINDTOIFINDEX).unwrap(),
+        lo.to_ne_bytes()
+    );
+    bind_index(&receiver, i32::MAX).unwrap();
+    sender.send_to(b"filtered", Some(&destination), 0).unwrap();
+    dev::process_pending();
+    assert!(matches!(
+        receiver.receive(64, 0x40),
+        Err(VfsError::WouldBlock)
+    ));
+    bind_index(&receiver, lo).unwrap();
+    assert!(super::ipv4::output::is_local(Ipv4Addr::new(127, 0, 0, 53)));
     sender
         .send_to(b"udp-over-loopback", Some(&destination), 0)
         .expect("udp send");

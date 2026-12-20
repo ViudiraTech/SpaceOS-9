@@ -77,7 +77,6 @@ struct State {
     ip_opts: Ip4SockOpts,
     timestamp: TimestampOpt,
     bound: bool,
-    bound_ifindex: u32,
     rcvtimeo_us: u64,
     sndtimeo_us: u64,
     tx: super::skb::SocketTx,
@@ -132,7 +131,6 @@ impl UdpSocket {
                 ip_opts: Ip4SockOpts::default(),
                 timestamp: TimestampOpt::Off,
                 bound: false,
-                bound_ifindex: 0,
                 rcvtimeo_us: 0,
                 sndtimeo_us: 0,
                 tx: super::skb::SocketTx::current(),
@@ -187,7 +185,7 @@ impl UdpSocket {
     pub fn bind(&self, address: &[u8]) -> Result<(), VfsError> {
         let (local, port) = socket::decode_sockaddr_in(address)?;
         let freebind = self.state.lock().ip_opts.freebind;
-        if !local.is_unspecified() && !addr::is_local(local) && !freebind && !privileged() {
+        if !local.is_unspecified() && !output::is_local(local) && !freebind && !privileged() {
             return Err(VfsError::AddressNotAvailable);
         }
         let mut state = self.state.lock();
@@ -463,18 +461,15 @@ impl UdpSocket {
                         self.state.lock().sndtimeo_us = parse_timeval_us(value)?;
                         Ok(())
                     }
-                    SO_BINDTODEVICE => {
-                        let end = value.iter().position(|&b| b == 0).unwrap_or(value.len());
-                        let dev_name = core::str::from_utf8(&value[..end])
-                            .map_err(|_| VfsError::InvalidArgument)?;
-                        let idx = if dev_name.is_empty() {
-                            0
-                        } else {
-                            super::dev::by_name(dev_name)
-                                .ok_or(VfsError::NoDevice)?
-                                .ifindex()
-                        };
-                        self.state.lock().bound_ifindex = idx;
+                    SO_BINDTODEVICE | socket::SO_BINDTOIFINDEX => {
+                        let idx = socket::bind_index(name, value)?;
+                        let mut state = self.state.lock();
+                        if state.tx.bound_ifindex != 0
+                            && !crate::sched::cap::current_capable(crate::sched::cap::CAP_NET_RAW)
+                        {
+                            return Err(VfsError::NotPermitted);
+                        }
+                        state.tx.bound_ifindex = idx;
                         Ok(())
                     }
                     SO_TIMESTAMP_OLD | SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_OLD
@@ -523,6 +518,7 @@ impl UdpSocket {
                     SO_BROADCAST => int(u32::from(state.broadcast)),
                     SO_DONTROUTE => int(u32::from(state.dontroute)),
                     SO_KEEPALIVE => int(u32::from(state.keepalive)),
+                    socket::SO_BINDTOIFINDEX => int(state.tx.bound_ifindex),
                     SO_MARK => int(state.tx.mark),
                     SO_PRIORITY => int(state.tx.priority),
                     SO_TIMESTAMP_OLD | SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_OLD
@@ -737,7 +733,7 @@ pub fn receive(dev: &Arc<NetDevice>, meta: &IpMeta, mut skb: SkBuff) {
     };
     {
         let state = socket.state.lock();
-        if state.bound_ifindex != 0 && state.bound_ifindex != dev.ifindex() {
+        if state.tx.bound_ifindex != 0 && state.tx.bound_ifindex != dev.ifindex() {
             return;
         }
         if state.connected && (state.peer_port != source_port || state.peer_address != meta.source)

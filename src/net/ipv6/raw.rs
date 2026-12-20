@@ -388,6 +388,7 @@ impl Raw6Socket {
             let state = self.inner.state.lock();
             skb.set_socket(&super::super::skb::SocketTx {
                 cgroup: self.inner.cgroup.clone(),
+                bound_ifindex: self.inner.bound_ifindex.load(Ordering::Acquire),
                 mark: state.mark,
                 priority: state.priority,
             });

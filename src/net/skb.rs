@@ -23,6 +23,7 @@ use alloc::{sync::Arc, vec::Vec};
 #[derive(Clone)]
 pub struct SocketTx {
     pub cgroup: Arc<CgroupNode>,
+    pub bound_ifindex: u32,
     pub mark: u32,
     pub priority: u32,
 }
@@ -31,6 +32,7 @@ impl SocketTx {
     pub fn current() -> Self {
         Self {
             cgroup: crate::vfs::cgroup::current_cgroup(),
+            bound_ifindex: 0,
             mark: 0,
             priority: 0,
         }
@@ -133,6 +135,7 @@ impl SkBuff {
 
     pub fn set_socket(&mut self, tx: &SocketTx) {
         self.sk_cgroup = Some(tx.cgroup.clone());
+        self.ifindex = tx.bound_ifindex;
         self.mark = tx.mark;
         self.priority = tx.priority;
     }
@@ -152,6 +155,10 @@ impl SkBuff {
     /// Run once on the complete IP datagram, before local delivery,
     /// duplication or fragmentation. Kernel-generated traffic has no sk.
     pub fn inet_egress(&mut self, ifindex: u32, ethertype: u16) -> Result<(), VfsError> {
+        // A bound socket must never fall back to an unrelated route.
+        if self.sk_cgroup.is_some() && self.ifindex != 0 && self.ifindex != ifindex {
+            return Err(VfsError::NetworkUnreachable);
+        }
         self.protocol = ethertype;
         if bpf::skb_hooks_enabled(false)
             && let Some(cg) = &self.sk_cgroup

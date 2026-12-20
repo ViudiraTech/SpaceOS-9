@@ -609,7 +609,6 @@ struct State {
     cork: bool,
     rcvtimeo_us: u64,
     sndtimeo_us: u64,
-    bound_ifindex: u32,
     tx: super::skb::SocketTx,
     timestamp: TimestampOpt,
     ip_opts: Ip4SockOpts,
@@ -1364,7 +1363,6 @@ impl TcpSocket {
                 cork: false,
                 rcvtimeo_us: 0,
                 sndtimeo_us: 0,
-                bound_ifindex: 0,
                 tx,
                 timestamp: TimestampOpt::Off,
                 ip_opts: Ip4SockOpts::default(),
@@ -1464,7 +1462,7 @@ impl TcpSocket {
                 if v6only {
                     return Err(VfsError::AddressNotAvailable);
                 }
-                if !v4.is_unspecified() && !addr::is_local(v4) && !privileged() {
+                if !v4.is_unspecified() && !output::is_local(v4) && !privileged() {
                     return Err(VfsError::AddressNotAvailable);
                 }
                 (IpAddr::V4(v4), port)
@@ -1476,7 +1474,7 @@ impl TcpSocket {
             }
         } else {
             let (v4, port) = socket::decode_sockaddr_in(bytes)?;
-            if !v4.is_unspecified() && !addr::is_local(v4) && !privileged() {
+            if !v4.is_unspecified() && !output::is_local(v4) && !privileged() {
                 return Err(VfsError::AddressNotAvailable);
             }
             (IpAddr::V4(v4), port)
@@ -1982,18 +1980,15 @@ impl TcpSocket {
                     self.state.lock().sndtimeo_us = parse_timeval_us(value)?;
                     Ok(())
                 }
-                SO_BINDTODEVICE => {
-                    let end = value.iter().position(|&b| b == 0).unwrap_or(value.len());
-                    let dev_name = core::str::from_utf8(&value[..end])
-                        .map_err(|_| VfsError::InvalidArgument)?;
-                    let idx = if dev_name.is_empty() {
-                        0
-                    } else {
-                        super::dev::by_name(dev_name)
-                            .ok_or(VfsError::NoDevice)?
-                            .ifindex()
-                    };
-                    self.state.lock().bound_ifindex = idx;
+                SO_BINDTODEVICE | socket::SO_BINDTOIFINDEX => {
+                    let idx = socket::bind_index(name, value)?;
+                    let mut state = self.state.lock();
+                    if state.tx.bound_ifindex != 0
+                        && !crate::sched::cap::current_capable(crate::sched::cap::CAP_NET_RAW)
+                    {
+                        return Err(VfsError::NotPermitted);
+                    }
+                    state.tx.bound_ifindex = idx;
                     Ok(())
                 }
                 SO_TIMESTAMP_OLD | SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_OLD | SO_TIMESTAMPNS_NEW => {
@@ -2106,6 +2101,7 @@ impl TcpSocket {
                     SO_KEEPALIVE => int(u32::from(state.keepalive)),
                     SO_BROADCAST => int(u32::from(state.broadcast)),
                     SO_DONTROUTE => int(u32::from(state.dontroute)),
+                    socket::SO_BINDTOIFINDEX => int(state.tx.bound_ifindex),
                     SO_MARK => int(state.tx.mark),
                     SO_PRIORITY => int(state.tx.priority),
                     SO_TIMESTAMP_OLD | SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_OLD
@@ -2867,10 +2863,15 @@ fn deliver_segment(
 ) {
     let payload = &skb.data()[header.header_len..];
     let allowed = |socket: &TcpSocket| {
+        let state = socket.state.lock();
+        if state.tx.bound_ifindex != 0 && state.tx.bound_ifindex != dev.ifindex() {
+            return false;
+        }
         if !crate::bpf::cgroup::skb_hooks_enabled(true) {
             return true;
         }
-        let cg = socket.state.lock().tx.cgroup.clone();
+        let cg = state.tx.cgroup.clone();
+        drop(state);
         skb.inet_ingress(dev.ifindex(), &cg)
     };
     let remote = Endpoint {

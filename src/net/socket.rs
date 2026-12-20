@@ -69,6 +69,7 @@ pub const SO_TIMESTAMPNS_OLD: u64 = 35;
 pub const SO_MARK: u64 = 36;
 pub const SO_PROTOCOL: u64 = 38;
 pub const SO_DOMAIN: u64 = 39;
+pub const SO_BINDTOIFINDEX: u64 = 62;
 pub const SO_TIMESTAMP_NEW: u64 = 63;
 pub const SO_TIMESTAMPNS_NEW: u64 = 64;
 pub const SO_RCVTIMEO_NEW: u64 = 66;
@@ -465,6 +466,24 @@ pub fn encode_timeval_us(micros: u64) -> Vec<u8> {
     out[0..8].copy_from_slice(&sec.to_le_bytes());
     out[8..16].copy_from_slice(&usec.to_le_bytes());
     out.to_vec()
+}
+
+/// SO_BINDTODEVICE resolves a name; SO_BINDTOIFINDEX accepts an integer
+/// even if the link is currently absent (Linux sock_bindtoindex_locked).
+pub(super) fn bind_index(opt: u64, value: &[u8]) -> Result<u32, VfsError> {
+    if opt == SO_BINDTOIFINDEX {
+        let bytes = value.get(..4).ok_or(VfsError::InvalidArgument)?;
+        let idx = i32::from_ne_bytes(bytes.try_into().unwrap());
+        return u32::try_from(idx).map_err(|_| VfsError::InvalidArgument);
+    }
+    let name = value.split(|&b| b == 0).next().unwrap_or_default();
+    if name.is_empty() {
+        return Ok(0);
+    }
+    let name = core::str::from_utf8(name).map_err(|_| VfsError::InvalidArgument)?;
+    super::dev::by_name(name)
+        .map(|dev| dev.ifindex())
+        .ok_or(VfsError::NoDevice)
 }
 
 /// Decode an integer or 1-byte boolean/small-int option (`do_ip_setsockopt`).

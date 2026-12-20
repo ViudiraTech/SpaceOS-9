@@ -334,6 +334,7 @@ impl RawSocket {
                 state.broadcast,
                 super::super::skb::SocketTx {
                     cgroup: self.inner.cgroup.clone(),
+                    bound_ifindex: self.inner.bound_ifindex.load(Ordering::Acquire),
                     mark: state.mark,
                     priority: state.priority,
                 },
