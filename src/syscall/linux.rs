@@ -118,6 +118,33 @@ pub fn settimeofday(pointer: u64) -> i64 {
     0
 }
 
+pub fn adjtimex(pointer: u64) -> i64 {
+    let mut tx: crate::time::KernelTimex = match uaccess::read_value(pointer) {
+        Ok(tx) => tx,
+        Err(error) => return error.to_errno(),
+    };
+    let can_write = sched::cap::current_capable(sched::cap::CAP_SYS_TIME);
+    let state = match crate::time::adjtimex(&mut tx, can_write) {
+        Ok(state) => state,
+        Err(error) => return error.to_errno(),
+    };
+    if let Err(error) = uaccess::write_value(pointer, &tx) {
+        return error.to_errno();
+    }
+    i64::from(state)
+}
+
+/// Linux `sys_clock_adjtime` (kernel/time/posix-timers.c).
+pub fn clock_adjtime(clock: i32, pointer: u64) -> i64 {
+    if clock == CLOCK_REALTIME as i32 {
+        return adjtimex(pointer);
+    }
+    if clock < 0 {
+        return -abi::EINVAL;
+    }
+    -abi::EOPNOTSUPP
+}
+
 pub fn gettimeofday(pointer: u64, timezone: u64) -> i64 {
     let now = crate::time::realtime_micros();
     if pointer != 0

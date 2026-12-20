@@ -581,6 +581,8 @@ fn dispatch_inner(
         SYS_CLOCK_GETRES => linux::clock_getres(arg0 as u32, arg1),
         SYS_CLOCK_NANOSLEEP => linux::clock_nanosleep(arg0 as u32, arg1 as u32, arg2, arg3),
         SYS_CLOCK_SETTIME => linux::clock_settime(arg0 as u32, arg1),
+        SYS_ADJTIMEX => linux::adjtimex(arg0),
+        SYS_CLOCK_ADJTIME => linux::clock_adjtime(arg0 as i32, arg1),
         SYS_SETTIMEOFDAY => linux::settimeofday(arg0),
         SYS_GETTIMEOFDAY => linux::gettimeofday(arg0, arg1),
         SYS_TIMES => linux::times(arg0),
