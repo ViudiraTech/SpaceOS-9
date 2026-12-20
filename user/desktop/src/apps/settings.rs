@@ -611,6 +611,7 @@ enum HitTarget {
     ClockSeconds,
     ClockShowDate,
     ClockNtp,
+    LogOverlay,
     Timezone(usize),
     FactoryReset,
     LogFilter(usize),
@@ -2555,8 +2556,13 @@ impl SettingsState {
                 let next = !host.config().clock_show_date;
                 host.set_config_property("datetime", "/clock-show-date", Value::Bool(next));
             }
+            HitTarget::LogOverlay => {
+                // uxconfd (root) writes /sys/kernel/log_overlay.
+                let next = !host.config().display_log_overlay;
+                host.set_config_property("display", "/log-overlay", Value::Bool(next));
+            }
             HitTarget::ClockNtp => {
-                // uxconfd applies this through systemd-timedated.
+                // uxconfd applies this through the init's time service.
                 let next = !host.config().ntp;
                 host.set_config_property("datetime", "/ntp", Value::Bool(next));
             }
@@ -4757,6 +4763,26 @@ impl SettingsState {
                         hover,
                     );
                     y += c3.h + 18;
+
+                    y = draw_section_heading(canvas, text, theme, content_x, y, "内核日志");
+                    let c4 = Rect::new(content_x, y, card_w, ROW_H);
+                    ui::card(canvas, theme, c4);
+                    draw_toggle_row(
+                        canvas,
+                        text,
+                        theme,
+                        viewport,
+                        hits,
+                        content_x,
+                        card_w,
+                        y,
+                        "日志框",
+                        "在启动画面、文字控制台和桌面右下角显示内核与系统日志",
+                        cfg.display_log_overlay,
+                        HitTarget::LogOverlay,
+                        hover,
+                    );
+                    y += c4.h + 18;
                 }
 
                 Page::Sound => {
@@ -5538,7 +5564,12 @@ impl SettingsState {
                         card_w,
                         y + ROW_H * 3,
                         "自动同步时间",
-                        "由 systemd-timesyncd 与网络时间服务器同步系统时钟",
+                        match uxconf::initsys::current() {
+                            Some(uxconf::initsys::Init::Systemg) => {
+                                "systemg 未提供网络时间服务，无法自动同步"
+                            }
+                            _ => "由 systemd-timesyncd 与网络时间服务器同步系统时钟",
+                        },
                         cfg.ntp,
                         HitTarget::ClockNtp,
                         hover,

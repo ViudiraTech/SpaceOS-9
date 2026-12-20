@@ -259,7 +259,12 @@ iso: $(if $(filter 1,$(ISO_NO_KERNEL)),limine,kernel limine) $(if $(and $(filter
 	$(if $(filter x86_64,$(ARCH)),$(LIMINE_DIR)/limine bios-install $(ISO),true)
 	@printf 'ISO ready: %s\n' '$(ISO)'
 
-DESKTOP_CMDLINE ?= console=tty0 console=ttyS0 root=/dev/nvme0n1 init=/usr/lib/systemd/systemd systemd.show_status=true systemd.log_target=console systemd.log_level=info splash
+# PID 1 chosen in menuconfig (General setup -> Init system).
+INIT_SYSTEM := $(if $(filter y,$(CONFIG_INIT_SYSTEMG)),systemg,systemd)
+INIT_CMDLINE_systemd := init=/usr/lib/systemd/systemd systemd.show_status=true systemd.log_target=console systemd.log_level=info
+INIT_CMDLINE_systemg := init=/sbin/systemg
+export INIT_SYSTEM
+DESKTOP_CMDLINE ?= console=tty0 console=ttyS0 root=/dev/nvme0n1 $(INIT_CMDLINE_$(INIT_SYSTEM)) splash
 AUDIO_BACKEND ?= alsa
 AUDIO_CARD ?= 1
 AUDIO_CONFIG := $(OUT)/qemu-asound.conf
@@ -300,7 +305,7 @@ desktop-browser: musl-sysroot
 
 desktop-rootfs: desktop-spui desktop-browser modules
 	tools/build_userland.sh
-	python3 tools/build_desktop_rootfs.py
+	python3 tools/build_desktop_rootfs.py --init $(INIT_SYSTEM)
 
 desktop: desktop-iso desktop-rootfs
 
@@ -318,7 +323,7 @@ RELEASE_TRY := build/spacekernel-release-try.iso
 release-try: repo
 	$(MAKE) desktop PROFILE=release ARCH=x86_64
 	SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" python3 -I tools/overlay_p5_packages.py 		--stage build/rootfs/stage 		--local-repo build/repo/x86_64 		--trust-key packages/keys/ed25519:b4280a08406a53c5.pub 		--epoch $(SOURCE_DATE_EPOCH)
-	python3 tools/build_desktop_rootfs.py --reuse-stage --image build/rootfs/ext4.img
+	python3 tools/build_desktop_rootfs.py --reuse-stage --image build/rootfs/ext4.img --init $(INIT_SYSTEM)
 	cp build/x86_64/release/SpaceKernel-x86_64.iso $(RELEASE_TRY)
 	cp build/rootfs/ext4.img build/spacekernel-release-try-rootfs.img
 	@printf 'Release image ready: %s\n' '$(RELEASE_TRY)'

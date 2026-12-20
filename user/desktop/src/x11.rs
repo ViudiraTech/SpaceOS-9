@@ -371,6 +371,24 @@ impl X {
     }
 
     /// Remove any custom XShape bounding/clip mask so `window` covers its full rectangle.
+    /// Make `window` ignore the pointer: an empty input shape lets clicks
+    /// reach whatever lies below it (X Shape extension 1.1 SK::INPUT).
+    pub fn set_input_passthrough(&self, window: Window) -> Result<()> {
+        if !self.has_shape {
+            return Ok(());
+        }
+        self.conn.shape_rectangles(
+            shape::SO::SET,
+            shape::SK::INPUT,
+            x11rb::protocol::xproto::ClipOrdering::UNSORTED,
+            window,
+            0,
+            0,
+            &[],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_shape(&self, window: Window) -> Result<()> {
         if !self.has_shape {
             return Ok(());

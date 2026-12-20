@@ -15,7 +15,7 @@
 //! will not re-run OOBE once a human account exists, so an interrupted setup
 //! cannot be turned into an account-takeover screen.
 
-use crate::ddm::auth::{days_since_epoch, hash_password, valid_home, UserRecord};
+use crate::ddm::auth::{UserRecord, days_since_epoch, hash_password, valid_home};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -262,41 +262,18 @@ pub fn mark_oobe_complete(username: &str) -> Result<(), String> {
 
 /// Outcome of asking a systemd service (through its control tool) to change
 /// a system setting.
-enum Service {
-    Applied,
-    Unavailable(String),
-}
+use crate::initsys::{Delegated, delegate_setting};
 
-/// Run `hostnamectl`/`timedatectl`/`localectl`: they talk to hostnamed,
-/// timedated and localed, which own /etc/hostname, /etc/localtime,
-/// /etc/locale.conf and the X11 keyboard configuration on a systemd system.
-fn systemd_service(tool: &str, args: &[&str]) -> Service {
-    if !Path::new(tool).is_file() {
-        return Service::Unavailable(format!("{tool} is not installed"));
-    }
-    match std::process::Command::new(tool)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .output()
-    {
-        Ok(output) if output.status.success() => Service::Applied,
-        Ok(output) => Service::Unavailable(format!(
-            "{tool} {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-        Err(error) => Service::Unavailable(format!("{tool}: {error}")),
-    }
-}
-
-/// Settle for writing the file the service would have written (as
-/// systemd-firstboot does) and say why.
-fn fallback(service: Service, what: &str) -> bool {
+/// Settle for writing the file the init's setting service would have
+/// written (as systemd-firstboot does) and say why.
+fn fallback(service: Delegated, what: &str) -> bool {
     match service {
-        Service::Applied => false,
-        Service::Unavailable(reason) => {
-            eprintln!("ddm: {what} via systemd failed ({reason}); writing it directly");
+        Delegated::Applied => false,
+        Delegated::Unavailable(reason) => {
+            eprintln!(
+                "ddm: {what} via {} failed ({reason}); writing it directly",
+                crate::initsys::name()
+            );
             true
         }
     }
@@ -311,7 +288,7 @@ Section \"InputClass\"\n    Identifier \"libinput tablet\"\n    MatchIsTablet \"
 pub fn apply_settings(settings: &SystemSettings<'_>) -> Result<(), String> {
     if valid_hostname(settings.hostname)
         && fallback(
-            systemd_service("/usr/bin/hostnamectl", &["hostname", settings.hostname]),
+            delegate_setting("/usr/bin/hostnamectl", &["hostname", settings.hostname]),
             "hostname",
         )
     {
@@ -333,7 +310,7 @@ pub fn apply_settings(settings: &SystemSettings<'_>) -> Result<(), String> {
         let zone = format!("/usr/share/zoneinfo/{}", settings.timezone);
         if Path::new(&zone).exists()
             && fallback(
-                systemd_service("/usr/bin/timedatectl", &["set-timezone", settings.timezone]),
+                delegate_setting("/usr/bin/timedatectl", &["set-timezone", settings.timezone]),
                 "time zone",
             )
         {
@@ -350,7 +327,7 @@ pub fn apply_settings(settings: &SystemSettings<'_>) -> Result<(), String> {
     };
     let lang = format!("LANG={locale}");
     if fallback(
-        systemd_service("/usr/bin/localectl", &["set-locale", &lang]),
+        delegate_setting("/usr/bin/localectl", &["set-locale", &lang]),
         "locale",
     ) {
         write_secure(
@@ -373,7 +350,7 @@ pub fn apply_settings(settings: &SystemSettings<'_>) -> Result<(), String> {
             let _ = fs::remove_file(legacy);
         }
         if fallback(
-            systemd_service("/usr/bin/localectl", &["set-x11-keymap", settings.keyboard]),
+            delegate_setting("/usr/bin/localectl", &["set-x11-keymap", settings.keyboard]),
             "keyboard layout",
         ) {
             write_secure(

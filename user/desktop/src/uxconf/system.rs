@@ -8,24 +8,33 @@
  *
  */
 
-//! A few settings describe the system, not the desktop: the time zone and
-//! network time synchronization belong to systemd-timedated (and through it
-//! systemd-timesyncd), exactly as `timedatectl` changes them. uxconfd runs as
-//! root, so it applies these through the same services and takes the place
-//! of polkit's administrator check (the image ships no polkit): only root and
-//! members of `wheel` may change them. At startup uxconfd adopts the system's
-//! values, so a change made with `timedatectl` shows up in the desktop.
+//! A few settings describe the system, not the desktop. Under systemd the
+//! time zone and network time synchronization belong to systemd-timedated
+//! (and through it systemd-timesyncd), exactly as `timedatectl` changes them;
+//! under systemg, which has no such service, the zone is the /etc/localtime
+//! link itself and there is no network time service. The kernel log overlay
+//! is /sys/kernel/log_overlay. uxconfd runs as root, so it applies these
+//! (reaching PID 1 only through `initsys`) and takes the place of polkit's
+//! administrator check (the image ships no polkit): only root and members of
+//! `wheel` may change them. At startup uxconfd adopts the system's values, so
+//! a change made with `timedatectl` shows up in the desktop.
 
 use super::Value;
+use super::initsys::{self, Init};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 const TIMEDATECTL: &str = "/usr/bin/timedatectl";
 const ZONEINFO: &str = "/usr/share/zoneinfo";
+const LOCALTIME: &str = "/etc/localtime";
+const LOG_OVERLAY: &str = "/sys/kernel/log_overlay";
 
 /// Whether `(channel, property)` is applied to the system by uxconfd.
 pub fn is_system_property(channel: &str, property: &str) -> bool {
-    matches!((channel, property), ("datetime", "/timezone") | ("datetime", "/ntp"))
+    matches!(
+        (channel, property),
+        ("datetime", "/timezone") | ("datetime", "/ntp") | ("display", "/log-overlay")
+    )
 }
 
 /// A zone name timedated accepts: relative, no `..`, present in zoneinfo.
@@ -57,7 +66,20 @@ fn timedatectl(args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Apply one system property through systemd-timedated.
+/// Point /etc/localtime at `zone` the way timedated does: a relative
+/// symlink into zoneinfo, replaced atomically through a rename.
+fn link_localtime(zone: &str) -> Result<(), String> {
+    let target = format!("../usr/share/zoneinfo/{zone}");
+    let staging = format!("{LOCALTIME}.uxconf-new");
+    let _ = std::fs::remove_file(&staging);
+    std::os::unix::fs::symlink(&target, &staging).map_err(|error| format!("{staging}: {error}"))?;
+    std::fs::rename(&staging, LOCALTIME).map_err(|error| {
+        let _ = std::fs::remove_file(&staging);
+        format!("{LOCALTIME}: {error}")
+    })
+}
+
+/// Apply one system property through the running init's services.
 pub fn apply(channel: &str, property: &str, value: &Value) -> Result<(), String> {
     match (channel, property) {
         ("datetime", "/timezone") => {
@@ -65,11 +87,25 @@ pub fn apply(channel: &str, property: &str, value: &Value) -> Result<(), String>
             if !valid_zone(zone) {
                 return Err(format!("unknown time zone {zone:?}"));
             }
-            timedatectl(&["set-timezone", zone]).map(drop)
+            match initsys::current() {
+                Some(Init::Systemd) => timedatectl(&["set-timezone", zone]).map(drop),
+                _ => link_localtime(zone),
+            }
         }
         ("datetime", "/ntp") => {
             let enabled = value.as_bool().ok_or("ntp must be a boolean")?;
-            timedatectl(&["set-ntp", if enabled { "true" } else { "false" }]).map(drop)
+            match initsys::current() {
+                Some(Init::Systemd) => {
+                    timedatectl(&["set-ntp", if enabled { "true" } else { "false" }]).map(drop)
+                }
+                _ if !enabled => Ok(()),
+                _ => Err(format!("{} provides no network time service", initsys::name())),
+            }
+        }
+        ("display", "/log-overlay") => {
+            let enabled = value.as_bool().ok_or("log-overlay must be a boolean")?;
+            std::fs::write(LOG_OVERLAY, if enabled { "1\n" } else { "0\n" })
+                .map_err(|error| format!("{LOG_OVERLAY}: {error}"))
         }
         _ => Err(format!("{channel}{property} is not a system setting")),
     }
@@ -91,10 +127,23 @@ pub fn current() -> Vec<(&'static str, &'static str, Value)> {
     if let Some(zone) = system_zone() {
         values.push(("datetime", "/timezone", Value::String(zone)));
     }
-    if let Ok(ntp) = timedatectl(&["show", "--property=NTP", "--value"]) {
-        match ntp.as_str() {
-            "yes" => values.push(("datetime", "/ntp", Value::Bool(true))),
-            "no" => values.push(("datetime", "/ntp", Value::Bool(false))),
+    match initsys::current() {
+        Some(Init::Systemd) => {
+            if let Ok(ntp) = timedatectl(&["show", "--property=NTP", "--value"]) {
+                match ntp.as_str() {
+                    "yes" => values.push(("datetime", "/ntp", Value::Bool(true))),
+                    "no" => values.push(("datetime", "/ntp", Value::Bool(false))),
+                    _ => {}
+                }
+            }
+        }
+        Some(Init::Systemg) => values.push(("datetime", "/ntp", Value::Bool(false))),
+        None => {}
+    }
+    if let Ok(text) = std::fs::read_to_string(LOG_OVERLAY) {
+        match text.trim() {
+            "1" => values.push(("display", "/log-overlay", Value::Bool(true))),
+            "0" => values.push(("display", "/log-overlay", Value::Bool(false))),
             _ => {}
         }
     }
@@ -106,9 +155,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_timedated_settings_are_system_properties() {
+    fn only_system_owned_settings_are_system_properties() {
         assert!(is_system_property("datetime", "/timezone"));
         assert!(is_system_property("datetime", "/ntp"));
+        assert!(is_system_property("display", "/log-overlay"));
+        assert!(!is_system_property("display", "/resolution"));
         assert!(!is_system_property("datetime", "/clock-24h"));
         assert!(!is_system_property("appearance", "/timezone"));
     }

@@ -86,6 +86,7 @@ pub fn channel_defaults(channel: &str) -> Vec<(&'static str, Value)> {
         "display" => vec![
             ("/resolution", Value::String("1280x800".to_string())),
             ("/blank-timeout-sec", Value::Int(0)),
+            ("/log-overlay", Value::Bool(true)),
         ],
         "input" => vec![
             ("/mouse/left-handed", Value::Bool(false)),

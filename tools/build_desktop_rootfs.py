@@ -41,6 +41,8 @@ ARCH_CACHE = ROOT / "build" / "downloads" / "arch"
 STAGE = BUILD / "stage"
 IMAGE = BUILD / "ext4.img"
 USERLAND = ROOT / "build" / "userland" / "bin"
+# PID 1 the image is built for (Kconfig INIT_SYSTEMD / INIT_SYSTEMG).
+INIT_SYSTEM = os.environ.get("INIT_SYSTEM", "systemd")
 
 ALPINE_RELEASE = "v3.24"
 MIRROR = f"https://dl-cdn.alpinelinux.org/alpine/{ALPINE_RELEASE}"
@@ -1139,6 +1141,45 @@ def configure_systemd_units() -> None:
         link_unit(unit, "/dev/null")
 
 
+def configure_systemg_units() -> None:
+    """Install systemg and give it the desktop's services as /etc/systemg units.
+
+    systemg reads the same [Unit]/[Service] keys from these files and ignores
+    the rest, so the desktop units are shared; only what systemd itself would
+    have provided (the system bus, the serial console) gets a unit here.
+    """
+    install_binary(USERLAND / "systemg", "/usr/bin/systemg")
+    services = pathlib.Path(os.environ.get("SPACEOS_SERVICES", ROOT / "user" / "desktop" / "services"))
+    (STAGE / "etc" / "systemg").mkdir(parents=True, exist_ok=True)
+    for path in sorted(services.iterdir()):
+        # Template units need systemd's instance expansion.
+        if path.is_file() and path.suffix == ".service" and "@" not in path.name:
+            write(f"/etc/systemg/{path.name}", path.read_text())
+    if (STAGE / "usr/bin/dbus-daemon").exists():
+        write("/etc/systemg/dbus.service", (
+            "[Unit]\n"
+            "Description=D-Bus System Message Bus\n"
+            "\n"
+            "[Service]\n"
+            "Type=simple\n"
+            "ExecStart=/usr/bin/dbus-daemon --system --nofork --nopidfile\n"
+            # Holds system_bus_socket; tmpfiles makes it under systemd.
+            "RuntimeDirectory=dbus\n"
+            "Restart=on-failure\n"
+        ))
+    # systemg runs the unit named "console" in the caller's session so the
+    # getty can make the terminal its controlling tty.
+    write("/etc/systemg/console.service", (
+        "[Unit]\n"
+        "Description=Serial Getty on ttyS0\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "ExecStart=/usr/bin/agetty --keep-baud 115200,57600,38400,9600 ttyS0 vt220\n"
+        "Restart=always\n"
+    ))
+
+
 def configure(arch_packages: dict[str, dict] | None = None) -> None:
     for directory in (
         "dev", "proc", "sys", "tmp", "run", "root", "home", "etc/X11/xorg.conf.d",
@@ -1409,6 +1450,8 @@ EndSection
 """)
 
     configure_systemd_units()
+    if INIT_SYSTEM == "systemg":
+        configure_systemg_units()
 
     for name in ("hello", "mp3play", "wavplay"):
         source = USERLAND / name
@@ -1506,13 +1549,17 @@ def make_image(size_mib: int) -> None:
 
 
 def main() -> int:
+    global INIT_SYSTEM
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size-mib", type=int, default=3072)
     parser.add_argument("--reuse-stage", action="store_true",
                         help="Skip package extraction and only refresh SpaceOS files")
     parser.add_argument("--image", type=pathlib.Path,
                         help="Write the ext4 image here instead of build/rootfs/ext4.img")
+    parser.add_argument("--init", choices=("systemd", "systemg"), default=INIT_SYSTEM,
+                        help="Init system the image boots (default: $INIT_SYSTEM or systemd)")
     arguments = parser.parse_args()
+    INIT_SYSTEM = arguments.init
     if arguments.image:
         global IMAGE
         IMAGE = arguments.image.resolve()

@@ -71,6 +71,28 @@ config KERNEL_CMDLINE
 	  Console selection passed to the kernel by the bootloader. Repeat
 	  console= to enable more than one output.
 
+choice
+	prompt "Init system (PID 1)"
+	default INIT_SYSTEMD
+	help
+	  The init the desktop image boots and the userland builds against.
+	  Both stay supported: userland code reaches the running init only
+	  through one integration layer, never by testing for one of them.
+
+config INIT_SYSTEMD
+	bool "systemd"
+	help
+	  Arch Linux's systemd as PID 1: unit files under /usr/lib/systemd and
+	  /etc/systemd, journald, logind and the systemctl/hostnamectl family.
+
+config INIT_SYSTEMG
+	bool "systemg"
+	help
+	  SpaceOS's own small service manager (user/systemg): systemd-style
+	  .service files under /etc/systemg, a control socket at
+	  /run/systemg.sock and its own systemctl.
+endchoice
+
 config KALLSYMS
 	bool "Kernel symbol table"
 	default y

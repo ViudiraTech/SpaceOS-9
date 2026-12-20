@@ -21,6 +21,7 @@ mod draw;
 mod fonts;
 mod gpu3d;
 mod icons;
+use uxconf::initsys;
 mod netmgr;
 mod shell;
 mod sound;
@@ -74,6 +75,7 @@ fn main() -> ExitCode {
         "greeter" => apps::greeter::run(arguments.get(2..).unwrap_or(&[])),
         "oobe" => apps::oobe::run(arguments.get(2..).unwrap_or(&[])),
         "power-splash" => apps::power_splash::run(arguments.get(2..).unwrap_or(&[])),
+        "log-overlay" => apps::log_overlay::run(),
         "ddm" => ddm::run(arguments.get(2..).unwrap_or(&[])).map_err(|error| {
             Box::new(std::io::Error::new(std::io::ErrorKind::Other, error))
                 as Box<dyn std::error::Error>

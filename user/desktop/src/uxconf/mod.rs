@@ -16,6 +16,7 @@
 
 pub mod client;
 pub mod daemon;
+pub mod initsys;
 pub mod localtime;
 pub mod net;
 pub mod protocol;
@@ -1087,6 +1088,8 @@ pub struct DesktopConfig {
     // display
     pub display_resolution: String,
     pub display_blank_timeout_sec: i32,
+    /// Kernel log panel over every screen (`/sys/kernel/log_overlay`).
+    pub display_log_overlay: bool,
     // input
     pub mouse_left_handed: bool,
     pub mouse_speed: i32,
@@ -1176,6 +1179,7 @@ impl Default for DesktopConfig {
             wm_compositor_quality: CompositorQuality::Quality,
             display_resolution: "1280x800".to_string(),
             display_blank_timeout_sec: 0,
+            display_log_overlay: true,
             mouse_left_handed: false,
             mouse_speed: 3,
             mouse_double_click_ms: 380,
@@ -1409,6 +1413,11 @@ impl DesktopConfig {
             ("display", "/blank-timeout-sec") => {
                 if let Some(v) = value.as_int() {
                     self.display_blank_timeout_sec = (v as i32).clamp(0, 7200);
+                }
+            }
+            ("display", "/log-overlay") => {
+                if let Some(v) = value.as_bool() {
+                    self.display_log_overlay = v;
                 }
             }
             ("input", "/mouse/left-handed") => {

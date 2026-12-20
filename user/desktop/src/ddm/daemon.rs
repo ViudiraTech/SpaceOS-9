@@ -14,7 +14,7 @@
 //! OOBE wizard connect over `/run/ddm/greeter.sock`; `SO_PEERCRED` limits that
 //! socket to the dedicated `ddm` account.
 
-use crate::apps::power_splash::SHUTDOWN_LOG_PATH;
+use crate::apps::power_splash::shutdown_log_path;
 use crate::ddm::accounts::{self, AccountSpec, SystemSettings};
 use crate::ddm::auth::{self, AuthError, UserRecord};
 use crate::ddm::config::{Config, DEFAULT_CONFIG};
@@ -357,12 +357,9 @@ impl Daemon {
                 );
                 self.log("factory reset complete; next screen is OOBE");
                 self.state = State::default();
-                let _ = Command::new("/usr/bin/systemctl")
-                    .args(["restart", "uxconfd.service"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                if let Err(error) = crate::initsys::restart_unit("uxconfd.service") {
+                    self.log(&format!("restarting uxconfd failed: {error}"));
+                }
             }
             Err(error) => {
                 self.audit("FACTORY_RESET_FAIL", "ddm", &error);
@@ -1479,7 +1476,7 @@ impl Daemon {
             },
         );
 
-        let log_path = Path::new(SHUTDOWN_LOG_PATH);
+        let log_path = Path::new(shutdown_log_path());
         if let Some(parent) = log_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -1517,28 +1514,27 @@ impl Daemon {
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
             let _ = writeln!(
                 file,
-                "[  0.050s] [DDM   ] Handing {action_name} sequence to systemd PID 1 (/usr/bin/systemctl --no-block {action_name})..."
+                "[  0.050s] [DDM   ] Handing {action_name} sequence to {} PID 1...",
+                crate::initsys::name()
             );
         }
 
-        match Command::new("/usr/bin/systemctl")
-            .arg("--no-block")
-            .arg(action_name)
-            .status()
-        {
-            Ok(exit) if exit.success() => {
+        let request = match action {
+            PowerAction::Reboot => crate::initsys::Power::Reboot,
+            PowerAction::PowerOff => crate::initsys::Power::PowerOff,
+        };
+        match crate::initsys::power(request) {
+            Ok(()) => {
                 self.log(&format!(
-                    "handed {action_name} workflow cleanly to systemd PID 1"
+                    "handed {action_name} workflow cleanly to {} PID 1",
+                    crate::initsys::name()
                 ));
                 return;
             }
-            Ok(exit) => self.log(&format!(
-                "systemctl --no-block {action_name} exited with {exit}"
-            )),
-            Err(error) => self.log(&format!("failed to invoke systemctl: {error}")),
+            Err(error) => self.log(&format!("{action_name} via PID 1 failed: {error}")),
         }
 
-        // Emergency fallback only if PID 1 is not systemd.
+        // Emergency fallback only if PID 1 could not take the request.
         self.shutdown_children();
         unsafe {
             libc::sync();

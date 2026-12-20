@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::EventMask;
 
-pub const SHUTDOWN_LOG_PATH: &str = "/run/systemd-shutdown.log";
+/// The shutdown log the running init writes (see `initsys`).
+pub fn shutdown_log_path() -> &'static str {
+    crate::initsys::shutdown_log_path()
+}
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -184,7 +187,7 @@ impl LogTailer {
 
     /// DDM's own record of the transition.
     fn poll_ddm_log(&mut self) {
-        let Ok(mut file) = File::open(SHUTDOWN_LOG_PATH) else {
+        let Ok(mut file) = File::open(shutdown_log_path()) else {
             return;
         };
         if let Ok(meta) = file.metadata() {
@@ -398,7 +401,10 @@ fn draw_log_lines(
         if tailer.lines.is_empty() {
             text.draw(
                 canvas,
-                "[  +0.000s] [INIT  ] Awaiting telemetry stream from systemd PID 1...",
+                &format!(
+                    "[  +0.000s] [INIT  ] Awaiting telemetry stream from {} PID 1...",
+                    crate::initsys::name()
+                ),
                 body.x as f32,
                 (body.y + 15) as f32,
                 13.0,
@@ -540,7 +546,10 @@ fn draw_frame_declarative(
         );
         text.draw(
             canvas,
-            "SYSTEMD PID-1 // SHUTDOWN LOG",
+            &format!(
+                "{} PID-1 // SHUTDOWN LOG",
+                crate::initsys::name().to_ascii_uppercase()
+            ),
             (box_x + 12) as f32,
             (box_y + 19) as f32,
             12.0,
@@ -549,7 +558,7 @@ fn draw_frame_declarative(
         );
         text.draw_right(
             canvas,
-            SHUTDOWN_LOG_PATH,
+            shutdown_log_path(),
             (box_x + box_w - 12) as f32,
             (box_y + 19) as f32,
             11.0,
@@ -713,7 +722,10 @@ fn draw_frame_win98(
         if tailer.lines.is_empty() {
             text.draw(
                 canvas,
-                "Awaiting systemd PID-1 shutdown telemetry...",
+                &format!(
+                    "Awaiting {} PID-1 shutdown telemetry...",
+                    crate::initsys::name()
+                ),
                 body.x as f32,
                 (body.y + 14) as f32,
                 11.5,
@@ -889,7 +901,10 @@ fn draw_frame_spui(
 
     text.draw(
         canvas,
-        "SYSTEMD PID-1 // SHUTDOWN TELEMETRY",
+        &format!(
+            "{} PID-1 // SHUTDOWN TELEMETRY",
+            crate::initsys::name().to_ascii_uppercase()
+        ),
         (box_x + 14) as f32,
         (panel_top + 20) as f32,
         13.0,
@@ -898,7 +913,7 @@ fn draw_frame_spui(
     );
     text.draw_right(
         canvas,
-        SHUTDOWN_LOG_PATH,
+        shutdown_log_path(),
         (box_x + box_w - 14) as f32,
         (panel_top + 20) as f32,
         11.5,
