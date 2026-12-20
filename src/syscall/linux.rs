@@ -270,7 +270,8 @@ const RLIMIT_NOFILE: usize = 7;
 fn default_limits() -> [[u64; 2]; RLIM_NLIMITS] {
     let mut limits = [[RLIM_INFINITY; 2]; RLIM_NLIMITS];
     limits[RLIMIT_STACK] = [8 * 1024 * 1024, RLIM_INFINITY];
-    limits[RLIMIT_NOFILE] = [vfs::fd::MAX_FDS as u64, vfs::fd::MAX_FDS as u64];
+    // INR_OPEN_CUR / INR_OPEN_MAX, as Linux starts init with.
+    limits[RLIMIT_NOFILE] = [1024, 4096];
     limits[4] = [0, RLIM_INFINITY]; // RLIMIT_CORE
     limits[8] = [65536, 65536]; // RLIMIT_MEMLOCK
     limits[14] = [0, 0]; // RLIMIT_RTPRIO
@@ -375,8 +376,8 @@ pub fn prlimit64(pid: u64, resource: u32, new_limit: u64, old_limit: u64) -> i64
             if limit[1] > previous[1] && current.credentials().euid != 0 {
                 return -abi::EPERM;
             }
-            // The descriptor table cannot grow past its compile-time bound.
-            if resource == RLIMIT_NOFILE && limit[1] > vfs::fd::MAX_FDS as u64 {
+            // Linux do_prlimit(): no NOFILE limit above fs.nr_open.
+            if resource == RLIMIT_NOFILE && limit[1] > vfs::fd::nr_open() as u64 {
                 return -abi::EPERM;
             }
             table[resource] = limit;
@@ -387,6 +388,20 @@ pub fn prlimit64(pid: u64, resource: u32, new_limit: u64, old_limit: u64) -> i64
         return status(uaccess::write_value(old_limit, &previous));
     }
     0
+}
+
+/// The calling process's `RLIMIT_NOFILE` soft limit; unbounded for kernel
+/// threads, which have no descriptor table of their own.
+pub fn current_nofile_limit() -> usize {
+    let Some(current) = sched::current() else {
+        return usize::MAX;
+    };
+    let tgid = current.stats().tgid;
+    let soft = LIMITS
+        .lock()
+        .get(&tgid)
+        .map_or_else(|| default_limits()[RLIMIT_NOFILE][0], |table| table[RLIMIT_NOFILE][0]);
+    usize::try_from(soft).unwrap_or(usize::MAX)
 }
 
 pub fn getrlimit(resource: u32, pointer: u64) -> i64 {
@@ -1149,8 +1164,9 @@ pub fn close_range(first: u32, last: u32, flags: u32) -> i64 {
     }
     let table = vfs::current_fd_table();
     let mut table = table.lock();
-    let upper = (last as usize).min(vfs::fd::MAX_FDS - 1);
-    for fd in first as usize..=upper {
+    // Nothing at or above the table's high-water mark can be open.
+    let end = (last as usize).saturating_add(1).min(table.len());
+    for fd in first as usize..end {
         if table.get(fd).is_none() {
             continue;
         }

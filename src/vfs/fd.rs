@@ -19,9 +19,32 @@ use crate::{
     tty::{self, ReadError, TtyDevice},
 };
 use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-pub const MAX_FDS: usize = 4096;
+/// `fs.nr_open`: the most descriptors a table may hold and the ceiling for
+/// `RLIMIT_NOFILE` (Linux fs/file.c, default 1024 * 1024).
+static NR_OPEN: AtomicUsize = AtomicUsize::new(1024 * 1024);
+/// Bounds Linux enforces on writes to `fs.nr_open`: `BITS_PER_LONG` and
+/// `sysctl_nr_open_max`, `min(INT_MAX, ~0 / sizeof(void *)) & -BITS_PER_LONG`.
+const NR_OPEN_MIN: usize = 64;
+const NR_OPEN_MAX: usize = i32::MAX as usize & !63;
+
+pub fn nr_open() -> usize {
+    NR_OPEN.load(Ordering::Relaxed)
+}
+
+pub fn set_nr_open(value: usize) -> Result<(), VfsError> {
+    if !(NR_OPEN_MIN..=NR_OPEN_MAX).contains(&value) {
+        return Err(VfsError::InvalidArgument);
+    }
+    NR_OPEN.store(value, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Descriptors the calling process may use: its `RLIMIT_NOFILE` soft limit.
+fn fd_limit() -> usize {
+    crate::syscall::current_nofile_limit().min(nr_open())
+}
 
 pub struct PidFdInode {
     target: crate::sched::TaskWeak,
@@ -811,15 +834,28 @@ impl FileDescriptorTable {
         let _ = self.take_all();
     }
 
+    /// One past the highest descriptor slot the table has ever grown to.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn get(&self, fd: usize) -> Option<FdEntry> {
         self.entries.get(fd).and_then(|slot| slot.clone())
     }
 
+    /// Lowest free descriptor at or above `min_fd` and below the caller's
+    /// `RLIMIT_NOFILE` (Linux `alloc_fd`): `EMFILE` when none is left, and
+    /// `EINVAL` for an `F_DUPFD` floor at or past the limit.
     pub fn alloc_fd(&mut self, min_fd: usize, entry: FdEntry) -> Result<usize, VfsError> {
-        if min_fd >= MAX_FDS {
-            return Err(VfsError::InvalidArgument);
+        let end = fd_limit();
+        if min_fd >= end {
+            return Err(if min_fd == 0 {
+                VfsError::TooManyOpenFiles
+            } else {
+                VfsError::InvalidArgument
+            });
         }
-        for (idx, slot) in self.entries.iter_mut().enumerate().skip(min_fd) {
+        for (idx, slot) in self.entries.iter_mut().enumerate().take(end).skip(min_fd) {
             if slot.is_none() {
                 *slot = Some(entry);
                 return Ok(idx);
@@ -828,7 +864,7 @@ impl FileDescriptorTable {
         while self.entries.len() < min_fd {
             self.entries.push(None);
         }
-        if self.entries.len() >= MAX_FDS {
+        if self.entries.len() >= end {
             return Err(VfsError::TooManyOpenFiles);
         }
         let fd = self.entries.len();
@@ -836,8 +872,9 @@ impl FileDescriptorTable {
         Ok(fd)
     }
 
+    /// `dup2`/`dup3` target: `EBADF` at or past the caller's `RLIMIT_NOFILE`.
     pub fn insert_at(&mut self, fd: usize, entry: FdEntry) -> Result<usize, VfsError> {
-        if fd >= MAX_FDS {
+        if fd >= fd_limit() {
             return Err(VfsError::BadFileDescriptor);
         }
         while self.entries.len() <= fd {

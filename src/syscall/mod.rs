@@ -14,7 +14,9 @@ pub mod identity;
 #[cfg(feature = "modules")]
 mod kmod;
 mod linux;
-pub use linux::{flock_release, format_proc_limits, inherit_limits, release_process_locks};
+pub use linux::{
+    current_nofile_limit, flock_release, format_proc_limits, inherit_limits, release_process_locks,
+};
 mod fsops;
 mod memory;
 mod metadata;

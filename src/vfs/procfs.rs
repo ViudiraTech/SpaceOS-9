@@ -772,7 +772,7 @@ fn sys_fs(name: &str) -> Result<String, VfsError> {
         // nr_inodes nr_free_inodes preshrink nr_unused
         "inode-state" => format!("{} 0 0 0\n", stats.inodes),
         "file-max" => String::from("1048576\n"),
-        "nr_open" => String::from("1048576\n"),
+        "nr_open" => format!("{}\n", super::fd::nr_open()),
         _ => return Err(VfsError::NotFound),
     })
 }
@@ -1015,7 +1015,13 @@ impl Inode for Node {
                 }
                 Ok(b.len())
             }
-            View::SysFsFile(name) if matches!(name.as_str(), "file-max" | "nr_open") => Ok(b.len()),
+            View::SysFsFile(name) if name == "nr_open" => {
+                let text = core::str::from_utf8(b).map_err(|_| VfsError::InvalidArgument)?;
+                let value = text.trim().parse().map_err(|_| VfsError::InvalidArgument)?;
+                super::fd::set_nr_open(value)?;
+                Ok(b.len())
+            }
+            View::SysFsFile(name) if name == "file-max" => Ok(b.len()),
             View::SysFsInotifyFile(_) | View::SysVmFile(_) => Ok(b.len()),
             View::File(Some(_), name) if matches!(name.as_str(), "oom_score_adj" | "loginuid") => {
                 Ok(b.len())
