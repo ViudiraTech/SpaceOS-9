@@ -85,6 +85,7 @@ pub fn channel_defaults(channel: &str) -> Vec<(&'static str, Value)> {
         ],
         "display" => vec![
             ("/resolution", Value::String("1280x800".to_string())),
+            ("/confirmed-mode", Value::String(String::new())),
             ("/blank-timeout-sec", Value::Int(0)),
             ("/log-overlay", Value::Bool(true)),
         ],

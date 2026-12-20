@@ -125,6 +125,9 @@ impl<'a> ShellConfigHost<'a> {
 }
 
 impl SettingsHost for ShellConfigHost<'_> {
+    fn preview_resolution(&self, index: usize) -> bool {
+        self.x.preview_resolution(index)
+    }
     fn config(&self) -> &DesktopConfig {
         self.config
     }

@@ -272,6 +272,8 @@ pub struct Shell {
     kbd_grabbed: bool,
     wm_drag: Option<WmDrag>,
     toast_window: Window,
+    display_preview: Option<DisplayPreview>,
+    initial_mode: String,
     toast_canvas: Canvas,
     toast: Option<Toast>,
     windows: Vec<Managed>,
@@ -482,25 +484,58 @@ fn apply_timezone(tz: &str) {
     uxconf::localtime::set_desktop_zone(tz);
 }
 
-fn apply_display_mode(mode_arg: &str) {
-    if !Path::new("/usr/bin/xrandr").exists() {
-        return;
+struct DisplayPreview {
+    previous: String,
+    requested: String,
+    deadline: Instant,
+}
+
+/// Only change a connected output advertising the requested mode. Never
+/// guess an output name or change the root framebuffer independently.
+fn output_for_mode<'a>(query: &'a str, mode: &str, active: bool) -> Option<&'a str> {
+    let mut output = None;
+    for line in query.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(first) = fields.next() else {
+            continue;
+        };
+        if !line.starts_with(char::is_whitespace) {
+            output = (fields.next() == Some("connected")).then_some(first);
+        } else if first == mode && (!active || fields.any(|s| s.contains('*'))) && output.is_some()
+        {
+            return output;
+        }
     }
-    let ok = Command::new("/usr/bin/xrandr")
-        .args(["--output", "Virtual-1", "--mode", mode_arg])
+    None
+}
+
+fn randr_query() -> Option<String> {
+    let out = Command::new("/usr/bin/xrandr")
+        .arg("--query")
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn apply_display_mode(x: &X, mode: &str) -> Option<(u16, u16)> {
+    let query = randr_query()?;
+    let output = output_for_mode(&query, mode, false)?;
+    if !Command::new("/usr/bin/xrandr")
+        .args(["--output", output, "--mode", mode])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        let _ = Command::new("/usr/bin/xrandr")
-            .args(["-s", mode_arg])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        .ok()?
+        .success()
+    {
+        return None;
     }
+    let geo = x.conn.get_geometry(x.root).ok()?.reply().ok()?;
+    (format!("{}x{}", geo.width, geo.height) == mode
+        && output_for_mode(&randr_query()?, mode, true) == Some(output))
+    .then_some((geo.width, geo.height))
 }
 
 fn draw_etched_sep(canvas: &mut Canvas, theme: &Theme, x: i32, y: i32, h: i32) {
@@ -960,17 +995,51 @@ impl Shell {
             TextRenderer::load().map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         eprintln!("spui: fonts mapped at {} ms", startup.elapsed().as_millis());
         let _ = fs::write("/tmp/spui-loaded", b"1");
-        let x = X::connect()?;
+        let mut x = X::connect()?;
         eprintln!(
             "spui: X connected {}x{} depth={} shm={} shape={}",
             x.width, x.height, x.depth, x.has_shm, x.has_shape
         );
 
         let mut ux_client = UxConfClient::connect().ok();
-        let config = ux_client
+        let mut config = ux_client
             .as_mut()
             .map(UxConfClient::load_desktop_config)
             .unwrap_or_default();
+        // Restore before acquiring the RandR lease. Never replay an old,
+        // unconfirmed resolution, or one saved for a different boot mode.
+        let initial_mode = format!("{}x{}", x.width, x.height);
+        let safe = std::env::var_os("SPUI_SAFE_DISPLAY").is_some()
+            || fs::read_to_string("/proc/cmdline").is_ok_and(|s| {
+                s.split_ascii_whitespace()
+                    .any(|w| w == "spui.safe_display=1")
+            });
+        let mut restoring = false;
+        if !safe
+            && config.display_resolution != initial_mode
+            && config.display_confirmed_mode
+                == format!("{initial_mode}:{}", config.display_resolution)
+            && uxconf::RESOLUTIONS
+                .iter()
+                .any(|(m, _)| *m == config.display_resolution)
+            && let Some(client) = ux_client.as_mut()
+            && client
+                .set(
+                    "display",
+                    "/confirmed-mode",
+                    uxconf::Value::String(String::new()),
+                )
+                .is_ok()
+        {
+            if let Some((w, h)) = apply_display_mode(&x, &config.display_resolution) {
+                x.width = w;
+                x.height = h;
+                restoring = true;
+            } else {
+                let _ = apply_display_mode(&x, &initial_mode);
+                config.display_confirmed_mode.clear();
+            }
+        }
         let watch = UxConfWatch::subscribe(None).ok();
         let theme = Theme::from_config(&config);
         text.set_ui_scale(theme.ui_scale());
@@ -1268,6 +1337,8 @@ impl Shell {
             kbd_grabbed: false,
             wm_drag: None,
             toast_window,
+            display_preview: None,
+            initial_mode,
             toast_canvas,
             toast: None,
             windows: Vec::new(),
@@ -1307,6 +1378,13 @@ impl Shell {
         shell.draw_taskbar();
         shell.present_taskbar()?;
         shell.composite_frame()?;
+        if restoring {
+            shell.persist_config_prop(
+                "display",
+                "/confirmed-mode",
+                uxconf::Value::String(shell.config.display_confirmed_mode.clone()),
+            );
+        }
         crate::sound::play(&shell.config, crate::sound::SystemSound::Startup);
         eprintln!(
             "spui: desktop ready at {} ms",
@@ -1689,27 +1767,94 @@ impl Shell {
             self.x
                 .apply_screensaver_timeout(self.config.display_blank_timeout_sec);
         }
-        let current_mode = format!("{}x{}", self.x.width, self.x.height);
-        let res_changed = match prev {
-            Some(p) => p.display_resolution != self.config.display_resolution,
-            None => self.config.display_resolution != current_mode,
+    }
+
+    fn switch_mode(&mut self, mode: &str) -> Result<bool> {
+        self.comp.release_direct_lease(&self.x);
+        self.x.sync()?;
+        let Some((w, h)) = apply_display_mode(&self.x, mode) else {
+            return Ok(false);
         };
-        if res_changed {
-            let had_direct = self.comp.is_direct_gpu();
-            if had_direct {
-                self.comp.release_direct_lease(&self.x);
-            }
-            apply_display_mode(&self.config.display_resolution);
-            if had_direct {
-                // Re-acquire lease if resolution stayed unchanged (if it changed,
-                // ConfigureNotify(root) will call handle_screen_resize and re-acquire).
-                let _ = self.x.sync();
-                let new_mode = format!("{}x{}", self.x.width, self.x.height);
-                if new_mode == current_mode {
-                    self.comp.ensure_direct_lease(&self.x);
-                }
+        if (w, h) == (self.x.width, self.x.height) {
+            self.comp.ensure_direct_lease(&self.x);
+            self.comp.mark_full_dirty();
+            self.composite_frame()?;
+        } else {
+            self.handle_screen_resize(w, h)?;
+        }
+        Ok(true)
+    }
+
+    fn restore_mode(&mut self, previous: &str) -> Result<()> {
+        if !self.switch_mode(previous)? {
+            let _ = Command::new("/usr/bin/xrandr").arg("--auto").status();
+            let geo = self.x.conn.get_geometry(self.x.root)?.reply()?;
+            self.handle_screen_resize(geo.width, geo.height)?;
+            self.comp.ensure_direct_lease(&self.x);
+            self.comp.mark_full_dirty();
+        }
+        Ok(())
+    }
+
+    fn preview_resolution(&mut self, index: usize) -> Result<()> {
+        let Some(&(mode, _)) = uxconf::RESOLUTIONS.get(index) else {
+            return Ok(());
+        };
+        if let Some(p) = self.display_preview.take() {
+            self.hide_toast()?;
+            self.restore_mode(&p.previous)?;
+        }
+        if self.menu_open {
+            self.close_menu()?;
+        }
+        let previous = format!("{}x{}", self.x.width, self.x.height);
+        if previous == mode {
+            return Ok(());
+        }
+        if !self.switch_mode(mode)? {
+            self.restore_mode(&previous)?;
+            self.show_toast("无法切换分辨率", "输出未启用或不支持该模式，已还原");
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        self.show_toast(
+            &format!("保留 {mode}？"),
+            "点击此处保留，关闭或等待 15 秒还原",
+        );
+        if let Some(toast) = &mut self.toast {
+            toast.deadline = deadline;
+        }
+        self.display_preview = Some(DisplayPreview {
+            previous,
+            requested: mode.into(),
+            deadline,
+        });
+        Ok(())
+    }
+
+    fn finish_preview(&mut self, keep: bool) -> Result<()> {
+        let Some(p) = self.display_preview.take() else {
+            return Ok(());
+        };
+        self.hide_toast()?;
+        if keep
+            && Instant::now() < p.deadline
+            && format!("{}x{}", self.x.width, self.x.height) == p.requested
+        {
+            let marker = format!("{}:{}", self.initial_mode, p.requested);
+            if self.persist_config_prop(
+                "display",
+                "/resolution",
+                uxconf::Value::String(p.requested),
+            ) && self.persist_config_prop(
+                "display",
+                "/confirmed-mode",
+                uxconf::Value::String(marker),
+            ) {
+                return Ok(());
             }
         }
+        self.restore_mode(&p.previous)
     }
 
     fn apply_live_config_diff(&mut self, prev: DesktopConfig) -> Result<()> {
@@ -2432,7 +2577,13 @@ impl Shell {
                     self.present_menu()?;
                 }
             }
-            if let Some(toast) = &self.toast {
+            if self
+                .display_preview
+                .as_ref()
+                .is_some_and(|p| now >= p.deadline)
+            {
+                self.finish_preview(false)?;
+            } else if let Some(toast) = &self.toast {
                 if now >= toast.deadline {
                     self.hide_toast()?;
                 }
@@ -2573,7 +2724,10 @@ impl Shell {
         match event {
             Event::ConfigureNotify(e) => {
                 if e.window == self.x.root {
-                    self.handle_screen_resize(e.width, e.height)?;
+                    // A RandR transaction can leave intermediate geometry
+                    // notifications queued behind the final server reply.
+                    let geo = self.x.conn.get_geometry(self.x.root)?.reply()?;
+                    self.handle_screen_resize(geo.width, geo.height)?;
                 } else {
                     let scr_w = i32::from(self.x.width);
                     let work_h = i32::from(self.x.height) - self.panel_height();
@@ -3320,7 +3474,10 @@ impl Shell {
                         }
                     }
                 } else if e.event == self.toast_window && e.detail == 1 {
-                    if Rect::new(TOAST_WIDTH - 30, 8, 22, 22).contains(x, y) {
+                    let close = Rect::new(TOAST_WIDTH - 30, 8, 22, 22).contains(x, y);
+                    if self.display_preview.is_some() {
+                        self.finish_preview(!close)?;
+                    } else if close {
                         self.hide_toast()?;
                     }
                 }
@@ -3648,6 +3805,9 @@ impl Shell {
                     let data = e.data.as_data32();
                     match data[0] {
                         1 => self.minimize_window(e.window)?,
+                        23 if e.window == self.x.root => {
+                            self.preview_resolution(data[1] as usize)?
+                        }
                         10 => {
                             let sn = SnapZone::from_u32(data[1]);
                             let prev_sr = self.comp.snap_rect;
@@ -5434,6 +5594,9 @@ impl Shell {
     }
 
     fn show_toast(&mut self, title: &str, body: &str) {
+        if self.display_preview.is_some() {
+            return;
+        }
         self.toast = Some(Toast {
             title: title.to_string(),
             body: body.to_string(),
@@ -7962,6 +8125,7 @@ impl Shell {
                 return self.x.flush();
             }
             // Fall through cleanly to CPU compositor if a direct flip failed.
+            self.comp.release_direct_lease(&self.x);
             self.comp.mark_full_dirty();
         }
 
@@ -9699,6 +9863,20 @@ fn draw_vortex_popup_shell(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn randr_requires_advertised_mode_on_connected_output() {
+        let query = "Virtual-9 disconnected\n   1920x1080 60*\nVirtual-3 connected primary 1280x800+0+0\n   1280x800 60.0*+\n   1920x1080 60.0\n";
+        assert_eq!(
+            super::output_for_mode(query, "1920x1080", false),
+            Some("Virtual-3")
+        );
+        assert_eq!(super::output_for_mode(query, "1920x1080", true), None);
+        assert_eq!(
+            super::output_for_mode(query, "1280x800", true),
+            Some("Virtual-3")
+        );
+        assert_eq!(super::output_for_mode(query, "1980x1080", false), None);
+    }
     use super::*;
     use crate::desktop_entries;
 

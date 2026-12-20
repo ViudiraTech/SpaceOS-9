@@ -1138,6 +1138,12 @@ impl X {
     }
 
     /// Send a window-management command (`cmd`: 1 = minimize, 2 = toggle maximize) to the root WM.
+    pub fn preview_resolution(&self, index: usize) -> bool {
+        self.send_window_cmd_data(self.root, 23, index as u32, 0, 0, 0)
+            .is_ok()
+            && self.flush().is_ok()
+    }
+
     pub fn send_window_cmd(&self, window: Window, cmd: u32) -> Result<()> {
         self.send_window_cmd_data(window, cmd, 0, 0, 0, 0)
     }

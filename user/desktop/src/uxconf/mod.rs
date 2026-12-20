@@ -1087,6 +1087,7 @@ pub struct DesktopConfig {
     pub wm_compositor_quality: CompositorQuality,
     // display
     pub display_resolution: String,
+    pub display_confirmed_mode: String,
     pub display_blank_timeout_sec: i32,
     /// Kernel log panel over every screen (`/sys/kernel/log_overlay`).
     pub display_log_overlay: bool,
@@ -1178,6 +1179,7 @@ impl Default for DesktopConfig {
             wm_placement: WindowPlacement::Cascade,
             wm_compositor_quality: CompositorQuality::Quality,
             display_resolution: "1280x800".to_string(),
+            display_confirmed_mode: String::new(),
             display_blank_timeout_sec: 0,
             display_log_overlay: true,
             mouse_left_handed: false,
@@ -1401,6 +1403,11 @@ impl DesktopConfig {
             ("wm", "/compositor-quality") => {
                 if let Some(s) = value.as_str() {
                     self.wm_compositor_quality = CompositorQuality::parse(s);
+                }
+            }
+            ("display", "/confirmed-mode") => {
+                if let Some(s) = value.as_str() {
+                    self.display_confirmed_mode = s.to_string();
                 }
             }
             ("display", "/resolution") => {

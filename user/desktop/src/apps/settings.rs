@@ -25,7 +25,7 @@ use std::ffi::CStr;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use uxconf::{
@@ -47,6 +47,7 @@ const THUMB_H: usize = 66;
 pub trait SettingsHost {
     fn config(&self) -> &DesktopConfig;
     fn root_resolution(&self) -> (u16, u16);
+    fn preview_resolution(&self, index: usize) -> bool;
     fn set_config_property(&mut self, channel: &str, property: &str, value: Value);
     /// Apply a property in-process only, without the `uxconfd` round trip
     /// (atomic write + fsync + broadcast). Used for high-rate previews such as
@@ -62,6 +63,9 @@ pub trait SettingsHost {
 }
 
 impl SettingsHost for App {
+    fn preview_resolution(&self, index: usize) -> bool {
+        self.x.preview_resolution(index)
+    }
     fn config(&self) -> &DesktopConfig {
         &self.config
     }
@@ -1133,27 +1137,6 @@ fn aspect_ratio_label(w: u16, h: u16) -> String {
     }
 }
 
-fn apply_display_mode(mode_arg: &str) {
-    if !Path::new("/usr/bin/xrandr").exists() {
-        return;
-    }
-    let ok = Command::new("/usr/bin/xrandr")
-        .args(["--output", "Virtual-1", "--mode", mode_arg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        let _ = Command::new("/usr/bin/xrandr")
-            .args(["-s", mode_arg])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
 fn sidebar_width_for(bounds: Rect, style: SettingsRenderStyle) -> i32 {
     match style {
         SettingsRenderStyle::Classic => SIDEBAR_W,
@@ -1971,7 +1954,12 @@ impl SettingsState {
                 }
                 match self.page {
                     Page::Display => {
-                        apply_display_mode(&host.config().display_resolution);
+                        if let Some(index) = RESOLUTIONS
+                            .iter()
+                            .position(|(mode, _)| *mode == host.config().display_resolution)
+                        {
+                            host.preview_resolution(index);
+                        }
                         self.screen_size = host.root_resolution();
                     }
                     Page::DateTime => apply_local_timezone(&host.config().timezone),
@@ -2410,14 +2398,12 @@ impl SettingsState {
                 self.status = format!("已切换窗口合成性能模式为「{label}」");
             }
             HitTarget::Resolution(i) => {
-                let (mode_arg, _) = RESOLUTIONS[i];
-                host.set_config_property(
-                    "display",
-                    "/resolution",
-                    Value::String(mode_arg.to_string()),
-                );
-                apply_display_mode(mode_arg);
-                self.screen_size = host.root_resolution();
+                self.status = if host.preview_resolution(i) {
+                    "请在右上角确认新分辨率，15 秒后自动还原"
+                } else {
+                    "无法向桌面发送分辨率请求"
+                }
+                .to_string();
             }
             HitTarget::BlankTimeout(i) => {
                 host.set_config_property(

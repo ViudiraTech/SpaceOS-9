@@ -1756,6 +1756,7 @@ pub struct GpuScene<'a> {
 // ---- Main Zero-Readback Direct-Scanout VirGL 3D Compositor ----
 
 pub struct DirectCompositor {
+    previous_crtc: Option<DrmModeCrtc>,
     drm_fd: OwnedFd,
     lease_id: randr::Lease,
     crtc_id: u32,
@@ -2168,6 +2169,7 @@ impl DirectCompositor {
 
         Ok(Self {
             drm_fd,
+            previous_crtc: (crtc_info.mode_valid != 0 && crtc_info.fb_id != 0).then_some(crtc_info),
             lease_id,
             crtc_id,
             connector_id,
@@ -2275,6 +2277,19 @@ impl DirectCompositor {
 
     fn release_inner(&mut self) {
         let fd = self.drm_fd.as_raw_fd();
+        // RMFB on the current primary plane disables the CRTC. Hand it back
+        // to the X server before removing either leased framebuffer, even
+        // when the next RandR request turns out to be a no-op.
+        if let Some(mut previous) = self.previous_crtc.take()
+            && self.modeset_done
+        {
+            let connector = self.connector_id;
+            previous.set_connectors_ptr = &connector as *const u32 as u64;
+            previous.count_connectors = 1;
+            if let Err(err) = ioctl_raw(fd, DRM_IOCTL_MODE_SETCRTC, &mut previous) {
+                eprintln!("spui: restoring the Xorg scanout failed: {err}");
+            }
+        }
         for slot in &mut self.layers {
             if let Some(tex) = slot.take() {
                 tex.res.release(fd);
