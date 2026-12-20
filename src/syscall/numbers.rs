@@ -1043,3 +1043,13 @@ pub const SYS_KEYCTL: u64 = 219;
 pub const SYS_BPF: u64 = 321;
 #[cfg(not(target_arch = "x86_64"))]
 pub const SYS_BPF: u64 = 280;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_IOPRIO_SET: u64 = 251;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_IOPRIO_SET: u64 = 30;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_IOPRIO_GET: u64 = 252;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_IOPRIO_GET: u64 = 31;

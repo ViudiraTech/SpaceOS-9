@@ -613,6 +613,8 @@ fn dispatch_inner(
         SYS_GETCPU => linux::getcpu(arg0, arg1),
         SYS_GETPRIORITY => linux::getpriority(arg0 as u32, arg1),
         SYS_SETPRIORITY => linux::setpriority(arg0 as u32, arg1, arg2 as i32),
+        SYS_IOPRIO_SET => linux::ioprio_set(arg0 as i32, arg1 as i32, arg2 as i32),
+        SYS_IOPRIO_GET => linux::ioprio_get(arg0 as i32, arg1 as i32),
         SYS_SCHED_GETSCHEDULER => linux::sched_getscheduler(arg0),
         SYS_SCHED_SETSCHEDULER => linux::sched_setscheduler(arg0, arg1 as u32, arg2),
         SYS_SCHED_GETPARAM => linux::sched_getparam(arg0, arg1),

@@ -361,6 +361,14 @@ impl TaskRef {
         self.lock().nice = nice;
     }
 
+    pub fn ioprio(&self) -> u16 {
+        self.lock().ioprio
+    }
+
+    pub fn set_ioprio(&self, ioprio: u16) {
+        self.lock().ioprio = ioprio;
+    }
+
     pub fn clear_child_tid(&self) -> u64 {
         self.lock().clear_child_tid
     }
@@ -558,6 +566,7 @@ pub(crate) struct Task {
     pub continue_pending: bool,
     pub files_shared: bool,
     pub nice: i32,
+    pub ioprio: u16,
     pub start_ns: u64,
     pub(crate) state: TaskState,
     pub(crate) on_cpu: usize,
@@ -763,6 +772,7 @@ impl Task {
             continue_pending: false,
             files_shared: false,
             nice: 0,
+            ioprio: 0,
             start_ns,
             state: TaskState::Ready,
             on_cpu: cpu,
@@ -853,6 +863,7 @@ impl Task {
             continue_pending: false,
             files_shared: spec.files_shared,
             nice: 0,
+            ioprio: super::current().map_or(0, |parent| parent.ioprio()),
             start_ns,
             state: TaskState::Ready,
             on_cpu: cpu,

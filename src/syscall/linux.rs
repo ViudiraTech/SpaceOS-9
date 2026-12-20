@@ -565,6 +565,145 @@ pub fn setpriority(which: u32, who: u64, value: i32) -> i64 {
     0
 }
 
+// Linux block/ioprio.c & include/uapi/linux/ioprio.h.
+const IOPRIO_WHO_PROCESS: i32 = 1;
+const IOPRIO_WHO_PGRP: i32 = 2;
+const IOPRIO_WHO_USER: i32 = 3;
+const IOPRIO_CLASS_SHIFT: u32 = 13;
+const IOPRIO_CLASS_MASK: u16 = 7;
+const IOPRIO_LEVEL_MASK: u16 = 7;
+const IOPRIO_CLASS_NONE: u16 = 0;
+const IOPRIO_CLASS_RT: u16 = 1;
+const IOPRIO_CLASS_BE: u16 = 2;
+const IOPRIO_CLASS_IDLE: u16 = 3;
+
+fn ioprio_targets(which: i32, who: i32) -> Result<Vec<sched::TaskRef>, i64> {
+    let current = sched::current().ok_or(-abi::ESRCH)?;
+    let tasks: Vec<sched::TaskRef> = match which {
+        IOPRIO_WHO_PROCESS => {
+            if who == 0 {
+                alloc::vec![current]
+            } else if who < 0 {
+                return Err(-abi::ESRCH);
+            } else {
+                let id = who as u64;
+                match sched::find_by_ltid(id)
+                    .or_else(|| sched::find_tgid(id))
+                    .or_else(|| sched::find_task(id))
+                {
+                    Some(task) => alloc::vec![task],
+                    None => return Err(-abi::ESRCH),
+                }
+            }
+        }
+        IOPRIO_WHO_PGRP => {
+            if who < 0 {
+                return Err(-abi::ESRCH);
+            }
+            let group = if who == 0 {
+                current.stats().pgid
+            } else {
+                who as u64
+            };
+            sched::all_tasks()
+                .into_iter()
+                .filter(|task| task.stats().pgid == group)
+                .collect()
+        }
+        IOPRIO_WHO_USER => {
+            let user = if who == 0 {
+                current.credentials().uid
+            } else {
+                who as u32
+            };
+            sched::all_tasks()
+                .into_iter()
+                .filter(|task| task.credentials().uid == user)
+                .collect()
+        }
+        _ => return Err(-abi::EINVAL),
+    };
+    if tasks.is_empty() {
+        Err(-abi::ESRCH)
+    } else {
+        Ok(tasks)
+    }
+}
+
+fn ioprio_best(a: u16, b: u16) -> u16 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    let ca = (a >> IOPRIO_CLASS_SHIFT) & IOPRIO_CLASS_MASK;
+    let cb = (b >> IOPRIO_CLASS_SHIFT) & IOPRIO_CLASS_MASK;
+    if ca != cb {
+        return if ca < cb { a } else { b };
+    }
+    if (a & IOPRIO_LEVEL_MASK) <= (b & IOPRIO_LEVEL_MASK) {
+        a
+    } else {
+        b
+    }
+}
+
+pub fn ioprio_set(which: i32, who: i32, ioprio: i32) -> i64 {
+    if ioprio < 0 || ioprio > i32::from(u16::MAX) {
+        return -abi::EINVAL;
+    }
+    let prio = ioprio as u16;
+    let class = (prio >> IOPRIO_CLASS_SHIFT) & IOPRIO_CLASS_MASK;
+    let level = prio & IOPRIO_LEVEL_MASK;
+    match class {
+        IOPRIO_CLASS_NONE => {
+            if level != 0 {
+                return -abi::EINVAL;
+            }
+        }
+        IOPRIO_CLASS_RT => {
+            if !sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN)
+                && !sched::cap::current_capable(sched::cap::CAP_SYS_NICE)
+            {
+                return -abi::EPERM;
+            }
+        }
+        IOPRIO_CLASS_BE | IOPRIO_CLASS_IDLE => {}
+        _ => return -abi::EINVAL,
+    }
+    let tasks = match ioprio_targets(which, who) {
+        Ok(tasks) => tasks,
+        Err(error) => return error,
+    };
+    let current = sched::current().unwrap();
+    let privileged = sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN)
+        || sched::cap::current_capable(sched::cap::CAP_SYS_NICE);
+    let cur_creds = current.credentials();
+    for task in &tasks {
+        let tgt_uid = task.credentials().uid;
+        if !privileged && cur_creds.euid != tgt_uid && cur_creds.uid != tgt_uid {
+            return -abi::EPERM;
+        }
+    }
+    for task in tasks {
+        task.set_ioprio(prio);
+    }
+    0
+}
+
+pub fn ioprio_get(which: i32, who: i32) -> i64 {
+    let tasks = match ioprio_targets(which, who) {
+        Ok(tasks) => tasks,
+        Err(error) => return error,
+    };
+    let mut best = 0u16;
+    for task in tasks {
+        best = ioprio_best(best, task.ioprio());
+    }
+    i64::from(best)
+}
+
 // ------------------------------------------------------------- filesystem
 
 pub fn renameat2(old_dir: i32, old_path: u64, new_dir: i32, new_path: u64, flags: u32) -> i64 {
