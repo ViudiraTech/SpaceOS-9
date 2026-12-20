@@ -69,7 +69,7 @@ pub fn init() {
     // Publishes the scale factors above together with the frequency.
     FREQUENCY.store(frequency, Ordering::Release);
     if let Some(seconds) = read_rtc_seconds() {
-        REALTIME_BASE.store(seconds * 1_000_000, Ordering::Release);
+        REALTIME_BASE.store(seconds.saturating_mul(1_000_000_000), Ordering::Release);
         let mut ntp = NTP.lock();
         ntp.anchor_mono_ns = 0;
         ntp.anchor_real_ns = i128::from(seconds) * 1_000_000_000;
@@ -97,14 +97,14 @@ pub fn uptime_nanos() -> u64 {
 /// Wall-clock nanoseconds since the Unix epoch, including continuous NTP
 /// frequency drift, tick deviation, and active phase slewing.
 pub fn realtime_nanos() -> u64 {
-    let mono = uptime_nanos();
     if !NTP_ACTIVE.load(Ordering::Acquire) {
-        return REALTIME_BASE
-            .load(Ordering::Acquire)
-            .saturating_mul(1000)
-            .saturating_add(mono);
+        let base = REALTIME_BASE.load(Ordering::Acquire);
+        let mono = uptime_nanos();
+        if !NTP_ACTIVE.load(Ordering::Acquire) && base == REALTIME_BASE.load(Ordering::Acquire) {
+            return base.saturating_add(mono);
+        }
     }
-    let (real_ns, _) = NTP.lock().evaluate(mono);
+    let (real_ns, _) = NTP.lock().evaluate(uptime_nanos());
     real_ns.clamp(0, i128::from(u64::MAX)) as u64
 }
 
@@ -121,23 +121,26 @@ pub fn tai_offset_secs() -> i32 {
 }
 
 pub fn tai_nanos() -> u64 {
-    let real = i128::from(realtime_nanos());
-    let tai = i128::from(tai_offset_secs()) * 1_000_000_000;
+    let ntp = NTP.lock();
+    let (real, _) = ntp.evaluate(uptime_nanos());
+    let tai = i128::from(ntp.tai) * 1_000_000_000;
     (real + tai).clamp(0, i128::from(u64::MAX)) as u64
 }
 
-pub fn set_realtime_micros(value: u64) {
-    let mono = uptime_nanos();
-    REALTIME_BASE.store(value.saturating_sub(mono / 1000), Ordering::Release);
+pub fn set_realtime_nanos(value: u64) -> Result<(), crate::vfs::VfsError> {
     {
         let mut ntp = NTP.lock();
+        let mono = uptime_nanos();
+        if value < mono || value > i64::MAX as u64 {
+            return Err(crate::vfs::VfsError::InvalidArgument);
+        }
         ntp.anchor_mono_ns = mono;
-        ntp.anchor_real_ns = i128::from(value) * 1000;
-        ntp.slew_rem_ns = 0;
-        ntp.offset = 0;
-        NTP_ACTIVE.store(ntp.needs_eval(), Ordering::Release);
+        ntp.anchor_real_ns = i128::from(value);
+        ntp.clear_phase();
+        ntp.publish();
     }
     crate::syscall::posix_timers::wake();
+    Ok(())
 }
 
 // Linux include/uapi/linux/timex.h (`struct __kernel_timex`, 64-bit ABI).
@@ -213,7 +216,8 @@ const _: () = assert!(core::mem::size_of::<KernelTimex>() == 208);
 unsafe impl crate::user::uaccess::UserPod for KernelTimex {}
 
 struct NtpState {
-    offset: i64,
+    phase_ns: i128,
+    last_update_sec: u64,
     freq: i64,
     maxerror: i64,
     esterror: i64,
@@ -229,7 +233,8 @@ struct NtpState {
 impl NtpState {
     const fn default_state() -> Self {
         Self {
-            offset: 0,
+            phase_ns: 0,
+            last_update_sec: 0,
             freq: 0,
             maxerror: NTP_MAX_ERROR_US,
             esterror: NTP_MAX_ERROR_US,
@@ -244,16 +249,61 @@ impl NtpState {
     }
 
     fn needs_eval(&self) -> bool {
-        self.freq != 0 || self.tick != DEFAULT_TICK_US || self.slew_rem_ns != 0
+        self.freq != 0
+            || self.tick != DEFAULT_TICK_US
+            || self.slew_rem_ns != 0
+            || self.phase_ns != 0
+    }
+
+    fn clear_phase(&mut self) {
+        self.slew_rem_ns = 0;
+        self.phase_ns = 0;
+        self.status |= STA_UNSYNC;
+        self.maxerror = NTP_MAX_ERROR_US;
+        self.esterror = NTP_MAX_ERROR_US;
+    }
+
+    fn publish(&self) {
+        // The base must be visible before a reader may bypass the lock.
+        if !self.needs_eval() {
+            REALTIME_BASE.store(
+                (self.anchor_real_ns - i128::from(self.anchor_mono_ns)).max(0) as u64,
+                Ordering::Release,
+            );
+        }
+        TAI_OFFSET.store(self.tai, Ordering::Release);
+        NTP_ACTIVE.store(self.needs_eval(), Ordering::Release);
+    }
+
+    // Integrate the per-second PLL phase fraction in fixed point. Exponentiate
+    // by squaring so reading after a long idle interval is bounded.
+    fn remaining_phase(&self, mono: u64) -> i128 {
+        if self.phase_ns == 0 {
+            return 0;
+        }
+        const ONE: i128 = 1 << 40;
+        let dt = mono.saturating_sub(self.anchor_mono_ns);
+        let shift = 2 + self.constant;
+        let mut factor = ONE - (ONE >> shift);
+        let mut seconds = dt / 1_000_000_000;
+        let mut fraction = ONE - ((ONE >> shift) * i128::from(dt % 1_000_000_000) / 1_000_000_000);
+        while seconds != 0 {
+            if seconds & 1 != 0 {
+                fraction = fraction * factor / ONE;
+            }
+            factor = factor * factor / ONE;
+            seconds >>= 1;
+        }
+        self.phase_ns * fraction / ONE
     }
 
     /// Evaluate live `(realtime_ns, remaining_slew_ns)` at `mono_ns` using
     /// continuous frequency ppm, tick deviation, and 500 ppm phase slewing.
     fn evaluate(&self, mono_ns: u64) -> (i128, i128) {
         let dt_ns = mono_ns.saturating_sub(self.anchor_mono_ns) as i128;
-        let freq_ppb = (i128::from(self.freq) * 1000) / 65_536;
-        let tick_ppb = i128::from(self.tick - DEFAULT_TICK_US) * 100_000;
-        let freq_delta_ns = (dt_ns * (freq_ppb + tick_ppb)) / 1_000_000_000;
+        let ppm_scaled =
+            i128::from(self.freq) + i128::from(self.tick - DEFAULT_TICK_US) * 100 * 65_536;
+        let freq_delta_ns = dt_ns * ppm_scaled / (1_000_000 * 65_536);
         let (applied_slew_ns, rem_ns) = if self.slew_rem_ns == 0 {
             (0, 0)
         } else {
@@ -267,13 +317,15 @@ impl NtpState {
             }
         };
         (
-            self.anchor_real_ns + dt_ns + freq_delta_ns + applied_slew_ns,
+            self.anchor_real_ns + dt_ns + freq_delta_ns + applied_slew_ns + self.phase_ns
+                - self.remaining_phase(mono_ns),
             rem_ns,
         )
     }
 
     fn rebase(&mut self, mono_ns: u64) -> (i128, i128) {
         let (real_ns, rem_ns) = self.evaluate(mono_ns);
+        self.phase_ns = self.remaining_phase(mono_ns);
         self.anchor_mono_ns = mono_ns;
         self.anchor_real_ns = real_ns;
         self.slew_rem_ns = rem_ns;
@@ -288,6 +340,9 @@ impl NtpState {
     ) -> Result<(i32, bool), crate::vfs::VfsError> {
         use crate::vfs::VfsError;
         let modes = tx.modes;
+        if modes & 0x8000 != 0 && !matches!(modes, ADJ_OFFSET_SS_READ | ADJ_OFFSET_SINGLESHOT) {
+            return Err(VfsError::InvalidArgument);
+        }
         let read_only = modes == 0 || modes == ADJ_OFFSET_SS_READ;
         if !read_only && !can_write {
             return Err(VfsError::NotPermitted);
@@ -302,7 +357,7 @@ impl NtpState {
         if modes & ADJ_TICK != 0 && !(MIN_TICK_US..=MAX_TICK_US).contains(&tx.tick) {
             return Err(VfsError::InvalidArgument);
         }
-        if modes & ADJ_TAI != 0 && tx.tai < 0 {
+        if modes & ADJ_FREQUENCY != 0 && tx.freq.checked_mul(65_536_000).is_none() {
             return Err(VfsError::InvalidArgument);
         }
 
@@ -311,10 +366,6 @@ impl NtpState {
         let mut stepped = false;
 
         if !read_only {
-            self.anchor_mono_ns = mono_ns;
-            self.anchor_real_ns = real_ns;
-            self.slew_rem_ns = live_rem_ns;
-
             if modes & ADJ_SETOFFSET != 0 {
                 let nano = modes & ADJ_NANO != 0;
                 let frac_ns = if nano {
@@ -322,24 +373,27 @@ impl NtpState {
                 } else {
                     i128::from(tx.time_usec) * 1000
                 };
-                let delta_ns = tx
-                    .time_sec
-                    .checked_mul(1_000_000_000)
-                    .and_then(|s| i128::from(s).checked_add(frac_ns))
-                    .ok_or(VfsError::InvalidArgument)?;
-                real_ns = (real_ns + delta_ns).clamp(0, i128::from(u64::MAX));
-                self.anchor_real_ns = real_ns;
-                self.slew_rem_ns = 0;
-                self.offset = 0;
+                real_ns += i128::from(tx.time_sec) * 1_000_000_000 + frac_ns;
+                if real_ns < i128::from(mono_ns) || real_ns > i128::from(i64::MAX) {
+                    return Err(VfsError::InvalidArgument);
+                }
                 stepped = true;
             }
-            if modes & ADJ_MICRO != 0 {
-                self.status &= !STA_NANO;
+            self.rebase(mono_ns);
+            if stepped {
+                self.anchor_real_ns = real_ns;
+                self.clear_phase();
             }
             if modes & ADJ_NANO != 0 {
                 self.status |= STA_NANO;
             }
+            if modes & ADJ_MICRO != 0 {
+                self.status &= !STA_NANO;
+            }
             if modes & ADJ_STATUS != 0 {
+                if self.status & STA_PLL == 0 && tx.status & STA_PLL != 0 {
+                    self.last_update_sec = mono_ns / 1_000_000_000;
+                }
                 self.status = (self.status & STA_RONLY) | (tx.status & !STA_RONLY);
             }
             if modes & ADJ_FREQUENCY != 0 {
@@ -352,36 +406,44 @@ impl NtpState {
                 self.esterror = tx.esterror.clamp(0, NTP_MAX_ERROR_US);
             }
             if modes & ADJ_TIMECONST != 0 {
-                self.constant = tx.constant.clamp(0, 10);
+                self.constant = (tx.constant.clamp(0, 10)
+                    + if self.status & STA_NANO == 0 { 4 } else { 0 })
+                .min(10);
             }
-            if modes & ADJ_TAI != 0 {
-                self.tai = tx.tai;
+            if modes & ADJ_TAI != 0 && (0..=100_000).contains(&tx.constant) {
+                self.tai = tx.constant as i32;
             }
             if modes & ADJ_TICK != 0 {
                 self.tick = tx.tick;
             }
             if modes == ADJ_OFFSET_SINGLESHOT {
-                self.offset = tx.offset;
                 self.slew_rem_ns = i128::from(tx.offset) * 1000;
-            } else if modes & ADJ_OFFSET != 0
-                && modes & ADJ_OFFSET_SINGLESHOT != ADJ_OFFSET_SINGLESHOT
-            {
+            } else if modes & ADJ_OFFSET != 0 && self.status & STA_PLL != 0 {
                 let max_off = if self.status & STA_NANO != 0 {
                     500_000_000
                 } else {
                     500_000
                 };
                 let clamped = tx.offset.clamp(-max_off, max_off);
-                self.offset = clamped;
                 let off_ns = if self.status & STA_NANO != 0 {
                     i128::from(clamped)
                 } else {
                     i128::from(clamped) * 1000
                 };
-                self.slew_rem_ns = off_ns;
-                if self.status & STA_FREQHOLD == 0 && self.status & (STA_PLL | STA_FLL) != 0 {
-                    let tau_s = 1i128 << (self.constant.clamp(0, 10) + 4);
-                    let df = (off_ns * 65_536) / (1_000_000_000 * tau_s);
+                self.phase_ns = off_ns;
+                let seconds = mono_ns / 1_000_000_000;
+                let elapsed = seconds.saturating_sub(self.last_update_sec);
+                self.last_update_sec = seconds;
+                self.status &= !0x4000; // STA_MODE
+                if self.status & STA_FREQHOLD == 0 {
+                    let mut df = 0;
+                    if elapsed >= 256 && (self.status & STA_FLL != 0 || elapsed > 2048) {
+                        self.status |= 0x4000;
+                        df = off_ns * 65_536 / (4000 * i128::from(elapsed));
+                    }
+                    let interval = elapsed.min(1 << (3 + self.constant));
+                    df += off_ns * i128::from(interval) * 65_536
+                        / (1000i128 << (2 * (4 + self.constant)));
                     let next_freq = i128::from(self.freq) + df;
                     self.freq = next_freq
                         .clamp(i128::from(-MAX_FREQ_SCALED), i128::from(MAX_FREQ_SCALED))
@@ -391,13 +453,13 @@ impl NtpState {
         }
 
         let live_now_ns = real_ns.clamp(0, i128::from(u64::MAX)) as u64;
+        let phase = self.remaining_phase(mono_ns);
         tx.offset = if modes == ADJ_OFFSET_SINGLESHOT || modes == ADJ_OFFSET_SS_READ {
             old_offset_us
         } else if self.status & STA_NANO != 0 {
-            self.slew_rem_ns
-                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+            phase as i64
         } else {
-            (self.slew_rem_ns / 1000).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+            (phase / 1000) as i64
         };
         tx.freq = self.freq;
         tx.maxerror = self.maxerror;
@@ -431,24 +493,15 @@ static NTP: crate::sync::SpinLock<NtpState> = crate::sync::SpinLock::new(NtpStat
 
 /// Linux `do_adjtimex` / `__do_adjtimex` (kernel/time/ntp.c).
 pub fn adjtimex(tx: &mut KernelTimex, can_write: bool) -> Result<i32, crate::vfs::VfsError> {
-    let mono = uptime_nanos();
     let (state, stepped) = {
         let mut ntp = NTP.lock();
-        if ntp.anchor_real_ns == 0 {
-            ntp.anchor_mono_ns = mono;
-            ntp.anchor_real_ns =
-                i128::from(REALTIME_BASE.load(Ordering::Acquire)) * 1000 + i128::from(mono);
-        }
+        let mono = uptime_nanos();
+        let changed = tx.modes != 0 && tx.modes != ADJ_OFFSET_SS_READ;
         let result = ntp.apply_adjtimex(tx, can_write, mono)?;
-        let (real_ns, _) = ntp.rebase(mono);
-        let active = ntp.needs_eval();
-        NTP_ACTIVE.store(active, Ordering::Release);
-        TAI_OFFSET.store(ntp.tai, Ordering::Release);
-        if !active {
-            let base_us = (real_ns.max(0) as u64 / 1000).saturating_sub(mono / 1000);
-            REALTIME_BASE.store(base_us, Ordering::Release);
+        if changed {
+            ntp.publish();
         }
-        result
+        (result.0, changed)
     };
     if stepped {
         crate::syscall::posix_timers::wake();
@@ -506,13 +559,23 @@ pub fn self_test() {
         modes: ADJ_STATUS | ADJ_OFFSET | ADJ_TAI,
         status: STA_PLL | STA_FREQHOLD | STA_INS,
         offset: 100_000,
-        tai: 37,
+        constant: 37,
         ..Default::default()
     };
     let (state, _) = s.apply_adjtimex(&mut tx_hold, true, 4_000_000_000).unwrap();
     assert_eq!(state, TIME_INS);
     assert_eq!(tx_hold.freq, 0);
     assert_eq!(tx_hold.tai, 37);
+    assert_eq!(tx_hold.offset, 100_000);
+    let mut step = KernelTimex {
+        modes: ADJ_NANO | ADJ_SETOFFSET,
+        time_sec: -1,
+        time_usec: 750_000_001,
+        ..Default::default()
+    };
+    let before = s.evaluate(4_000_000_000).0;
+    s.apply_adjtimex(&mut step, true, 4_000_000_000).unwrap();
+    assert_eq!(s.evaluate(4_000_000_000).0, before - 249_999_999);
     crate::kinfo!("time: self-test passed (NTP freq/tick/slew/freqhold/TAI)");
 }
 

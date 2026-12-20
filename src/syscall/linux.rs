@@ -49,12 +49,11 @@ const TIMER_ABSTIME: u32 = 1;
 /// Current reading of `clock` in nanoseconds.
 pub fn clock_now(clock: u32) -> Result<u64, VfsError> {
     Ok(match clock {
-        CLOCK_REALTIME => crate::time::realtime_nanos(),
+        CLOCK_REALTIME | 8 => crate::time::realtime_nanos(),
         CLOCK_REALTIME_COARSE => crate::time::realtime_micros() * 1000,
         CLOCK_TAI => crate::time::tai_nanos(),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
-            crate::time::uptime_nanos()
-        }
+        CLOCK_MONOTONIC_COARSE => crate::time::uptime_micros() * 1000,
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME | 9 => crate::time::uptime_nanos(),
         CLOCK_PROCESS_CPUTIME => {
             let task = sched::current().ok_or(VfsError::InvalidArgument)?;
             super::posix_timers::process_cputime_ns(task.stats().tgid)
@@ -97,7 +96,7 @@ pub fn clock_settime(clock: u32, pointer: u64) -> i64 {
     if clock != CLOCK_REALTIME {
         return -abi::EINVAL;
     }
-    if sched::current().is_some_and(|task| task.credentials().euid != 0) {
+    if !sched::cap::current_capable(sched::cap::CAP_SYS_TIME) {
         return -abi::EPERM;
     }
     let time: [u64; 2] = match uaccess::read_value(pointer) {
@@ -107,15 +106,18 @@ pub fn clock_settime(clock: u32, pointer: u64) -> i64 {
     if time[1] >= 1_000_000_000 {
         return -abi::EINVAL;
     }
-    crate::time::set_realtime_micros(time[0] * 1_000_000 + time[1] / 1000);
-    0
+    status(crate::time::set_realtime_nanos(
+        time[0]
+            .saturating_mul(1_000_000_000)
+            .saturating_add(time[1]),
+    ))
 }
 
 pub fn settimeofday(pointer: u64) -> i64 {
     if pointer == 0 {
         return 0;
     }
-    if sched::current().is_some_and(|task| task.credentials().euid != 0) {
+    if !sched::cap::current_capable(sched::cap::CAP_SYS_TIME) {
         return -abi::EPERM;
     }
     let time: [u64; 2] = match uaccess::read_value(pointer) {
@@ -125,8 +127,11 @@ pub fn settimeofday(pointer: u64) -> i64 {
     if time[1] >= 1_000_000 {
         return -abi::EINVAL;
     }
-    crate::time::set_realtime_micros(time[0] * 1_000_000 + time[1]);
-    0
+    status(crate::time::set_realtime_nanos(
+        time[0]
+            .saturating_mul(1_000_000_000)
+            .saturating_add(time[1] * 1000),
+    ))
 }
 
 pub fn adjtimex(pointer: u64) -> i64 {
@@ -150,7 +155,7 @@ pub fn clock_adjtime(clock: i32, pointer: u64) -> i64 {
     if clock == CLOCK_REALTIME as i32 {
         return adjtimex(pointer);
     }
-    if clock < 0 {
+    if !matches!(clock, 1..=9 | 11) {
         return -abi::EINVAL;
     }
     -abi::EOPNOTSUPP
