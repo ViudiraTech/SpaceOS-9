@@ -1298,7 +1298,8 @@ fn open_inode_inner(
             return Err(VfsError::TooManySymlinks);
         }
     }
-    if meta.kind == InodeKind::Socket {
+    // Linux do_o_path pins a socket inode without invoking its open operation.
+    if !path_op && meta.kind == InodeKind::Socket {
         return Err(VfsError::NoSuchDeviceOrAddress);
     }
     let acc = flags & abi::O_ACCMODE;
@@ -1849,6 +1850,18 @@ pub fn init() {
 #[cfg(feature = "boot-self-test")]
 pub fn run_self_test() {
     // 1. Test RamFS create, write, read, symlink, readlink, unlink
+    // systemd recursively chowns runtime directories via O_PATH, even
+    // when they already contain socket activation endpoints.
+    let socket = "/tmp/vfs_path_socket";
+    create_socket_abs(socket).unwrap();
+    assert!(matches!(
+        open_abs(socket, abi::O_RDONLY, 0),
+        Err(VfsError::NoSuchDeviceOrAddress)
+    ));
+    let pinned = open_abs(socket, abi::O_PATH | abi::O_NOFOLLOW | abi::O_CLOEXEC, 0).unwrap();
+    unlink_abs(socket, false).unwrap();
+    assert_eq!(pinned.inode.metadata().unwrap().kind, InodeKind::Socket);
+
     write_file("/tmp/vfs_test.txt", b"hello-vfs-ramfs").expect("VFS ramfs write failed");
     let data = read_file("/tmp/vfs_test.txt").expect("VFS ramfs read failed");
     assert_eq!(&data, b"hello-vfs-ramfs");
