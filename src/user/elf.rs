@@ -125,22 +125,11 @@ pub fn load_elf(space: &mut UserAddressSpace, data: &[u8]) -> Result<LoadedElf, 
             (main.entry, 0)
         };
         let mut tls_tp = 0;
+        // PT_GNU_RELRO is the program's business, as in Linux load_elf_binary():
+        // ld.so, or a static libc's _dl_relocate_static_pie/_dl_protect_relro,
+        // mprotects it read-only once relocations and early startup writes
+        // (glibc's __libc_stack_end lives there) are done.
         if interpreter.is_none() {
-            if !main.has_dynamic {
-                if let Some((low, high)) = main.relro {
-                    if low < high {
-                        let start = low & !4095;
-                        let end =
-                            super::address_space::align_up(high).ok_or("RELRO size overflow")?;
-                        space
-                            .protect(start, end - start, 1)
-                            .map_err(|_| "RELRO protection failed")?;
-                        space
-                            .restrict_permissions(start, end - start, 1)
-                            .map_err(|_| "RELRO restriction failed")?;
-                    }
-                }
-            }
             if let Some(tls) = main.tls {
                 let align = tls.align.max(8);
                 let tcb_size = 16u64.max(align);

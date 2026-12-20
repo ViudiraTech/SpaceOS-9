@@ -94,10 +94,12 @@ pub fn run() {
         let mut s2 = UserAddressSpace::new().unwrap();
         let loaded2 = elf::load_elf(&mut s2, &custom).unwrap();
         assert_ne!(loaded2.tls_tp, 0);
-        // RELRO page 0x3000_1000 must now be read-only and blocked from write escalation
-        assert!(s2.validate(0x3000_1000, 8, false).is_ok());
+        // Like Linux, exec leaves the RELRO page as its PT_LOAD maps it: glibc
+        // static startup writes __libc_stack_end there before it mprotects
+        // the range read-only itself.
+        assert!(s2.validate(0x3000_1000, 8, true).is_ok());
+        assert!(s2.protect(0x3000_1000, 4096, 1).is_ok());
         assert!(s2.validate(0x3000_1000, 8, true).is_err());
-        assert!(s2.protect(0x3000_1000, 4096, 3).is_err());
         // Non-RELRO BSS page 0x3000_2000 remains writable
         assert!(s2.validate(0x3000_2000, 8, true).is_ok());
     }

@@ -191,7 +191,7 @@ pub fn parse(
         if s.kind == 0x6474e551 && s.flags & 1 != 0 {
             return Err("executable ELF stacks prohibited");
         }
-        if matches!(s.kind, PT_LOAD | PT_TLS | PT_GNU_RELRO) {
+        if matches!(s.kind, PT_LOAD | PT_TLS) {
             let high = end(s.address, s.memsz)?;
             if s.address < 4096 || high > user_limit || s.memsz > 256 * 1024 * 1024 {
                 return Err("ELF segment outside user range");
@@ -230,12 +230,11 @@ pub fn parse(
                 }
                 plan.tls = Some(s);
             }
-            if s.kind == PT_GNU_RELRO {
-                if plan.relro.is_some() {
-                    return Err("duplicate ELF RELRO");
-                }
-                plan.relro = Some((s.address, high));
-            }
+        }
+        // Recorded for diagnostics only; Linux binfmt_elf neither applies
+        // nor validates PT_GNU_RELRO, so a quirky one never refuses an exec.
+        if s.kind == PT_GNU_RELRO && plan.relro.is_none() {
+            plan.relro = s.address.checked_add(s.memsz).map(|high| (s.address, high));
         }
         plan.segments.push(s);
     }
@@ -277,15 +276,6 @@ pub fn parse(
                 && t.address + t.memsz <= s.address + s.memsz
         }) {
             return Err("ELF TLS outside load image");
-        }
-    }
-    if let Some((low, high)) = plan.relro {
-        if low < high
-            && !(low & !4095..up(high)?)
-                .step_by(4096)
-                .all(|p| plan.pages.contains_key(&p))
-        {
-            return Err("RELRO outside ELF image");
         }
     }
     Ok(plan)
