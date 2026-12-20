@@ -56,6 +56,13 @@ fn encode(info: &Signal) -> [u8; SIGNALFD_SIGINFO_SIZE] {
     bytes[0..4].copy_from_slice(&info.number.to_le_bytes());
     bytes[4..8].copy_from_slice(&0i32.to_le_bytes());
     bytes[8..12].copy_from_slice(&info.code.to_le_bytes());
+    if info.code == signal::SI_TIMER {
+        bytes[24..28].copy_from_slice(&info.pid.to_le_bytes());
+        bytes[32..36].copy_from_slice(&info.uid.to_le_bytes());
+        bytes[44..48].copy_from_slice(&(info.value as u32).to_le_bytes());
+        bytes[48..56].copy_from_slice(&info.value.to_le_bytes());
+        return bytes;
+    }
     bytes[12..16].copy_from_slice(&info.pid.to_le_bytes());
     bytes[16..20].copy_from_slice(&info.uid.to_le_bytes());
     if info.number == signal::SIGCHLD {

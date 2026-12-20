@@ -90,6 +90,7 @@ pub const SIGSTOP_MASK: u64 = 1 << (SIGSTOP - 1);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Signal {
+    pub(crate) timer_seq: u64,
     pub number: u32,
     pub code: i32,
     pub pid: u32,
@@ -104,6 +105,7 @@ impl Signal {
         Self {
             number,
             code: SI_USER,
+            timer_seq: 0,
             pid: sender,
             uid: current_uid(),
             value: 0,
@@ -126,6 +128,7 @@ impl Signal {
         Self {
             number,
             code: SI_KERNEL,
+            timer_seq: 0,
             pid: 0,
             uid: 0,
             value: 0,
@@ -136,6 +139,7 @@ impl Signal {
         Self {
             number,
             code: 1, // SEGV_MAPERR / BUS_ADRALN / ILL_ILLOPC / FPE_INTDIV / TRAP_BRKPT
+            timer_seq: 0,
             pid: 0,
             uid: 0,
             value: addr,
@@ -145,12 +149,13 @@ impl Signal {
     /// POSIX interval timer expiration (`si_code = SI_TIMER`). On 64-bit Linux
     /// `_sifields._timer` places `si_tid` at 16, `si_overrun` at 20, and
     /// `si_sigval` at 24, matching `pid`, `uid`, and `value` in `write_siginfo`.
-    pub fn timer(number: u32, timer_id: i32, overrun: i32, value: u64) -> Self {
+    pub fn timer(number: u32, timer_id: i32, timer_seq: u64, value: u64) -> Self {
         Self {
+            timer_seq,
             number,
             code: SI_TIMER,
             pid: timer_id as u32,
-            uid: overrun as u32,
+            uid: 0,
             value,
         }
     }
@@ -370,7 +375,10 @@ pub fn signal_bit(number: u32) -> u64 {
 }
 
 fn enqueue(queue: &mut Vec<Signal>, signal: Signal) {
-    if signal.number < SIGRTMIN && queue.iter().any(|queued| queued.number == signal.number) {
+    if signal.timer_seq == 0
+        && signal.number < SIGRTMIN
+        && queue.iter().any(|queued| queued.number == signal.number)
+    {
         return;
     }
     queue.push(signal);
@@ -398,20 +406,14 @@ fn take_narrowest(queue: &mut Vec<Signal>, blocked: u64) -> Option<Signal> {
     best.map(|index| queue.remove(index))
 }
 
-pub fn remove_timer_signals(tgid: u64, timer_id: i32) {
-    let tid_bits = timer_id as u32;
+pub fn remove_timer_signals(tgid: u64, timer_id: Option<i32>) {
+    let keep = |sig: &Signal| sig.timer_seq == 0 || timer_id.is_some_and(|id| sig.pid != id as u32);
     let tasks = sched::tasks_in_group(tgid);
     if let Some(first) = tasks.first() {
-        first
-            .signals()
-            .shared_pending()
-            .retain(|sig| !(sig.code == SI_TIMER && sig.pid == tid_bits));
+        first.signals().shared_pending().retain(keep);
     }
     for task in tasks {
-        task.thread_signals()
-            .lock()
-            .pending
-            .retain(|sig| !(sig.code == SI_TIMER && sig.pid == tid_bits));
+        task.thread_signals().lock().pending.retain(keep);
     }
 }
 
@@ -552,17 +554,25 @@ pub fn pending_masked(mask: u64) -> bool {
 /// queue.  Used by signalfd.
 pub fn take_pending_masked(mask: u64) -> Option<Signal> {
     let task = sched::current()?;
+    dequeue(&task, Some(!mask))
+}
+
+fn dequeue(task: &sched::TaskRef, mask: Option<u64>) -> Option<Signal> {
     let thread = task.thread_signals();
-    let signal = {
+    loop {
         let mut state = thread.lock();
-        take_narrowest(&mut state.pending, !mask)
-    };
-    if signal.is_some() {
-        return signal;
+        let blocked = mask.unwrap_or(state.blocked);
+        let signal = take_narrowest(&mut state.pending, blocked);
+        drop(state);
+        let mut signal =
+            signal.or_else(|| take_narrowest(&mut task.signals().shared_pending(), blocked))?;
+        // No signal lock may be held while sampling scheduler CPU clocks.
+        if signal.timer_seq == 0
+            || crate::syscall::posix_timers::delivered(task.stats().tgid, &mut signal)
+        {
+            return Some(signal);
+        }
     }
-    let shared = task.signals();
-    let mut queue = shared.shared_pending();
-    take_narrowest(&mut queue, !mask)
 }
 
 /// `rt_sigtimedwait(2)`: synchronously dequeue one of `set`.
@@ -671,6 +681,7 @@ fn notify_parent_event(ppid: u64, pid: u64, code: i32, status: i32) {
     }
     wake_child_waiters(ppid);
     let signal = Signal {
+        timer_seq: 0,
         number: SIGCHLD,
         code,
         pid: pid as u32,
@@ -816,7 +827,11 @@ fn write_siginfo(bytes: &mut [u8], signal: &Signal) {
     put_u32(bytes, 0, signal.number);
     put_u32(bytes, 4, 0);
     put_u32(bytes, 8, signal.code as u32);
-    if matches!(signal.number, SIGSEGV | SIGBUS | SIGILL | SIGFPE | SIGTRAP) {
+    if signal.code == SI_TIMER {
+        put_u32(bytes, 16, signal.pid);
+        put_u32(bytes, 20, signal.uid);
+        put_u64(bytes, 24, signal.value);
+    } else if matches!(signal.number, SIGSEGV | SIGBUS | SIGILL | SIGFPE | SIGTRAP) {
         // Linux 64-bit siginfo_t._sifields._sigfault._addr sits at offset 16.
         put_u64(bytes, 16, signal.value);
     } else {
@@ -1592,19 +1607,7 @@ fn default_action(number: u32) -> DefaultAction {
 }
 
 fn take_pending(task: &sched::TaskRef) -> Option<(Signal, SigAction)> {
-    let thread = task.thread_signals();
-    let mut state = thread.lock();
-    let blocked = state.blocked;
-    let signal = take_narrowest(&mut state.pending, blocked);
-    drop(state);
-    let signal = match signal {
-        Some(signal) => signal,
-        None => {
-            let shared = task.signals();
-            let mut queue = shared.shared_pending();
-            take_narrowest(&mut queue, blocked)?
-        }
-    };
+    let signal = dequeue(task, None)?;
     Some((signal, task.signals().action(signal.number)))
 }
 
@@ -2204,6 +2207,7 @@ pub fn notify_child_exit(ppid: u64, pid: u64, code: i32, status: i32) {
     }
     wake_child_waiters(ppid);
     let signal = Signal {
+        timer_seq: 0,
         number: SIGCHLD,
         code,
         pid: pid as u32,
@@ -2252,6 +2256,7 @@ pub fn rt_sigqueueinfo(pid: i32, number: u32, info: u64) -> i64 {
         return 0;
     }
     let signal = Signal {
+        timer_seq: 0,
         number,
         code,
         pid: u32::from_ne_bytes(bytes[16..20].try_into().unwrap()),
