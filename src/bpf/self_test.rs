@@ -211,7 +211,7 @@ fn load(
         uid: 0,
         gpl_compatible: true,
         verified_insns: verified.processed,
-        btf_id: 0,
+        btf: None,
         attach_btf_id: 0,
         func_info: Vec::new(),
         line_info: Vec::new(),

@@ -205,7 +205,7 @@ fn dispatch(cmd: u32, uattr: u64, size: u32) -> Result<i64, Errno> {
             *frozen = true;
             Ok(0)
         }
-        BPF_PROG_LOAD => prog_load(&attr),
+        BPF_PROG_LOAD => prog_load(&attr, uattr),
         BPF_OBJ_PIN => obj_pin(&attr),
         BPF_OBJ_GET => obj_get(&attr),
         BPF_PROG_ATTACH => prog_attach(&attr),
@@ -658,7 +658,63 @@ fn finalize_log(log: &verifier::Log, buffer: u64, size: u32) -> Result<(), Errno
     if truncated { Err(abi::ENOSPC) } else { Ok(()) }
 }
 
-fn prog_load(attr: &Attr) -> Result<i64, Errno> {
+/// Linux check_btf.c accepts aligned, zero-extended records. Store only
+/// the known prefix and advertise its length on a non-zero extension.
+fn debug_records(
+    attr: &Attr,
+    uattr: u64,
+    offset: usize,
+    known: usize,
+    insns: &[Insn],
+    btf: &btf::BpfBtf,
+) -> Result<Vec<u8>, Errno> {
+    let count = attr.u32(offset + 12) as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let stride = attr.u32(offset) as usize;
+    if !(known..=252).contains(&stride)
+        || stride % 4 != 0
+        || count > insns.len()
+        || (known == 8 && count != 1)
+    {
+        return Err(abi::EINVAL);
+    }
+    let addr = attr.u64(offset + 4);
+    let mut packed = Vec::new();
+    packed
+        .try_reserve_exact(known * count)
+        .map_err(|_| abi::ENOMEM)?;
+    let mut prev = 0;
+    for i in 0..count {
+        let mut buf = [0u8; 252];
+        let ptr = addr.checked_add((stride * i) as u64).ok_or(abi::EFAULT)?;
+        uaccess::read(ptr, &mut buf[..stride]).map_err(verr)?;
+        if buf[known..stride].iter().any(|&b| b != 0) {
+            uaccess::write_value(uattr + offset as u64, &(known as u32)).map_err(verr)?;
+            return Err(abi::E2BIG);
+        }
+        let pc = get32(&buf, 0) as usize;
+        if (i == 0 && pc != 0) || (i != 0 && pc <= prev) || pc >= insns.len() || insns[pc].code == 0
+        {
+            return Err(abi::EINVAL);
+        }
+        if known == 8 {
+            if !btf.is_func(get32(&buf, 4)) {
+                return Err(abi::EINVAL);
+            }
+        } else if !btf.string_offset_valid(get32(&buf, 4))
+            || !btf.string_offset_valid(get32(&buf, 8))
+        {
+            return Err(abi::EINVAL);
+        }
+        prev = pc;
+        packed.extend_from_slice(&buf[..known]);
+    }
+    Ok(packed)
+}
+
+fn prog_load(attr: &Attr, uattr: u64) -> Result<i64, Errno> {
     attr.check(PROG_LOAD_END)?;
     let prog_type = attr.u32(0);
     let insn_cnt = attr.u32(4) as usize;
@@ -691,42 +747,20 @@ fn prog_load(attr: &Attr) -> Result<i64, Errno> {
     {
         return Err(abi::EINVAL);
     }
-    let prog_btf_fd = attr.u32(72);
-    let func_info_rec_size = attr.u32(76) as usize;
-    let func_info_ptr = attr.u64(80);
-    let func_info_cnt = attr.u32(88) as usize;
-    let line_info_rec_size = attr.u32(92) as usize;
-    let line_info_ptr = attr.u64(96);
-    let line_info_cnt = attr.u32(104) as usize;
-    let btf_id = if prog_btf_fd != 0 {
-        btf_from_fd(prog_btf_fd as i32)?.id
-    } else {
-        if func_info_cnt != 0 || line_info_cnt != 0 {
-            return Err(abi::EINVAL);
-        }
-        0
-    };
-    let func_info = if func_info_cnt != 0 {
-        if func_info_rec_size != 8 || func_info_ptr == 0 || func_info_cnt > insn_cnt {
-            return Err(abi::EINVAL);
-        }
-        let bytes = func_info_cnt.checked_mul(8).ok_or(abi::EINVAL)?;
-        uaccess::read_vec(func_info_ptr, bytes, btf::MAX_BTF_SIZE).map_err(verr)?
-    } else {
-        Vec::new()
-    };
-    let line_info = if line_info_cnt != 0 {
-        if line_info_rec_size != 16 || line_info_ptr == 0 {
-            return Err(abi::EINVAL);
-        }
-        let bytes = line_info_cnt.checked_mul(16).ok_or(abi::EINVAL)?;
-        uaccess::read_vec(line_info_ptr, bytes, btf::MAX_BTF_SIZE).map_err(verr)?
-    } else {
-        Vec::new()
-    };
     let raw =
         uaccess::read_vec(attr.u64(8), insn_cnt * INSN_SIZE, insn_cnt * INSN_SIZE).map_err(verr)?;
     let mut insns: Vec<Insn> = raw.chunks_exact(INSN_SIZE).map(Insn::decode).collect();
+    let (btf, func_info, line_info) = if attr.u32(88) != 0 || attr.u32(104) != 0 {
+        let btf = btf_from_fd(attr.i32(72))?;
+        if btf.id == btf::VMLINUX_BTF_ID {
+            return Err(abi::EACCES);
+        }
+        let func = debug_records(attr, uattr, 76, 8, &insns, &btf)?;
+        let line = debug_records(attr, uattr, 92, 16, &insns, &btf)?;
+        (Some(btf), func, line)
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
     let license = uaccess::string(attr.u64(16), 128).map_err(verr)?;
     if prog_type == ctx::BPF_PROG_TYPE_LSM && !gpl_compatible(&license) {
         return Err(abi::EINVAL);
@@ -775,7 +809,7 @@ fn prog_load(attr: &Attr) -> Result<i64, Errno> {
         uid,
         gpl_compatible: gpl_compatible(&license),
         verified_insns: verified.processed,
-        btf_id,
+        btf,
         attach_btf_id,
         func_info,
         line_info,
@@ -1198,7 +1232,8 @@ fn prog_info(prog: &BpfProg, pointer: u64, user_len: usize) -> Result<usize, Err
     put32(&mut info, 84, prog.gpl_compatible as u32);
     // No JIT: jited lengths stay 0. The record sizes are reported even
     // without BTF, as Linux does.
-    put32(&mut info, 128, prog.btf_id);
+    put32(&mut info, 128, prog.btf.as_ref().map_or(0, |obj| obj.id));
+    put32(&mut info, 224, prog.attach_btf_id);
     put32(&mut info, 132, 8); // func_info_rec_size
     let user_func_ptr = get64(&input, 136);
     let user_func_cnt = get32(&input, 144) as usize;
