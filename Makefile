@@ -130,6 +130,15 @@ LIMINE_DIR := build/limine/$(LIMINE_VERSION)
 LIMINE_ARCHIVE := build/downloads/limine-$(LIMINE_VERSION)-binary.tar.gz
 LIMINE_SHA256 := 5cdebc518daa3af30b22c2322ba0dba2e0e2046fa8b087b9e13071b8dbcdcff4
 LIMINE_URL ?= https://github.com/Limine-Bootloader/Limine/releases/download/$(LIMINE_VERSION)/limine-binary.tar.gz
+# Host ABI probes compile against the UAPI of one pinned Linux release, built
+# with headers_install from the kernel.org tarball, never the build host's
+# /usr/include (CI's ubuntu-24.04 ships 6.8 headers). Nothing is vendored.
+LINUX_UAPI_VERSION := 7.3
+LINUX_UAPI_SHA256 := 87363c24f10e06321eb362765521094e94471f6bff8bce2d6b3e40f39f004953
+LINUX_UAPI_URL ?= https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-$(LINUX_UAPI_VERSION).tar.xz
+LINUX_UAPI_ARCHIVE := build/downloads/linux-$(LINUX_UAPI_VERSION).tar.xz
+LINUX_UAPI_DIR := build/linux-uapi/$(LINUX_UAPI_VERSION)
+LINUX_UAPI_ARCH := $(patsubst x86_64,x86,$(patsubst aarch64,arm64,$(patsubst riscv64,riscv,$(shell uname -m))))
 DOWNLOAD_JOBS ?= 8
 QEMU_FLAGS := -machine $(MACHINE) $(QEMU_CPU) -m $(MEMORY_MIB) -smp $(CPUS) -serial stdio -monitor none -no-reboot
 QEMU_RESULT ?=
@@ -161,7 +170,7 @@ export SPK_REPO_KEY
 export SPK_REPO_PUBLIC
 export SPK_SECURITY
 
-.PHONY: bench desktop desktop-iso desktop-spui desktop-store desktop-askpass desktop-spime desktop-browser musl-sysroot desktop-rootfs desktop-run release-try all all-packages kernel modules iso rootfs-image busybox run debug test test-single test-modules test-host test-sched-model test-subsystem-model test-futex-model test-drm-abi check fmt menuconfig defconfig olddefconfig deps limine clean help packages repo image p5-isos
+.PHONY: bench desktop desktop-iso desktop-spui desktop-store desktop-askpass desktop-spime desktop-browser musl-sysroot desktop-rootfs desktop-run release-try all all-packages kernel modules iso rootfs-image busybox run debug test test-single test-modules test-host test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi linux-uapi check fmt menuconfig defconfig olddefconfig deps limine clean help packages repo image p5-isos
 all: release-try
 
 # Packaging needs the musl target, BusyBox/musl sources and a CA bundle.
@@ -223,6 +232,29 @@ $(LIMINE_DIR)/.extracted: $(LIMINE_ARCHIVE)
 
 limine: $(LIMINE_DIR)/.extracted
 	$(MAKE) -C $(LIMINE_DIR)
+
+$(LINUX_UAPI_ARCHIVE):
+	mkdir -p build/downloads
+	python3 tools/download_parallel.py '$(LINUX_UAPI_URL)' $@ $(LINUX_UAPI_SHA256) --jobs $(DOWNLOAD_JOBS)
+
+# headers_install needs only the top Makefile, scripts/, include/, usr/ and
+# the host architecture's tree. The sub-make runs without this Makefile's
+# MAKEFLAGS so command-line variables such as ARCH= do not leak into Kbuild.
+$(LINUX_UAPI_DIR)/.installed: $(LINUX_UAPI_ARCHIVE)
+	printf '%s  %s\n' $(LINUX_UAPI_SHA256) $(LINUX_UAPI_ARCHIVE) | sha256sum -c -
+	rm -rf $(LINUX_UAPI_DIR)
+	mkdir -p $(LINUX_UAPI_DIR)/src
+	tar -xJf $< -C $(LINUX_UAPI_DIR)/src --strip-components=1 \
+	  linux-$(LINUX_UAPI_VERSION)/Makefile linux-$(LINUX_UAPI_VERSION)/scripts \
+	  linux-$(LINUX_UAPI_VERSION)/include linux-$(LINUX_UAPI_VERSION)/usr \
+	  linux-$(LINUX_UAPI_VERSION)/arch/$(LINUX_UAPI_ARCH)
+	env -u MAKEFLAGS -u MAKEOVERRIDES -u MFLAGS -u MAKELEVEL \
+	  make -s -C $(LINUX_UAPI_DIR)/src ARCH=$(LINUX_UAPI_ARCH) \
+	  INSTALL_HDR_PATH=$(abspath $(LINUX_UAPI_DIR)) headers_install
+	rm -rf $(LINUX_UAPI_DIR)/src
+	touch $@
+
+linux-uapi: $(LINUX_UAPI_DIR)/.installed
 
 rootfs-image: modules
 	WITH_ROOTFS=$(WITH_ROOTFS) ROOTFS_SELFTEST=$(ROOTFS_SELFTEST) python3 tools/build_rootfs.py
@@ -359,15 +391,15 @@ test-futex-model:
 	rustc --edition=2024 --test tools/futex_model_test.rs -o build/futex-model-test
 	build/futex-model-test
 
-test-drm-abi:
+test-drm-abi: $(LINUX_UAPI_DIR)/.installed
 	mkdir -p build
-	gcc tools/drm_abi_probe.c -o build/drm-abi-probe
+	gcc -I$(LINUX_UAPI_DIR)/include tools/drm_abi_probe.c -o build/drm-abi-probe
 	build/drm-abi-probe > build/drm-abi-probe.out
 	python3 tools/check_drm_abi.py build/drm-abi-probe.out
 
-test-nouveau-abi:
+test-nouveau-abi: $(LINUX_UAPI_DIR)/.installed
 	mkdir -p build
-	gcc tools/nouveau_abi_probe.c -o build/nouveau-abi-probe
+	gcc -I$(LINUX_UAPI_DIR)/include tools/nouveau_abi_probe.c -o build/nouveau-abi-probe
 	build/nouveau-abi-probe > build/nouveau-abi-probe.out
 	python3 tools/check_nouveau_abi.py build/nouveau-abi-probe.out
 

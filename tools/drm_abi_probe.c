@@ -1,4 +1,5 @@
-/* ABI facts from the host Linux UAPI headers (libdrm-dev / kernel headers). */
+/* ABI facts from the UAPI of the Linux release pinned in the Makefile
+ * (LINUX_UAPI_VERSION, installed by `make linux-uapi`), not the host's. */
 #include <stdio.h>
 #include <drm/drm.h>
 #include <drm/virtgpu_drm.h>

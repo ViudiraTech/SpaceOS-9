@@ -2,6 +2,7 @@
  *
  *       tools/nouveau_abi_probe.c
  *       Print Linux nouveau_drm.h ioctl numbers, sizes and directions
+ *       (UAPI of the Linux release pinned by LINUX_UAPI_VERSION)
  *
  *       2026/12/18 By JiTianYu391
  *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.

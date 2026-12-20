@@ -42,7 +42,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: check-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+            build/downloads/linux-*.tar.xz
+          key: check-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Makefile') }}
       - name: make check
         run: make check
       - name: Host model and ABI tests
