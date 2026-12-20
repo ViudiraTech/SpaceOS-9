@@ -470,11 +470,11 @@ pub fn encode_timeval_us(micros: u64) -> Vec<u8> {
 
 /// SO_BINDTODEVICE resolves a name; SO_BINDTOIFINDEX accepts an integer
 /// even if the link is currently absent (Linux sock_bindtoindex_locked).
-pub(super) fn bind_index(opt: u64, value: &[u8]) -> Result<u32, VfsError> {
+pub(super) fn bind_index(opt: u64, value: &[u8]) -> Result<i32, VfsError> {
     if opt == SO_BINDTOIFINDEX {
         let bytes = value.get(..4).ok_or(VfsError::InvalidArgument)?;
-        let idx = i32::from_ne_bytes(bytes.try_into().unwrap());
-        return u32::try_from(idx).map_err(|_| VfsError::InvalidArgument);
+        // Check the sign under the socket lock, after rebind permission.
+        return Ok(i32::from_ne_bytes(bytes.try_into().unwrap()));
     }
     let name = value.split(|&b| b == 0).next().unwrap_or_default();
     if name.is_empty() {
@@ -482,7 +482,7 @@ pub(super) fn bind_index(opt: u64, value: &[u8]) -> Result<u32, VfsError> {
     }
     let name = core::str::from_utf8(name).map_err(|_| VfsError::InvalidArgument)?;
     super::dev::by_name(name)
-        .map(|dev| dev.ifindex())
+        .map(|dev| dev.ifindex() as i32)
         .ok_or(VfsError::NoDevice)
 }
 

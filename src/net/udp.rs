@@ -469,7 +469,8 @@ impl UdpSocket {
                         {
                             return Err(VfsError::NotPermitted);
                         }
-                        state.tx.bound_ifindex = idx;
+                        state.tx.bound_ifindex =
+                            u32::try_from(idx).map_err(|_| VfsError::InvalidArgument)?;
                         Ok(())
                     }
                     SO_TIMESTAMP_OLD | SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_OLD
