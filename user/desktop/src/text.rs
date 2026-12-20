@@ -1112,11 +1112,19 @@ mod tests {
     use super::*;
     use crate::draw::Rect;
 
+    fn staged_ui_font() -> std::path::PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/rootfs/stage");
+        let path = root.join(theme::FONT_UI.trim_start_matches('/'));
+        // Absolute font aliases in the guest resolve inside its rootfs.
+        match path.read_link() {
+            Ok(target) if target.is_absolute() => root.join(target.strip_prefix("/").unwrap()),
+            _ => path,
+        }
+    }
+
     #[test]
     fn cjk_faces_share_collection_and_rasterize_on_demand() {
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/rootfs/stage");
-        let path = root.join(theme::FONT_UI.trim_start_matches('/'));
+        let path = staged_ui_font();
         let path = path.to_str().unwrap();
         let mut files = HashMap::new();
         let ui = load(path, "CJK SC", &mut files).unwrap();
@@ -1151,9 +1159,7 @@ mod tests {
 
     #[test]
     fn aero_dwm_glow_hugs_glyphs_respects_clip_and_handles_argb() {
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/rootfs/stage");
-        let path = root.join(theme::FONT_UI.trim_start_matches('/'));
+        let path = staged_ui_font();
         let path = path.to_str().unwrap();
         let mut files = HashMap::new();
         let ui = load(path, "CJK SC", &mut files).unwrap();
