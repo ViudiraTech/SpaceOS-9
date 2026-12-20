@@ -1439,6 +1439,31 @@ pub fn mkdir_abs(abs_path: &str, mode: u32) -> Result<Arc<dyn Inode>, VfsError> 
     Ok(created)
 }
 
+/// Link a kernel object inode at `abs_path` inside a bpf filesystem
+/// (`bpf_obj_do_pin`): the parent must be a bpffs directory (`EPERM`
+/// otherwise, as Linux checks `bpf_dir_iops`), the name must be free.
+pub fn bpf_mkobj_abs(abs_path: &str, inode: Arc<dyn Inode>) -> Result<(), VfsError> {
+    let norm = normalize_path("/", abs_path);
+    let (parent_path, name) = split_parent_name(&norm).ok_or(VfsError::AlreadyExists)?;
+    let (parent_inode, parent_resolved) = lookup_abs(&parent_path, true)?;
+    let parent_meta = parent_inode.metadata()?;
+    if parent_meta.kind != InodeKind::Directory {
+        return Err(VfsError::NotADirectory);
+    }
+    if parent_inode.lookup(&name).is_ok() {
+        return Err(VfsError::AlreadyExists);
+    }
+    let (mount, _) = find_mount(&parent_resolved)?;
+    if mount.fs_type != "bpf" {
+        return Err(VfsError::NotPermitted);
+    }
+    check_writable(&norm)?;
+    parent_inode.insert_node(&name, inode.clone())?;
+    publish_created(mount.sb, parent_meta.ino, &name, &inode, &norm);
+    crate::ipc::inotify::notify(&norm, crate::ipc::inotify::IN_CREATE);
+    Ok(())
+}
+
 /// Remove a file or directory at normalized absolute path `abs_path`.
 pub fn unlink_abs(abs_path: &str, remove_dir: bool) -> Result<(), VfsError> {
     let norm = normalize_path("/", abs_path);

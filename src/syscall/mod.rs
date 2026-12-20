@@ -310,7 +310,8 @@ fn dispatch_inner(
         SYS_EVENTFD2 => crate::ipc::eventfd2(arg0 as u32, arg1 as u32),
         SYS_SOCKETPAIR => crate::ipc::socketpair(arg0, arg1, arg2, arg3),
         // No CONFIG_KEYS or CONFIG_BPF_SYSCALL equivalent is enabled.
-        SYS_KEYCTL | SYS_BPF => -abi::ENOSYS,
+        SYS_KEYCTL => -abi::ENOSYS,
+        SYS_BPF => crate::bpf::sys_bpf(arg0 as u32, arg1, arg2 as u32),
         SYS_SENDMMSG => crate::ipc::sendmmsg(arg0, arg1, arg2 as u32, arg3),
         SYS_SENDMSG => crate::ipc::sendmsg(arg0, arg1, arg2),
         SYS_RECVMSG => crate::ipc::recvmsg(arg0, arg1, arg2),

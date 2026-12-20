@@ -28,6 +28,7 @@ pub fn run_early() {
     crate::vfs::ext4::test_htree_and_xattr();
     crate::vfs::overlay::self_test();
     crate::vfs::cgroup::self_test();
+    crate::bpf::self_test::run();
     crate::vfs::pseudo_test::devices();
     crate::seccomp::self_test();
     // SAFETY: trusted static/stack test buffers, before scheduler/AP release.

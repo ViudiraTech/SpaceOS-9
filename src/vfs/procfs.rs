@@ -103,6 +103,7 @@ const SYS_KERNEL: &[&str] = &[
     "dmesg_restrict",
     "kptr_restrict",
     "unprivileged_userns_clone",
+    "unprivileged_bpf_disabled",
 ];
 const SYS_KERNEL_RANDOM: &[&str] = &["boot_id", "uuid", "poolsize", "entropy_avail"];
 const SYS_VM: &[&str] = &["overcommit_memory"];
@@ -849,6 +850,7 @@ fn sys_kernel(name: &str) -> Result<String, VfsError> {
         "sysrq" => String::from("16\n"),
         "dmesg_restrict" => String::from("0\n"),
         "kptr_restrict" => String::from("0\n"),
+        "unprivileged_bpf_disabled" => String::from("2\n"),
         "unprivileged_userns_clone" => String::from("1\n"),
         _ => return Err(VfsError::NotFound),
     })
@@ -904,8 +906,8 @@ impl Inode for Node {
                 | View::SysNetForward(_)
                 | View::SysFsInotifyFile(_)
                 | View::SysVmFile(_)
-                | View::SysKernelFile(_)
-        ) || matches!(&self.view, View::SysFsFile(n) if matches!(n.as_str(), "file-max" | "nr_open"))
+        ) || matches!(&self.view, View::SysKernelFile(n) if n != "unprivileged_bpf_disabled")
+            || matches!(&self.view, View::SysFsFile(n) if matches!(n.as_str(), "file-max" | "nr_open"))
             || matches!(&self.view, View::File(Some(_), n) if matches!(n.as_str(), "oom_score_adj" | "loginuid"));
         Ok(Stat::simple(
             self.id,
@@ -983,6 +985,9 @@ impl Inode for Node {
                     crate::net::nat::set_ipv4_forwarding(enabled);
                 }
                 Ok(b.len())
+            }
+            View::SysKernelFile(name) if name == "unprivileged_bpf_disabled" => {
+                Err(VfsError::PermissionDenied)
             }
             View::SysKernelFile(name) => {
                 let trimmed = core::str::from_utf8(b)

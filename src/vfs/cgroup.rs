@@ -79,6 +79,9 @@ pub struct CgroupNode {
     pids_max: SpinLock<Option<u64>>,
     pids_current: AtomicU64,
     pids_max_events: AtomicU64,
+
+    /// Attached BPF programs (`struct cgroup_bpf`).
+    pub bpf: crate::bpf::cgroup::CgroupBpf,
 }
 
 impl CgroupNode {
@@ -136,6 +139,7 @@ impl CgroupNode {
             pids_max: SpinLock::new(None),
             pids_current: AtomicU64::new(0),
             pids_max_events: AtomicU64::new(0),
+            bpf: crate::bpf::cgroup::CgroupBpf::default(),
         })
     }
 
@@ -1135,7 +1139,9 @@ impl Inode for CgroupDirInode {
             if !current_child.procs.lock().is_empty() {
                 return Err(VfsError::Busy);
             }
-            children.remove(name);
+            if let Some(removed) = children.remove(name) {
+                removed.bpf.offline();
+            }
             Ok(())
         } else {
             Err(VfsError::NotFound)

@@ -73,6 +73,7 @@ pub const EHOSTUNREACH: i64 = 113;
 pub const EALREADY: i64 = 114;
 pub const EINPROGRESS: i64 = 115;
 pub const ETIMEDOUT: i64 = 110;
+pub const ESTALE: i64 = 116;
 
 // Open Flags (O_*)
 pub const O_RDONLY: u32 = 0;

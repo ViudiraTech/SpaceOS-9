@@ -20,6 +20,7 @@ extern crate alloc;
 mod arch;
 pub mod block;
 mod boot;
+pub mod bpf;
 pub mod cpuid;
 pub mod device;
 pub mod drm;
