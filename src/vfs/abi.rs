@@ -160,6 +160,8 @@ pub const SEEK_HOLE: u32 = 4;
 // fcntl Commands
 pub const F_DUPFD: u32 = 0;
 pub const F_GETFD: u32 = 1;
+pub const F_SETPIPE_SZ: u32 = 1031;
+pub const F_GETPIPE_SZ: u32 = 1032;
 pub const F_SETFD: u32 = 2;
 pub const F_GETFL: u32 = 3;
 pub const F_SETFL: u32 = 4;

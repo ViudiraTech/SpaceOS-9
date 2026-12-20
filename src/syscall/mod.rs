@@ -443,6 +443,21 @@ fn dispatch_inner(
         SYS_SETDOMAINNAME => system::setdomainname(arg0, arg1),
         SYS_PRCTL => prctl::prctl(arg0, arg1, arg2, arg3, arg4),
         SYS_SENDFILE => sys_sendfile(arg0 as i32, arg1 as i32, arg2, arg3 as usize),
+        SYS_TEE => sys_splice(
+            arg0 as i32,
+            0,
+            arg1 as i32,
+            0,
+            arg2 as usize,
+            arg3 as u32,
+            true,
+        ),
+        SYS_VMSPLICE => sys_vmsplice(
+            arg0 as i32,
+            arg1 as *const IoVec,
+            arg2 as usize,
+            arg3 as u32,
+        ),
         SYS_SPLICE => sys_splice(
             arg0 as i32,
             arg1,
@@ -450,6 +465,7 @@ fn dispatch_inner(
             arg3,
             arg4 as usize,
             arg5 as u32,
+            false,
         ),
         SYS_RT_SIGACTION => crate::signal::rt_sigaction(arg0, arg1, arg2, arg3),
         SYS_RT_SIGPROCMASK => crate::signal::rt_sigprocmask(arg0, arg1, arg2, arg3),
@@ -1419,210 +1435,140 @@ fn sys_pipe2(pipefd_ptr: *mut i32, flags: u32) -> i64 {
     0
 }
 
-/// Linux splice(2) (fs/splice.c `do_splice`): move data between two fds
-/// where at least one endpoint is a pipe, rejecting offsets on pipes with
-/// `ESPIPE` and `O_APPEND` on output with `EINVAL`.
-fn sys_splice(
-    fd_in: i32,
-    off_in_ptr: u64,
-    fd_out: i32,
-    off_out_ptr: u64,
-    len: usize,
-    flags: u32,
-) -> i64 {
-    const SPLICE_F_NONBLOCK: u32 = 2;
-    let input = match get_open_file(fd_in) {
-        Ok(entry) => entry,
-        Err(error) => return error.to_errno(),
+const SPLICE_F_NONBLOCK: u32 = 2;
+const SPLICE_F_ALL: u32 = 0xf; // MOVE, NONBLOCK, MORE, GIFT
+
+fn sys_vmsplice(fd: i32, iov: *const IoVec, nr: usize, flags: u32) -> i64 {
+    if flags & !SPLICE_F_ALL != 0 {
+        return -abi::EINVAL;
+    }
+    let Ok(entry) = get_open_file(fd) else {
+        return -abi::EBADF;
     };
-    let output = match get_open_file(fd_out) {
-        Ok(entry) => entry,
-        Err(error) => return error.to_errno(),
-    };
-    if !input.file.can_read() || !output.file.can_write() {
+    let write = entry.file.can_write();
+    if !write && !entry.file.can_read() {
         return -abi::EBADF;
     }
-    let in_pipe =
-        (&*input.file.inode as &dyn core::any::Any).downcast_ref::<vfs::fd::PipeEndInode>();
-    let out_pipe =
-        (&*output.file.inode as &dyn core::any::Any).downcast_ref::<vfs::fd::PipeEndInode>();
-    if in_pipe.is_none() && out_pipe.is_none() {
-        return -abi::EINVAL;
-    }
-    if in_pipe.is_some() && off_in_ptr != 0 {
-        return -abi::ESPIPE;
-    }
-    if out_pipe.is_some() && off_out_ptr != 0 {
-        return -abi::ESPIPE;
-    }
-    if out_pipe.is_none() && (output.file.flags() & abi::O_APPEND) != 0 {
-        return -abi::EINVAL;
-    }
-    if let (Some(ip), Some(op)) = (in_pipe, out_pipe)
-        && ip.same_pipe(op)
-    {
-        return -abi::EINVAL;
-    }
-    let mut in_pos = if off_in_ptr == 0 {
-        None
-    } else {
-        match uaccess::read_value::<i64>(off_in_ptr) {
-            Ok(pos) if pos >= 0 => Some(pos as u64),
-            Ok(_) => return -abi::EINVAL,
-            Err(error) => return error.to_errno(),
-        }
+    let vecs = match read_user_iovecs(iov, nr) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
-    let mut out_pos = if off_out_ptr == 0 {
-        None
-    } else {
-        match uaccess::read_value::<i64>(off_out_ptr) {
-            Ok(pos) if pos >= 0 => Some(pos as u64),
-            Ok(_) => return -abi::EINVAL,
-            Err(error) => return error.to_errno(),
-        }
+    if vecs.is_empty() {
+        return 0;
+    }
+    let Some(pipe) = entry.file.pipe() else {
+        return -abi::EBADF;
     };
+    // Our pipes own their bytes; even a gifted page can be released as soon
+    // as its contents have been copied. Report progress up to the first fault.
+    let len = vecs.iter().map(|(_, n)| *n).sum();
+    let result = pipe.splice_with(write, len, flags & SPLICE_F_NONBLOCK != 0, |buf| {
+        let mut done = 0;
+        for (mut base, len) in vecs {
+            let end = (done + len).min(buf.len());
+            while done < end {
+                let n = (end - done).min(4096 - (base as usize & 4095));
+                let chunk = &mut buf[done..done + n];
+                let res = if write {
+                    uaccess::read(base, chunk)
+                } else {
+                    uaccess::write(base, chunk)
+                };
+                if let Err(e) = res {
+                    return if done == 0 { Err(e) } else { Ok(done) };
+                }
+                done += n;
+                base = base.saturating_add(n as u64);
+            }
+            if done == buf.len() {
+                break;
+            }
+        }
+        Ok(done)
+    });
+    result.map_or_else(|e| e.to_errno(), |n| n as i64)
+}
+
+/// Linux fs/splice.c: splice and tee differ in their zero-length checks,
+/// admissible endpoints and whether a successful transfer consumes input.
+fn sys_splice(
+    fd_in: i32,
+    off_in: u64,
+    fd_out: i32,
+    off_out: u64,
+    len: usize,
+    flags: u32,
+    tee: bool,
+) -> i64 {
+    if len == 0 && !tee {
+        return 0;
+    }
+    if flags & !SPLICE_F_ALL != 0 {
+        return -abi::EINVAL;
+    }
     if len == 0 {
         return 0;
     }
-    let nonblock = (flags & SPLICE_F_NONBLOCK) != 0;
-    let mut buffer = alloc::vec![0u8; 64 * 1024];
-    let mut total = 0usize;
-    let store_offsets = |in_pos: Option<u64>, out_pos: Option<u64>| -> i64 {
-        if let Some(pos) = in_pos
-            && let Err(error) = uaccess::write_value(off_in_ptr, &(pos as i64))
-        {
-            return error.to_errno();
-        }
-        if let Some(pos) = out_pos
-            && let Err(error) = uaccess::write_value(off_out_ptr, &(pos as i64))
-        {
-            return error.to_errno();
-        }
-        0
+    let (Ok(input), Ok(output)) = (get_open_file(fd_in), get_open_file(fd_out)) else {
+        return -abi::EBADF;
     };
-    while total < len {
-        let mut want = (len - total).min(buffer.len());
-        if in_pipe.is_none()
-            && let Some(op) = out_pipe
-            && (nonblock || op.is_nonblock())
+    let (input, output) = (&input.file, &output.file);
+    if !input.can_read() || !output.can_write() {
+        return -abi::EBADF;
+    }
+    for (file, off) in [(input, off_in), (output, off_out)] {
+        if off != 0
+            && file.inode.metadata().is_ok_and(|m| {
+                matches!(
+                    m.kind,
+                    vfs::InodeKind::Fifo | vfs::InodeKind::Socket | vfs::InodeKind::CharDevice
+                )
+            })
         {
-            let avail = match op.available_write() {
-                None => {
-                    if total == 0 {
-                        crate::signal::raise_sigpipe();
-                        return -abi::EPIPE;
-                    }
-                    break;
-                }
-                Some(0) => {
-                    if total == 0 {
-                        return -abi::EAGAIN;
-                    }
-                    break;
-                }
-                Some(n) => n,
-            };
-            want = want.min(avail);
-        }
-        let read = if let Some(ip) = in_pipe {
-            match ip.splice_read(nonblock, &mut buffer[..want]) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(error) => {
-                    let stored = store_offsets(in_pos, out_pos);
-                    if stored != 0 {
-                        return stored;
-                    }
-                    return if total > 0 {
-                        total as i64
-                    } else {
-                        error.to_errno()
-                    };
-                }
-            }
-        } else if let Some(pos) = in_pos {
-            match input.file.pread(pos, &mut buffer[..want]) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(error) => {
-                    let stored = store_offsets(in_pos, out_pos);
-                    if stored != 0 {
-                        return stored;
-                    }
-                    return if total > 0 {
-                        total as i64
-                    } else {
-                        error.to_errno()
-                    };
-                }
-            }
-        } else {
-            match input.file.read(&mut buffer[..want]) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(error) => {
-                    let stored = store_offsets(in_pos, out_pos);
-                    if stored != 0 {
-                        return stored;
-                    }
-                    return if total > 0 {
-                        total as i64
-                    } else {
-                        error.to_errno()
-                    };
-                }
-            }
-        };
-        let mut written = 0usize;
-        let mut write_err = None;
-        while written < read {
-            let res = if let Some(op) = out_pipe {
-                op.splice_write(nonblock, &buffer[written..read])
-            } else if let Some(pos) = out_pos {
-                output
-                    .file
-                    .pwrite(pos.saturating_add(written as u64), &buffer[written..read])
-            } else {
-                output.file.write(&buffer[written..read])
-            };
-            match res {
-                Ok(0) => break,
-                Ok(n) => written += n,
-                Err(error) => {
-                    write_err = Some(error);
-                    break;
-                }
-            }
-        }
-        if let Some(pos) = &mut in_pos {
-            *pos = pos.saturating_add(written as u64);
-        } else if in_pipe.is_none() && written < read {
-            let _ = input.file.seek(-((read - written) as i64), 1);
-        }
-        if let Some(pos) = &mut out_pos {
-            *pos = pos.saturating_add(written as u64);
-        }
-        total += written;
-        if let Some(error) = write_err {
-            let stored = store_offsets(in_pos, out_pos);
-            if stored != 0 {
-                return stored;
-            }
-            return if total > 0 {
-                total as i64
-            } else {
-                error.to_errno()
-            };
-        }
-        if written < read || (in_pipe.is_some() && read < want) {
-            break;
+            return -abi::ESPIPE;
         }
     }
-    let stored = store_offsets(in_pos, out_pos);
-    if stored != 0 {
-        return stored;
+    let nonblock = flags & SPLICE_F_NONBLOCK != 0;
+    let (pipe, file, off, write) = match (input.pipe(), output.pipe()) {
+        (Some(src), Some(dst)) => {
+            return src
+                .transfer_to(dst, len, nonblock, !tee)
+                .map_or_else(|e| e.to_errno(), |n| n as i64);
+        }
+        (Some(p), None) if !tee && output.flags() & abi::O_APPEND == 0 => {
+            (p, output, off_out, false)
+        }
+        (None, Some(p)) if !tee => (p, input, off_in, true),
+        _ => return -abi::EINVAL,
+    };
+    let pos = if off != 0 {
+        match uaccess::read_value::<i64>(off) {
+            Ok(pos) if pos >= 0 && pos as u64 <= i64::MAX as u64 - len.min(0x7fff_f000) as u64 => {
+                Some(pos as u64)
+            }
+            Ok(_) => return -abi::EINVAL,
+            Err(e) => return e.to_errno(),
+        }
+    } else {
+        None
+    };
+    let n = match pipe.splice_with(write, len, nonblock || pipe.is_nonblock(), |buf| {
+        match (write, pos) {
+            (true, Some(p)) => file.pread(p, buf),
+            (true, None) => file.read(buf),
+            (false, Some(p)) => file.pwrite(p, buf),
+            (false, None) => file.write(buf),
+        }
+    }) {
+        Ok(n) => n,
+        Err(e) => return e.to_errno(),
+    };
+    if let Some(pos) = pos
+        && let Err(e) = uaccess::write_value(off, &(pos + n as u64))
+    {
+        return e.to_errno();
     }
-    total as i64
+    n as i64
 }
 
 /// Linux sendfile(2): copy between file descriptors without bouncing through
@@ -1734,6 +1680,13 @@ fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> i64 {
             }
         }
         5..=7 | 36..=38 => linux::record_lock(&entry, cmd, arg),
+        abi::F_GETPIPE_SZ | abi::F_SETPIPE_SZ => match entry.file.pipe() {
+            None => -abi::EBADF,
+            Some(pipe) if cmd == abi::F_GETPIPE_SZ => pipe.capacity() as i64,
+            Some(pipe) => pipe
+                .resize(arg as u32)
+                .map_or_else(|e| e.to_errno(), |n| n as i64),
+        },
         abi::F_GETFD => {
             if entry.cloexec {
                 abi::FD_CLOEXEC as i64

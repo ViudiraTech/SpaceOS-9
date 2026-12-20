@@ -1074,6 +1074,49 @@ pub fn ipc_advanced() {
         -abi::EAGAIN,
         "PIPE_BUF write must not split when the pipe is full"
     );
+    let (r, w) = (pipefds[0] as u64, pipefds[1] as u64);
+    assert_eq!(
+        dispatch(SYS_FCNTL, r, abi::F_SETPIPE_SZ as u64, 1, 0, 0, 0),
+        -abi::EBUSY
+    );
+    assert_eq!(dispatch(SYS_TEE, r, w, 4, 2, 0, 0), -abi::EINVAL);
+    assert_eq!(dispatch(SYS_PIPE2, 0x10610, 0, 0, 0, 0, 0), 0);
+    let mut pair = [0; 8];
+    scratch.lock().read_bytes(0x10610, &mut pair).unwrap();
+    let src = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+    let dst = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+    assert_eq!(
+        dispatch(SYS_FCNTL, dst, abi::F_SETPIPE_SZ as u64, 4097, 0, 0, 0),
+        8192
+    );
+    assert_eq!(
+        dispatch(SYS_FCNTL, src, abi::F_GETPIPE_SZ as u64, 0, 0, 0, 0),
+        8192
+    );
+    assert_eq!(dispatch(SYS_TEE, r, dst, 9000, 2, 0, 0), 8192);
+    assert_eq!(dispatch(SYS_SPLICE, r, 0, dst, 0, 8, 2), -abi::EAGAIN);
+    assert_eq!(dispatch(SYS_READ, src, 0x10700, 4096, 0, 0, 0), 4096);
+    assert_eq!(dispatch(SYS_READ, src, 0x10700, 4096, 0, 0, 0), 4096);
+    for (i, val) in [0x10650u64, 2, 0x10654, 3].iter().enumerate() {
+        scratch
+            .lock()
+            .write_bytes(0x10620 + i as u64 * 8, &val.to_le_bytes())
+            .unwrap();
+    }
+    scratch.lock().write_bytes(0x10650, b"ab..cde").unwrap();
+    assert_eq!(
+        dispatch(SYS_VMSPLICE, dst, 0x10620, 1025, 2, 0, 0),
+        -abi::EINVAL
+    );
+    assert_eq!(dispatch(SYS_VMSPLICE, dst, 0x10620, 2, 2, 0, 0), 5);
+    scratch.lock().write_bytes(0x10650, &[0; 7]).unwrap();
+    assert_eq!(dispatch(SYS_VMSPLICE, src, 0x10620, 2, 2, 0, 0), 5);
+    let mut copied = [0; 7];
+    scratch.lock().read_bytes(0x10650, &mut copied).unwrap();
+    assert_eq!(&copied, b"ab\0\0cde");
+    for fd in [src, dst] {
+        assert_eq!(dispatch(SYS_CLOSE, fd, 0, 0, 0, 0, 0), 0);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         let mut pollfd = [0u8; 8];

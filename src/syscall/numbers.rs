@@ -1060,6 +1060,16 @@ pub const SYS_SPLICE: u64 = 275;
 pub const SYS_SPLICE: u64 = 76;
 
 #[cfg(target_arch = "x86_64")]
+pub const SYS_TEE: u64 = 276;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_TEE: u64 = 77;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_VMSPLICE: u64 = 278;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_VMSPLICE: u64 = 75;
+
+#[cfg(target_arch = "x86_64")]
 pub const SYS_ADJTIMEX: u64 = 159;
 #[cfg(not(target_arch = "x86_64"))]
 pub const SYS_ADJTIMEX: u64 = 171;
