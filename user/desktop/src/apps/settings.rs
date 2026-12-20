@@ -171,7 +171,7 @@ impl Page {
             Self::Input => "鼠标与键盘",
             Self::Applications => "应用程序",
             Self::DateTime => "日期与时间",
-            Self::Logs => "启动日志",
+            Self::Logs => "日志",
             Self::About => "关于",
         }
     }
@@ -311,13 +311,6 @@ pub const SETTING_ITEMS: &[SettingSearchItem] = &[
     SettingSearchItem {
         page: Page::Display,
         category: "显示",
-        title: "内核日志框",
-        subtitle: "在桌面和文字控制台右下角显示启动时的内核日志框",
-        keywords: "日志框 启动日志 内核日志 显示 桌面 浮层 log overlay kernel boot",
-    },
-    SettingSearchItem {
-        page: Page::Display,
-        category: "显示",
         title: "3D 硬件加速与图形渲染器",
         subtitle: "查看 VirtIO-GPU VirGL 3D 加速、OpenGL 版本与满血版 Aero 状态",
         keywords: "3d gpu virgl opengl accel aero graphics 加速 显卡 渲染 毛玻璃",
@@ -417,10 +410,17 @@ pub const SETTING_ITEMS: &[SettingSearchItem] = &[
         subtitle: "选择 UTC、上海、东京、伦敦或纽约时区",
         keywords: "timezone utc shanghai tokyo 时区 上海",
     },
-    // 启动日志
+    // 日志
     SettingSearchItem {
         page: Page::Logs,
-        category: "启动日志",
+        category: "日志",
+        title: "内核日志框",
+        subtitle: "在桌面和文字控制台右下角显示启动时的内核日志框",
+        keywords: "日志框 启动日志 内核日志 显示 桌面 浮层 log overlay kernel boot",
+    },
+    SettingSearchItem {
+        page: Page::Logs,
+        category: "日志",
         title: "启动与系统运行日志",
         subtitle: "筛选内核/服务/告警日志并检查详细信息",
         keywords: "logs kernel journal boot 启动日志 内核 日志",
@@ -471,7 +471,7 @@ const NAV: [(Page, &str, Icon); 12] = [
     (Page::Input, "鼠标与键盘", Icon::InputDevices),
     (Page::Applications, "应用程序", Icon::Applications),
     (Page::DateTime, "日期与时间", Icon::DateTime),
-    (Page::Logs, "启动日志", Icon::FileText),
+    (Page::Logs, "日志", Icon::FileText),
     (Page::About, "关于", Icon::About),
 ];
 
@@ -4583,14 +4583,6 @@ impl SettingsState {
                 }
 
                 Page::Display => {
-                    let log_card = Rect::new(content_x, y, card_w, ROW_H);
-                    ui::card(canvas, theme, log_card);
-                    draw_toggle_row(
-                        canvas, text, theme, viewport, hits, content_x, card_w, y,
-                        "内核日志框", "在桌面和文字控制台右下角保留启动时的日志框",
-                        cfg.display_log_overlay, HitTarget::LogOverlay, hover,
-                    );
-                    y += log_card.h + 16;
                     let ratio = aspect_ratio_label(screen_size.0, screen_size.1);
                     let c1 = Rect::new(content_x, y + 4, card_w, 108);
                     ui::card(canvas, theme, c1);
@@ -5820,6 +5812,15 @@ impl SettingsState {
                     }
                     y = hero.bottom() + 14;
 
+                    let log_card = Rect::new(content_x, y, card_w, ROW_H);
+                    ui::card(canvas, theme, log_card);
+                    draw_toggle_row(
+                        canvas, text, theme, viewport, hits, content_x, card_w, y,
+                        "内核日志框", "在桌面和文字控制台右下角保留启动时的日志框",
+                        cfg.display_log_overlay, HitTarget::LogOverlay, hover,
+                    );
+                    y += log_card.h + 14;
+
                     let act_h = 46;
                     let c_act = Rect::new(content_x, y, card_w, act_h);
                     ui::card(canvas, theme, c_act);
@@ -6174,7 +6175,7 @@ impl SettingsState {
                         theme,
                         content_x,
                         y,
-                        "系统诊断与启动日志",
+                        "系统诊断与日志",
                     );
                     let c_diag = Rect::new(content_x, y, card_w, 76);
                     ui::card(canvas, theme, c_diag);
