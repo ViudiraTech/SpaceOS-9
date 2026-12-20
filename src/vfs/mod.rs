@@ -1081,6 +1081,15 @@ fn lookup_abs_depth(
     {
         return Err(VfsError::CrossDevice);
     }
+    if (mount.fs_type == "autofs" || mount.fs_type == "autofs4")
+        && (!rel.is_empty() || opts.follow_final)
+        && autofs::maybe_trigger_direct(&mount)?
+    {
+        let (re_mount, _) = find_mount(&norm)?;
+        if re_mount.id != mount.id {
+            return lookup_abs_depth(&norm, opts, depth + 1, xdev_start);
+        }
+    }
     if rel.is_empty() {
         return Ok((mount.fs.root_inode(), norm));
     }
@@ -1326,6 +1335,9 @@ fn open_inode_inner(
             .map(|s| s.magic)
             .unwrap_or(0);
         crate::bpf::lsm::file_open(magic)?;
+    }
+    if !path_op {
+        autofs::touch_path(&final_path);
     }
     // A filesystem-stored special file opens the driver owning its rdev
     // (Linux chrdev_open/blkdev_open); MS_NODEV mounts refuse device access.
