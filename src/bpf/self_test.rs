@@ -890,6 +890,47 @@ fn test_cgroup_attach() {
     );
 }
 
+// Exercise the actual VFS and network call sites before other tasks run.
+// Attach after socket creation: the socket owns a cgroup, not a snapshot
+// of its filters. A drop on ingress must not turn into a send error.
+fn test_hooks() {
+    use crate::{
+        net::{dev, ip::Ipv4Addr, socket::encode_sockaddr_in, udp::UdpSocket},
+        vfs::{self, VfsError},
+    };
+    let cg = cgfs::current_cgroup();
+    let deny = [mov64_imm(R0, 0), exit()];
+    let device = load(&deny, DEV, 0, &[]).unwrap();
+    cgroup::attach(&cg, device, None, BPF_CGROUP_DEVICE, 0, 0).unwrap();
+    assert!(matches!(
+        vfs::open_abs("/dev/null", abi::O_RDONLY, 0),
+        Err(VfsError::NotPermitted)
+    ));
+    vfs::open_abs("/dev/null", abi::O_PATH, 0).unwrap();
+    cgroup::detach(&cg, None, BPF_CGROUP_DEVICE, 0).unwrap();
+    vfs::open_abs("/dev/null", abi::O_RDONLY, 0).unwrap();
+
+    let dst = encode_sockaddr_in(Ipv4Addr::LOCALHOST, 23_459);
+    let rx = UdpSocket::create(true);
+    rx.bind(&dst).unwrap();
+    let tx = UdpSocket::create(true);
+    let send = || tx.send_to(b"bpf", Some(&dst), 0);
+    let filter = load(&deny, SKB, 0, &[]).unwrap();
+    let out = BPF_CGROUP_INET_EGRESS;
+    let input = BPF_CGROUP_INET_INGRESS;
+    cgroup::attach(&cg, filter.clone(), None, out, 0, 0).unwrap();
+    assert!(matches!(send(), Err(VfsError::NotPermitted)));
+    cgroup::detach(&cg, None, out, 0).unwrap();
+    cgroup::attach(&cg, filter, None, input, 0, 0).unwrap();
+    assert_eq!(send().unwrap(), 3);
+    dev::process_pending();
+    assert!(matches!(rx.receive(8, 0), Err(VfsError::WouldBlock)));
+    cgroup::detach(&cg, None, input, 0).unwrap();
+    assert_eq!(send().unwrap(), 3);
+    dev::process_pending();
+    assert_eq!(rx.receive(8, 0).unwrap().0, b"bpf");
+}
+
 pub fn run() {
     test_array();
     test_hash();
@@ -899,5 +940,6 @@ pub fn run() {
     test_devices();
     test_interpreter_checks();
     test_cgroup_attach();
+    test_hooks();
     crate::kinfo!("bpf: self-test passed (maps, verifier, interpreter, cgroup attach)");
 }
