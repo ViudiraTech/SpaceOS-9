@@ -33,6 +33,16 @@ use core::sync::atomic::Ordering;
 const FORMATS: [u32; 2] = [fourcc::XRGB8888, fourcc::ARGB8888];
 const CURSOR_SIZE: u32 = 64;
 
+/// What the host last saw on a pipe's cursor queue.
+#[derive(Clone, Copy, Default)]
+pub struct Cursor {
+    /// DRM framebuffer id of the image, so a move skips the upload.
+    pub image: u32,
+    pub resource: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+}
+
 #[derive(Clone)]
 pub struct Output {
     pub width: u32,
@@ -318,9 +328,25 @@ impl drm::Driver for Gpu {
     fn update_cursor(&self, pipe: usize, update: &CursorUpdate) -> Result<(), VfsError> {
         let (x, y) = (update.x as u32, update.y as u32);
         let image = update.framebuffer.map_or(0, |fb| fb.id);
-        if image != 0 && self.cursors.lock()[pipe] == image {
-            // Same image: MOVE_CURSOR only.
-            let cmd = command(0x0301, 0, &[pipe as u32, x, y, 0, 0, 0, 0, 0]);
+        let current = self.cursors.lock()[pipe];
+        if image != 0 && current.image == image {
+            // Same image: MOVE_CURSOR only. Like Linux, resend the resource
+            // and hotspot: QEMU's dpy_mouse_set() takes visibility from
+            // resource_id, so a zero here hides the pointer on every move.
+            let cmd = command(
+                0x0301,
+                0,
+                &[
+                    pipe as u32,
+                    x,
+                    y,
+                    0,
+                    current.resource,
+                    current.hot_x,
+                    current.hot_y,
+                    0,
+                ],
+            );
             let request = self.transport.submit(true, &cmd, 24, Vec::new())?;
             self.transport.wait(&request)?;
             return Ok(());
@@ -357,7 +383,12 @@ impl drm::Driver for Gpu {
         );
         let request = self.transport.submit(true, &cmd, 24, Vec::new())?;
         self.transport.wait(&request)?;
-        self.cursors.lock()[pipe] = image;
+        self.cursors.lock()[pipe] = Cursor {
+            image,
+            resource: resource_id,
+            hot_x: update.hot_x as u32,
+            hot_y: update.hot_y as u32,
+        };
         Ok(())
     }
 
@@ -369,7 +400,7 @@ impl drm::Driver for Gpu {
             *scanout = None;
         }
         for cursor in self.cursors.lock().iter_mut() {
-            *cursor = 0;
+            *cursor = Cursor::default();
         }
         self.display_owned.store(false, Ordering::Release);
         self.console_visible.store(false, Ordering::Release);

@@ -124,8 +124,8 @@ pub struct Gpu {
     /// What each scanout shows, to reprogram only on change.
     scanouts: SpinLock<Vec<Option<display::Scanout>>>,
     overlay: crate::sync::Mutex<overlay::Overlay>,
-    /// Framebuffer id of each pipe's hardware cursor image.
-    cursors: SpinLock<Vec<u32>>,
+    /// Each pipe's hardware cursor as last sent to the host.
+    cursors: SpinLock<Vec<display::Cursor>>,
     /// The DRM device registered for this GPU.
     drm: SpinLock<Weak<drm::Device>>,
 }
@@ -1370,7 +1370,7 @@ pub fn init() {
         }
         let outputs = display::discover(&gpu)?;
         *gpu.scanouts.lock() = vec![None; outputs.len()];
-        *gpu.cursors.lock() = vec![0; outputs.len()];
+        *gpu.cursors.lock() = vec![display::Cursor::default(); outputs.len()];
         *gpu.outputs.lock() = outputs;
         // The firmware framebuffer usually belongs to the primary display
         // device.  Taking the console over to the virtio-gpu scanout would
