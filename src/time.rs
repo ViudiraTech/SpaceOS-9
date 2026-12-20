@@ -101,6 +101,7 @@ pub fn realtime_micros() -> u64 {
 
 pub fn set_realtime_micros(value: u64) {
     REALTIME_BASE.store(value.saturating_sub(uptime_micros()), Ordering::Release);
+    crate::syscall::posix_timers::wake();
 }
 
 // Linux include/uapi/linux/timex.h (`struct __kernel_timex`, 64-bit ABI).

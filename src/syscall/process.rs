@@ -120,6 +120,7 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     if let Err(error) = crate::signal::prepare_exec(&task) {
         return error.to_errno();
     }
+    super::posix_timers::cleanup_process(task.stats().tgid);
     if new_creds != task.credentials() {
         task.set_credentials(new_creds);
     }

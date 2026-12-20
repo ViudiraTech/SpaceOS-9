@@ -1068,3 +1068,28 @@ pub const SYS_ADJTIMEX: u64 = 171;
 pub const SYS_CLOCK_ADJTIME: u64 = 305;
 #[cfg(not(target_arch = "x86_64"))]
 pub const SYS_CLOCK_ADJTIME: u64 = 266;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_TIMER_CREATE: u64 = 222;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_TIMER_CREATE: u64 = 107;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_TIMER_SETTIME: u64 = 223;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_TIMER_SETTIME: u64 = 110;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_TIMER_GETTIME: u64 = 224;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_TIMER_GETTIME: u64 = 108;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_TIMER_GETOVERRUN: u64 = 225;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_TIMER_GETOVERRUN: u64 = 109;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_TIMER_DELETE: u64 = 226;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_TIMER_DELETE: u64 = 111;

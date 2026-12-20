@@ -22,6 +22,7 @@ mod memory;
 mod metadata;
 mod newmount;
 pub mod numbers;
+pub mod posix_timers;
 mod prctl;
 mod process;
 mod system;
@@ -579,6 +580,11 @@ fn dispatch_inner(
         SYS_SHMDT => crate::ipc::shm::shmdt(arg0),
         SYS_SHMCTL => crate::ipc::shm::shmctl(arg0 as i32, arg1 as u32, arg2),
         SYS_CLOCK_GETRES => linux::clock_getres(arg0 as u32, arg1),
+        SYS_TIMER_CREATE => posix_timers::timer_create(arg0 as i32, arg1, arg2),
+        SYS_TIMER_SETTIME => posix_timers::timer_settime(arg0 as i32, arg1 as u32, arg2, arg3),
+        SYS_TIMER_GETTIME => posix_timers::timer_gettime(arg0 as i32, arg1),
+        SYS_TIMER_GETOVERRUN => posix_timers::timer_getoverrun(arg0 as i32),
+        SYS_TIMER_DELETE => posix_timers::timer_delete(arg0 as i32),
         SYS_CLOCK_NANOSLEEP => linux::clock_nanosleep(arg0 as u32, arg1 as u32, arg2, arg3),
         SYS_CLOCK_SETTIME => linux::clock_settime(arg0 as u32, arg1),
         SYS_ADJTIMEX => linux::adjtimex(arg0),

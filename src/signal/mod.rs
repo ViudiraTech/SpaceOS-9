@@ -77,6 +77,7 @@ pub const MINSIGSTKSZ: u64 = 2048;
 
 pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
+pub const SI_TIMER: i32 = -2;
 pub const SI_TKILL: i32 = -6;
 
 const SIG_BLOCK: u64 = 0;
@@ -138,6 +139,19 @@ impl Signal {
             pid: 0,
             uid: 0,
             value: addr,
+        }
+    }
+
+    /// POSIX interval timer expiration (`si_code = SI_TIMER`). On 64-bit Linux
+    /// `_sifields._timer` places `si_tid` at 16, `si_overrun` at 20, and
+    /// `si_sigval` at 24, matching `pid`, `uid`, and `value` in `write_siginfo`.
+    pub fn timer(number: u32, timer_id: i32, overrun: i32, value: u64) -> Self {
+        Self {
+            number,
+            code: SI_TIMER,
+            pid: timer_id as u32,
+            uid: overrun as u32,
+            value,
         }
     }
 }

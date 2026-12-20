@@ -594,6 +594,7 @@ pub fn exit(exit_code: i32) -> ! {
             crate::vfs::cgroup::uncharge_pid(&cg);
             if tasks_in_group(stats.tgid).len() <= 1 {
                 cg.unregister_tgid(stats.tgid);
+                crate::syscall::posix_timers::cleanup_process(stats.tgid);
             }
         }
     }
