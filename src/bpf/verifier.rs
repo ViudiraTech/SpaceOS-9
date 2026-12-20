@@ -56,10 +56,13 @@ pub const FUNC_MAP_LOOKUP_ELEM: i32 = 1;
 pub const FUNC_MAP_UPDATE_ELEM: i32 = 2;
 pub const FUNC_MAP_DELETE_ELEM: i32 = 3;
 pub const FUNC_KTIME_GET_NS: i32 = 5;
+pub const FUNC_GET_CURRENT_PID_TGID: i32 = 14;
 pub const FUNC_GET_CURRENT_UID_GID: i32 = 15;
+pub const FUNC_GET_CURRENT_COMM: i32 = 16;
 pub const FUNC_SKB_LOAD_BYTES: i32 = 26;
 pub const FUNC_GET_CURRENT_CGROUP_ID: i32 = 80;
 pub const FUNC_PROBE_READ_KERNEL: i32 = 113;
+pub const FUNC_PROBE_READ_KERNEL_STR: i32 = 115;
 
 fn helper_name(id: i32) -> Option<&'static str> {
     Some(match id {
@@ -67,10 +70,13 @@ fn helper_name(id: i32) -> Option<&'static str> {
         FUNC_MAP_UPDATE_ELEM => "bpf_map_update_elem",
         FUNC_MAP_DELETE_ELEM => "bpf_map_delete_elem",
         FUNC_KTIME_GET_NS => "bpf_ktime_get_ns",
+        FUNC_GET_CURRENT_PID_TGID => "bpf_get_current_pid_tgid",
         FUNC_GET_CURRENT_UID_GID => "bpf_get_current_uid_gid",
+        FUNC_GET_CURRENT_COMM => "bpf_get_current_comm",
         FUNC_SKB_LOAD_BYTES => "bpf_skb_load_bytes",
         FUNC_GET_CURRENT_CGROUP_ID => "bpf_get_current_cgroup_id",
         FUNC_PROBE_READ_KERNEL => "bpf_probe_read_kernel",
+        FUNC_PROBE_READ_KERNEL_STR => "bpf_probe_read_kernel_str",
         _ => return None,
     })
 }
@@ -82,10 +88,12 @@ fn helper_allowed(prog_type: u32, id: i32) -> bool {
         | FUNC_MAP_UPDATE_ELEM
         | FUNC_MAP_DELETE_ELEM
         | FUNC_KTIME_GET_NS
+        | FUNC_GET_CURRENT_PID_TGID
         | FUNC_GET_CURRENT_UID_GID
+        | FUNC_GET_CURRENT_COMM
         | FUNC_GET_CURRENT_CGROUP_ID => true,
         FUNC_SKB_LOAD_BYTES => prog_type == BPF_PROG_TYPE_CGROUP_SKB,
-        FUNC_PROBE_READ_KERNEL => prog_type == BPF_PROG_TYPE_LSM,
+        FUNC_PROBE_READ_KERNEL | FUNC_PROBE_READ_KERNEL_STR => prog_type == BPF_PROG_TYPE_LSM,
         _ => false,
     }
 }
@@ -1941,6 +1949,47 @@ impl Verifier<'_> {
                         ));
                     }
                 }
+            }
+            FUNC_GET_CURRENT_COMM => {
+                let size = self.arg_scalar(state, 2)?;
+                let Reg::Scalar { lo, hi } = size else {
+                    unreachable!()
+                };
+                if lo == 0 {
+                    return Err(self.reject(
+                        abi::EACCES,
+                        format_args!("R2 invalid zero-sized comm buffer: u64=[{},{}]\n", lo, hi),
+                    ));
+                }
+                if hi > STACK_SIZE as u64 {
+                    return Err(self.reject(
+                        abi::EACCES,
+                        format_args!("R2 unbounded get_current_comm size\n"),
+                    ));
+                }
+                self.arg_mem(state, 1, hi as usize, true)?;
+                if lo == hi {
+                    self.mark_written(state, 1, lo as usize);
+                }
+                UNKNOWN
+            }
+            FUNC_PROBE_READ_KERNEL_STR => {
+                let size = self.arg_scalar(state, 2)?;
+                let Reg::Scalar { lo, hi } = size else {
+                    unreachable!()
+                };
+                if hi > STACK_SIZE as u64 {
+                    return Err(self.reject(
+                        abi::EACCES,
+                        format_args!("R2 unbounded probe_read_kernel_str size\n"),
+                    ));
+                }
+                self.arg_mem(state, 1, hi.max(1) as usize, true)?;
+                let _ = self.read_reg(state, 3)?;
+                if lo == hi && lo > 0 {
+                    self.mark_written(state, 1, lo as usize);
+                }
+                UNKNOWN
             }
             FUNC_PROBE_READ_KERNEL => {
                 let size = self.arg_scalar(state, 2)?;

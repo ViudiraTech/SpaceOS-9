@@ -9,19 +9,19 @@
  *
  */
 
-//! The `bpf(2)` system call for the subset systemd's cgroup integration
-//! uses: ARRAY, HASH and LPM_TRIE maps; CGROUP_SKB and CGROUP_DEVICE
-//! programs attached with `BPF_PROG_ATTACH`; pinning in bpffs; object
-//! queries. Programs run in a checked interpreter (`interp`) after the
-//! verifier (`verifier`) accepted them.
+//! The `bpf(2)` system call for systemd's cgroup and LSM integration:
+//! ARRAY, HASH, LPM_TRIE, ARRAY_OF_MAPS and HASH_OF_MAPS maps; CGROUP_SKB,
+//! CGROUP_DEVICE and LSM (`lsm/file_open`) programs attached with
+//! `BPF_PROG_ATTACH` or tracing links (`BPF_LINK_CREATE`/`RAW_TRACEPOINT_OPEN`);
+//! BTF loading and kernel `/sys/kernel/btf/vmlinux`; pinning in bpffs; and
+//! object/link/BTF queries. Programs run in a checked interpreter (`interp`)
+//! after the verifier (`verifier`) accepted them.
 //!
 //! Access follows Linux with `kernel.unprivileged_bpf_disabled = 2`: every
 //! command needs `CAP_SYS_ADMIN`. Attribute handling follows `__sys_bpf`:
 //! bytes beyond `sizeof(union bpf_attr)` must be zero (`E2BIG`), and bytes
 //! past the last field a command uses must be zero (`CHECK_ATTR`,
-//! `EINVAL`). Commands this kernel does not implement — BTF, links,
-//! iterators, test runs, other program types — fail with `EINVAL`, which is
-//! also what Linux answers for a command or type it was built without.
+//! `EINVAL`). Commands this kernel does not implement fail with `EINVAL`.
 
 pub mod alu;
 pub mod btf;
@@ -69,7 +69,13 @@ const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
 const BPF_PROG_QUERY: u32 = 16;
 const BPF_RAW_TRACEPOINT_OPEN: u32 = 17;
 const BPF_BTF_LOAD: u32 = 18;
+const BPF_BTF_GET_FD_BY_ID: u32 = 19;
+const BPF_BTF_GET_NEXT_ID: u32 = 23;
 const BPF_LINK_CREATE: u32 = 28;
+const BPF_LINK_UPDATE: u32 = 29;
+const BPF_LINK_GET_FD_BY_ID: u32 = 30;
+const BPF_LINK_GET_NEXT_ID: u32 = 31;
+const BPF_LINK_DETACH: u32 = 34;
 
 /// `sizeof(union bpf_attr)` in the Linux 7.3 UAPI.
 const ATTR_SIZE: usize = 168;
@@ -91,7 +97,11 @@ const PROG_FD_BY_ID_END: usize = 4; // prog_id
 const MAP_FD_BY_ID_END: usize = 12; // open_flags
 const RAW_TP_END: usize = 12; // raw_tracepoint.prog_fd
 const BTF_LOAD_END: usize = 28; // btf_log_level
+const BTF_FD_BY_ID_END: usize = 4; // btf_id
 const LINK_CREATE_END: usize = 20; // link_create.target_btf_id
+const LINK_UPDATE_END: usize = 16; // link_update.old_prog_fd
+const LINK_FD_BY_ID_END: usize = 4; // link_id
+const LINK_DETACH_END: usize = 4; // link_detach.link_fd
 
 // `file_flags` / `open_flags`.
 const BPF_F_PATH_FD: u32 = 1 << 14;
@@ -188,14 +198,20 @@ fn dispatch(cmd: u32, uattr: u64, size: u32) -> Result<i64, Errno> {
         BPF_OBJ_GET => obj_get(&attr),
         BPF_PROG_ATTACH => prog_attach(&attr),
         BPF_PROG_DETACH => prog_detach(&attr),
-        BPF_PROG_GET_NEXT_ID | BPF_MAP_GET_NEXT_ID => get_next_id(&attr, uattr, cmd),
+        BPF_PROG_GET_NEXT_ID | BPF_MAP_GET_NEXT_ID | BPF_BTF_GET_NEXT_ID | BPF_LINK_GET_NEXT_ID => {
+            get_next_id(&attr, uattr, cmd)
+        }
         BPF_PROG_GET_FD_BY_ID => prog_fd_by_id(&attr),
         BPF_MAP_GET_FD_BY_ID => map_fd_by_id(&attr),
+        BPF_BTF_GET_FD_BY_ID => btf_fd_by_id(&attr),
+        BPF_LINK_GET_FD_BY_ID => link_fd_by_id(&attr),
         BPF_OBJ_GET_INFO_BY_FD => obj_info(&attr, uattr),
         BPF_PROG_QUERY => prog_query(&attr, uattr, copied),
         BPF_RAW_TRACEPOINT_OPEN => raw_tracepoint_open(&attr),
         BPF_BTF_LOAD => btf_load(&attr),
         BPF_LINK_CREATE => link_create(&attr),
+        BPF_LINK_UPDATE => link_update(&attr),
+        BPF_LINK_DETACH => link_detach(&attr),
         _ => Err(abi::EINVAL),
     }
 }
@@ -346,6 +362,13 @@ fn link_fd_install(link: Arc<lsm::BpfLink>) -> Result<i64, Errno> {
     install(file, "anon_inode:bpf-link", abi::O_RDWR)
 }
 
+fn link_from_fd(fd: i32) -> Result<Arc<lsm::BpfLink>, Errno> {
+    let file = open_file(fd)?;
+    downcast::<LinkFile>(&file.inode)
+        .map(|f| f.link.clone())
+        .ok_or(abi::EINVAL)
+}
+
 fn btf_from_fd(fd: i32) -> Result<Arc<btf::BpfBtf>, Errno> {
     let file = open_file(fd)?;
     downcast::<BtfFile>(&file.inode)
@@ -428,9 +451,19 @@ fn map_create(attr: &Attr) -> Result<i64, Errno> {
         return Err(abi::EINVAL);
     }
     let btf_fd = attr.u32(48);
-    if btf_fd != 0 {
-        btf_from_fd(btf_fd as i32)?;
-    }
+    let btf_key_type_id = attr.u32(52);
+    let btf_value_type_id = attr.u32(56);
+    let btf_id = if btf_fd != 0 {
+        let btf_obj = btf_from_fd(btf_fd as i32)?;
+        if btf_key_type_id > btf_obj.type_count || btf_value_type_id > btf_obj.type_count {
+            return Err(abi::EINVAL);
+        }
+        btf_obj.id
+    } else if btf_key_type_id != 0 || btf_value_type_id != 0 {
+        return Err(abi::EINVAL);
+    } else {
+        0
+    };
     // map_extra is only meaningful for bloom filters and arenas.
     if attr.u64(64) != 0 {
         return Err(abi::EINVAL);
@@ -446,12 +479,16 @@ fn map_create(attr: &Attr) -> Result<i64, Errno> {
         numa_node: attr.i32(24),
         name,
     };
-    let map = if map_type == map::BPF_MAP_TYPE_HASH_OF_MAPS {
+    let map = if matches!(
+        map_type,
+        map::BPF_MAP_TYPE_HASH_OF_MAPS | map::BPF_MAP_TYPE_ARRAY_OF_MAPS
+    ) {
         let inner = map_from_fd(attr.i32(20))?.0;
         BpfMap::create_with_inner(map_attr, &inner)?
     } else {
         BpfMap::create(map_attr)?
     };
+    map.set_btf_ids(btf_id, btf_key_type_id, btf_value_type_id);
     prog::register_map(&map);
     map_fd_install(map, f_flags)
 }
@@ -594,19 +631,47 @@ fn prog_load(attr: &Attr) -> Result<i64, Errno> {
     {
         return Err(abi::EINVAL);
     }
-    if prog_type == ctx::BPF_PROG_TYPE_LSM {
-        let attach_btf_id = attr.u32(108);
-        if expected_attach_type != ctx::BPF_LSM_MAC
+    let attach_btf_id = attr.u32(108);
+    if prog_type == ctx::BPF_PROG_TYPE_LSM
+        && (expected_attach_type != ctx::BPF_LSM_MAC
             || attach_btf_id != btf::BTF_ID_LSM_FILE_OPEN
-            || attr.u32(112) != 0
-        {
-            return Err(abi::EINVAL);
-        }
+            || attr.u32(112) != 0)
+    {
+        return Err(abi::EINVAL);
     }
     let prog_btf_fd = attr.u32(72);
-    if prog_btf_fd != 0 {
-        btf_from_fd(prog_btf_fd as i32)?;
-    }
+    let func_info_rec_size = attr.u32(76) as usize;
+    let func_info_ptr = attr.u64(80);
+    let func_info_cnt = attr.u32(88) as usize;
+    let line_info_rec_size = attr.u32(92) as usize;
+    let line_info_ptr = attr.u64(96);
+    let line_info_cnt = attr.u32(104) as usize;
+    let btf_id = if prog_btf_fd != 0 {
+        btf_from_fd(prog_btf_fd as i32)?.id
+    } else {
+        if func_info_cnt != 0 || line_info_cnt != 0 {
+            return Err(abi::EINVAL);
+        }
+        0
+    };
+    let func_info = if func_info_cnt != 0 {
+        if func_info_rec_size != 8 || func_info_ptr == 0 || func_info_cnt > insn_cnt {
+            return Err(abi::EINVAL);
+        }
+        let bytes = func_info_cnt.checked_mul(8).ok_or(abi::EINVAL)?;
+        uaccess::read_vec(func_info_ptr, bytes, btf::MAX_BTF_SIZE).map_err(verr)?
+    } else {
+        Vec::new()
+    };
+    let line_info = if line_info_cnt != 0 {
+        if line_info_rec_size != 16 || line_info_ptr == 0 {
+            return Err(abi::EINVAL);
+        }
+        let bytes = line_info_cnt.checked_mul(16).ok_or(abi::EINVAL)?;
+        uaccess::read_vec(line_info_ptr, bytes, btf::MAX_BTF_SIZE).map_err(verr)?
+    } else {
+        Vec::new()
+    };
     let raw =
         uaccess::read_vec(attr.u64(8), insn_cnt * INSN_SIZE, insn_cnt * INSN_SIZE).map_err(verr)?;
     let mut insns: Vec<Insn> = raw.chunks_exact(INSN_SIZE).map(Insn::decode).collect();
@@ -655,6 +720,10 @@ fn prog_load(attr: &Attr) -> Result<i64, Errno> {
         uid,
         gpl_compatible: gpl_compatible(&license),
         verified_insns: verified.processed,
+        btf_id,
+        attach_btf_id,
+        func_info,
+        line_info,
     });
     prog_fd_install(prog)
 }
@@ -822,10 +891,12 @@ fn get_next_id(attr: &Attr, uattr: u64, cmd: u32) -> Result<i64, Errno> {
     if start >= i32::MAX as u32 {
         return Err(abi::EINVAL);
     }
-    let next = if cmd == BPF_PROG_GET_NEXT_ID {
-        prog::next_prog_id(start)
-    } else {
-        prog::next_map_id(start)
+    let next = match cmd {
+        BPF_PROG_GET_NEXT_ID => prog::next_prog_id(start),
+        BPF_MAP_GET_NEXT_ID => prog::next_map_id(start),
+        BPF_BTF_GET_NEXT_ID => btf::next_btf_id(start),
+        BPF_LINK_GET_NEXT_ID => lsm::next_link_id(start),
+        _ => None,
     }
     .ok_or(abi::ENOENT)?;
     uaccess::write_value(uattr + 4, &next).map_err(verr)?;
@@ -847,6 +918,18 @@ fn map_fd_by_id(attr: &Attr) -> Result<i64, Errno> {
     let f_flags = file_flag(open_flags)?;
     let map = prog::map_by_id(attr.u32(0)).ok_or(abi::ENOENT)?;
     map_fd_install(map, f_flags)
+}
+
+fn btf_fd_by_id(attr: &Attr) -> Result<i64, Errno> {
+    attr.check(BTF_FD_BY_ID_END)?;
+    let obj = btf::btf_by_id(attr.u32(0)).ok_or(abi::ENOENT)?;
+    btf_fd_install(obj)
+}
+
+fn link_fd_by_id(attr: &Attr) -> Result<i64, Errno> {
+    attr.check(LINK_FD_BY_ID_END)?;
+    let link = lsm::link_by_id(attr.u32(0)).ok_or(abi::ENOENT)?;
+    link_fd_install(link)
 }
 
 const PROG_INFO_SIZE: usize = 232;
@@ -894,13 +977,27 @@ fn read_info(pointer: u64, user_len: usize, kernel_len: usize) -> Result<(Vec<u8
 fn btf_load(attr: &Attr) -> Result<i64, Errno> {
     attr.check(BTF_LOAD_END)?;
     let btf_ptr = attr.u64(0);
+    let log_buf = attr.u64(8);
     let btf_size = attr.u32(16) as usize;
+    let log_size = attr.u32(20);
+    let log_level = attr.u32(24);
     if btf_size == 0 || btf_size > btf::MAX_BTF_SIZE {
         return Err(abi::EINVAL);
     }
+    if (log_buf != 0) != (log_size != 0)
+        || (log_buf != 0 && log_level == 0)
+        || log_level & !BPF_LOG_MASK != 0
+        || log_size > u32::MAX >> 2
+    {
+        return Err(abi::EINVAL);
+    }
     let raw = uaccess::read_vec(btf_ptr, btf_size, btf::MAX_BTF_SIZE).map_err(verr)?;
-    btf::validate_btf(&raw)?;
-    let obj = btf::BpfBtf::register(raw);
+    let mut log = verifier::Log::new(if log_buf != 0 { log_level } else { 0 });
+    let result = btf::validate_btf_with_log(&raw, &mut log);
+    let log_status = finalize_log(&log, log_buf, log_size);
+    let type_count = result?;
+    log_status?;
+    let obj = btf::BpfBtf::register(raw, type_count);
     btf_fd_install(obj)
 }
 
@@ -925,6 +1022,32 @@ fn link_create(attr: &Attr) -> Result<i64, Errno> {
     }
     let link = lsm::attach_file_open(prog);
     link_fd_install(link)
+}
+
+fn link_update(attr: &Attr) -> Result<i64, Errno> {
+    attr.check(LINK_UPDATE_END)?;
+    let flags = attr.u32(8);
+    if flags & !cgroup::BPF_F_REPLACE != 0 {
+        return Err(abi::EINVAL);
+    }
+    let link = link_from_fd(attr.i32(0))?;
+    let new_prog = prog_from_fd(attr.i32(4), Some(ctx::BPF_PROG_TYPE_LSM))?;
+    let old_prog = if flags & cgroup::BPF_F_REPLACE != 0 {
+        Some(prog_from_fd(attr.i32(12), Some(ctx::BPF_PROG_TYPE_LSM))?)
+    } else if attr.u32(12) != 0 {
+        return Err(abi::EINVAL);
+    } else {
+        None
+    };
+    link.update(new_prog, old_prog.as_ref())?;
+    Ok(0)
+}
+
+fn link_detach(attr: &Attr) -> Result<i64, Errno> {
+    attr.check(LINK_DETACH_END)?;
+    let link = link_from_fd(attr.i32(0))?;
+    link.detach()?;
+    Ok(0)
 }
 
 fn obj_info(attr: &Attr, uattr: u64) -> Result<i64, Errno> {
@@ -953,12 +1076,26 @@ fn btf_info(btf_obj: &btf::BpfBtf, pointer: u64, user_len: usize) -> Result<usiz
     let mut info = alloc::vec![0u8; BTF_INFO_SIZE];
     let user_btf = get64(&input, 0);
     let user_btf_size = get32(&input, 8) as usize;
+    let user_name = get64(&input, 16);
+    let user_name_len = get32(&input, 24) as usize;
+    let name_len = btf_obj
+        .name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(btf_obj.name.len());
     put64(&mut info, 0, user_btf);
     put32(&mut info, 8, btf_obj.raw.len() as u32);
     put32(&mut info, 12, btf_obj.id);
+    put64(&mut info, 16, user_name);
+    put32(&mut info, 24, name_len as u32);
+    put32(&mut info, 28, u32::from(btf_obj.id == btf::VMLINUX_BTF_ID));
     if user_btf != 0 && user_btf_size != 0 {
         let copy = btf_obj.raw.len().min(user_btf_size);
         uaccess::write(user_btf, &btf_obj.raw[..copy]).map_err(verr)?;
+    }
+    if user_name != 0 && user_name_len != 0 {
+        let copy = (name_len + 1).min(user_name_len);
+        uaccess::write(user_name, &btf_obj.name[..copy]).map_err(verr)?;
     }
     uaccess::write(pointer, &info[..len]).map_err(verr)?;
     Ok(len)
@@ -970,7 +1107,10 @@ fn link_info(link: &lsm::BpfLink, pointer: u64, user_len: usize) -> Result<usize
     let mut info = alloc::vec![0u8; LINK_INFO_SIZE];
     put32(&mut info, 0, link.link_type);
     put32(&mut info, 4, link.id);
-    put32(&mut info, 8, link.prog.id);
+    put32(&mut info, 8, link.prog().id);
+    put32(&mut info, 16, link.attach_type);
+    put32(&mut info, 20, link.target_obj_id);
+    put32(&mut info, 24, link.target_btf_id);
     uaccess::write(pointer, &info[..len]).map_err(verr)?;
     Ok(len)
 }
@@ -988,7 +1128,26 @@ fn prog_info(prog: &BpfProg, pointer: u64, user_len: usize) -> Result<usize, Err
     put32(&mut info, 84, prog.gpl_compatible as u32);
     // No JIT: jited lengths stay 0. The record sizes are reported even
     // without BTF, as Linux does.
+    put32(&mut info, 128, prog.btf_id);
     put32(&mut info, 132, 8); // func_info_rec_size
+    let user_func_ptr = get64(&input, 136);
+    let user_func_cnt = get32(&input, 144) as usize;
+    let prog_func_cnt = prog.func_info.len() / 8;
+    put64(&mut info, 136, user_func_ptr);
+    put32(&mut info, 144, prog_func_cnt as u32);
+    if user_func_ptr != 0 && user_func_cnt != 0 && prog_func_cnt != 0 {
+        let copy = prog_func_cnt.min(user_func_cnt) * 8;
+        uaccess::write(user_func_ptr, &prog.func_info[..copy]).map_err(verr)?;
+    }
+    let user_line_cnt = get32(&input, 148) as usize;
+    let user_line_ptr = get64(&input, 152);
+    let prog_line_cnt = prog.line_info.len() / 16;
+    put32(&mut info, 148, prog_line_cnt as u32);
+    put64(&mut info, 152, user_line_ptr);
+    if user_line_ptr != 0 && user_line_cnt != 0 && prog_line_cnt != 0 {
+        let copy = prog_line_cnt.min(user_line_cnt) * 16;
+        uaccess::write(user_line_ptr, &prog.line_info[..copy]).map_err(verr)?;
+    }
     put32(&mut info, 172, 16); // line_info_rec_size
     put32(&mut info, 176, 8); // jited_line_info_rec_size
     put32(&mut info, 216, prog.verified_insns);
@@ -1052,6 +1211,23 @@ fn map_info(map: &BpfMap, pointer: u64, user_len: usize) -> Result<usize, Errno>
     put32(&mut info, 16, map.attr.max_entries);
     put32(&mut info, 20, map.attr.map_flags);
     info[24..40].copy_from_slice(&map.attr.name);
+    put32(
+        &mut info,
+        64,
+        map.btf_id.load(core::sync::atomic::Ordering::Acquire),
+    );
+    put32(
+        &mut info,
+        68,
+        map.btf_key_type_id
+            .load(core::sync::atomic::Ordering::Acquire),
+    );
+    put32(
+        &mut info,
+        72,
+        map.btf_value_type_id
+            .load(core::sync::atomic::Ordering::Acquire),
+    );
     uaccess::write(pointer, &info[..len]).map_err(verr)?;
     Ok(len)
 }

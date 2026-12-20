@@ -31,6 +31,7 @@ pub type Errno = i64;
 pub const BPF_MAP_TYPE_HASH: u32 = 1;
 pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
 pub const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
+pub const BPF_MAP_TYPE_ARRAY_OF_MAPS: u32 = 12;
 pub const BPF_MAP_TYPE_HASH_OF_MAPS: u32 = 13;
 
 pub const BPF_F_NO_PREALLOC: u32 = 1 << 0;
@@ -203,6 +204,7 @@ enum Storage {
     /// the 0-branch before the 1-branch.
     Lpm(SpinLock<Vec<LpmEntry>>),
     HashOfMaps(SpinLock<BTreeMap<Vec<u8>, Arc<BpfMap>>>),
+    ArrayOfMaps(Vec<SpinLock<Option<Arc<BpfMap>>>>),
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +212,7 @@ pub struct InnerMeta {
     pub map_type: u32,
     pub key_size: u32,
     pub value_size: u32,
+    pub max_entries: u32,
     pub map_flags: u32,
 }
 
@@ -219,15 +222,25 @@ impl InnerMeta {
             map_type: map.attr.map_type,
             key_size: map.attr.key_size,
             value_size: map.attr.value_size,
-            map_flags: map.attr.map_flags & !BPF_F_INNER_MAP,
+            max_entries: map.attr.max_entries,
+            map_flags: map.attr.map_flags,
         }
     }
 
     fn matches(&self, map: &BpfMap) -> bool {
-        self.map_type == map.attr.map_type
-            && self.key_size == map.attr.key_size
-            && self.value_size == map.attr.value_size
-            && self.map_flags == (map.attr.map_flags & !BPF_F_INNER_MAP)
+        if self.map_type != map.attr.map_type
+            || self.key_size != map.attr.key_size
+            || self.value_size != map.attr.value_size
+            || (self.map_flags & !BPF_F_INNER_MAP) != (map.attr.map_flags & !BPF_F_INNER_MAP)
+        {
+            return false;
+        }
+        // Matches Linux `array_map_meta_equal`: arrays require matching
+        // `max_entries` unless the template carries `BPF_F_INNER_MAP`.
+        if self.map_type == BPF_MAP_TYPE_ARRAY && self.map_flags & BPF_F_INNER_MAP == 0 {
+            return self.max_entries == map.attr.max_entries;
+        }
+        true
     }
 
     pub fn prog_can_read(&self) -> bool {
@@ -243,6 +256,9 @@ pub struct BpfMap {
     pub id: u32,
     pub attr: MapAttr,
     pub inner_meta: Option<InnerMeta>,
+    pub btf_id: AtomicU32,
+    pub btf_key_type_id: AtomicU32,
+    pub btf_value_type_id: AtomicU32,
     storage: Storage,
 }
 
@@ -346,11 +362,43 @@ impl BpfMap {
                 }
                 Storage::Lpm(SpinLock::new(Vec::new()))
             }
+            BPF_MAP_TYPE_ARRAY_OF_MAPS => {
+                const MASK: u32 = BPF_F_NUMA_NODE | BPF_F_ACCESS_MASK;
+                let inner = inner.ok_or(abi::EINVAL)?;
+                if matches!(
+                    inner.attr.map_type,
+                    BPF_MAP_TYPE_ARRAY_OF_MAPS | BPF_MAP_TYPE_HASH_OF_MAPS
+                ) {
+                    return Err(abi::EINVAL);
+                }
+                if attr.map_flags & !MASK != 0
+                    || !access_flags_ok(attr.map_flags)
+                    || !numa_ok(&attr)
+                    || attr.max_entries == 0
+                    || attr.key_size != 4
+                    || attr.value_size != 4
+                {
+                    return Err(abi::EINVAL);
+                }
+                if (attr.max_entries as u64) * 8 > MAX_ARRAY_BYTES {
+                    return Err(abi::E2BIG);
+                }
+                let mut slots = Vec::new();
+                slots
+                    .try_reserve_exact(attr.max_entries as usize)
+                    .map_err(|_| abi::ENOMEM)?;
+                slots.resize_with(attr.max_entries as usize, || SpinLock::new(None));
+                inner_meta = Some(InnerMeta::from_map(inner));
+                Storage::ArrayOfMaps(slots)
+            }
             BPF_MAP_TYPE_HASH_OF_MAPS => {
                 const MASK: u32 =
                     BPF_F_NO_PREALLOC | BPF_F_NUMA_NODE | BPF_F_ACCESS_MASK | BPF_F_ZERO_SEED;
                 let inner = inner.ok_or(abi::EINVAL)?;
-                if matches!(inner.attr.map_type, BPF_MAP_TYPE_HASH_OF_MAPS) {
+                if matches!(
+                    inner.attr.map_type,
+                    BPF_MAP_TYPE_ARRAY_OF_MAPS | BPF_MAP_TYPE_HASH_OF_MAPS
+                ) {
                     return Err(abi::EINVAL);
                 }
                 if attr.map_flags & !MASK != 0
@@ -374,8 +422,18 @@ impl BpfMap {
             id: NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed),
             attr,
             inner_meta,
+            btf_id: AtomicU32::new(0),
+            btf_key_type_id: AtomicU32::new(0),
+            btf_value_type_id: AtomicU32::new(0),
             storage,
         }))
+    }
+
+    pub fn set_btf_ids(&self, btf_id: u32, key_type_id: u32, value_type_id: u32) {
+        self.btf_id.store(btf_id, Ordering::Release);
+        self.btf_key_type_id.store(key_type_id, Ordering::Release);
+        self.btf_value_type_id
+            .store(value_type_id, Ordering::Release);
     }
 
     pub fn key_size(&self) -> usize {
@@ -410,47 +468,70 @@ impl BpfMap {
                     .max_by_key(|entry| entry.prefixlen)
                     .map(|entry| entry.value.clone())
             }
-            Storage::HashOfMaps(_) => None,
+            Storage::HashOfMaps(_) | Storage::ArrayOfMaps(_) => None,
         }
     }
 
     pub fn is_map_of_maps(&self) -> bool {
-        matches!(self.storage, Storage::HashOfMaps(_))
+        matches!(
+            self.storage,
+            Storage::HashOfMaps(_) | Storage::ArrayOfMaps(_)
+        )
     }
 
     pub fn lookup_inner(&self, key: &[u8]) -> Option<Arc<BpfMap>> {
         match &self.storage {
             Storage::HashOfMaps(table) => table.lock().get(key).cloned(),
+            Storage::ArrayOfMaps(slots) => {
+                let index = u32::from_le_bytes(key[..4].try_into().ok()?);
+                slots.get(index as usize)?.lock().clone()
+            }
             _ => None,
         }
     }
 
     pub fn update_inner(&self, key: &[u8], inner: Arc<BpfMap>, flags: u64) -> Result<(), Errno> {
-        let Storage::HashOfMaps(table) = &self.storage else {
-            return Err(abi::EINVAL);
-        };
-        if flags > BPF_EXIST {
-            return Err(abi::EINVAL);
-        }
         let Some(meta) = &self.inner_meta else {
             return Err(abi::EINVAL);
         };
         if !meta.matches(&inner) {
             return Err(abi::EINVAL);
         }
-        let mut table = table.lock();
-        let exists = table.contains_key(key);
-        if exists && flags == BPF_NOEXIST {
-            return Err(abi::EEXIST);
+        match &self.storage {
+            Storage::HashOfMaps(table) => {
+                if flags > BPF_EXIST {
+                    return Err(abi::EINVAL);
+                }
+                let mut table = table.lock();
+                let exists = table.contains_key(key);
+                if exists && flags == BPF_NOEXIST {
+                    return Err(abi::EEXIST);
+                }
+                if !exists && flags == BPF_EXIST {
+                    return Err(abi::ENOENT);
+                }
+                if !exists && table.len() >= self.attr.max_entries as usize {
+                    return Err(abi::E2BIG);
+                }
+                table.insert(key.to_vec(), inner);
+                Ok(())
+            }
+            Storage::ArrayOfMaps(slots) => {
+                if (flags & !BPF_F_LOCK) > BPF_EXIST || flags & BPF_F_LOCK != 0 {
+                    return Err(abi::EINVAL);
+                }
+                let index = u32::from_le_bytes(key[..4].try_into().map_err(|_| abi::EINVAL)?);
+                let Some(slot) = slots.get(index as usize) else {
+                    return Err(abi::E2BIG);
+                };
+                if flags == BPF_NOEXIST {
+                    return Err(abi::EEXIST);
+                }
+                *slot.lock() = Some(inner);
+                Ok(())
+            }
+            _ => Err(abi::EINVAL),
         }
-        if !exists && flags == BPF_EXIST {
-            return Err(abi::ENOENT);
-        }
-        if !exists && table.len() >= self.attr.max_entries as usize {
-            return Err(abi::E2BIG);
-        }
-        table.insert(key.to_vec(), inner);
-        Ok(())
     }
 
     /// `map_update_elem`. `value` is exactly `value_size` bytes.
@@ -540,7 +621,7 @@ impl BpfMap {
                 entries.insert(at, entry);
                 Ok(())
             }
-            Storage::HashOfMaps(_) => Err(abi::EINVAL),
+            Storage::HashOfMaps(_) | Storage::ArrayOfMaps(_) => Err(abi::EINVAL),
         }
     }
 
@@ -548,7 +629,7 @@ impl BpfMap {
     pub fn delete(&self, key: &[u8]) -> Result<(), Errno> {
         match &self.storage {
             // array_map_delete_elem(): array elements cannot be removed.
-            Storage::Array(_) => Err(abi::EINVAL),
+            Storage::Array(_) | Storage::ArrayOfMaps(_) => Err(abi::EINVAL),
             Storage::Hash(table) => table.lock().remove(key).map(|_| ()).ok_or(abi::ENOENT),
             Storage::Lpm(entries) => {
                 let (prefixlen, data) = lpm_split(key);
@@ -573,7 +654,7 @@ impl BpfMap {
     /// is absent or not present in the map.
     pub fn next_key(&self, key: Option<&[u8]>) -> Result<Vec<u8>, Errno> {
         match &self.storage {
-            Storage::Array(_) => {
+            Storage::Array(_) | Storage::ArrayOfMaps(_) => {
                 // bpf_array_get_next_key().
                 let index = key
                     .map(|key| u32::from_le_bytes(key[..4].try_into().unwrap()))

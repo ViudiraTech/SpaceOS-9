@@ -41,6 +41,10 @@ pub struct BpfProg {
     pub uid: u32,
     pub gpl_compatible: bool,
     pub verified_insns: u32,
+    pub btf_id: u32,
+    pub attach_btf_id: u32,
+    pub func_info: Vec<u8>,
+    pub line_info: Vec<u8>,
 }
 
 impl BpfProg {

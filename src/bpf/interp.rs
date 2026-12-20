@@ -31,8 +31,9 @@ use super::{
     insn::*,
     map::{BpfMap, Value},
     verifier::{
-        FUNC_GET_CURRENT_CGROUP_ID, FUNC_GET_CURRENT_UID_GID, FUNC_KTIME_GET_NS,
-        FUNC_MAP_DELETE_ELEM, FUNC_MAP_LOOKUP_ELEM, FUNC_MAP_UPDATE_ELEM, FUNC_PROBE_READ_KERNEL,
+        FUNC_GET_CURRENT_CGROUP_ID, FUNC_GET_CURRENT_COMM, FUNC_GET_CURRENT_PID_TGID,
+        FUNC_GET_CURRENT_UID_GID, FUNC_KTIME_GET_NS, FUNC_MAP_DELETE_ELEM, FUNC_MAP_LOOKUP_ELEM,
+        FUNC_MAP_UPDATE_ELEM, FUNC_PROBE_READ_KERNEL, FUNC_PROBE_READ_KERNEL_STR,
         FUNC_SKB_LOAD_BYTES,
     },
 };
@@ -478,7 +479,8 @@ impl Machine<'_, '_> {
                 }
                 Ok(())
             }
-            Loc::Ctx(_) | Loc::BtfObj(..) => Err("write to read-only object"),
+            Loc::Ctx(_) => Err("write to the context"),
+            Loc::BtfObj(..) => Err("write to read-only object"),
             Loc::Value(held, off) => {
                 if !self.held[held as usize].2 {
                     return Err("write to a read-only map");
@@ -551,7 +553,8 @@ impl Machine<'_, '_> {
                 }
                 self.held[held as usize].0.atomic_update(off, size, apply)
             }
-            Loc::Ctx(_) | Loc::BtfObj(..) => return Err("atomic on read-only object"),
+            Loc::Ctx(_) => return Err("atomic on the context"),
+            Loc::BtfObj(..) => return Err("atomic on read-only object"),
         };
         if imm == BPF_CMPXCHG {
             self.set(0, Val::Scalar(old))?;
@@ -578,9 +581,8 @@ impl Machine<'_, '_> {
                 self.held[held as usize].0.read(off, &mut out);
                 Ok(out)
             }
-            Loc::Ctx(_) | Loc::BtfObj(..) => {
-                Err("helper memory argument points to read-only object")
-            }
+            Loc::Ctx(_) => Err("helper memory argument points to the context"),
+            Loc::BtfObj(..) => Err("helper memory argument points to read-only object"),
         }
     }
 
@@ -604,7 +606,8 @@ impl Machine<'_, '_> {
                 self.held[held as usize].0.write(off, bytes);
                 Ok(())
             }
-            Loc::Ctx(_) | Loc::BtfObj(..) => Err("helper writes to read-only object"),
+            Loc::Ctx(_) => Err("helper writes to the context"),
+            Loc::BtfObj(..) => Err("helper writes to read-only object"),
         }
     }
 
@@ -672,7 +675,49 @@ impl Machine<'_, '_> {
                 }
             }
             FUNC_KTIME_GET_NS => Val::Scalar(crate::time::uptime_nanos()),
+            FUNC_GET_CURRENT_PID_TGID => match crate::sched::current() {
+                Some(task) => {
+                    let st = task.stats();
+                    Val::Scalar((st.tgid << 32) | (st.ltid & 0xffff_ffff))
+                }
+                None => errno(abi::EINVAL),
+            },
+            FUNC_GET_CURRENT_COMM => {
+                let dst = self.reg(1)?;
+                let len = scalar(self.reg(2)?)? as u32 as usize;
+                if len == 0 || len > STACK_SIZE {
+                    return Err("invalid get_current_comm length");
+                }
+                let mut buf = alloc::vec![0u8; len];
+                match crate::sched::current() {
+                    Some(task) => {
+                        let comm = task.comm();
+                        let nul = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
+                        let copy = nul.min(len - 1);
+                        buf[..copy].copy_from_slice(&comm[..copy]);
+                        self.write_mem(dst, &buf)?;
+                        Val::Scalar(0)
+                    }
+                    None => {
+                        self.write_mem(dst, &buf)?;
+                        errno(abi::EINVAL)
+                    }
+                }
+            }
             FUNC_GET_CURRENT_CGROUP_ID => Val::Scalar(crate::vfs::cgroup::current_cgroup().id),
+            FUNC_PROBE_READ_KERNEL_STR => {
+                let dst = self.reg(1)?;
+                let len = scalar(self.reg(2)?)? as u32 as usize;
+                if len > STACK_SIZE {
+                    return Err("invalid probe_read_kernel_str length");
+                }
+                if len == 0 {
+                    Val::Scalar(0)
+                } else {
+                    self.write_mem(dst, &alloc::vec![0u8; len])?;
+                    errno(abi::EFAULT)
+                }
+            }
             FUNC_PROBE_READ_KERNEL => {
                 let dst = self.reg(1)?;
                 let len = scalar(self.reg(2)?)? as u32 as usize;

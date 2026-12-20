@@ -16,10 +16,12 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 
 use super::{
+    btf,
     cgroup::{self, BPF_F_ALLOW_MULTI, BPF_F_ALLOW_OVERRIDE, Packet},
     ctx::*,
     insn::{asm::*, *},
     interp::{self, Image},
+    lsm,
     map::*,
     prog::BpfProg,
     verifier::{self, Log},
@@ -209,6 +211,10 @@ fn load(
         uid: 0,
         gpl_compatible: true,
         verified_insns: verified.processed,
+        btf_id: 0,
+        attach_btf_id: 0,
+        func_info: Vec::new(),
+        line_info: Vec::new(),
     }))
 }
 
@@ -931,6 +937,227 @@ fn test_hooks() {
     assert_eq!(rx.receive(8, 0).unwrap().0, b"bpf");
 }
 
+fn test_lsm_and_btf() {
+    use crate::vfs::{self, VfsError};
+    // BTF: vmlinux is ID 1 and passes full type-graph validation.
+    let vmlinux = btf::vmlinux_btf_obj();
+    assert_eq!(vmlinux.id, btf::VMLINUX_BTF_ID);
+    assert!(btf::btf_by_id(btf::VMLINUX_BTF_ID).is_some());
+    assert_eq!(btf::next_btf_id(0), Some(btf::VMLINUX_BTF_ID));
+    let mut log = Log::new(1);
+    assert_eq!(
+        btf::validate_btf_with_log(&vmlinux.raw, &mut log),
+        Ok(vmlinux.type_count)
+    );
+    let mut bad = vmlinux.raw.clone();
+    bad[0] ^= 0xff;
+    let mut bad_log = Log::new(1);
+    assert_eq!(
+        btf::validate_btf_with_log(&bad, &mut bad_log),
+        Err(abi::EINVAL)
+    );
+    assert!(!bad_log.text.is_empty());
+
+    // ARRAY_OF_MAPS: template max_entries enforced unless BPF_F_INNER_MAP is set.
+    let make_attr = |map_type, key_size, value_size, max_entries, map_flags| MapAttr {
+        map_type,
+        key_size,
+        value_size,
+        max_entries,
+        map_flags,
+        numa_node: -1,
+        name: [0; 16],
+    };
+    let arr4 = BpfMap::create(make_attr(BPF_MAP_TYPE_ARRAY, 4, 8, 4, 0)).unwrap();
+    let arr4_b = BpfMap::create(make_attr(BPF_MAP_TYPE_ARRAY, 4, 8, 4, 0)).unwrap();
+    let arr8 = BpfMap::create(make_attr(BPF_MAP_TYPE_ARRAY, 4, 8, 8, 0)).unwrap();
+    let arr_tmpl = BpfMap::create(make_attr(BPF_MAP_TYPE_ARRAY, 4, 8, 4, BPF_F_INNER_MAP)).unwrap();
+    let aom_strict =
+        BpfMap::create_with_inner(make_attr(BPF_MAP_TYPE_ARRAY_OF_MAPS, 4, 4, 2, 0), &arr4)
+            .unwrap();
+    assert_eq!(
+        aom_strict.update_inner(&0u32.to_le_bytes(), arr8.clone(), BPF_ANY),
+        Err(abi::EINVAL)
+    );
+    aom_strict
+        .update_inner(&0u32.to_le_bytes(), arr4_b.clone(), BPF_ANY)
+        .unwrap();
+    assert_eq!(
+        aom_strict.lookup_inner(&0u32.to_le_bytes()).unwrap().id,
+        arr4_b.id
+    );
+    assert_eq!(aom_strict.delete(&0u32.to_le_bytes()), Err(abi::EINVAL));
+    assert_eq!(aom_strict.next_key(None), Ok(0u32.to_le_bytes().to_vec()));
+    assert_eq!(
+        aom_strict.next_key(Some(&0u32.to_le_bytes())),
+        Ok(1u32.to_le_bytes().to_vec())
+    );
+    let aom_flex =
+        BpfMap::create_with_inner(make_attr(BPF_MAP_TYPE_ARRAY_OF_MAPS, 4, 4, 2, 0), &arr_tmpl)
+            .unwrap();
+    aom_flex
+        .update_inner(&0u32.to_le_bytes(), arr8, BPF_ANY)
+        .unwrap();
+    assert_eq!(
+        BpfMap::create_with_inner(make_attr(BPF_MAP_TYPE_ARRAY_OF_MAPS, 4, 4, 2, 0), &aom_flex,)
+            .err(),
+        Some(abi::EINVAL),
+        "nested map-of-maps must be rejected"
+    );
+
+    // HASH_OF_MAPS: dummy template without BPF_F_INNER_MAP accepts varying max_entries.
+    let h_tmpl = BpfMap::create(make_attr(BPF_MAP_TYPE_HASH, 4, 8, 128, 0)).unwrap();
+    let h_real = BpfMap::create(make_attr(BPF_MAP_TYPE_HASH, 4, 8, 8, 0)).unwrap();
+    h_real
+        .update(&7u32.to_le_bytes(), &0x1234_5678u64.to_le_bytes(), BPF_ANY)
+        .unwrap();
+    let hom = BpfMap::create_with_inner(make_attr(BPF_MAP_TYPE_HASH_OF_MAPS, 4, 4, 4, 0), &h_tmpl)
+        .unwrap();
+    hom.update_inner(&1u32.to_le_bytes(), h_real, BPF_ANY)
+        .unwrap();
+    let out_map = new_map(BPF_MAP_TYPE_ARRAY, 4, 8, 4, 0).unwrap();
+
+    // LSM file_open: probe_read_kernel(file->f_inode->i_sb->s_magic),
+    // outer->inner map lookup, cgroup id, pid_tgid, comm, probe_read_kernel_str.
+    let mut insns = Vec::new();
+    // [fp-8]=inode, [fp-16]=sb, [fp-24]=s_magic
+    insns.push(ldx_mem(BPF_DW, R3, R1, 0));
+    insns.push(mov64_reg(R1, R10));
+    insns.push(alu64_imm(BPF_ADD, R1, -8));
+    insns.push(mov64_imm(R2, 8));
+    insns.push(call(verifier::FUNC_PROBE_READ_KERNEL));
+    insns.push(ldx_mem(BPF_DW, R3, R10, -8));
+    insns.push(mov64_reg(R1, R10));
+    insns.push(alu64_imm(BPF_ADD, R1, -16));
+    insns.push(mov64_imm(R2, 8));
+    insns.push(call(verifier::FUNC_PROBE_READ_KERNEL));
+    insns.push(ldx_mem(BPF_DW, R3, R10, -16));
+    insns.push(mov64_reg(R1, R10));
+    insns.push(alu64_imm(BPF_ADD, R1, -24));
+    insns.push(mov64_imm(R2, 8));
+    insns.push(call(verifier::FUNC_PROBE_READ_KERNEL));
+    // out[0] = s_magic
+    insns.push(st_mem(BPF_W, R10, -28, 0));
+    insns.extend_from_slice(&ld_map_fd(R1, 0));
+    insns.push(mov64_reg(R2, R10));
+    insns.push(alu64_imm(BPF_ADD, R2, -28));
+    insns.push(call(verifier::FUNC_MAP_LOOKUP_ELEM));
+    insns.push(jmp_imm(BPF_JEQ, R0, 0, 2));
+    insns.push(ldx_mem(BPF_DW, R1, R10, -24));
+    insns.push(stx_mem(BPF_DW, R0, R1, 0));
+    // outer[1] -> inner[7] -> out[1]
+    insns.push(st_mem(BPF_W, R10, -28, 1));
+    insns.extend_from_slice(&ld_map_fd(R1, 1));
+    insns.push(mov64_reg(R2, R10));
+    insns.push(alu64_imm(BPF_ADD, R2, -28));
+    insns.push(call(verifier::FUNC_MAP_LOOKUP_ELEM));
+    insns.push(jmp_imm(BPF_JEQ, R0, 0, 15));
+    insns.push(st_mem(BPF_W, R10, -32, 7));
+    insns.push(mov64_reg(R1, R0));
+    insns.push(mov64_reg(R2, R10));
+    insns.push(alu64_imm(BPF_ADD, R2, -32));
+    insns.push(call(verifier::FUNC_MAP_LOOKUP_ELEM));
+    insns.push(jmp_imm(BPF_JEQ, R0, 0, 9));
+    insns.push(ldx_mem(BPF_DW, R6, R0, 0));
+    insns.push(st_mem(BPF_W, R10, -28, 1));
+    insns.extend_from_slice(&ld_map_fd(R1, 0));
+    insns.push(mov64_reg(R2, R10));
+    insns.push(alu64_imm(BPF_ADD, R2, -28));
+    insns.push(call(verifier::FUNC_MAP_LOOKUP_ELEM));
+    insns.push(jmp_imm(BPF_JEQ, R0, 0, 1));
+    insns.push(stx_mem(BPF_DW, R0, R6, 0));
+    // Helpers: cgroup id, pid_tgid, comm, probe_read_kernel_str (-EFAULT)
+    insns.push(call(verifier::FUNC_GET_CURRENT_CGROUP_ID));
+    insns.push(mov64_reg(R6, R0));
+    insns.push(st_mem(BPF_W, R10, -28, 2));
+    insns.extend_from_slice(&ld_map_fd(R1, 0));
+    insns.push(mov64_reg(R2, R10));
+    insns.push(alu64_imm(BPF_ADD, R2, -28));
+    insns.push(call(verifier::FUNC_MAP_LOOKUP_ELEM));
+    insns.push(jmp_imm(BPF_JEQ, R0, 0, 1));
+    insns.push(stx_mem(BPF_DW, R0, R6, 0));
+    insns.push(call(verifier::FUNC_GET_CURRENT_PID_TGID));
+    insns.push(mov64_reg(R1, R10));
+    insns.push(alu64_imm(BPF_ADD, R1, -48));
+    insns.push(mov64_imm(R2, 16));
+    insns.push(call(verifier::FUNC_GET_CURRENT_COMM));
+    insns.push(mov64_reg(R1, R10));
+    insns.push(alu64_imm(BPF_ADD, R1, -64));
+    insns.push(mov64_imm(R2, 16));
+    insns.push(mov64_imm(R3, 0));
+    insns.push(call(verifier::FUNC_PROBE_READ_KERNEL_STR));
+    insns.push(mov64_reg(R6, R0));
+    insns.push(st_mem(BPF_W, R10, -28, 3));
+    insns.extend_from_slice(&ld_map_fd(R1, 0));
+    insns.push(mov64_reg(R2, R10));
+    insns.push(alu64_imm(BPF_ADD, R2, -28));
+    insns.push(call(verifier::FUNC_MAP_LOOKUP_ELEM));
+    insns.push(jmp_imm(BPF_JEQ, R0, 0, 1));
+    insns.push(stx_mem(BPF_DW, R0, R6, 0));
+    insns.push(mov64_imm(R0, 0));
+    insns.push(exit());
+
+    let p_obs = load(
+        &insns,
+        BPF_PROG_TYPE_LSM,
+        BPF_LSM_MAC,
+        &[out_map.clone(), hom],
+    )
+    .unwrap();
+    let p_eperm = load(
+        &[mov64_imm(R0, -abi::EPERM as i32), exit()],
+        BPF_PROG_TYPE_LSM,
+        BPF_LSM_MAC,
+        &[],
+    )
+    .unwrap();
+    let p_eacces = load(
+        &[mov64_imm(R0, -abi::EACCES as i32), exit()],
+        BPF_PROG_TYPE_LSM,
+        BPF_LSM_MAC,
+        &[],
+    )
+    .unwrap();
+
+    let link = lsm::attach_file_open(p_obs.clone());
+    assert_eq!(lsm::link_by_id(link.id).unwrap().id, link.id);
+    assert_eq!(lsm::next_link_id(0), Some(link.id));
+    vfs::open_abs("/dev/null", abi::O_RDONLY, 0).unwrap();
+    let read_slot = |idx: u32| out_map.lookup(&idx.to_le_bytes()).unwrap().load(0, 8);
+    assert_ne!(read_slot(0), 0, "lsm/file_open must observe s_magic");
+    assert_eq!(read_slot(1), 0x1234_5678);
+    assert_eq!(read_slot(2), cgfs::current_cgroup().id);
+    assert_eq!(read_slot(3) as i64, -abi::EFAULT);
+
+    assert_eq!(
+        link.update(p_eperm.clone(), Some(&p_eacces)),
+        Err(abi::EPERM)
+    );
+    link.update(p_eperm.clone(), Some(&p_obs)).unwrap();
+    assert!(matches!(
+        vfs::open_abs("/dev/null", abi::O_RDONLY, 0),
+        Err(VfsError::NotPermitted)
+    ));
+    link.update(p_eacces, None).unwrap();
+    assert!(matches!(
+        vfs::open_abs("/dev/null", abi::O_RDONLY, 0),
+        Err(VfsError::PermissionDenied)
+    ));
+    link.detach().unwrap();
+    assert_eq!(link.detach(), Err(abi::ENOENT));
+    vfs::open_abs("/dev/null", abi::O_RDONLY, 0).unwrap();
+
+    // Dropping the last link handle detaches automatically.
+    {
+        let _scoped = lsm::attach_file_open(p_eperm);
+        assert!(matches!(
+            vfs::open_abs("/dev/null", abi::O_RDONLY, 0),
+            Err(VfsError::NotPermitted)
+        ));
+    }
+    vfs::open_abs("/dev/null", abi::O_RDONLY, 0).unwrap();
+}
+
 pub fn run() {
     test_array();
     test_hash();
@@ -941,5 +1168,6 @@ pub fn run() {
     test_interpreter_checks();
     test_cgroup_attach();
     test_hooks();
-    crate::kinfo!("bpf: self-test passed (maps, verifier, interpreter, cgroup attach)");
+    test_lsm_and_btf();
+    crate::kinfo!("bpf: self-test passed (maps, verifier, interpreter, cgroup attach, lsm/btf)");
 }
