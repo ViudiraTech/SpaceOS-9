@@ -788,7 +788,13 @@ static pid_t start_unit(struct unit *unit) {
         journal_log(LOG_ERR, unit->name, "%s.service has no ExecStart command.", unit->name);
         return -1;
     }
-    print_unit_status("        ", "Starting", unit, "...");
+    /* Like systemd's job_perform_on_unit(): "Starting..." is only shown for
+     * a start job that outlives the call, i.e. a unit with an activating
+     * phase (a oneshot here). A simple/exec service goes straight from
+     * inactive to active and only gets "Started". */
+    if (unit->type == TYPE_ONESHOT) {
+        print_unit_status("        ", "Starting", unit, "...");
+    }
     if (create_runtime_directories(unit) < 0) {
         unit->failed = 1;
         unit->started = 1;
