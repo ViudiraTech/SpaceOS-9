@@ -187,7 +187,8 @@ impl CpuQueue {
     }
     fn account(&mut self) -> bool {
         let now = time::uptime_micros();
-        let elapsed = now.saturating_sub(self.clock_us).saturating_mul(1000);
+        let elapsed_us = now.saturating_sub(self.clock_us);
+        let elapsed = elapsed_us.saturating_mul(1000);
         self.clock_us = now;
         let busy = self.fair_current().is_some();
         let _ = self.cpu_util.update(now, eevdf::NICE_0_WEIGHT, busy, busy);
@@ -199,14 +200,16 @@ impl CpuQueue {
                 eevdf::RunQueue::account(node, elapsed);
                 delta = node.pelt.update(now, node.weight, true, true);
                 let mut task = node.value.lock();
+                let is_user = task.address_space.is_some();
                 task.runtime_ns = task.runtime_ns.saturating_add(elapsed);
-                if task.address_space.is_some() {
+                if is_user {
                     task.user_ns = task.user_ns.saturating_add(elapsed);
                     USER_NS[self.cpu].fetch_add(elapsed, Ordering::Relaxed);
                 } else {
                     task.system_ns = task.system_ns.saturating_add(elapsed);
                     SYSTEM_NS[self.cpu].fetch_add(elapsed, Ordering::Relaxed);
                 }
+                crate::vfs::cgroup::account_cpu_usage(&task.cgroup, elapsed_us, is_user);
             }
             if node.weight == 0 {
                 IDLE_NS[self.cpu].fetch_add(elapsed, Ordering::Relaxed);

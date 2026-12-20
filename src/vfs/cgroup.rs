@@ -62,6 +62,8 @@ pub struct CgroupNode {
     cpu_quota_us: SpinLock<Option<u64>>,
     cpu_period_us: AtomicU64,
     cpu_usage_us: AtomicU64,
+    cpu_user_us: AtomicU64,
+    cpu_system_us: AtomicU64,
     window_start_us: AtomicU64,
     window_usage_us: AtomicU64,
     nr_throttled: AtomicU64,
@@ -126,6 +128,8 @@ impl CgroupNode {
             cpu_quota_us: SpinLock::new(None),
             cpu_period_us: AtomicU64::new(DEFAULT_CPU_PERIOD_US),
             cpu_usage_us: AtomicU64::new(0),
+            cpu_user_us: AtomicU64::new(0),
+            cpu_system_us: AtomicU64::new(0),
             window_start_us: AtomicU64::new(0),
             window_usage_us: AtomicU64::new(0),
             nr_throttled: AtomicU64::new(0),
@@ -643,11 +647,30 @@ pub fn uncharge_memory(cg: &Arc<CgroupNode>, bytes: u64) {
     }
 }
 
+/// Charge `delta_us` of CPU execution time to `cg` and its ancestors without
+/// allocating or acquiring cgroup locks, for timer-interrupt accounting.
+pub fn account_cpu_usage(cg: &Arc<CgroupNode>, delta_us: u64, is_user: bool) {
+    if delta_us == 0 {
+        return;
+    }
+    let mut cur = Some(cg.clone());
+    while let Some(node) = cur {
+        node.cpu_usage_us.fetch_add(delta_us, Ordering::Relaxed);
+        if is_user {
+            node.cpu_user_us.fetch_add(delta_us, Ordering::Relaxed);
+        } else {
+            node.cpu_system_us.fetch_add(delta_us, Ordering::Relaxed);
+        }
+        cur = node.parent();
+    }
+}
+
 /// Charge `delta_us` of CPU execution time at timestamp `now_us` across `cg`
 /// and all ancestors, updating quota window accounting and throttle counters.
 pub fn account_cpu_time(cg: &Arc<CgroupNode>, delta_us: u64, now_us: u64) {
     for node in ancestors(cg) {
         node.cpu_usage_us.fetch_add(delta_us, Ordering::Relaxed);
+        node.cpu_user_us.fetch_add(delta_us, Ordering::Relaxed);
         let period = node.cpu_period_us.load(Ordering::Acquire).max(1);
         let start = node.window_start_us.load(Ordering::Acquire);
 
@@ -757,7 +780,9 @@ impl ControlFile {
         ("cgroup.stat", ControlFile::Stat, 0),
         ("cpu.weight", ControlFile::CpuWeight, CTRL_CPU),
         ("cpu.max", ControlFile::CpuMax, CTRL_CPU),
-        ("cpu.stat", ControlFile::CpuStat, CTRL_CPU),
+        // Linux keeps cpu.stat in cgroup_base_files with CFTYPE_NOT_ON_ROOT so
+        // usage accounting is readable even when +cpu is not delegated.
+        ("cpu.stat", ControlFile::CpuStat, 0),
         ("memory.max", ControlFile::MemoryMax, CTRL_MEMORY),
         ("memory.current", ControlFile::MemoryCurrent, CTRL_MEMORY),
         ("memory.peak", ControlFile::MemoryPeak, CTRL_MEMORY),
@@ -865,12 +890,21 @@ impl CgroupFileInode {
             }
             ControlFile::CpuStat => {
                 let usage = self.node.cpu_usage_us();
-                let nr = self.node.nr_throttled();
-                let throttled = self.node.throttled_usec();
-                format!(
-                    "usage_usec {}\nuser_usec {}\nsystem_usec 0\nnr_throttled {}\nthrottled_usec {}\n",
-                    usage, usage, nr, throttled
-                )
+                let user = self.node.cpu_user_us.load(Ordering::Acquire);
+                let system = self.node.cpu_system_us.load(Ordering::Acquire);
+                let mut out = format!(
+                    "usage_usec {}\nuser_usec {}\nsystem_usec {}\n",
+                    usage, user, system
+                );
+                if (self.node.available_controllers() & CTRL_CPU) != 0 {
+                    let nr = self.node.nr_throttled();
+                    let throttled = self.node.throttled_usec();
+                    out.push_str(&format!(
+                        "nr_throttled {}\nthrottled_usec {}\n",
+                        nr, throttled
+                    ));
+                }
+                out
             }
             ControlFile::MemoryMax => match self.node.memory_max() {
                 Some(m) => format!("{}\n", m),
@@ -1050,7 +1084,9 @@ impl Inode for CgroupDirInode {
             return Ok(CgroupDirInode::new(child));
         }
         let avail = self.node.available_controllers();
-        if let Some(file) = ControlFile::from_name(name, avail) {
+        if let Some(file) = ControlFile::from_name(name, avail)
+            && !(file == ControlFile::CpuStat && self.node.is_root())
+        {
             return Ok(Arc::new(CgroupFileInode {
                 node: self.node.clone(),
                 file,
@@ -1075,7 +1111,11 @@ impl Inode for CgroupDirInode {
         });
 
         let avail = self.node.available_controllers();
+        let is_root = self.node.is_root();
         for &(name, file, req) in ControlFile::ALL {
+            if file == ControlFile::CpuStat && is_root {
+                continue;
+            }
             if req == 0 || (avail & req) != 0 {
                 entries.push(DirEntry {
                     ino: dir_ino.saturating_add(file.ino_offset()),
@@ -1370,7 +1410,12 @@ pub fn self_test() {
     // Next period unthrottles automatically.
     assert!(!is_cpu_throttled(&grand_node, 1_106_000));
 
-    // 6. Clean up leaf & parent via rmdir and restore root subtree_control.
+    // 6. Verify cpu.stat is absent on root and populated on non-root nodes.
+    assert_eq!(root_dir.lookup("cpu.stat").err(), Some(VfsError::NotFound));
+    let cpu_stat = grand_dir.lookup("cpu.stat").expect("grand cpu.stat");
+    assert!(read_text(&cpu_stat).contains("usage_usec 11000\n"));
+
+    // 7. Clean up leaf & parent via rmdir and restore root subtree_control.
     drop(grand_dir);
     child_dir.rmdir("leaf").expect("rmdir leaf");
     drop(child_dir);
