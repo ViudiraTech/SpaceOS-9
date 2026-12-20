@@ -41,7 +41,7 @@ impl PseudoFs {
             .lock()
             .get_or_insert_with(|| {
                 let root = Directory::new(0o755, false);
-                let _ = root.insert("lsm", Attribute::text("capability"));
+                let _ = root.insert("lsm", Attribute::text("capability,bpf"));
                 root
             })
             .clone();

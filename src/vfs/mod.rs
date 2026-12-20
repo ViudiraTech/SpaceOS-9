@@ -1319,6 +1319,14 @@ fn open_inode_inner(
         }
         device_permission(meta.kind, meta.rdev, access)?;
     }
+    if !path_op && crate::bpf::lsm::hooks_enabled() {
+        let magic = find_mount(&final_path)
+            .ok()
+            .and_then(|(m, _)| m.fs.statfs().ok())
+            .map(|s| s.magic)
+            .unwrap_or(0);
+        crate::bpf::lsm::file_open(magic)?;
+    }
     // A filesystem-stored special file opens the driver owning its rdev
     // (Linux chrdev_open/blkdev_open); MS_NODEV mounts refuse device access.
     let inode = if !path_op && inode.device_special() {

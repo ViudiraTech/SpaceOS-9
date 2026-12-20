@@ -165,6 +165,15 @@ fn init_empty() {
         .unwrap()
         .insert_node("security", Directory::new(0o755, false))
         .unwrap();
+    let btf_dir = Directory::new(0o755, false);
+    let _ = btf_dir.insert(
+        "vmlinux",
+        Attribute::new(0o444, || Ok(crate::bpf::btf::vmlinux_btf())),
+    );
+    sys.lookup("kernel")
+        .unwrap()
+        .insert_node("btf", btf_dir)
+        .unwrap();
     sys.lookup("kernel")
         .unwrap()
         .insert_node(

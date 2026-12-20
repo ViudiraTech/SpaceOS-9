@@ -36,7 +36,10 @@ use core::fmt::Write;
 
 use super::{
     alu,
-    ctx::{self, BPF_CGROUP_INET_EGRESS, BPF_PROG_TYPE_CGROUP_DEVICE, BPF_PROG_TYPE_CGROUP_SKB},
+    ctx::{
+        self, BPF_CGROUP_INET_EGRESS, BPF_OBJ_FILE, BPF_OBJ_INODE, BPF_OBJ_SUPER_BLOCK,
+        BPF_PROG_TYPE_CGROUP_DEVICE, BPF_PROG_TYPE_CGROUP_SKB, BPF_PROG_TYPE_LSM,
+    },
     insn::*,
     map::{BpfMap, Errno},
 };
@@ -55,6 +58,8 @@ pub const FUNC_MAP_DELETE_ELEM: i32 = 3;
 pub const FUNC_KTIME_GET_NS: i32 = 5;
 pub const FUNC_GET_CURRENT_UID_GID: i32 = 15;
 pub const FUNC_SKB_LOAD_BYTES: i32 = 26;
+pub const FUNC_GET_CURRENT_CGROUP_ID: i32 = 80;
+pub const FUNC_PROBE_READ_KERNEL: i32 = 113;
 
 fn helper_name(id: i32) -> Option<&'static str> {
     Some(match id {
@@ -64,6 +69,8 @@ fn helper_name(id: i32) -> Option<&'static str> {
         FUNC_KTIME_GET_NS => "bpf_ktime_get_ns",
         FUNC_GET_CURRENT_UID_GID => "bpf_get_current_uid_gid",
         FUNC_SKB_LOAD_BYTES => "bpf_skb_load_bytes",
+        FUNC_GET_CURRENT_CGROUP_ID => "bpf_get_current_cgroup_id",
+        FUNC_PROBE_READ_KERNEL => "bpf_probe_read_kernel",
         _ => return None,
     })
 }
@@ -75,8 +82,10 @@ fn helper_allowed(prog_type: u32, id: i32) -> bool {
         | FUNC_MAP_UPDATE_ELEM
         | FUNC_MAP_DELETE_ELEM
         | FUNC_KTIME_GET_NS
-        | FUNC_GET_CURRENT_UID_GID => true,
+        | FUNC_GET_CURRENT_UID_GID
+        | FUNC_GET_CURRENT_CGROUP_ID => true,
         FUNC_SKB_LOAD_BYTES => prog_type == BPF_PROG_TYPE_CGROUP_SKB,
+        FUNC_PROBE_READ_KERNEL => prog_type == BPF_PROG_TYPE_LSM,
         _ => false,
     }
 }
@@ -128,6 +137,7 @@ enum Reg {
     },
     MapValue {
         map: u16,
+        inner: bool,
         lo: i64,
         hi: i64,
     },
@@ -135,12 +145,26 @@ enum Reg {
     /// of the same result together (0: no other copy is tracked).
     MapValueOrNull {
         map: u16,
+        inner: bool,
         lo: i64,
         hi: i64,
         id: u32,
     },
     MapPtr {
         map: u16,
+    },
+    /// Inner map pointer returned by looking up a `HASH_OF_MAPS`.
+    InnerMapPtr {
+        outer: u16,
+    },
+    InnerMapPtrOrNull {
+        outer: u16,
+        id: u32,
+    },
+    /// Safe typed pointer to a synthetic kernel object in `lsm/file_open`.
+    BtfPtr {
+        kind: u8,
+        off: i64,
     },
     /// Two paths joined with incompatible types; any use is refused.
     Mixed,
@@ -179,7 +203,9 @@ impl Reg {
             Reg::Stack { .. } => "fp",
             Reg::MapValue { .. } => "map_value",
             Reg::MapValueOrNull { .. } => "map_value_or_null",
-            Reg::MapPtr { .. } => "map_ptr",
+            Reg::MapPtr { .. } | Reg::InnerMapPtr { .. } => "map_ptr",
+            Reg::InnerMapPtrOrNull { .. } => "map_ptr_or_null",
+            Reg::BtfPtr { .. } => "ptr_",
             Reg::Mixed => "mixed",
         }
     }
@@ -207,42 +233,49 @@ impl Reg {
             (
                 MapValue {
                     map: m,
+                    inner: im,
                     lo: a,
                     hi: b,
                 },
                 MapValue {
                     map: n,
+                    inner: jn,
                     lo: c,
                     hi: d,
                 },
-            ) if m == n => MapValue {
+            ) if m == n && im == jn => MapValue {
                 map: m,
+                inner: im,
                 lo: a.min(c),
                 hi: b.max(d),
             },
             (
                 MapValueOrNull {
                     map: m,
+                    inner: im,
                     lo: a,
                     hi: b,
                     id: i,
                 },
                 MapValueOrNull {
                     map: n,
+                    inner: jn,
                     lo: c,
                     hi: d,
                     id: j,
                 },
-            ) if m == n => MapValueOrNull {
+            ) if m == n && im == jn => MapValueOrNull {
                 map: m,
+                inner: im,
                 lo: a.min(c),
                 hi: b.max(d),
                 id: if i == j { i } else { 0 },
             },
             (
-                MapValue { map, lo, hi },
+                MapValue { map, inner, lo, hi },
                 MapValueOrNull {
                     map: n,
+                    inner: jn,
                     lo: c,
                     hi: d,
                     ..
@@ -251,27 +284,67 @@ impl Reg {
             | (
                 MapValueOrNull {
                     map: n,
+                    inner: jn,
                     lo: c,
                     hi: d,
                     ..
                 },
-                MapValue { map, lo, hi },
-            ) if map == n => MapValueOrNull {
+                MapValue { map, inner, lo, hi },
+            ) if map == n && inner == jn => MapValueOrNull {
                 map,
+                inner,
                 lo: lo.min(c),
                 hi: hi.max(d),
                 id: 0,
             },
             (MapValueOrNull { .. }, z) | (z, MapValueOrNull { .. }) if z == zero => {
-                if let MapValueOrNull { map, lo, hi, .. } = if self == zero { other } else { self }
+                if let MapValueOrNull {
+                    map, inner, lo, hi, ..
+                } = if self == zero { other } else { self }
                 {
-                    MapValueOrNull { map, lo, hi, id: 0 }
+                    MapValueOrNull {
+                        map,
+                        inner,
+                        lo,
+                        hi,
+                        id: 0,
+                    }
                 } else {
                     Mixed
                 }
             }
-            (MapValue { map, lo, hi }, z) | (z, MapValue { map, lo, hi }) if z == zero => {
-                MapValueOrNull { map, lo, hi, id: 0 }
+            (MapValue { map, inner, lo, hi }, z) | (z, MapValue { map, inner, lo, hi })
+                if z == zero =>
+            {
+                MapValueOrNull {
+                    map,
+                    inner,
+                    lo,
+                    hi,
+                    id: 0,
+                }
+            }
+            (InnerMapPtrOrNull { outer: a, id: i }, InnerMapPtrOrNull { outer: b, id: j })
+                if a == b =>
+            {
+                InnerMapPtrOrNull {
+                    outer: a,
+                    id: if i == j { i } else { 0 },
+                }
+            }
+            (InnerMapPtr { outer: a }, InnerMapPtrOrNull { outer: b, .. })
+            | (InnerMapPtrOrNull { outer: b, .. }, InnerMapPtr { outer: a })
+                if a == b =>
+            {
+                InnerMapPtrOrNull { outer: a, id: 0 }
+            }
+            (InnerMapPtrOrNull { outer, .. }, z)
+            | (z, InnerMapPtrOrNull { outer, .. })
+            | (InnerMapPtr { outer }, z)
+            | (z, InnerMapPtr { outer })
+                if z == zero =>
+            {
+                InnerMapPtrOrNull { outer, id: 0 }
             }
             _ => Mixed,
         }
@@ -348,21 +421,28 @@ impl State {
 
     /// Replace every copy of map lookup result `id` after its null check.
     fn resolve_null(&mut self, id: u32, null: bool) {
-        let fix = |reg: &mut Reg| {
-            if let Reg::MapValueOrNull {
+        let fix = |reg: &mut Reg| match *reg {
+            Reg::MapValueOrNull {
                 map,
+                inner,
                 lo,
                 hi,
                 id: other,
-            } = *reg
-                && other == id
-            {
+            } if other == id => {
                 *reg = if null {
                     Reg::constant(0)
                 } else {
-                    Reg::MapValue { map, lo, hi }
+                    Reg::MapValue { map, inner, lo, hi }
                 };
             }
+            Reg::InnerMapPtrOrNull { outer, id: other } if other == id => {
+                *reg = if null {
+                    Reg::constant(0)
+                } else {
+                    Reg::InnerMapPtr { outer }
+                };
+            }
+            _ => {}
         };
         for reg in self.regs.iter_mut() {
             fix(reg);
@@ -1081,12 +1161,22 @@ impl Verifier<'_> {
                 let (lo, hi) = shift(lo, hi).ok_or_else(|| out_of_bounds(self))?;
                 Reg::Stack { lo, hi }
             }
-            Reg::MapValue { map, lo, hi } => {
+            Reg::MapValue { map, inner, lo, hi } => {
                 let (lo, hi) = shift(lo, hi).ok_or_else(|| out_of_bounds(self))?;
-                Reg::MapValue { map, lo, hi }
+                Reg::MapValue { map, inner, lo, hi }
+            }
+            Reg::BtfPtr { kind, off } if slo == shi => {
+                let next = off.checked_add(dlo).ok_or_else(|| out_of_bounds(self))?;
+                if !(0..=8).contains(&next) {
+                    return Err(out_of_bounds(self));
+                }
+                Reg::BtfPtr { kind, off: next }
             }
             other => {
-                let what = if matches!(other, Reg::MapValueOrNull { .. }) {
+                let what = if matches!(
+                    other,
+                    Reg::MapValueOrNull { .. } | Reg::InnerMapPtrOrNull { .. }
+                ) {
                     ", null-check it first"
                 } else {
                     ""
@@ -1238,10 +1328,45 @@ impl Verifier<'_> {
                         format_args!("invalid bpf_context access off={} size={}\n", off, size),
                     ));
                 }
+                if self.prog_type == BPF_PROG_TYPE_LSM && off == 0 && size == 8 {
+                    return Ok(Reg::BtfPtr {
+                        kind: BPF_OBJ_FILE,
+                        off: 0,
+                    });
+                }
                 Ok(width_unknown(size))
             }
-            Reg::MapValue { map, lo, hi } => {
-                let value_size = self.maps[map as usize].attr.value_size as i64;
+            Reg::BtfPtr {
+                kind,
+                off: base_off,
+            } => {
+                if write.is_some() || atomic {
+                    return Err(self.reject(
+                        abi::EACCES,
+                        format_args!("cannot write into kernel BTF object\n"),
+                    ));
+                }
+                let at = base_off + off;
+                match (kind, at, size) {
+                    (BPF_OBJ_FILE, 0, 8) => Ok(Reg::BtfPtr {
+                        kind: BPF_OBJ_INODE,
+                        off: 0,
+                    }),
+                    (BPF_OBJ_INODE, 0, 8) => Ok(Reg::BtfPtr {
+                        kind: BPF_OBJ_SUPER_BLOCK,
+                        off: 0,
+                    }),
+                    (BPF_OBJ_SUPER_BLOCK, 0..=7, sz) if at + sz as i64 <= 8 => {
+                        Ok(width_unknown(sz))
+                    }
+                    _ => Err(self.reject(
+                        abi::EACCES,
+                        format_args!("invalid bpf_btf_ptr access off={} size={}\n", at, size),
+                    )),
+                }
+            }
+            Reg::MapValue { map, inner, lo, hi } => {
+                let (value_size, can_read, can_write) = self.map_value_info(map, inner);
                 let (start, end) = (lo + off, hi + off + size as i64);
                 if start < 0 || end > value_size {
                     return Err(self.reject(
@@ -1258,8 +1383,7 @@ impl Verifier<'_> {
                         format_args!("misaligned value access off {}+{} size {}\n", lo, off, size),
                     ));
                 }
-                let map_ref = &self.maps[map as usize];
-                if write.is_some() && !map_ref.prog_can_write() {
+                if write.is_some() && !can_write {
                     return Err(self.reject(
                         abi::EACCES,
                         format_args!(
@@ -1268,7 +1392,7 @@ impl Verifier<'_> {
                         ),
                     ));
                 }
-                if (write.is_none() || atomic) && !map_ref.prog_can_read() {
+                if (write.is_none() || atomic) && !can_read {
                     return Err(self.reject(
                         abi::EACCES,
                         format_args!(
@@ -1444,6 +1568,7 @@ impl Verifier<'_> {
                 let off = next.imm as u32 as i64;
                 Reg::MapValue {
                     map: insn.imm as u16,
+                    inner: false,
                     lo: off,
                     hi: off,
                 }
@@ -1486,6 +1611,9 @@ impl Verifier<'_> {
                 ),
             ));
         };
+        if self.prog_type == BPF_PROG_TYPE_LSM {
+            return Ok(());
+        }
         let (min, max) = retval_range(self.prog_type, self.expected_attach_type);
         if lo < min || hi > max {
             vlog!(self.log, "At program exit the register R0 has");
@@ -1575,7 +1703,14 @@ impl Verifier<'_> {
             if !is32 && matches!(opcode, BPF_JEQ | BPF_JNE) && null_test(other) {
                 let mut taken = state.clone();
                 let mut fall = state;
-                if let Reg::MapValueOrNull { map, lo, hi, id } = pointer {
+                if let Reg::MapValueOrNull {
+                    map,
+                    inner,
+                    lo,
+                    hi,
+                    id,
+                } = pointer
+                {
                     let reg = if dst.is_pointer() { insn.dst } else { insn.src } as usize;
                     // On the "== 0" side the result is NULL, on the other
                     // side it is a valid value pointer.
@@ -1589,7 +1724,22 @@ impl Verifier<'_> {
                         value_side.resolve_null(id, false);
                     }
                     null_side.regs[reg] = Reg::constant(0);
-                    value_side.regs[reg] = Reg::MapValue { map, lo, hi };
+                    value_side.regs[reg] = Reg::MapValue { map, inner, lo, hi };
+                    return Ok((Some(taken), Some(fall)));
+                }
+                if let Reg::InnerMapPtrOrNull { outer, id } = pointer {
+                    let reg = if dst.is_pointer() { insn.dst } else { insn.src } as usize;
+                    let (null_side, value_side) = if opcode == BPF_JEQ {
+                        (&mut taken, &mut fall)
+                    } else {
+                        (&mut fall, &mut taken)
+                    };
+                    if id != 0 {
+                        null_side.resolve_null(id, true);
+                        value_side.resolve_null(id, false);
+                    }
+                    null_side.regs[reg] = Reg::constant(0);
+                    value_side.regs[reg] = Reg::InnerMapPtr { outer };
                     return Ok((Some(taken), Some(fall)));
                 }
                 // Any other pointer is never NULL.
@@ -1719,30 +1869,125 @@ impl Verifier<'_> {
         }
         let ret = match id {
             FUNC_MAP_LOOKUP_ELEM | FUNC_MAP_UPDATE_ELEM | FUNC_MAP_DELETE_ELEM => {
-                let map = self.arg_map(state, 1)?;
-                let map_ref = self.maps[map as usize].clone();
-                if id != FUNC_MAP_LOOKUP_ELEM && !map_ref.prog_can_write() {
-                    return Err(
-                        self.reject(abi::EACCES, format_args!("write into map forbidden\n"))
-                    );
+                match self.read_reg(state, 1)? {
+                    Reg::MapPtr { map } => {
+                        let map_ref = self.maps[map as usize].clone();
+                        if id != FUNC_MAP_LOOKUP_ELEM
+                            && (map_ref.is_map_of_maps() || !map_ref.prog_can_write())
+                        {
+                            return Err(self
+                                .reject(abi::EACCES, format_args!("write into map forbidden\n")));
+                        }
+                        self.arg_mem(state, 2, map_ref.key_size(), false)?;
+                        if id == FUNC_MAP_UPDATE_ELEM {
+                            self.arg_mem(state, 3, map_ref.value_size(), false)?;
+                            self.arg_scalar(state, 4)?;
+                        }
+                        if id == FUNC_MAP_LOOKUP_ELEM {
+                            let uid = self.next_id;
+                            self.next_id += 1;
+                            if map_ref.is_map_of_maps() {
+                                Reg::InnerMapPtrOrNull {
+                                    outer: map,
+                                    id: uid,
+                                }
+                            } else {
+                                Reg::MapValueOrNull {
+                                    map,
+                                    inner: false,
+                                    lo: 0,
+                                    hi: 0,
+                                    id: uid,
+                                }
+                            }
+                        } else {
+                            UNKNOWN
+                        }
+                    }
+                    Reg::InnerMapPtr { outer } => {
+                        let Some(meta) = self.maps[outer as usize].inner_meta.clone() else {
+                            return Err(self.reject(
+                                abi::EACCES,
+                                format_args!("R1 inner map missing metadata\n"),
+                            ));
+                        };
+                        if id != FUNC_MAP_LOOKUP_ELEM && !meta.prog_can_write() {
+                            return Err(self
+                                .reject(abi::EACCES, format_args!("write into map forbidden\n")));
+                        }
+                        self.arg_mem(state, 2, meta.key_size as usize, false)?;
+                        if id == FUNC_MAP_UPDATE_ELEM {
+                            self.arg_mem(state, 3, meta.value_size as usize, false)?;
+                            self.arg_scalar(state, 4)?;
+                        }
+                        if id == FUNC_MAP_LOOKUP_ELEM {
+                            let uid = self.next_id;
+                            self.next_id += 1;
+                            Reg::MapValueOrNull {
+                                map: outer,
+                                inner: true,
+                                lo: 0,
+                                hi: 0,
+                                id: uid,
+                            }
+                        } else {
+                            UNKNOWN
+                        }
+                    }
+                    other => {
+                        return Err(self.reject(
+                            abi::EACCES,
+                            format_args!("R1 type={} expected=map_ptr\n", other.type_str()),
+                        ));
+                    }
                 }
-                self.arg_mem(state, 2, map_ref.key_size(), false)?;
-                if id == FUNC_MAP_UPDATE_ELEM {
-                    self.arg_mem(state, 3, map_ref.value_size(), false)?;
-                    self.arg_scalar(state, 4)?;
+            }
+            FUNC_PROBE_READ_KERNEL => {
+                let size = self.arg_scalar(state, 2)?;
+                let Reg::Scalar { lo, hi } = size else {
+                    unreachable!()
+                };
+                if hi > STACK_SIZE as u64 {
+                    return Err(self.reject(
+                        abi::EACCES,
+                        format_args!("R2 unbounded probe_read_kernel size\n"),
+                    ));
                 }
-                if id == FUNC_MAP_LOOKUP_ELEM {
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    Reg::MapValueOrNull {
-                        map,
-                        lo: 0,
-                        hi: 0,
-                        id,
+                self.arg_mem(state, 1, hi.max(1) as usize, true)?;
+                let src_reg = self.read_reg(state, 3)?;
+                let spilled_ptr = if lo == 8 && hi == 8 {
+                    match src_reg {
+                        Reg::BtfPtr {
+                            kind: BPF_OBJ_FILE,
+                            off: 0,
+                        } => Some(Reg::BtfPtr {
+                            kind: BPF_OBJ_INODE,
+                            off: 0,
+                        }),
+                        Reg::BtfPtr {
+                            kind: BPF_OBJ_INODE,
+                            off: 0,
+                        } => Some(Reg::BtfPtr {
+                            kind: BPF_OBJ_SUPER_BLOCK,
+                            off: 0,
+                        }),
+                        _ => None,
                     }
                 } else {
-                    UNKNOWN
+                    None
+                };
+                if lo == hi && lo > 0 {
+                    if let (Some(ptr), Reg::Stack { lo: slo, hi: shi }) =
+                        (spilled_ptr, state.regs[1])
+                        && slo == shi
+                        && (slo + STACK_SIZE as i64) % 8 == 0
+                    {
+                        state.stack_store((slo + STACK_SIZE as i64) as usize, 8, Some(ptr));
+                    } else {
+                        self.mark_written(state, 1, lo as usize);
+                    }
                 }
+                UNKNOWN
             }
             FUNC_SKB_LOAD_BYTES => {
                 let ctx = self.read_reg(state, 1)?;
@@ -1809,6 +2054,24 @@ impl Verifier<'_> {
 
     /// A helper argument that points to `size` bytes of stack or map value
     /// memory; `uninit` for buffers the helper fills.
+    fn map_value_info(&self, map: u16, inner: bool) -> (i64, bool, bool) {
+        let m = &self.maps[map as usize];
+        if inner {
+            let meta = m.inner_meta.as_ref().unwrap();
+            (
+                meta.value_size as i64,
+                meta.prog_can_read(),
+                meta.prog_can_write(),
+            )
+        } else {
+            (
+                m.attr.value_size as i64,
+                m.prog_can_read(),
+                m.prog_can_write(),
+            )
+        }
+    }
+
     fn arg_mem(
         &mut self,
         state: &State,
@@ -1858,9 +2121,8 @@ impl Verifier<'_> {
                 }
                 Ok(())
             }
-            Reg::MapValue { map, lo, hi } => {
-                let map_ref = &self.maps[map as usize];
-                let value_size = map_ref.attr.value_size as i64;
+            Reg::MapValue { map, inner, lo, hi } => {
+                let (value_size, can_read, can_write) = self.map_value_info(map, inner);
                 if lo < 0 || hi + size as i64 > value_size {
                     return Err(self.reject(
                         abi::EACCES,
@@ -1870,11 +2132,7 @@ impl Verifier<'_> {
                         ),
                     ));
                 }
-                let allowed = if uninit {
-                    map_ref.prog_can_write()
-                } else {
-                    map_ref.prog_can_read()
-                };
+                let allowed = if uninit { can_write } else { can_read };
                 if !allowed {
                     return Err(self.reject(
                         abi::EACCES,
@@ -1950,6 +2208,6 @@ pub fn prog_digest(insns: &[Insn]) -> [u8; 32] {
 pub fn prog_type_supported(prog_type: u32) -> bool {
     matches!(
         prog_type,
-        BPF_PROG_TYPE_CGROUP_SKB | BPF_PROG_TYPE_CGROUP_DEVICE
+        BPF_PROG_TYPE_CGROUP_SKB | BPF_PROG_TYPE_CGROUP_DEVICE | BPF_PROG_TYPE_LSM
     )
 }

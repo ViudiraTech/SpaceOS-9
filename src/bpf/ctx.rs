@@ -14,10 +14,17 @@
 
 pub const BPF_PROG_TYPE_CGROUP_SKB: u32 = 8;
 pub const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+pub const BPF_PROG_TYPE_LSM: u32 = 29;
 
 pub const BPF_CGROUP_INET_INGRESS: u32 = 0;
 pub const BPF_CGROUP_INET_EGRESS: u32 = 1;
 pub const BPF_CGROUP_DEVICE: u32 = 6;
+pub const BPF_LSM_MAC: u32 = 27;
+
+// Synthetic kernel object tags passed to `lsm/file_open` programs.
+pub const BPF_OBJ_FILE: u8 = 1;
+pub const BPF_OBJ_INODE: u8 = 2;
+pub const BPF_OBJ_SUPER_BLOCK: u8 = 3;
 
 /// `attach_type_to_prog_type` for the attach points this kernel runs.
 pub fn attach_prog_type(attach_type: u32) -> Option<u32> {
@@ -99,6 +106,7 @@ pub fn ctx_read_ok(prog_type: u32, off: i64, size: usize) -> bool {
             DEV_MAJOR | DEV_MINOR => size == 4,
             _ => false,
         },
+        BPF_PROG_TYPE_LSM => (off == 0 || off == 8) && size == 8,
         _ => false,
     }
 }
@@ -145,6 +153,7 @@ pub struct DevCtx {
 pub enum Ctx<'a> {
     Skb(SkbCtx<'a>),
     Dev(DevCtx),
+    LsmFileOpen { magic: u64, ret: i32 },
 }
 
 impl Ctx<'_> {
@@ -152,12 +161,16 @@ impl Ctx<'_> {
         match self {
             Ctx::Skb(_) => BPF_PROG_TYPE_CGROUP_SKB,
             Ctx::Dev(_) => BPF_PROG_TYPE_CGROUP_DEVICE,
+            Ctx::LsmFileOpen { .. } => BPF_PROG_TYPE_LSM,
         }
     }
 
     /// Little-endian narrow-load semantics of `convert_ctx_access`: the
     /// bytes of the 32-bit field at `off - field`.
     pub fn read(&self, off: u32, size: usize) -> u64 {
+        if let Ctx::LsmFileOpen { ret, .. } = *self {
+            return if off == 8 { ret as i64 as u64 } else { 0 };
+        }
         let field = off & !3;
         let value = match self {
             Ctx::Skb(skb) => skb.field(field),
@@ -166,6 +179,7 @@ impl Ctx<'_> {
                 DEV_MAJOR => dev.major,
                 _ => dev.minor,
             },
+            Ctx::LsmFileOpen { .. } => unreachable!(),
         };
         let shifted = value >> ((off - field) * 8);
         match size {

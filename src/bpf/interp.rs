@@ -27,12 +27,13 @@ use alloc::{sync::Arc, vec::Vec};
 
 use super::{
     alu,
-    ctx::{Ctx, ctx_read_ok},
+    ctx::{BPF_OBJ_FILE, BPF_OBJ_INODE, BPF_OBJ_SUPER_BLOCK, Ctx, ctx_read_ok},
     insn::*,
     map::{BpfMap, Value},
     verifier::{
-        FUNC_GET_CURRENT_UID_GID, FUNC_KTIME_GET_NS, FUNC_MAP_DELETE_ELEM, FUNC_MAP_LOOKUP_ELEM,
-        FUNC_MAP_UPDATE_ELEM, FUNC_SKB_LOAD_BYTES,
+        FUNC_GET_CURRENT_CGROUP_ID, FUNC_GET_CURRENT_UID_GID, FUNC_KTIME_GET_NS,
+        FUNC_MAP_DELETE_ELEM, FUNC_MAP_LOOKUP_ELEM, FUNC_MAP_UPDATE_ELEM, FUNC_PROBE_READ_KERNEL,
+        FUNC_SKB_LOAD_BYTES,
     },
 };
 use crate::vfs::abi;
@@ -49,6 +50,10 @@ enum Region {
     Value(u16),
     /// Index into the program's map list: a `CONST_PTR_TO_MAP`.
     Map(u16),
+    /// Index into the run's held inner maps (from `HASH_OF_MAPS`).
+    HeldMap(u16),
+    /// Synthetic read-only kernel BTF object for `lsm/file_open`.
+    BtfObj(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +80,7 @@ enum Loc {
     Stack(usize),
     Ctx(u32),
     Value(u16, usize),
+    BtfObj(u8, usize),
 }
 
 struct Machine<'a, 'c> {
@@ -83,7 +89,9 @@ struct Machine<'a, 'c> {
     regs: [Val; MAX_BPF_REG as usize],
     stack: [u8; STACK_SIZE],
     tags: [Option<(Region, i64)>; STACK_SIZE / 8],
-    held: Vec<(Arc<Value>, u16)>,
+    /// `(value, can_read, can_write)`
+    held: Vec<(Arc<Value>, bool, bool)>,
+    held_maps: Vec<Arc<BpfMap>>,
 }
 
 type Step<T> = Result<T, &'static str>;
@@ -103,6 +111,7 @@ pub fn run(image: &Image<'_>, ctx: &Ctx<'_>) -> Result<u64, Fault> {
         stack: [0; STACK_SIZE],
         tags: [None; STACK_SIZE / 8],
         held: Vec::new(),
+        held_maps: Vec::new(),
     };
     machine.regs[1] = Val::Ptr(Region::Ctx, 0);
     machine.regs[BPF_REG_FP as usize] = Val::Ptr(Region::Stack, 0);
@@ -237,7 +246,7 @@ impl Machine<'_, '_> {
                         let value = map
                             .lookup(&0u32.to_le_bytes())
                             .ok_or("direct value of an empty map")?;
-                        let held = self.hold(value, index)?;
+                        let held = self.hold(value, map.prog_can_read(), map.prog_can_write())?;
                         Val::Ptr(Region::Value(held), high.imm as u32 as i64)
                     }
                     _ => return Err("unsupported ld_imm64"),
@@ -349,12 +358,20 @@ impl Machine<'_, '_> {
 
     // ---- memory -----------------------------------------------------------
 
-    fn hold(&mut self, value: Arc<Value>, map: u16) -> Step<u16> {
+    fn hold(&mut self, value: Arc<Value>, can_read: bool, can_write: bool) -> Step<u16> {
         if self.held.len() >= MAX_HELD {
             return Err("too many map values held");
         }
-        self.held.push((value, map));
+        self.held.push((value, can_read, can_write));
         Ok((self.held.len() - 1) as u16)
+    }
+
+    fn hold_map(&mut self, map: Arc<BpfMap>) -> Step<u16> {
+        if self.held_maps.len() >= MAX_HELD {
+            return Err("too many inner maps held");
+        }
+        self.held_maps.push(map);
+        Ok((self.held_maps.len() - 1) as u16)
     }
 
     fn locate(&self, base: Val, off: i16, size: usize) -> Step<Loc> {
@@ -376,22 +393,24 @@ impl Machine<'_, '_> {
                 Ok(Loc::Ctx(at as u32))
             }
             Region::Value(held) => {
-                let (value, _) = self.held.get(held as usize).ok_or("stale map value")?;
+                let (value, _, _) = self.held.get(held as usize).ok_or("stale map value")?;
                 if at < 0 || at + size as i64 > value.len() as i64 {
                     return Err("map value access out of bounds");
                 }
                 Ok(Loc::Value(held, at as usize))
             }
-            Region::Map(_) => Err("dereference of a map reference"),
+            Region::BtfObj(kind) => {
+                if at < 0 || at + size as i64 > 8 {
+                    return Err("btf object access out of bounds");
+                }
+                Ok(Loc::BtfObj(kind, at as usize))
+            }
+            Region::Map(_) | Region::HeldMap(_) => Err("dereference of a map reference"),
         }
     }
 
     fn tag_range(start: usize, size: usize) -> core::ops::RangeInclusive<usize> {
         start / 8..=(start + size - 1) / 8
-    }
-
-    fn value_map(&self, held: u16) -> &BpfMap {
-        &self.image.maps[self.held[held as usize].1 as usize]
     }
 
     fn load(&self, loc: &Loc, size: usize) -> Step<Val> {
@@ -408,12 +427,33 @@ impl Machine<'_, '_> {
                 bytes[..size].copy_from_slice(&self.stack[start..start + size]);
                 Ok(Val::Scalar(u64::from_le_bytes(bytes)))
             }
-            Loc::Ctx(off) => Ok(Val::Scalar(self.ctx.read(off, size))),
+            Loc::Ctx(off) => {
+                if matches!(self.ctx, Ctx::LsmFileOpen { .. }) && off == 0 && size == 8 {
+                    return Ok(Val::Ptr(Region::BtfObj(BPF_OBJ_FILE), 0));
+                }
+                Ok(Val::Scalar(self.ctx.read(off, size)))
+            }
             Loc::Value(held, off) => {
-                if !self.value_map(held).prog_can_read() {
+                let (ref val, can_read, _) = self.held[held as usize];
+                if !can_read {
                     return Err("read from a write-only map");
                 }
-                Ok(Val::Scalar(self.held[held as usize].0.load(off, size)))
+                Ok(Val::Scalar(val.load(off, size)))
+            }
+            Loc::BtfObj(kind, off) => {
+                let Ctx::LsmFileOpen { magic, .. } = *self.ctx else {
+                    return Err("btf object outside lsm hook");
+                };
+                match (kind, off, size) {
+                    (BPF_OBJ_FILE, 0, 8) => Ok(Val::Ptr(Region::BtfObj(BPF_OBJ_INODE), 0)),
+                    (BPF_OBJ_INODE, 0, 8) => Ok(Val::Ptr(Region::BtfObj(BPF_OBJ_SUPER_BLOCK), 0)),
+                    (BPF_OBJ_SUPER_BLOCK, o, sz) if o + sz <= 8 => {
+                        let mut bytes = [0u8; 8];
+                        bytes[..sz].copy_from_slice(&magic.to_le_bytes()[o..o + sz]);
+                        Ok(Val::Scalar(u64::from_le_bytes(bytes)))
+                    }
+                    _ => Err("invalid btf object read"),
+                }
             }
         }
     }
@@ -438,9 +478,9 @@ impl Machine<'_, '_> {
                 }
                 Ok(())
             }
-            Loc::Ctx(_) => Err("write to the context"),
+            Loc::Ctx(_) | Loc::BtfObj(..) => Err("write to read-only object"),
             Loc::Value(held, off) => {
-                if !self.value_map(held).prog_can_write() {
+                if !self.held[held as usize].2 {
                     return Err("write to a read-only map");
                 }
                 let v = scalar(value).map_err(|_| "pointer stored into a map value")?;
@@ -505,13 +545,13 @@ impl Machine<'_, '_> {
                 if off % size != 0 {
                     return Err("misaligned atomic access");
                 }
-                let map = self.value_map(held);
-                if !map.prog_can_write() || !map.prog_can_read() {
+                let (_, can_read, can_write) = self.held[held as usize];
+                if !can_write || !can_read {
                     return Err("atomic on a read-only or write-only map");
                 }
                 self.held[held as usize].0.atomic_update(off, size, apply)
             }
-            Loc::Ctx(_) => return Err("atomic on the context"),
+            Loc::Ctx(_) | Loc::BtfObj(..) => return Err("atomic on read-only object"),
         };
         if imm == BPF_CMPXCHG {
             self.set(0, Val::Scalar(old))?;
@@ -531,14 +571,16 @@ impl Machine<'_, '_> {
                 Ok(self.stack[start..start + len].to_vec())
             }
             Loc::Value(held, off) => {
-                if !self.value_map(held).prog_can_read() {
+                if !self.held[held as usize].1 {
                     return Err("read from a write-only map");
                 }
                 let mut out = alloc::vec![0u8; len];
                 self.held[held as usize].0.read(off, &mut out);
                 Ok(out)
             }
-            Loc::Ctx(_) => Err("helper memory argument points to the context"),
+            Loc::Ctx(_) | Loc::BtfObj(..) => {
+                Err("helper memory argument points to read-only object")
+            }
         }
     }
 
@@ -556,26 +598,29 @@ impl Machine<'_, '_> {
                 Ok(())
             }
             Loc::Value(held, off) => {
-                if !self.value_map(held).prog_can_write() {
+                if !self.held[held as usize].2 {
                     return Err("write to a read-only map");
                 }
                 self.held[held as usize].0.write(off, bytes);
                 Ok(())
             }
-            Loc::Ctx(_) => Err("helper writes to the context"),
+            Loc::Ctx(_) | Loc::BtfObj(..) => Err("helper writes to read-only object"),
         }
     }
 
-    fn map_arg(&self) -> Step<(u16, Arc<BpfMap>)> {
+    fn map_arg(&self) -> Step<Arc<BpfMap>> {
         match self.reg(1)? {
-            Val::Ptr(Region::Map(index), 0) => Ok((
-                index,
-                self.image
-                    .maps
-                    .get(index as usize)
-                    .cloned()
-                    .ok_or("map index out of range")?,
-            )),
+            Val::Ptr(Region::Map(index), 0) => self
+                .image
+                .maps
+                .get(index as usize)
+                .cloned()
+                .ok_or("map index out of range"),
+            Val::Ptr(Region::HeldMap(index), 0) => self
+                .held_maps
+                .get(index as usize)
+                .cloned()
+                .ok_or("inner map index out of range"),
             _ => Err("helper argument is not a map"),
         }
     }
@@ -584,16 +629,27 @@ impl Machine<'_, '_> {
         let errno = |e: i64| Val::Scalar((-e) as u64);
         let result = match id {
             FUNC_MAP_LOOKUP_ELEM => {
-                let (index, map) = self.map_arg()?;
+                let map = self.map_arg()?;
                 let key = self.read_mem(self.reg(2)?, map.key_size())?;
-                match map.lookup(&key) {
-                    Some(value) => Val::Ptr(Region::Value(self.hold(value, index)?), 0),
-                    None => Val::Scalar(0),
+                if map.is_map_of_maps() {
+                    match map.lookup_inner(&key) {
+                        Some(inner) => Val::Ptr(Region::HeldMap(self.hold_map(inner)?), 0),
+                        None => Val::Scalar(0),
+                    }
+                } else {
+                    match map.lookup(&key) {
+                        Some(value) => {
+                            let held =
+                                self.hold(value, map.prog_can_read(), map.prog_can_write())?;
+                            Val::Ptr(Region::Value(held), 0)
+                        }
+                        None => Val::Scalar(0),
+                    }
                 }
             }
             FUNC_MAP_UPDATE_ELEM => {
-                let (_, map) = self.map_arg()?;
-                if !map.prog_can_write() {
+                let map = self.map_arg()?;
+                if map.is_map_of_maps() || !map.prog_can_write() {
                     return Err("update of a read-only map");
                 }
                 let key = self.read_mem(self.reg(2)?, map.key_size())?;
@@ -605,8 +661,8 @@ impl Machine<'_, '_> {
                 }
             }
             FUNC_MAP_DELETE_ELEM => {
-                let (_, map) = self.map_arg()?;
-                if !map.prog_can_write() {
+                let map = self.map_arg()?;
+                if map.is_map_of_maps() || !map.prog_can_write() {
                     return Err("delete from a read-only map");
                 }
                 let key = self.read_mem(self.reg(2)?, map.key_size())?;
@@ -616,6 +672,57 @@ impl Machine<'_, '_> {
                 }
             }
             FUNC_KTIME_GET_NS => Val::Scalar(crate::time::uptime_nanos()),
+            FUNC_GET_CURRENT_CGROUP_ID => Val::Scalar(crate::vfs::cgroup::current_cgroup().id),
+            FUNC_PROBE_READ_KERNEL => {
+                let dst = self.reg(1)?;
+                let len = scalar(self.reg(2)?)? as u32 as usize;
+                if len > STACK_SIZE {
+                    return Err("invalid probe_read_kernel length");
+                }
+                if len == 0 {
+                    Val::Scalar(0)
+                } else {
+                    let loc = self.locate(dst, 0, len)?;
+                    let src_val = self.reg(3)?;
+                    let ok = match (src_val, self.ctx) {
+                        (Val::Ptr(Region::BtfObj(kind), off), Ctx::LsmFileOpen { magic, .. })
+                            if off >= 0 =>
+                        {
+                            let o = off as usize;
+                            match (kind, o, len) {
+                                (BPF_OBJ_FILE, 0, 8) => {
+                                    self.store(
+                                        &loc,
+                                        8,
+                                        Val::Ptr(Region::BtfObj(BPF_OBJ_INODE), 0),
+                                    )?;
+                                    true
+                                }
+                                (BPF_OBJ_INODE, 0, 8) => {
+                                    self.store(
+                                        &loc,
+                                        8,
+                                        Val::Ptr(Region::BtfObj(BPF_OBJ_SUPER_BLOCK), 0),
+                                    )?;
+                                    true
+                                }
+                                (BPF_OBJ_SUPER_BLOCK, o, sz) if o + sz <= 8 => {
+                                    self.write_mem(dst, &magic.to_le_bytes()[o..o + sz])?;
+                                    true
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    if ok {
+                        Val::Scalar(0)
+                    } else {
+                        self.write_mem(dst, &alloc::vec![0u8; len])?;
+                        errno(abi::EFAULT)
+                    }
+                }
+            }
             FUNC_GET_CURRENT_UID_GID => match crate::sched::current() {
                 Some(task) => {
                     let creds = task.credentials();
