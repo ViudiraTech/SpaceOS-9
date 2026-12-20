@@ -428,6 +428,18 @@ pub fn prlimit64(pid: u64, resource: u32, new_limit: u64, old_limit: u64) -> i64
     0
 }
 
+pub fn current_stack_limit() -> u64 {
+    let default = default_limits()[RLIMIT_STACK][0];
+    let Some(current) = sched::current() else {
+        return default;
+    };
+    let tgid = current.stats().tgid;
+    LIMITS
+        .lock()
+        .get(&tgid)
+        .map_or(default, |table| table[RLIMIT_STACK][0])
+}
+
 /// The calling process's `RLIMIT_NOFILE` soft limit; unbounded for kernel
 /// threads, which have no descriptor table of their own.
 pub fn current_nofile_limit() -> usize {

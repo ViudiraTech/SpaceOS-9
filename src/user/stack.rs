@@ -76,13 +76,22 @@ pub fn setup(
     secure: bool,
 ) -> Result<u64, &'static str> {
     let top = stack_top();
-    let base = top - USER_STACK_PAGES as u64 * 4096;
-    // The page below base is deliberately absent and never used for payload.
-    if space.contains(base - 4096) {
-        return Err("ELF overlaps stack guard");
+    // Populate just the initial argument area. Reserve the rest as anonymous
+    // demand-zero pages so a large frame can fault in below the initial SP.
+    let limit = crate::syscall::current_stack_limit().min(1 << 34) & !4095;
+    let stack_base = top.checked_sub(limit).ok_or("invalid stack limit")?;
+    let base = top - limit.min(USER_STACK_PAGES as u64 * 4096);
+    let guard = stack_base - 4096;
+    if limit == 0 || space.find_free(guard, limit + 4096) != Ok(guard) {
+        return Err("invalid stack limit or ELF overlaps stack guard");
     }
     space.map_zeroed(base, top - base, 3)?;
     let result = (|| {
+        if base > stack_base {
+            space
+                .map_lazy(stack_base, base - stack_base, 3, 7, None, 0, false)
+                .map_err(|_| "cannot reserve user stack")?;
+        }
         let mut sp = top;
         let mut executable = name.as_bytes().to_vec();
         executable.push(0);
@@ -145,6 +154,7 @@ pub fn setup(
                 .map_err(|_| "stack vector copy failed")?;
         }
         space.image = Some(ProcessImage {
+            stack_base,
             executable: String::from(name),
             argv: argv_flat,
             environ: env_flat,
@@ -153,7 +163,7 @@ pub fn setup(
         Ok(sp)
     })();
     if result.is_err() {
-        let _ = space.unmap(base, top - base);
+        let _ = space.unmap(stack_base, top - stack_base);
     }
     result
 }

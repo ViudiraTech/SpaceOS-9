@@ -41,6 +41,7 @@ struct Mapping {
 
 #[derive(Clone)]
 pub struct ProcessImage {
+    pub stack_base: u64,
     pub executable: String,
     pub argv: Vec<u8>,
     pub environ: Vec<u8>,

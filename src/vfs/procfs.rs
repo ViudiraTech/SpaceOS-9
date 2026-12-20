@@ -316,8 +316,7 @@ impl Node {
                         let mut out = String::new();
                         if let Some(s) = space.as_ref() {
                             let stack_top = crate::user::stack::stack_top();
-                            let stack_base =
-                                stack_top - crate::user::stack::USER_STACK_PAGES as u64 * 4096;
+                            let stack_base = s.image.as_ref().map_or(stack_top, |i| i.stack_base);
                             let brk_end =
                                 crate::user::address_space::align_up(s.brk).unwrap_or(s.brk);
                             let exe_name = s.image.as_ref().map(|i| i.executable.as_str());

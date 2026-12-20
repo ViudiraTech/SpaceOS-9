@@ -15,7 +15,8 @@ pub mod identity;
 mod kmod;
 mod linux;
 pub use linux::{
-    current_nofile_limit, flock_release, format_proc_limits, inherit_limits, release_process_locks,
+    current_nofile_limit, current_stack_limit, flock_release, format_proc_limits, inherit_limits,
+    release_process_locks,
 };
 mod fsops;
 mod memory;
