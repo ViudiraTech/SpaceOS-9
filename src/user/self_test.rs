@@ -623,7 +623,9 @@ pub fn syscalls() {
         dispatch(SYS_RECVMSG, rights_right as u64, 0x10A00, 0, 0, 0, 0),
         1
     );
-    assert_eq!(read_i32(0x10A30) & 0x20, 0x20);
+    const MSG_CTRUNC: i32 = 0x08;
+    const MSG_TRUNC: i32 = 0x20;
+    assert_eq!(read_i32(0x10A30) & (MSG_CTRUNC | MSG_TRUNC), MSG_CTRUNC);
     assert_eq!(read_u32(0x10A28), 0);
 
     // MSG_CMSG_CLOEXEC marks the installed descriptor close-on-exec.
@@ -649,7 +651,7 @@ pub fn syscalls() {
         ),
         1
     );
-    assert_eq!(read_i32(0x10A30) & 0x20, 0);
+    assert_eq!(read_i32(0x10A30) & (MSG_CTRUNC | MSG_TRUNC), 0);
     let mut control = [0u8; 20];
     scratch.lock().read_bytes(0x10A50, &mut control).unwrap();
     let received_fd = i32::from_le_bytes(control[16..20].try_into().unwrap());
