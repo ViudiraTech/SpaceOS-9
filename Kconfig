@@ -24,18 +24,23 @@ config ARCH_RISCV64
 	bool "RISC-V 64"
 endchoice
 
+comment "Built in: SMP, per-CPU run queues and IPIs (up to 256 CPUs)"
+
 config SMP
-	bool "Symmetric multiprocessing support"
-	default y
+	def_bool y
 	help
 	  Multi-core boot, per-CPU scheduling queues and inter-processor
 	  interrupts.
 
 config MAX_CPUS
-	int "Maximum number of CPUs"
+	int
 	depends on SMP
-	range 1 256
-	default 64
+	default 256
+
+config OF
+	def_bool y
+	help
+	  Firmware device tree discovery and parsing (src/hardware/fdt.rs).
 
 config RISCV_SV48
 	bool "Sv48 paging"
@@ -93,6 +98,68 @@ config INIT_SYSTEMG
 	  /run/systemg.sock and its own systemctl.
 endchoice
 
+# Keep unconditional src/main.rs modules as read-only capabilities. A
+# toggle here would imply that the kernel can be built without that ABI.
+comment "Built in: POSIX timers, namespaces, cgroup v2 and IPC"
+
+config POSIX_TIMERS
+	def_bool y
+
+config NAMESPACES
+	def_bool y
+
+config UTS_NS
+	def_bool NAMESPACES
+
+config IPC_NS
+	def_bool NAMESPACES
+
+config PID_NS
+	def_bool NAMESPACES
+
+config USER_NS
+	def_bool NAMESPACES
+
+config NET_NS
+	def_bool NAMESPACES
+
+config CGROUPS
+	def_bool y
+
+config CGROUP_NS
+	def_bool NAMESPACES && CGROUPS
+
+config IPC
+	def_bool y
+
+comment "Built in: epoll, inotify, io_uring, SysV shared memory and futexes"
+
+config EPOLL
+	def_bool IPC
+
+config INOTIFY_USER
+	def_bool IPC
+
+config IO_URING
+	def_bool IPC
+
+config SYSVIPC
+	def_bool IPC
+	help
+	  System V shared memory via shmget, shmat, shmdt and shmctl.
+
+config FUTEX
+	def_bool IPC
+
+config SIGNALFD
+	def_bool IPC
+
+config TIMERFD
+	def_bool IPC
+
+config MEMFD_CREATE
+	def_bool IPC
+
 config KALLSYMS
 	bool "Kernel symbol table"
 	default y
@@ -108,82 +175,144 @@ config KALLSYMS_ALL
 
 endmenu
 
+menu "Security & BPF"
+
+comment "Built in: capabilities, seccomp and the BPF verifier and interpreter"
+
+config SECURITY
+	def_bool y
+
+config CAPABILITIES
+	def_bool SECURITY
+
+config SECCOMP
+	def_bool SECURITY
+
+config BPF
+	def_bool y
+
+config BPF_SYSCALL
+	def_bool BPF
+
+config CGROUP_BPF
+	def_bool BPF_SYSCALL && CGROUPS
+
+comment "Built in: BTF, cgroup device/skb hooks and BPF LSM file_open"
+
+config BTF
+	def_bool BPF_SYSCALL
+	help
+	  Validates BTF objects and publishes the kernel file_open type graph.
+
+config BPF_LSM
+	def_bool SECURITY && BTF
+
+endmenu
+
 menu "Device drivers"
 
-menuconfig PS2
-	bool "PS/2 controller"
-	default y
+comment "Built in: ACPI, PCI, VirtIO, PS/2, serial, TTY, PTY and framebuffer"
+
+config ACPI
+	def_bool y
+
+config VIRTIO
+	def_bool PCI
+
+config PS2
+	def_bool y
 	help
 	  i8042 controller and PS/2 input devices.
 
 if PS2
 
 config PS2_KEYBOARD
-	bool "PS/2 keyboard"
-	default y
+	def_bool y
 
 config PS2_MOUSE
-	bool "PS/2 mouse"
-	default y
+	def_bool y
 
 endif # PS2
 
 config SERIAL
-	bool "Serial console"
-	default y
+	def_bool y
 	help
 	  16550-compatible UART and PL011 console output.
 
 config TTY
-	bool "Virtual terminals"
-	default y
+	def_bool y
 	help
 	  TTY line discipline, canonical input and virtual consoles.
 
+config UNIX98_PTYS
+	def_bool TTY
+
 config FRAMEBUFFER
-	bool "Framebuffer console"
-	default y
+	def_bool y
 	help
 	  Graphical console on the Limine framebuffer.
 
 config PCI
-	bool "PCI support"
-	default y
+	def_bool y
 	help
 	  PCI and PCIe ECAM configuration space access.
 
-menuconfig BLOCK
-	bool "Block device support"
-	default y
+config BLOCK
+	def_bool y
 	help
 	  Block layer, sector cache and MBR/GPT partition parsing.
 
 if BLOCK
 
-menu "Storage controllers"
-	depends on PCI
+comment "Built in: block cache, IDE, AHCI, NVMe, VirtIO block, RAM disks and zram"
+
+config VIRTIO_BLK
+	def_bool VIRTIO
+
+config BLK_DEV_RAM
+	def_bool y
+
+config ZRAM
+	def_bool y
 
 config IDE
-	bool "IDE/PATA support"
-	default y
+	def_bool PCI
 	help
 	  PCI IDE controllers with bus-master DMA and LBA28/48 PIO.
 
 config AHCI
-	bool "AHCI SATA support"
-	default y
+	def_bool PCI
 	help
 	  AHCI 1.0 controllers with command lists and PRDT DMA.
 
 config NVME
-	bool "NVMe support"
-	default y
+	def_bool PCI
 	help
 	  PCIe NVMe controllers with admin and I/O queue pairs.
 
-endmenu
-
 endif # BLOCK
+
+comment "Built in: DRM/KMS, VirtIO GPU, Nouveau UAPI and evdev input"
+
+config DRM
+	def_bool y
+
+config DRM_VIRTIO_GPU
+	def_bool DRM && VIRTIO
+
+config DRM_NOUVEAU
+	def_bool DRM
+	help
+	  The Nouveau DRM ABI is built in. Hardware access needs an XJGPU backend.
+
+config INPUT
+	def_bool y
+
+config INPUT_EVDEV
+	def_bool INPUT
+
+config VIRTIO_INPUT
+	def_bool VIRTIO && INPUT
 
 menu "Sound"
 
@@ -210,21 +339,90 @@ endmenu
 
 endmenu
 
+menu "Networking"
+
+comment "Built in: IPv4, IPv6, TCP, UDP, Unix sockets and netlink"
+
+config NET
+	def_bool y
+
+config INET
+	def_bool NET
+
+config IPV6
+	def_bool INET
+
+config UNIX
+	def_bool NET && IPC
+
+config NETLINK
+	def_bool NET
+
+comment "Built in: loopback, VirtIO networking, TUN/TAP and veth"
+
+config VIRTIO_NET
+	def_bool NET && VIRTIO
+
+config TUN
+	def_bool NET
+
+config VETH
+	def_bool NET
+
+endmenu
+
 menu "File systems"
 
+comment "Built in: VFS, tmpfs, devtmpfs, devpts, proc, sysfs and securityfs"
+
 config VFS
-	bool "Virtual file system"
-	default y
+	def_bool y
 	help
 	  Linux ABI VFS, file descriptor tables, pipes, RamFS, DevFS and
 	  ProcFS.
 
 if VFS
 
+config TMPFS
+	def_bool y
+
+config DEVTMPFS
+	def_bool y
+
+config DEVPTS_FS
+	def_bool UNIX98_PTYS
+
+config PROC_FS
+	def_bool y
+
+config SYSFS
+	def_bool y
+
+config SECURITYFS
+	def_bool SECURITY
+
+comment "Built in: pstore, bpffs, ext4, FAT32, overlayfs, FUSE and autofs4"
+
+config PSTORE
+	def_bool y
+
+config BPF_FS
+	def_bool BPF_SYSCALL
+
+config EXT4_FS
+	def_bool BLOCK
+
+config OVERLAY_FS
+	def_bool y
+
+config FUSE_FS
+	def_bool y
+
+config AUTOFS4_FS
+	def_bool y
+
 config FAT32
-	bool "FAT32 (VFAT) support"
-	depends on BLOCK
-	default y
+	def_bool BLOCK
 	help
 	  FAT32 read/write with VFAT long file names.
 
@@ -234,22 +432,21 @@ endmenu
 
 menu "Kernel features"
 
+comment "Built in: EEVDF scheduler, ELF user space, Linux ABI and kernel shell"
+
 config EEVDF_SCHED
-	bool "EEVDF scheduler"
-	default y
+	def_bool y
 	help
 	  Earliest Eligible Virtual Deadline First scheduling per CPU.
 
 config USER_SPACE
-	bool "User space support"
-	default y
+	def_bool y
 	help
 	  Isolated address spaces, privilege transitions, ELF loading and
 	  Linux ABI system calls.
 
 config KSHELL
-	bool "Kernel shell"
-	default y
+	def_bool y
 	help
 	  Interactive diagnostic shell on the serial and foreground
 	  consoles.
@@ -315,6 +512,7 @@ config MODULE_IGC
 endmenu
 
 menu "Sound drivers"
+	depends on SOUND
 
 config MODULE_SB16
 	bool "Creative Sound Blaster 16 (ISA)"
@@ -333,6 +531,7 @@ config MODULE_HDA
 endmenu
 
 menu "Display drivers"
+	depends on DRM
 
 config MODULE_SIMPLEFB
 	bool "simpledrm: DRM/KMS on the firmware framebuffer"
