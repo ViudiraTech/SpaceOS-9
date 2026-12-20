@@ -33,7 +33,7 @@ use super::{
     verifier::{
         FUNC_GET_CURRENT_CGROUP_ID, FUNC_GET_CURRENT_COMM, FUNC_GET_CURRENT_PID_TGID,
         FUNC_GET_CURRENT_UID_GID, FUNC_KTIME_GET_NS, FUNC_MAP_DELETE_ELEM, FUNC_MAP_LOOKUP_ELEM,
-        FUNC_MAP_UPDATE_ELEM, FUNC_PROBE_READ_KERNEL, FUNC_PROBE_READ_KERNEL_STR,
+        FUNC_MAP_UPDATE_ELEM, FUNC_PROBE_READ, FUNC_PROBE_READ_KERNEL, FUNC_PROBE_READ_KERNEL_STR,
         FUNC_SKB_LOAD_BYTES,
     },
 };
@@ -714,11 +714,44 @@ impl Machine<'_, '_> {
                 if len == 0 {
                     Val::Scalar(0)
                 } else {
-                    self.write_mem(dst, &alloc::vec![0u8; len])?;
-                    errno(abi::EFAULT)
+                    // Only tagged, readable memory can be probed. Preserve
+                    // pointer tags: never expose their representation as bytes.
+                    let source = self.reg(3)?;
+                    let mut text = alloc::vec![0u8;len];
+                    let mut copied = None;
+                    if let Val::Ptr(region, off) = source {
+                        for i in 0..len {
+                            let Some(pos) = off.checked_add(i as i64) else {
+                                break;
+                            };
+                            let byte = match (region, self.ctx) {
+                                (
+                                    Region::BtfObj(BPF_OBJ_SUPER_BLOCK),
+                                    Ctx::LsmFileOpen { magic, .. },
+                                ) => magic.to_le_bytes().get(pos as usize).copied(),
+                                (Region::Stack | Region::Value(_), _) => {
+                                    self.read_mem(Val::Ptr(region, pos), 1).ok().map(|v| v[0])
+                                }
+                                _ => None,
+                            };
+                            let Some(byte) = byte else {
+                                break;
+                            };
+                            if byte == 0 || i + 1 == len {
+                                copied = Some(i + 1);
+                                break;
+                            }
+                            text[i] = byte;
+                        }
+                    }
+                    if copied.is_none() {
+                        text.fill(0);
+                    }
+                    self.write_mem(dst, &text)?;
+                    copied.map_or_else(|| errno(abi::EFAULT), |n| Val::Scalar(n as u64))
                 }
             }
-            FUNC_PROBE_READ_KERNEL => {
+            FUNC_PROBE_READ | FUNC_PROBE_READ_KERNEL => {
                 let dst = self.reg(1)?;
                 let len = scalar(self.reg(2)?)? as u32 as usize;
                 if len > STACK_SIZE {
@@ -756,6 +789,14 @@ impl Machine<'_, '_> {
                                     true
                                 }
                                 _ => false,
+                            }
+                        }
+                        (Val::Ptr(Region::Stack | Region::Value(_), _), _) => {
+                            if let Ok(bytes) = self.read_mem(src_val, len) {
+                                self.write_mem(dst, &bytes)?;
+                                true
+                            } else {
+                                false
                             }
                         }
                         _ => false,

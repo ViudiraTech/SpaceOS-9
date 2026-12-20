@@ -686,6 +686,9 @@ fn prog_load(attr: &Attr) -> Result<i64, Errno> {
         uaccess::read_vec(attr.u64(8), insn_cnt * INSN_SIZE, insn_cnt * INSN_SIZE).map_err(verr)?;
     let mut insns: Vec<Insn> = raw.chunks_exact(INSN_SIZE).map(Insn::decode).collect();
     let license = uaccess::string(attr.u64(16), 128).map_err(verr)?;
+    if prog_type == ctx::BPF_PROG_TYPE_LSM && !gpl_compatible(&license) {
+        return Err(abi::EINVAL);
+    }
     let name = obj_name(&attr.bytes[48..64])?;
     if !verifier::prog_type_supported(prog_type) {
         return Err(abi::EINVAL);

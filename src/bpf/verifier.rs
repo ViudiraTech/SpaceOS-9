@@ -62,6 +62,7 @@ pub const FUNC_GET_CURRENT_UID_GID: i32 = 15;
 pub const FUNC_GET_CURRENT_COMM: i32 = 16;
 pub const FUNC_SKB_LOAD_BYTES: i32 = 26;
 pub const FUNC_GET_CURRENT_CGROUP_ID: i32 = 80;
+pub const FUNC_PROBE_READ: i32 = 4;
 pub const FUNC_PROBE_READ_KERNEL: i32 = 113;
 pub const FUNC_PROBE_READ_KERNEL_STR: i32 = 115;
 
@@ -76,6 +77,7 @@ fn helper_name(id: i32) -> Option<&'static str> {
         FUNC_GET_CURRENT_COMM => "bpf_get_current_comm",
         FUNC_SKB_LOAD_BYTES => "bpf_skb_load_bytes",
         FUNC_GET_CURRENT_CGROUP_ID => "bpf_get_current_cgroup_id",
+        FUNC_PROBE_READ => "bpf_probe_read",
         FUNC_PROBE_READ_KERNEL => "bpf_probe_read_kernel",
         FUNC_PROBE_READ_KERNEL_STR => "bpf_probe_read_kernel_str",
         _ => return None,
@@ -97,7 +99,9 @@ fn helper_allowed(prog_type: u32, id: i32) -> bool {
             prog_type,
             BPF_PROG_TYPE_CGROUP_SKB | BPF_PROG_TYPE_SOCKET_FILTER
         ),
-        FUNC_PROBE_READ_KERNEL | FUNC_PROBE_READ_KERNEL_STR => prog_type == BPF_PROG_TYPE_LSM,
+        FUNC_PROBE_READ | FUNC_PROBE_READ_KERNEL | FUNC_PROBE_READ_KERNEL_STR => {
+            prog_type == BPF_PROG_TYPE_LSM
+        }
         _ => false,
     }
 }
@@ -1998,7 +2002,7 @@ impl Verifier<'_> {
                 }
                 UNKNOWN
             }
-            FUNC_PROBE_READ_KERNEL => {
+            FUNC_PROBE_READ | FUNC_PROBE_READ_KERNEL => {
                 let size = self.arg_scalar(state, 2)?;
                 let Reg::Scalar { lo, hi } = size else {
                     unreachable!()
