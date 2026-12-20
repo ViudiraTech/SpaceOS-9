@@ -17,6 +17,7 @@ pub fn run_early() {
         return;
     }
     crate::net::self_test::run();
+    crate::time::self_test();
     run();
     crate::mm::page_cache::self_test();
     crate::block::zram::self_test();

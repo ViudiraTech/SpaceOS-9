@@ -43,12 +43,15 @@ const CLOCK_MONOTONIC_RAW: u32 = 4;
 const CLOCK_REALTIME_COARSE: u32 = 5;
 const CLOCK_MONOTONIC_COARSE: u32 = 6;
 const CLOCK_BOOTTIME: u32 = 7;
+const CLOCK_TAI: u32 = 11;
 const TIMER_ABSTIME: u32 = 1;
 
 /// Current reading of `clock` in nanoseconds.
 pub fn clock_now(clock: u32) -> Result<u64, VfsError> {
     Ok(match clock {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => crate::time::realtime_micros() * 1000,
+        CLOCK_REALTIME => crate::time::realtime_nanos(),
+        CLOCK_REALTIME_COARSE => crate::time::realtime_micros() * 1000,
+        CLOCK_TAI => crate::time::tai_nanos(),
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
             crate::time::uptime_nanos()
         }
@@ -78,8 +81,12 @@ pub fn clock_getres(clock: u32, pointer: u64) -> i64 {
     if pointer == 0 {
         return 0;
     }
-    // Readings are derived from a microsecond clock.
-    status(uaccess::write_value(pointer, &[0u64, 1000u64]))
+    let res_ns = if matches!(clock, CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE) {
+        1000u64
+    } else {
+        1u64
+    };
+    status(uaccess::write_value(pointer, &[0u64, res_ns]))
 }
 
 pub fn clock_settime(clock: u32, pointer: u64) -> i64 {
