@@ -231,7 +231,7 @@ impl InnerMeta {
         if self.map_type != map.attr.map_type
             || self.key_size != map.attr.key_size
             || self.value_size != map.attr.value_size
-            || (self.map_flags & !BPF_F_INNER_MAP) != (map.attr.map_flags & !BPF_F_INNER_MAP)
+            || self.map_flags != map.attr.map_flags
         {
             return false;
         }
@@ -322,8 +322,7 @@ impl BpfMap {
                     | BPF_F_NO_COMMON_LRU
                     | BPF_F_NUMA_NODE
                     | BPF_F_ACCESS_MASK
-                    | BPF_F_ZERO_SEED
-                    | BPF_F_INNER_MAP;
+                    | BPF_F_ZERO_SEED;
                 if attr.map_flags & BPF_F_ZERO_SEED != 0
                     && !crate::sched::cap::current_capable(crate::sched::cap::CAP_SYS_ADMIN)
                 {
@@ -346,8 +345,7 @@ impl BpfMap {
             }
             BPF_MAP_TYPE_LPM_TRIE => {
                 // trie_alloc(): BPF_F_NO_PREALLOC is mandatory.
-                const MASK: u32 =
-                    BPF_F_NO_PREALLOC | BPF_F_NUMA_NODE | BPF_F_ACCESS_MASK | BPF_F_INNER_MAP;
+                const MASK: u32 = BPF_F_NO_PREALLOC | BPF_F_NUMA_NODE | BPF_F_ACCESS_MASK;
                 if attr.max_entries == 0
                     || attr.map_flags & BPF_F_NO_PREALLOC == 0
                     || attr.map_flags & !MASK != 0
@@ -394,6 +392,11 @@ impl BpfMap {
             BPF_MAP_TYPE_HASH_OF_MAPS => {
                 const MASK: u32 =
                     BPF_F_NO_PREALLOC | BPF_F_NUMA_NODE | BPF_F_ACCESS_MASK | BPF_F_ZERO_SEED;
+                if attr.map_flags & BPF_F_ZERO_SEED != 0
+                    && !crate::sched::cap::current_capable(crate::sched::cap::CAP_SYS_ADMIN)
+                {
+                    return Err(abi::EPERM);
+                }
                 let inner = inner.ok_or(abi::EINVAL)?;
                 if matches!(
                     inner.attr.map_type,
@@ -517,16 +520,13 @@ impl BpfMap {
                 Ok(())
             }
             Storage::ArrayOfMaps(slots) => {
-                if (flags & !BPF_F_LOCK) > BPF_EXIST || flags & BPF_F_LOCK != 0 {
+                if flags != BPF_ANY {
                     return Err(abi::EINVAL);
                 }
                 let index = u32::from_le_bytes(key[..4].try_into().map_err(|_| abi::EINVAL)?);
                 let Some(slot) = slots.get(index as usize) else {
                     return Err(abi::E2BIG);
                 };
-                if flags == BPF_NOEXIST {
-                    return Err(abi::EEXIST);
-                }
                 *slot.lock() = Some(inner);
                 Ok(())
             }
@@ -629,7 +629,13 @@ impl BpfMap {
     pub fn delete(&self, key: &[u8]) -> Result<(), Errno> {
         match &self.storage {
             // array_map_delete_elem(): array elements cannot be removed.
-            Storage::Array(_) | Storage::ArrayOfMaps(_) => Err(abi::EINVAL),
+            Storage::Array(_) => Err(abi::EINVAL),
+            Storage::ArrayOfMaps(slots) => {
+                let index = u32::from_le_bytes(key.try_into().map_err(|_| abi::EINVAL)?);
+                let slot = slots.get(index as usize).ok_or(abi::E2BIG)?;
+                let old = slot.lock().take();
+                old.map(|_| ()).ok_or(abi::ENOENT)
+            }
             Storage::Hash(table) => table.lock().remove(key).map(|_| ()).ok_or(abi::ENOENT),
             Storage::Lpm(entries) => {
                 let (prefixlen, data) = lpm_split(key);

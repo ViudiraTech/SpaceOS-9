@@ -986,7 +986,16 @@ fn test_lsm_and_btf() {
         aom_strict.lookup_inner(&0u32.to_le_bytes()).unwrap().id,
         arr4_b.id
     );
-    assert_eq!(aom_strict.delete(&0u32.to_le_bytes()), Err(abi::EINVAL));
+    for flags in [BPF_NOEXIST, BPF_EXIST] {
+        assert_eq!(
+            aom_strict.update_inner(&0u32.to_le_bytes(), arr4.clone(), flags),
+            Err(abi::EINVAL)
+        );
+    }
+    assert_eq!(aom_strict.delete(&0u32.to_le_bytes()), Ok(()));
+    assert!(aom_strict.lookup_inner(&0u32.to_le_bytes()).is_none());
+    assert_eq!(aom_strict.delete(&0u32.to_le_bytes()), Err(abi::ENOENT));
+    assert_eq!(aom_strict.delete(&2u32.to_le_bytes()), Err(abi::E2BIG));
     assert_eq!(aom_strict.next_key(None), Ok(0u32.to_le_bytes().to_vec()));
     assert_eq!(
         aom_strict.next_key(Some(&0u32.to_le_bytes())),
@@ -995,6 +1004,11 @@ fn test_lsm_and_btf() {
     let aom_flex =
         BpfMap::create_with_inner(make_attr(BPF_MAP_TYPE_ARRAY_OF_MAPS, 4, 4, 2, 0), &arr_tmpl)
             .unwrap();
+    assert_eq!(
+        aom_flex.update_inner(&0u32.to_le_bytes(), arr8, BPF_ANY),
+        Err(abi::EINVAL)
+    );
+    let arr8 = BpfMap::create(make_attr(BPF_MAP_TYPE_ARRAY, 4, 8, 8, BPF_F_INNER_MAP)).unwrap();
     aom_flex
         .update_inner(&0u32.to_le_bytes(), arr8, BPF_ANY)
         .unwrap();
