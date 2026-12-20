@@ -248,10 +248,6 @@ impl FbConsole {
 
     /// `tty0` addresses the current foreground terminal, as on Linux.
     pub fn write(&mut self, tty_number: usize, bytes: &[u8]) -> bool {
-        // A display server owns the scanout; drawing text would corrupt it.
-        if crate::tty::vt::graphics_active() {
-            return true;
-        }
         let index = if tty_number == 0 {
             self.active
         } else {
@@ -264,6 +260,11 @@ impl FbConsole {
         // console receives; the terminal itself keeps every byte.
         if index == self.active {
             splash::record(bytes);
+        }
+        // Keep feeding the same panel after KD_GRAPHICS. Only the DRM
+        // scanout path may present it now; the VT must not touch the client.
+        if crate::tty::vt::graphics_active() {
+            return true;
         }
         for &byte in bytes {
             self.feed(index, byte);

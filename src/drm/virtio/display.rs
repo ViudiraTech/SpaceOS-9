@@ -190,7 +190,7 @@ impl Gpu {
         Ok(Some(union))
     }
 
-    fn resource_flush(&self, resource_id: u32, rect: Rect) -> Result<(), VfsError> {
+    pub(super) fn resource_flush(&self, resource_id: u32, rect: Rect) -> Result<(), VfsError> {
         self.call(
             0x104,
             0,
@@ -220,6 +220,9 @@ impl Gpu {
     }
 
     fn disable_scanout(&self, pipe: usize) -> Result<(), VfsError> {
+        if pipe == 0 {
+            *self.overlay.lock() = Default::default();
+        }
         self.scanouts.lock()[pipe] = None;
         self.call(0x103, 0, &[0, 0, 0, 0, pipe as u32, 0], 24)
             .map(|_| ())
@@ -255,6 +258,14 @@ impl drm::Driver for Gpu {
         }
         self.take_display();
         let source = update.source;
+        if pipe == 0 {
+            let mut overlay = self.overlay.lock();
+            if overlay.update(&resource, source, update.damage)? {
+                // Active scanout is the private composite, not this client BO.
+                self.scanouts.lock()[0] = None;
+                return Ok(());
+            }
+        }
         let scanout = Scanout {
             resource: resource.id,
             source,
@@ -351,6 +362,7 @@ impl drm::Driver for Gpu {
     }
 
     fn lastclose(&self) {
+        *self.overlay.lock() = Default::default();
         // Give the scanout back to the text console: the service thread
         // re-points it on its next tick.
         for scanout in self.scanouts.lock().iter_mut() {

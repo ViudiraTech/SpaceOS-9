@@ -13,6 +13,7 @@
 pub mod bootlog;
 mod console;
 mod fbcon;
+pub(crate) use fbcon::splash::{PanelImage, panel_image, panel_version};
 mod line;
 pub mod pty;
 pub mod vt;

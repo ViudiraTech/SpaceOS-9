@@ -471,24 +471,6 @@ pub fn now_local() -> (i32, i32, i32, i32, i32, i32, i32) {
     (t.year, t.month, t.day, t.hour, t.minute, t.second, t.weekday)
 }
 
-/// Start the desktop copy of the kernel log panel (`spui log-overlay`); it
-/// shows and hides itself with the `display/log-overlay` setting and exits
-/// with the X server.
-fn spawn_log_overlay() {
-    let Ok(path) = std::env::current_exe() else {
-        return;
-    };
-    match Command::new(path).arg("log-overlay").spawn() {
-        // Reap it whenever it exits so it never lingers as a zombie.
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(error) => eprintln!("spui: cannot start the log overlay: {error}"),
-    }
-}
-
 /// Follow the desktop's time zone in this process. The system zone
 /// (/etc/localtime) belongs to the init's time service; uxconfd sets it
 /// there. The zone's rule is evaluated in Rust rather than through `TZ`,
@@ -1026,7 +1008,6 @@ impl Shell {
         )?;
         x.set_wm_type(desktop, x.atoms.net_wm_type_desktop)?;
         x.map(desktop)?;
-        spawn_log_overlay();
         x.lower(desktop)?;
 
         let panel_h = config.panel_size.clamp(34, 60);

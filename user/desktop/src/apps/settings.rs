@@ -307,6 +307,13 @@ pub const SETTING_ITEMS: &[SettingSearchItem] = &[
     SettingSearchItem {
         page: Page::Display,
         category: "显示",
+        title: "内核日志框",
+        subtitle: "在桌面和文字控制台右下角显示启动时的内核日志框",
+        keywords: "日志框 启动日志 内核日志 显示 桌面 浮层 log overlay kernel boot",
+    },
+    SettingSearchItem {
+        page: Page::Display,
+        category: "显示",
         title: "3D 硬件加速与图形渲染器",
         subtitle: "查看 VirtIO-GPU VirGL 3D 加速、OpenGL 版本与满血版 Aero 状态",
         keywords: "3d gpu virgl opengl accel aero graphics 加速 显卡 渲染 毛玻璃",
@@ -4585,6 +4592,14 @@ impl SettingsState {
                 }
 
                 Page::Display => {
+                    let log_card = Rect::new(content_x, y, card_w, ROW_H);
+                    ui::card(canvas, theme, log_card);
+                    draw_toggle_row(
+                        canvas, text, theme, viewport, hits, content_x, card_w, y,
+                        "内核日志框", "在桌面和文字控制台右下角保留启动时的日志框",
+                        cfg.display_log_overlay, HitTarget::LogOverlay, hover,
+                    );
+                    y += log_card.h + 16;
                     let ratio = aspect_ratio_label(screen_size.0, screen_size.1);
                     let c1 = Rect::new(content_x, y + 4, card_w, 108);
                     ui::card(canvas, theme, c1);
@@ -4764,25 +4779,6 @@ impl SettingsState {
                     );
                     y += c3.h + 18;
 
-                    y = draw_section_heading(canvas, text, theme, content_x, y, "内核日志");
-                    let c4 = Rect::new(content_x, y, card_w, ROW_H);
-                    ui::card(canvas, theme, c4);
-                    draw_toggle_row(
-                        canvas,
-                        text,
-                        theme,
-                        viewport,
-                        hits,
-                        content_x,
-                        card_w,
-                        y,
-                        "日志框",
-                        "在启动画面、文字控制台和桌面右下角显示内核与系统日志",
-                        cfg.display_log_overlay,
-                        HitTarget::LogOverlay,
-                        hover,
-                    );
-                    y += c4.h + 18;
                 }
 
                 Page::Sound => {

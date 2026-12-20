@@ -24,6 +24,7 @@
 //!   the display.
 
 mod display;
+mod overlay;
 #[cfg(feature = "boot-self-test")]
 pub mod self_test;
 mod transport;
@@ -122,6 +123,7 @@ pub struct Gpu {
     live_resources: AtomicU32,
     /// What each scanout shows, to reprogram only on change.
     scanouts: SpinLock<Vec<Option<display::Scanout>>>,
+    overlay: crate::sync::Mutex<overlay::Overlay>,
     /// Framebuffer id of each pipe's hardware cursor image.
     cursors: SpinLock<Vec<u32>>,
     /// The DRM device registered for this GPU.
@@ -278,21 +280,32 @@ impl Gpu {
         if arg.r32(40)? != 0 {
             return Err(VfsError::InvalidArgument);
         }
-        let size = arg.r32(48)? as u64;
+        let mut spec = [0; 10];
+        for (i, word) in spec.iter_mut().enumerate() {
+            *word = arg.r32(i * 4)?;
+        }
+        self.texture(state.context, spec, arg.r32(48)? as u64, arg.r32(52)?)
+    }
+
+    fn texture(
+        self: &Arc<Self>,
+        context: u32,
+        spec: [u32; 10],
+        size: u64,
+        stride: u32,
+    ) -> Result<Arc<Resource>, VfsError> {
         let aligned = super_align(size)?;
         let pages = Self::backing(size)?;
         let id = Self::id(&self.next_resource)?;
         let mut words = vec![id];
-        for o in (0..40).step_by(4) {
-            words.push(arg.r32(o)?);
-        }
+        words.extend(spec);
         words.push(0);
-        self.call(0x204, state.context, &words, 24)?;
+        self.call(0x204, context, &words, 24)?;
         if let Err(e) = self.attach(id, &pages) {
             let _ = self.call(0x102, 0, &[id, 0], 24);
             return Err(e);
         }
-        if let Err(e) = self.call(0x202, state.context, &[id, 0], 24) {
+        if let Err(e) = self.call(0x202, context, &[id, 0], 24) {
             let _ = self.call(0x102, 0, &[id, 0], 24);
             return Err(e);
         }
@@ -305,10 +318,10 @@ impl Gpu {
             host: None,
             blob_mem: 0,
             dumb: false,
-            width: arg.r32(12)?,
-            height: arg.r32(16)?,
-            stride: arg.r32(52)?,
-            format: arg.r32(4)?,
+            width: spec[3],
+            height: spec[4],
+            stride,
+            format: spec[1],
             last: SpinLock::new(None),
         }))
     }
@@ -582,12 +595,13 @@ impl Gpu {
     }
     /// While the text console owns the display, its framebuffer is flushed to
     /// the host at display refresh rate (deferred I/O); once a DRM client has
-    /// programmed a scanout the service thread needs no timer at all.
+    /// programmed a scanout only idle log updates need a deadline.
     fn console_refresh_deadline(&self) -> Option<u64> {
-        if self.transport.failed.load(Ordering::Acquire)
-            || self.display_owned.load(Ordering::Acquire)
-        {
+        if self.transport.failed.load(Ordering::Acquire) {
             return None;
+        }
+        if self.display_owned.load(Ordering::Acquire) {
+            return Some(crate::time::uptime_micros().saturating_add(100_000));
         }
         Some(
             self.console_tick
@@ -603,6 +617,7 @@ impl Gpu {
         }
         if self.display_owned.load(Ordering::Acquire) {
             self.console_visible.store(false, Ordering::Release);
+            self.refresh_overlay();
             return;
         }
         let now = crate::time::uptime_micros();
@@ -1333,6 +1348,7 @@ pub fn init() {
         servicing: AtomicBool::new(false),
         live_resources: AtomicU32::new(0),
         scanouts: SpinLock::new(Vec::new()),
+        overlay: crate::sync::Mutex::new(overlay::Overlay::default()),
         cursors: SpinLock::new(Vec::new()),
         drm: SpinLock::new(Weak::new()),
     });

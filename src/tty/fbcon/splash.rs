@@ -37,7 +37,7 @@ use super::{
     sgr::{Foreground, Params},
 };
 use crate::sync::SpinLock;
-use alloc::collections::VecDeque;
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 const HANKAKU: &[u8; 256 * 16] = include_bytes!("assets/hankaku.bin");
@@ -339,10 +339,8 @@ static LOG: SpinLock<Log> = SpinLock::new(Log {
     line_len: 0,
 });
 
-/// The log panel outside the splash: drawn over the text console, and read by
-/// the desktop through `/sys/kernel/log_overlay` to draw its own copy. On
-/// unless the kernel command line says `log_overlay=0`; userspace switches it
-/// with the sysfs attribute.
+/// The same kernel panel follows the VT onto DRM scanout. Userspace can
+/// toggle visibility through `/sys/kernel/log_overlay`.
 static OVERLAY: AtomicU8 = AtomicU8::new(OVERLAY_UNSET);
 const OVERLAY_UNSET: u8 = 2;
 
@@ -481,13 +479,19 @@ fn shade(index: usize, length: usize, elapsed: u64) -> u32 {
     (gray << 16) | (gray << 8) | gray
 }
 
-struct Panel {
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-    columns: usize,
-    rows: usize,
+pub(crate) struct PanelImage {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u32>,
+    pub generation: u64,
+}
+
+static PANEL_CACHE: SpinLock<Option<Arc<PanelImage>>> = SpinLock::new(None);
+
+pub(crate) fn panel_version() -> Option<u64> {
+    overlay_enabled().then(|| LOG.lock().generation)
 }
 
 impl FbConsole {
@@ -507,30 +511,6 @@ impl FbConsole {
             None => self.height.saturating_sub(CHAR_HEIGHT) / 2,
         };
         (x, y)
-    }
-
-    fn splash_panel(&self) -> Option<Panel> {
-        let available_width = self
-            .width
-            .checked_sub(2 * PANEL_MARGIN + 2 * PANEL_PADDING)?;
-        let available_height = self
-            .height
-            .checked_sub(2 * PANEL_MARGIN + 2 * PANEL_PADDING)?;
-        let columns = (available_width / CHAR_WIDTH).min(PANEL_COLUMNS);
-        let rows = (available_height / CHAR_HEIGHT).min(PANEL_ROWS);
-        if columns == 0 || rows == 0 {
-            return None;
-        }
-        let width = columns * CHAR_WIDTH + 2 * PANEL_PADDING;
-        let height = rows * CHAR_HEIGHT + 2 * PANEL_PADDING;
-        Some(Panel {
-            x: self.width - PANEL_MARGIN - width,
-            y: self.height - PANEL_MARGIN - height,
-            width,
-            height,
-            columns,
-            rows,
-        })
     }
 
     /// Height of the step grid and progress bar band at the top.
@@ -679,83 +659,113 @@ impl FbConsole {
     }
 
     fn paint_splash_panel(&mut self) {
-        let Some(panel) = self.splash_panel() else {
+        if LOG.lock().generation == self.splash_painted {
+            return;
+        }
+        let Some(panel) = panel_image(self.width, self.height) else {
             return;
         };
-        let mut lines = [[(b' ', PANEL_TEXT); PANEL_COLUMNS]; PANEL_ROWS];
-        let generation = {
-            let log = LOG.lock();
-            if log.generation == self.splash_painted {
-                return;
+        for (row, line) in panel.pixels.chunks_exact(panel.width).enumerate() {
+            for (col, pixel) in line.iter().enumerate() {
+                self.draw_packed_pixel(panel.x + col, panel.y + row, self.pack(*pixel & 0xffffff));
             }
-            let (mut line, mut column) = (0usize, 0usize);
-            let advance = |lines: &mut [[(u8, u32); PANEL_COLUMNS]; PANEL_ROWS],
-                           line: &mut usize,
-                           column: &mut usize| {
-                if *line + 1 < panel.rows {
-                    *line += 1;
-                } else {
-                    lines.copy_within(1..panel.rows, 0);
-                    lines[panel.rows - 1] = [(b' ', PANEL_TEXT); PANEL_COLUMNS];
-                }
-                *column = 0;
-            };
-            for &(b, color) in log.bytes.iter() {
-                match b {
-                    b'\n' => advance(&mut lines, &mut line, &mut column),
-                    b'\r' => column = 0,
-                    b'\t' => {
-                        column = ((column / 4) + 1) * 4;
-                        if column >= panel.columns {
-                            advance(&mut lines, &mut line, &mut column);
-                        }
-                    }
-                    _ => {
-                        lines[line][column] = (b, color);
-                        column += 1;
-                        if column == panel.columns {
-                            advance(&mut lines, &mut line, &mut column);
-                        }
-                    }
-                }
+        }
+        self.splash_painted = panel.generation;
+    }
+}
+
+/// Render once per console generation. The boot console and scanout driver
+/// consume the very same raster, including terminal colors and wrap state.
+pub(crate) fn panel_image(sw: usize, sh: usize) -> Option<Arc<PanelImage>> {
+    let columns =
+        (sw.checked_sub(2 * (PANEL_MARGIN + PANEL_PADDING))? / CHAR_WIDTH).min(PANEL_COLUMNS);
+    let rows = (sh.checked_sub(2 * (PANEL_MARGIN + PANEL_PADDING))? / CHAR_HEIGHT).min(PANEL_ROWS);
+    if columns == 0 || rows == 0 {
+        return None;
+    }
+    let width = columns * CHAR_WIDTH + 2 * PANEL_PADDING;
+    let height = rows * CHAR_HEIGHT + 2 * PANEL_PADDING;
+    let x = sw - PANEL_MARGIN - width;
+    let y = sh - PANEL_MARGIN - height;
+    let generation = LOG.lock().generation;
+    if let Some(img) = PANEL_CACHE.lock().as_ref()
+        && (img.x, img.y, img.width, img.height, img.generation)
+            == (x, y, width, height, generation)
+    {
+        return Some(img.clone());
+    }
+    let mut lines = [[(b' ', PANEL_TEXT); PANEL_COLUMNS]; PANEL_ROWS];
+    let generation = {
+        let log = LOG.lock();
+
+        let (mut line, mut column) = (0usize, 0usize);
+        let advance = |lines: &mut [[(u8, u32); PANEL_COLUMNS]; PANEL_ROWS],
+                       line: &mut usize,
+                       column: &mut usize| {
+            if *line + 1 < rows {
+                *line += 1;
+            } else {
+                lines.copy_within(1..rows, 0);
+                lines[rows - 1] = [(b' ', PANEL_TEXT); PANEL_COLUMNS];
             }
-            log.generation
+            *column = 0;
         };
-        self.splash_fill(
-            panel.x,
-            panel.y,
-            panel.width,
-            panel.height,
-            PANEL_BACKGROUND,
-        );
-        self.splash_fill(panel.x, panel.y, panel.width, 1, PANEL_BORDER);
-        self.splash_fill(
-            panel.x,
-            panel.y + panel.height - 1,
-            panel.width,
-            1,
-            PANEL_BORDER,
-        );
-        self.splash_fill(panel.x, panel.y, 1, panel.height, PANEL_BORDER);
-        self.splash_fill(
-            panel.x + panel.width - 1,
-            panel.y,
-            1,
-            panel.height,
-            PANEL_BORDER,
-        );
-        for (row, text) in lines.iter().take(panel.rows).enumerate() {
-            for (column, &(b, color)) in text.iter().take(panel.columns).enumerate() {
-                if b != b' ' {
-                    self.splash_glyph(
-                        panel.x + PANEL_PADDING + column * CHAR_WIDTH,
-                        panel.y + PANEL_PADDING + row * CHAR_HEIGHT,
-                        b,
-                        color,
-                    );
+        for &(b, color) in log.bytes.iter() {
+            match b {
+                b'\n' => advance(&mut lines, &mut line, &mut column),
+                b'\r' => column = 0,
+                b'\t' => {
+                    column = ((column / 4) + 1) * 4;
+                    if column >= columns {
+                        advance(&mut lines, &mut line, &mut column);
+                    }
+                }
+                _ => {
+                    lines[line][column] = (b, color);
+                    column += 1;
+                    if column == columns {
+                        advance(&mut lines, &mut line, &mut column);
+                    }
                 }
             }
         }
-        self.splash_painted = generation;
+        log.generation
+    };
+    let mut pixels = alloc::vec![0xff000000|PANEL_BACKGROUND;width*height];
+    for (dy, line) in pixels.chunks_exact_mut(width).enumerate() {
+        if dy == 0 || dy + 1 == height {
+            line.fill(0xff000000 | PANEL_BORDER);
+        } else {
+            line[0] = 0xff000000 | PANEL_BORDER;
+            line[width - 1] = line[0];
+        }
     }
+    for (row, text) in lines.iter().take(rows).enumerate() {
+        for (column, &(b, color)) in text.iter().take(columns).enumerate() {
+            if b == b' ' {
+                continue;
+            }
+            let glyph = &HANKAKU[b as usize * CHAR_HEIGHT..][..CHAR_HEIGHT];
+            for (dy, bits) in glyph.iter().enumerate() {
+                let start = (PANEL_PADDING + row * CHAR_HEIGHT + dy) * width
+                    + PANEL_PADDING
+                    + column * CHAR_WIDTH;
+                for dx in 0..CHAR_WIDTH {
+                    if bits & (0x80 >> dx) != 0 {
+                        pixels[start + dx] = 0xff000000 | color;
+                    }
+                }
+            }
+        }
+    }
+    let img = Arc::new(PanelImage {
+        x,
+        y,
+        width,
+        height,
+        pixels,
+        generation,
+    });
+    *PANEL_CACHE.lock() = Some(img.clone());
+    Some(img)
 }
