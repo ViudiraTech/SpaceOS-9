@@ -1200,20 +1200,25 @@ impl VirtFile {
     /// Turn signalled ring fences into VIRTGPU_EVENT_FENCE_SIGNALED events
     /// for rings the client asked to poll (CONTEXT_INIT poll_rings_mask).
     fn complete_events(&self) {
-        let ready = {
-            let mut pending = self.pending_events.lock();
-            let count = pending.iter().filter(|f| f.status() != 0).count();
-            pending.retain(|f| f.status() == 0);
-            count
-        };
-        let Some(device) = self.device.upgrade() else {
+        // Upgrade before locking so any final Device drop happens outside.
+        let device = self.device.upgrade();
+        let mut pending = self.pending_events.lock();
+        let before = pending.len();
+        pending.retain(|f| f.status() == 0);
+        let ready = before - pending.len();
+        if ready == 0 {
+            return;
+        }
+        let Some(device) = device.as_ref() else {
             return;
         };
+        // Deliver before unlocking so a concurrent poll() never observes a
+        // fence removed from pending_events yet absent from the event queue.
         for _ in 0..ready {
             let mut event = [0u8; 8];
             put32(&mut event, 0, 0x9000_0000);
             put32(&mut event, 4, 8);
-            drm::file::deliver(&device, self.file, &event);
+            drm::file::deliver(device, self.file, &event);
         }
     }
 }
