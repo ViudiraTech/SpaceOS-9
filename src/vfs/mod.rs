@@ -321,7 +321,11 @@ fn mount_fs_rooted(
     let mut ns = namespace.lock();
     ns.event = ns.event.wrapping_add(1);
     let mounts = &mut ns.mounts;
-    if let Some(existing) = mounts.iter_mut().find(|m| m.mount_point == mp) {
+    // An automount remains underneath its covering filesystem. The daemon
+    // can reopen it by device id, and unmounting the cover reveals it again.
+    if let Some(existing) = mounts.iter_mut().find(|m| m.mount_point == mp)
+        && !matches!(existing.fs_type, "autofs" | "autofs4")
+    {
         dcache::invalidate_mount(existing.sb);
         existing.device = String::from(device);
         existing.fs_type = fs.fs_type();
@@ -331,16 +335,19 @@ fn mount_fs_rooted(
         existing.sb = sb;
         return Ok(());
     }
-    mounts.push(MountEntry {
-        id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
-        device: String::from(device),
-        mount_point: mp,
-        fs_type: fs.fs_type(),
-        fs,
-        flags,
-        root: String::from(root),
-        sb,
-    });
+    mounts.insert(
+        0,
+        MountEntry {
+            id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
+            device: String::from(device),
+            mount_point: mp,
+            fs_type: fs.fs_type(),
+            fs,
+            flags,
+            root: String::from(root),
+            sb,
+        },
+    );
     // Sort by descending mount_point length so longest prefix always matches first
     mounts.sort_by(|a, b| b.mount_point.len().cmp(&a.mount_point.len()));
     Ok(())
@@ -776,10 +783,14 @@ pub fn umount_with_flags(target: &str, detach: bool) -> Result<(), VfsError> {
     }
     let prefix = format!("{mp}/");
     let mut removed = Vec::new();
+    let mut removed_top = false;
     let mut index = 0;
     while index < ns.mounts.len() {
         let entry = &ns.mounts[index];
-        if entry.mount_point == mp || (detach && entry.mount_point.starts_with(&prefix)) {
+        if (entry.mount_point == mp && !removed_top)
+            || (detach && entry.mount_point.starts_with(&prefix))
+        {
+            removed_top |= entry.mount_point == mp;
             removed.push(ns.mounts.remove(index));
         } else {
             index += 1;

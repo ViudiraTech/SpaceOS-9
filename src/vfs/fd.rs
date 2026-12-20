@@ -994,6 +994,10 @@ impl Default for FileDescriptorTable {
 }
 
 impl FileDescriptorTable {
+    pub(super) fn open_files(&self) -> impl Iterator<Item = &Arc<OpenFile>> {
+        self.entries.iter().flatten().map(|entry| &entry.file)
+    }
+
     pub fn new_with_stdio() -> Self {
         let console: Arc<dyn Inode> = Arc::new(ConsoleInode::new());
         let stdin = Arc::new(OpenFile::new(

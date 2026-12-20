@@ -101,14 +101,18 @@ static NEXT_DEVID: AtomicU64 = AtomicU64::new(1);
 static AUTOFS_ACTIVE: AtomicU32 = AtomicU32::new(0);
 
 struct WaitEntry {
+    name: String,
+    ptype: i32,
     wait: WaitQueueHead,
     done: AtomicBool,
     status: SpinLock<i32>,
 }
 
 impl WaitEntry {
-    fn new() -> Arc<Self> {
+    fn new(name: &str, ptype: i32) -> Arc<Self> {
         Arc::new(Self {
+            name: String::from(name),
+            ptype,
             wait: WaitQueueHead::new(),
             done: AtomicBool::new(false),
             status: SpinLock::new(0),
@@ -134,6 +138,7 @@ pub struct AutofsFs {
     strictexpire: AtomicBool,
     ignore: AtomicBool,
     timeout_secs: AtomicU64,
+    timeouts: SpinLock<BTreeMap<String, u64>>,
     last_used_us: AtomicU64,
     uid: AtomicU32,
     gid: AtomicU32,
@@ -188,7 +193,8 @@ impl AutofsFs {
             catatonic: AtomicBool::new(false),
             strictexpire: AtomicBool::new(strictexpire),
             ignore: AtomicBool::new(ignore),
-            timeout_secs: AtomicU64::new(300),
+            timeout_secs: AtomicU64::new(0),
+            timeouts: SpinLock::new(BTreeMap::new()),
             last_used_us: AtomicU64::new(now),
             uid: AtomicU32::new(uid),
             gid: AtomicU32::new(gid),
@@ -239,9 +245,8 @@ impl AutofsFs {
     fn set_catatonic(&self) {
         self.catatonic.store(true, Ordering::Release);
         let _ = self.pipe.lock().take();
-        let waiters: Vec<Arc<WaitEntry>> = self.waiters.lock().values().cloned().collect();
-        self.waiters.lock().clear();
-        for w in waiters {
+        let waiters = core::mem::take(&mut *self.waiters.lock());
+        for w in waiters.into_values() {
             w.complete(-(abi::ENOENT as i32));
         }
     }
@@ -256,8 +261,12 @@ impl AutofsFs {
         }
     }
 
-    fn notify_packet(&self, ptype: i32, ino: u64, name: &str) -> Result<(), VfsError> {
-        if self.catatonic.load(Ordering::Acquire) || self.is_daemon_pgrp() {
+    fn notify_packet(&self, ptype: i32, name: &str) -> Result<(), VfsError> {
+        let missing = matches!(
+            ptype,
+            AUTOFS_PTYPE_MISSING_DIRECT | AUTOFS_PTYPE_MISSING_INDIRECT
+        );
+        if self.catatonic.load(Ordering::Acquire) || (missing && self.is_daemon_pgrp()) {
             return Err(VfsError::NotFound);
         }
         let Some(pipe) = self.pipe.lock().clone() else {
@@ -266,9 +275,29 @@ impl AutofsFs {
         if name.len() > NAME_MAX {
             return Err(VfsError::NameTooLong);
         }
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let waiter = WaitEntry::new();
-        self.waiters.lock().insert(token, waiter.clone());
+        let (token, waiter) = {
+            let mut waiters = self.waiters.lock();
+            if self.catatonic.load(Ordering::Acquire) {
+                return Err(VfsError::NotFound);
+            }
+            if let Some(existing) = waiters
+                .values()
+                .find(|w| w.name == name && w.ptype == ptype)
+                .cloned()
+            {
+                drop(waiters);
+                return self.await_reply(&existing);
+            }
+            let token = loop {
+                let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+                if token != 0 && !waiters.contains_key(&token) {
+                    break token;
+                }
+            };
+            let waiter = WaitEntry::new(name, ptype);
+            waiters.insert(token, waiter.clone());
+            (token, waiter)
+        };
         let (uid, gid, pid, tgid) = sched::current().map_or((0, 0, 0, 0), |t| {
             let c = t.credentials();
             let s = t.stats();
@@ -280,26 +309,57 @@ impl AutofsFs {
         pkt[0..4].copy_from_slice(&(self.proto_ver.load(Ordering::Acquire) as i32).to_le_bytes());
         pkt[4..8].copy_from_slice(&ptype.to_le_bytes());
         pkt[8..12].copy_from_slice(&token.to_le_bytes());
-        pkt[12..16].copy_from_slice(&(self.devid as u32).to_le_bytes());
-        pkt[16..24].copy_from_slice(&ino.to_le_bytes());
+        let dev = super::list_mounts()
+            .iter()
+            .find(|m| {
+                matches!(m.fs_type, "autofs" | "autofs4") && {
+                    let root = m.fs.root_inode();
+                    (&*root as &dyn core::any::Any)
+                        .downcast_ref::<AutofsDir>()
+                        .is_some_and(|d| core::ptr::eq(d, &*self.root))
+                }
+            })
+            .map(super::mount_dev_id)
+            .unwrap_or(self.devid);
+        pkt[12..16].copy_from_slice(&(dev as u32).to_le_bytes());
+        pkt[16..24].copy_from_slice(&self.root.ino.to_le_bytes());
         pkt[24..28].copy_from_slice(&uid.to_le_bytes());
         pkt[28..32].copy_from_slice(&gid.to_le_bytes());
         pkt[32..36].copy_from_slice(&pid.to_le_bytes());
         pkt[36..40].copy_from_slice(&tgid.to_le_bytes());
         pkt[40..44].copy_from_slice(&(name.len() as u32).to_le_bytes());
         pkt[44..44 + name.len()].copy_from_slice(name.as_bytes());
-        if let Err(err) = pipe.write(&pkt) {
-            self.waiters.lock().remove(&token);
+        let packet = if self.proto_ver.load(Ordering::Acquire) < 5 {
+            let legacy: i32 = if missing { 0 } else { 2 };
+            pkt[4..8].copy_from_slice(&legacy.to_le_bytes());
+            pkt[12..].fill(0);
+            pkt[12..16].copy_from_slice(&(name.len() as u32).to_le_bytes());
+            pkt[16..16 + name.len()].copy_from_slice(name.as_bytes());
+            &pkt[..272]
+        } else {
+            &pkt[..]
+        };
+        if let Err(err) = pipe.write(packet).and_then(|n| {
+            if n == packet.len() {
+                Ok(())
+            } else {
+                Err(VfsError::IoError)
+            }
+        }) {
+            let _ = self.finish_wait(token, -(abi::ENOENT as i32));
             if matches!(err, VfsError::BrokenPipe) {
                 self.set_catatonic();
             }
             return Err(err);
         }
+        self.await_reply(&waiter)
+    }
+
+    fn await_reply(&self, waiter: &WaitEntry) -> Result<(), VfsError> {
         let res = waiter
             .wait
             .wait_interruptible(|| waiter.done.load(Ordering::Acquire));
         if res == WaitResult::Interrupted {
-            self.waiters.lock().remove(&token);
             return Err(VfsError::Interrupted);
         }
         let status = *waiter.status.lock();
@@ -312,91 +372,138 @@ impl AutofsFs {
     }
 
     fn notify_missing(&self, name: &str) -> Result<(), VfsError> {
-        self.notify_packet(AUTOFS_PTYPE_MISSING_INDIRECT, self.root.ino, name)
+        self.notify_packet(AUTOFS_PTYPE_MISSING_INDIRECT, name)
     }
 
     fn notify_missing_direct(&self) -> Result<(), VfsError> {
-        self.notify_packet(AUTOFS_PTYPE_MISSING_DIRECT, self.root.ino, "")
+        self.notify_packet(AUTOFS_PTYPE_MISSING_DIRECT, "")
     }
 
-    fn expire_eligible(&self, last_used_us: u64, how: u32, now_us: u64) -> bool {
+    fn expire_eligible(&self, name: &str, last_used_us: u64, how: u32, now_us: u64) -> bool {
         if how & (AUTOFS_EXP_IMMEDIATE | AUTOFS_EXP_FORCED) != 0 {
             return true;
         }
-        let timeout_secs = self.timeout_secs.load(Ordering::Acquire);
+        let timeout_secs = self
+            .timeouts
+            .lock()
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| self.timeout_secs.load(Ordering::Acquire));
         timeout_secs > 0
             && now_us.saturating_sub(last_used_us) >= timeout_secs.saturating_mul(1_000_000)
     }
 
     fn expire(&self, mount_point: &str, how: u32) -> Result<String, VfsError> {
+        let name = self.expire_candidate(mount_point, how)?;
+        let kind = if self.is_direct_like() {
+            AUTOFS_PTYPE_EXPIRE_DIRECT
+        } else {
+            AUTOFS_PTYPE_EXPIRE_INDIRECT
+        };
+        self.notify_packet(kind, &name)?;
+        Ok(name)
+    }
+
+    fn busy(&self, path: &str, how: u32) -> bool {
+        if how & AUTOFS_EXP_FORCED != 0 {
+            return false;
+        }
+        let ns = super::current_mount_namespace();
+        sched::all_tasks().iter().any(|task| {
+            if !Arc::ptr_eq(&task.mount_namespace(), &ns) {
+                return false;
+            }
+            let files = task.files();
+            let table = files.lock();
+            table.open_files().any(|file| {
+                let under = file.abs_path == path
+                    || file
+                        .abs_path
+                        .strip_prefix(path)
+                        .is_some_and(|s| s.starts_with('/'));
+                under && !(&*file.inode as &dyn core::any::Any).is::<AutofsDir>()
+            })
+        })
+    }
+
+    fn expire_candidate(&self, mount_point: &str, how: u32) -> Result<String, VfsError> {
         if self.catatonic.load(Ordering::Acquire) || self.pipe.lock().is_none() {
             return Err(VfsError::WouldBlock);
         }
         let now = crate::time::uptime_micros();
         if self.is_direct_like() {
             let covered = self.has_covering_mount(mount_point);
-            if !covered {
+            if !covered || self.busy(mount_point, how) {
                 return Err(VfsError::WouldBlock);
             }
-            if !self.expire_eligible(self.last_used_us.load(Ordering::Acquire), how, now) {
+            if !self.expire_eligible("", self.last_used_us.load(Ordering::Acquire), how, now) {
                 return Err(VfsError::WouldBlock);
             }
-            self.notify_packet(AUTOFS_PTYPE_EXPIRE_DIRECT, self.root.ino, "")
-                .map_err(|err| match err {
-                    VfsError::Interrupted => VfsError::Interrupted,
-                    _ => VfsError::WouldBlock,
-                })?;
             return Ok(String::new());
         }
 
         let leaves_only = how & AUTOFS_EXP_LEAVES != 0;
-        let candidates: Vec<(String, u64, u64, bool)> = self
+        let candidates: Vec<(String, Arc<dyn Inode>)> = self
             .root
             .entries
             .lock()
             .iter()
-            .map(|(name, node)| {
-                let (ino, last_used, is_leaf) = if let Some(dir) =
-                    (&**node as &dyn core::any::Any).downcast_ref::<AutofsDir>()
-                {
-                    (
-                        dir.ino,
-                        dir.last_used_us.load(Ordering::Acquire),
-                        dir.entries.lock().is_empty(),
-                    )
-                } else {
-                    let ino = node.metadata().map(|m| m.ino).unwrap_or(0);
-                    (ino, self.last_used_us.load(Ordering::Acquire), true)
-                };
-                (name.clone(), ino, last_used, is_leaf)
-            })
+            .map(|(name, node)| (name.clone(), node.clone()))
             .collect();
         let mounts = super::list_mounts();
         let base = mount_point.trim_end_matches('/');
-        for (name, ino, last_used, is_leaf) in candidates {
+        for (name, node) in candidates {
             let child_mp = if base.is_empty() {
                 alloc::format!("/{}", name)
             } else {
                 alloc::format!("{}/{}", base, name)
             };
             let has_child_mount = mounts.iter().any(|m| m.mount_point == child_mp);
-            if !has_child_mount && leaves_only && !is_leaf {
+            if self.busy(&child_mp, how) {
                 continue;
             }
-            if !self.expire_eligible(last_used, how, now) {
+            let last_used =
+                if let Some(dir) = (&*node as &dyn core::any::Any).downcast_ref::<AutofsDir>() {
+                    if !has_child_mount {
+                        if dir.entries.lock().is_empty() {
+                            continue;
+                        }
+                        if leaves_only {
+                            let prefix = alloc::format!("{child_mp}/");
+                            if let Some(leaf) =
+                                mounts.iter().find(|m| m.mount_point.starts_with(&prefix))
+                                && self.expire_eligible(
+                                    &name,
+                                    dir.last_used_us.load(Ordering::Acquire),
+                                    how,
+                                    now,
+                                )
+                            {
+                                return Ok(String::from(&leaf.mount_point[base.len() + 1..]));
+                            }
+                            continue;
+                        }
+                    }
+                    &dir.last_used_us
+                } else {
+                    &self.last_used_us
+                };
+            if !self.expire_eligible(&name, last_used.load(Ordering::Acquire), how, now) {
                 continue;
             }
-            self.notify_packet(AUTOFS_PTYPE_EXPIRE_INDIRECT, ino, &name)
-                .map_err(|err| match err {
-                    VfsError::Interrupted => VfsError::Interrupted,
-                    _ => VfsError::WouldBlock,
-                })?;
+            last_used.store(now, Ordering::Release);
             return Ok(name);
         }
         Err(VfsError::WouldBlock)
     }
 
     fn set_pipe_fd(&self, fd: i32) -> Result<(), VfsError> {
+        if fd == -1 {
+            return Err(VfsError::InvalidArgument);
+        }
+        if !self.catatonic.load(Ordering::Acquire) {
+            return Err(VfsError::Busy);
+        }
         if fd < 0 {
             return Err(VfsError::BadFileDescriptor);
         }
@@ -404,11 +511,17 @@ impl AutofsFs {
             .lock()
             .get(fd as usize)
             .ok_or(VfsError::BadFileDescriptor)?;
-        if !entry.file.can_write() {
-            return Err(VfsError::BadFileDescriptor);
+        if !entry.file.can_write() || entry.file.pipe().is_none() {
+            return Err(VfsError::BrokenPipe);
         }
         let ino = entry.file.inode.metadata().map(|m| m.ino).unwrap_or(0);
-        *self.pipe.lock() = Some(entry.file);
+        let pgrp = sched::current().map_or(0, |t| t.stats().pgid as u32);
+        let mut pipe = self.pipe.lock();
+        if pipe.is_some() {
+            return Err(VfsError::Busy);
+        }
+        *pipe = Some(entry.file);
+        self.pgrp.store(pgrp, Ordering::Release);
         self.pipe_ino.store(ino, Ordering::Release);
         self.catatonic.store(false, Ordering::Release);
         Ok(())
@@ -448,7 +561,7 @@ impl FileSystem for AutofsFs {
     fn statfs(&self) -> Result<StatFs, VfsError> {
         Ok(StatFs {
             magic: AUTOFS_SUPER_MAGIC,
-            block_size: 4096,
+            block_size: 1024,
             total_blocks: 0,
             free_blocks: 0,
             total_files: 0,
@@ -552,7 +665,14 @@ impl Inode for AutofsDir {
     }
 
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>, VfsError> {
-        if let Some(node) = self.entries.lock().get(name).cloned() {
+        let node = self.entries.lock().get(name).cloned();
+        if let Some(node) = node {
+            if self
+                .fs()
+                .is_some_and(|fs| fs.strictexpire.load(Ordering::Acquire) || fs.is_daemon_pgrp())
+            {
+                return Ok(node);
+            }
             let now = crate::time::uptime_micros();
             if let Some(dir) = (&*node as &dyn core::any::Any).downcast_ref::<AutofsDir>() {
                 dir.last_used_us.store(now, Ordering::Release);
@@ -563,7 +683,7 @@ impl Inode for AutofsDir {
             return Ok(node);
         }
         let fs = self.fs().ok_or(VfsError::NotFound)?;
-        if fs.kind.load(Ordering::Acquire) == AUTOFS_TYPE_INDIRECT {
+        if fs.kind.load(Ordering::Acquire) == AUTOFS_TYPE_INDIRECT && self.ino == fs.root.ino {
             fs.notify_missing(name)?;
             if let Some(node) = self.entries.lock().get(name).cloned() {
                 return Ok(node);
@@ -686,6 +806,25 @@ impl Inode for AutofsDir {
             return Err(VfsError::NotATty);
         }
         let fs = self.fs().ok_or(VfsError::NoDevice)?;
+        if !fs.is_daemon_pgrp()
+            && !fs.catatonic.load(Ordering::Acquire)
+            && !sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN)
+        {
+            return Err(VfsError::NotPermitted);
+        }
+        let encoding = match ioc_nr {
+            AUTOFS_IOC_READY_CMD | AUTOFS_IOC_FAIL_CMD | AUTOFS_IOC_CATATONIC_CMD => 0,
+            AUTOFS_IOC_PROTOVER_CMD | AUTOFS_IOC_PROTOSUBVER_CMD | AUTOFS_IOC_ASKUMOUNT_CMD => {
+                0x8004
+            }
+            AUTOFS_IOC_SETTIMEOUT_CMD => 0xc008,
+            AUTOFS_IOC_EXPIRE_CMD => 0x810c,
+            AUTOFS_IOC_EXPIRE_MULTI_CMD => 0x4004,
+            _ => return Err(VfsError::NotATty),
+        };
+        if cmd >> 16 != encoding {
+            return Err(VfsError::InvalidArgument);
+        }
         match ioc_nr {
             AUTOFS_IOC_READY_CMD => {
                 fs.finish_wait(arg as u32, 0)?;
@@ -696,9 +835,6 @@ impl Inode for AutofsDir {
                 Ok(0)
             }
             AUTOFS_IOC_CATATONIC_CMD => {
-                if !sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN) {
-                    return Err(VfsError::NotPermitted);
-                }
                 fs.set_catatonic();
                 Ok(0)
             }
@@ -713,9 +849,6 @@ impl Inode for AutofsDir {
                 Ok(0)
             }
             AUTOFS_IOC_SETTIMEOUT_CMD => {
-                if !sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN) {
-                    return Err(VfsError::NotPermitted);
-                }
                 let next: u64 = uaccess::read_value(arg)?;
                 let prev = fs.timeout_secs.swap(next, Ordering::AcqRel);
                 uaccess::write_value(arg, &prev)?;
@@ -723,10 +856,13 @@ impl Inode for AutofsDir {
             }
             AUTOFS_IOC_EXPIRE_CMD => {
                 let mp = fs.mount_point().ok_or(VfsError::NoDevice)?;
-                let name = fs.expire(&mp, AUTOFS_EXP_NORMAL)?;
+                if fs.is_direct_like() {
+                    return Err(VfsError::WouldBlock);
+                }
+                let name = fs.expire_candidate(&mp, AUTOFS_EXP_NORMAL)?;
                 let mut pkt = [0u8; AUTOFS_PACKET_EXPIRE_V3_SIZE];
-                pkt[0..4].copy_from_slice(&(3i32).to_le_bytes());
-                pkt[4..8].copy_from_slice(&AUTOFS_PTYPE_EXPIRE_INDIRECT.to_le_bytes());
+                pkt[0..4].copy_from_slice(&fs.proto_ver.load(Ordering::Acquire).to_le_bytes());
+                pkt[4..8].copy_from_slice(&1i32.to_le_bytes());
                 let bytes = name.as_bytes();
                 let copy = bytes.len().min(NAME_MAX);
                 pkt[8..12].copy_from_slice(&(copy as i32).to_le_bytes());
@@ -759,7 +895,7 @@ impl Inode for AutofsDir {
 pub fn mount_from_options(data: &str) -> Result<Arc<AutofsFs>, VfsError> {
     let mut fd: Option<i32> = None;
     let mut expected_pipe_ino: Option<u64> = None;
-    let mut pgrp: u32 = 0;
+    let mut pgrp: u32 = sched::current().map_or(0, |t| t.stats().pgid as u32);
     let mut minproto: u32 = AUTOFS_MIN_PROTO_VERSION;
     let mut maxproto: u32 = AUTOFS_MAX_PROTO_VERSION;
     let mut kind: u32 = AUTOFS_TYPE_INDIRECT;
@@ -796,6 +932,8 @@ pub fn mount_from_options(data: &str) -> Result<Arc<AutofsFs>, VfsError> {
             strictexpire = true;
         } else if opt == "ignore" {
             ignore = true;
+        } else {
+            return Err(VfsError::InvalidArgument);
         }
     }
 
@@ -813,8 +951,8 @@ pub fn mount_from_options(data: &str) -> Result<Arc<AutofsFs>, VfsError> {
             .lock()
             .get(pipe_fd as usize)
             .ok_or(VfsError::BadFileDescriptor)?;
-        if !entry.file.can_write() {
-            return Err(VfsError::BadFileDescriptor);
+        if !entry.file.can_write() || entry.file.pipe().is_none() {
+            return Err(VfsError::InvalidArgument);
         }
         let ino = entry.file.inode.metadata().map(|m| m.ino).unwrap_or(0);
         if let Some(expect) = expected_pipe_ino
@@ -824,10 +962,10 @@ pub fn mount_from_options(data: &str) -> Result<Arc<AutofsFs>, VfsError> {
         }
         (Some(entry.file), ino)
     } else {
-        (None, expected_pipe_ino.unwrap_or(0))
+        return Err(VfsError::InvalidArgument);
     };
 
-    Ok(AutofsFs::new(
+    let fs = AutofsFs::new(
         pipe,
         pipe_ino,
         pgrp,
@@ -837,7 +975,18 @@ pub fn mount_from_options(data: &str) -> Result<Arc<AutofsFs>, VfsError> {
         uid,
         gid,
         mode,
-    ))
+    );
+    let ver = maxproto.min(AUTOFS_MAX_PROTO_VERSION);
+    fs.proto_ver.store(ver, Ordering::Release);
+    fs.proto_subver.store(
+        match ver {
+            3 => 0,
+            4 => 7,
+            _ => AUTOFS_PROTO_SUBVERSION,
+        },
+        Ordering::Release,
+    );
+    Ok(fs)
 }
 
 fn autofs_fs_from_fd(fd: i32) -> Result<Arc<AutofsFs>, VfsError> {
@@ -855,7 +1004,11 @@ fn autofs_fs_from_fd(fd: i32) -> Result<Arc<AutofsFs>, VfsError> {
 }
 
 fn autofs_mount_at(path: &str) -> Result<(super::MountEntry, Arc<AutofsFs>), VfsError> {
-    let (mount, _rel) = super::find_mount(path)?;
+    let path = super::normalize_path("/", path);
+    let mount = super::list_mounts()
+        .into_iter()
+        .find(|m| m.mount_point == path && matches!(m.fs_type, "autofs" | "autofs4"))
+        .ok_or(VfsError::NotFound)?;
     let root = mount.fs.root_inode();
     let dir = (&*root as &dyn core::any::Any)
         .downcast_ref::<AutofsDir>()
@@ -893,10 +1046,15 @@ pub fn touch_path(abs_path: &str) {
     if AUTOFS_ACTIVE.load(Ordering::Acquire) == 0 {
         return;
     }
-    for m in super::list_mounts() {
-        if m.fs_type != "autofs" && m.fs_type != "autofs4" {
-            continue;
-        }
+    let ns = super::current_mount_namespace();
+    let mounts: Vec<_> = ns
+        .lock()
+        .mounts
+        .iter()
+        .filter(|m| matches!(m.fs_type, "autofs" | "autofs4"))
+        .cloned()
+        .collect();
+    for m in mounts {
         let matches = abs_path == m.mount_point
             || (m.mount_point == "/" && abs_path.starts_with('/'))
             || abs_path
@@ -908,8 +1066,23 @@ pub fn touch_path(abs_path: &str) {
         let root = m.fs.root_inode();
         if let Some(dir) = (&*root as &dyn core::any::Any).downcast_ref::<AutofsDir>()
             && let Some(fs) = dir.fs()
+            && !fs.strictexpire.load(Ordering::Acquire)
+            && !fs.is_daemon_pgrp()
         {
             fs.touch();
+            if let Some(name) = abs_path
+                .strip_prefix(m.mount_point.trim_end_matches('/'))
+                .and_then(|s| s.strip_prefix('/'))
+                .and_then(|s| s.split('/').next())
+            {
+                let child = dir.entries.lock().get(name).cloned();
+                if let Some(child) = child
+                    && let Some(dir) = (&*child as &dyn core::any::Any).downcast_ref::<AutofsDir>()
+                {
+                    dir.last_used_us
+                        .store(crate::time::uptime_micros(), Ordering::Release);
+                }
+            }
         }
     }
 }
@@ -962,7 +1135,9 @@ impl Inode for AutofsDevInode {
     fn ioctl(&self, cmd: u64, arg: u64) -> Result<u64, VfsError> {
         let ioc_type = (cmd >> 8) & 0xff;
         let ioc_nr = cmd & 0xff;
-        if ioc_type != AUTOFS_IOCTL_TYPE {
+        if ioc_type != AUTOFS_IOCTL_TYPE
+            || !(AUTOFS_DEV_IOCTL_VERSION_CMD..=AUTOFS_DEV_IOCTL_ISMOUNTPOINT_CMD).contains(&ioc_nr)
+        {
             return Err(VfsError::NotATty);
         }
         let mut hdr = uaccess::read_vec(arg, AUTOFS_DEV_IOCTL_SIZE, AUTOFS_DEV_IOCTL_SIZE)?;
@@ -975,15 +1150,37 @@ impl Inode for AutofsDevInode {
         if size < AUTOFS_DEV_IOCTL_SIZE {
             return Err(VfsError::InvalidArgument);
         }
-        if ioc_nr != AUTOFS_DEV_IOCTL_VERSION_CMD {
-            validate_dev_ioctl_version(r32(0), r32(4))?;
-        }
+        validate_dev_ioctl_version(r32(0), r32(4))?;
+        let path = if size > AUTOFS_DEV_IOCTL_SIZE {
+            let path = read_dev_ioctl_path(arg, size)?;
+            if path.contains('/') == (ioc_nr == AUTOFS_DEV_IOCTL_TIMEOUT_CMD) {
+                return Err(VfsError::InvalidArgument);
+            }
+            Some(path)
+        } else {
+            None
+        };
         let ioctlfd = r32(12) as i32;
         if ioc_nr != AUTOFS_DEV_IOCTL_VERSION_CMD
             && ioc_nr != AUTOFS_DEV_IOCTL_ISMOUNTPOINT_CMD
             && !sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN)
         {
             return Err(VfsError::NotPermitted);
+        }
+        if !matches!(
+            ioc_nr,
+            AUTOFS_DEV_IOCTL_VERSION_CMD
+                | AUTOFS_DEV_IOCTL_OPENMOUNT_CMD
+                | AUTOFS_DEV_IOCTL_CLOSEMOUNT_CMD
+                | AUTOFS_DEV_IOCTL_ISMOUNTPOINT_CMD
+        ) {
+            let fs = autofs_fs_from_fd(ioctlfd)?;
+            if !fs.is_daemon_pgrp()
+                && !fs.catatonic.load(Ordering::Acquire)
+                && ioc_nr != AUTOFS_DEV_IOCTL_CATATONIC_CMD
+            {
+                return Err(VfsError::PermissionDenied);
+            }
         }
         match ioc_nr {
             AUTOFS_DEV_IOCTL_VERSION_CMD => {
@@ -1005,8 +1202,14 @@ impl Inode for AutofsDevInode {
                 Ok(0)
             }
             AUTOFS_DEV_IOCTL_OPENMOUNT_CMD => {
-                let path = read_dev_ioctl_path(arg, size)?;
-                let (_mount, fs) = autofs_mount_at(&path)?;
+                let path = path.ok_or(VfsError::InvalidArgument)?;
+                let (mount, fs) = autofs_mount_at(&path)?;
+                if r32(16) == 0 {
+                    return Err(VfsError::InvalidArgument);
+                }
+                if r32(16) != super::mount_dev_id(&mount) as u32 {
+                    return Err(VfsError::NotFound);
+                }
                 let file = Arc::new(OpenFile::new(fs.root.clone(), path, abi::O_RDONLY));
                 let fd = super::current_fd_table().lock().alloc_fd(
                     0,
@@ -1016,7 +1219,10 @@ impl Inode for AutofsDevInode {
                     },
                 )?;
                 w32(&mut hdr, 12, fd as u32);
-                uaccess::write(arg, &hdr)?;
+                if let Err(err) = uaccess::write(arg, &hdr) {
+                    let _ = super::current_fd_table().lock().close(fd);
+                    return Err(err);
+                }
                 Ok(0)
             }
             AUTOFS_DEV_IOCTL_CLOSEMOUNT_CMD => {
@@ -1061,13 +1267,29 @@ impl Inode for AutofsDevInode {
             AUTOFS_DEV_IOCTL_TIMEOUT_CMD => {
                 let fs = autofs_fs_from_fd(ioctlfd)?;
                 let next = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-                let prev = fs.timeout_secs.swap(next, Ordering::AcqRel);
+                let prev = if let Some(name) = path {
+                    if fs.is_direct_like() {
+                        return Err(VfsError::InvalidArgument);
+                    }
+                    if !fs.root.entries.lock().contains_key(&name) {
+                        return Err(VfsError::NotFound);
+                    }
+                    let mut map = fs.timeouts.lock();
+                    let old = if next == u64::MAX {
+                        map.remove(&name)
+                    } else {
+                        map.insert(name, next)
+                    };
+                    old.unwrap_or_else(|| fs.timeout_secs.load(Ordering::Acquire))
+                } else {
+                    fs.timeout_secs.swap(next, Ordering::AcqRel)
+                };
                 w64(&mut hdr, 16, prev);
                 uaccess::write(arg, &hdr)?;
                 Ok(0)
             }
             AUTOFS_DEV_IOCTL_REQUESTER_CMD => {
-                let path = read_dev_ioctl_path(arg, size)?;
+                let path = path.ok_or(VfsError::InvalidArgument)?;
                 let (_mount, fs) = autofs_mount_at(&path)?;
                 w32(&mut hdr, 16, fs.last_uid.load(Ordering::Acquire));
                 w32(&mut hdr, 20, fs.last_gid.load(Ordering::Acquire));
@@ -1096,7 +1318,7 @@ impl Inode for AutofsDevInode {
                 Ok(0)
             }
             AUTOFS_DEV_IOCTL_ISMOUNTPOINT_CMD => {
-                let path = read_dev_ioctl_path(arg, size)?;
+                let path = path.ok_or(VfsError::InvalidArgument)?;
                 let kind_filter = r32(16);
                 let norm = super::normalize_path("/", &path);
                 let (mount, rel) = super::find_mount(&norm)?;
@@ -1118,7 +1340,7 @@ impl Inode for AutofsDevInode {
                     }
                 }
                 let magic = mount.fs.statfs().map(|s| s.magic as u32).unwrap_or(0);
-                w32(&mut hdr, 16, mount.sb as u32);
+                w32(&mut hdr, 16, super::mount_dev_id(&mount) as u32);
                 w32(&mut hdr, 20, magic);
                 uaccess::write(arg, &hdr)?;
                 Ok(1)
@@ -1233,6 +1455,12 @@ pub fn self_test() {
         ind.expire("/mnt/auto", AUTOFS_EXP_NORMAL).err(),
         Some(VfsError::WouldBlock)
     );
+    assert_eq!(
+        ind.expire("/mnt/auto", AUTOFS_EXP_IMMEDIATE).err(),
+        Some(VfsError::WouldBlock)
+    );
+    ind.root.rmdir("share").unwrap();
+    ind.root.symlink("share", "/tmp").unwrap();
     assert_eq!(
         ind.expire("/mnt/auto", AUTOFS_EXP_IMMEDIATE).unwrap(),
         "share"
