@@ -137,9 +137,10 @@ pub fn hooks_enabled() -> bool {
     HOOK_COUNT.load(Ordering::Acquire) != 0
 }
 
-/// Run every attached `lsm/file_open` program in attachment order, threading
-/// the previous program's return value as argument 1 (`ret`), matching
-/// Linux `call_int_hook(file_open, ...)`.
+/// Run attached `lsm/file_open` programs in attachment order, stopping at the
+/// first non-zero verdict. Matches Linux `BPF_TRAMP_MODIFY_RETURN`
+/// (`invoke_bpf_mod_ret` in `arch/x86/net/bpf_jit_comp.c`) and
+/// `call_int_hook(file_open, ...)` in `security/security.c`.
 pub fn file_open(magic: u64) -> Result<(), VfsError> {
     if !hooks_enabled() {
         return Ok(());
@@ -152,6 +153,9 @@ pub fn file_open(magic: u64) -> Result<(), VfsError> {
     let mut ret: i32 = 0;
     for prog in progs {
         ret = prog.run(&Ctx::LsmFileOpen { magic, ret }) as i32;
+        if ret != 0 {
+            break;
+        }
     }
     match -i64::from(ret) {
         0 => Ok(()),

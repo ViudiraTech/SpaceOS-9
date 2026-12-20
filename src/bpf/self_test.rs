@@ -1190,20 +1190,11 @@ fn test_lsm_and_btf() {
 
     // Dropping the last link handle detaches automatically.
     {
-        let _scoped = lsm::attach_file_open(p_eperm);
+        let _scoped = lsm::attach_file_open(p_eperm.clone());
         assert!(matches!(
             vfs::open_abs("/dev/null", abi::O_RDONLY, 0),
             Err(VfsError::NotPermitted)
         ));
-        let pass = load(
-            &[ldx_mem(BPF_DW, R0, R1, 8), exit()],
-            BPF_PROG_TYPE_LSM,
-            BPF_LSM_MAC,
-            &[],
-        )
-        .unwrap();
-        let next = lsm::attach_file_open(pass);
-        assert_eq!(lsm::file_open(1), Err(VfsError::NotPermitted));
         let allow = load(
             &[mov64_imm(R0, 0), exit()],
             BPF_PROG_TYPE_LSM,
@@ -1211,8 +1202,23 @@ fn test_lsm_and_btf() {
             &[],
         )
         .unwrap();
-        next.update(allow, None).unwrap();
+        let next = lsm::attach_file_open(allow);
+        // Linux invoke_bpf_mod_ret stops on the first non-zero verdict.
+        assert_eq!(lsm::file_open(1), Err(VfsError::NotPermitted));
+        // If the first program returns 0, the following program runs.
+        _scoped.update(p_obs, None).unwrap();
         assert_eq!(lsm::file_open(1), Ok(()));
+        let deny_next = load(
+            &[mov64_imm(R0, -abi::EACCES as i32), exit()],
+            BPF_PROG_TYPE_LSM,
+            BPF_LSM_MAC,
+            &[],
+        )
+        .unwrap();
+        next.update(deny_next, None).unwrap();
+        assert_eq!(lsm::file_open(1), Err(VfsError::PermissionDenied));
+        _scoped.update(p_eperm, None).unwrap();
+        assert_eq!(lsm::file_open(1), Err(VfsError::NotPermitted));
     }
     vfs::open_abs("/dev/null", abi::O_RDONLY, 0).unwrap();
 }
