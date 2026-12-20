@@ -418,6 +418,8 @@ pub const SYS_GETRANDOM: u64 = 278;
 pub const SYS_POLL: u64 = 7;
 
 #[cfg(target_arch = "x86_64")]
+pub const SYS_MKNOD: u64 = 133;
+#[cfg(target_arch = "x86_64")]
 pub const SYS_MKNODAT: u64 = 259;
 #[cfg(not(target_arch = "x86_64"))]
 pub const SYS_MKNODAT: u64 = 33;

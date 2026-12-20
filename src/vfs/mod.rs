@@ -1258,6 +1258,19 @@ pub fn open_inode(
     open_inode_inner(inode, final_path, flags, false)
 }
 
+/// Linux devcgroup_inode_permission / devcgroup_inode_mknod. Device
+/// numbers are stored in the stat(2) encoding, not as a packed dev_t.
+pub(crate) fn device_permission(kind: InodeKind, rdev: u64, access: u32) -> Result<(), VfsError> {
+    use crate::bpf::cgroup as cg;
+    let ty = match kind {
+        InodeKind::CharDevice => cg::BPF_DEVCG_DEV_CHAR,
+        InodeKind::BlockDevice => cg::BPF_DEVCG_DEV_BLOCK,
+        _ => return Ok(()),
+    };
+    cg::check_device(ty, abi::major(rdev) as u32, abi::minor(rdev) as u32, access)
+        .map_err(|_| VfsError::NotPermitted)
+}
+
 fn open_inode_inner(
     inode: Arc<dyn Inode>,
     final_path: String,
@@ -1288,6 +1301,19 @@ fn open_inode_inner(
     if meta.kind == InodeKind::Socket {
         return Err(VfsError::NoSuchDeviceOrAddress);
     }
+    let acc = flags & abi::O_ACCMODE;
+    if !path_op && meta.rdev != 0 {
+        use crate::bpf::cgroup::{BPF_DEVCG_ACC_READ as READ, BPF_DEVCG_ACC_WRITE as WRITE};
+        let mut access = match acc {
+            abi::O_RDONLY => READ,
+            abi::O_WRONLY => WRITE,
+            _ => READ | WRITE,
+        };
+        if trunc {
+            access |= WRITE;
+        }
+        device_permission(meta.kind, meta.rdev, access)?;
+    }
     // A filesystem-stored special file opens the driver owning its rdev
     // (Linux chrdev_open/blkdev_open); MS_NODEV mounts refuse device access.
     let inode = if !path_op && inode.device_special() {
@@ -1305,7 +1331,6 @@ fn open_inode_inner(
     if must_dir && meta.kind != InodeKind::Directory {
         return Err(VfsError::NotADirectory);
     }
-    let acc = flags & abi::O_ACCMODE;
     if !path_op {
         if meta.kind == InodeKind::Directory
             && (acc == abi::O_WRONLY || acc == abi::O_RDWR || trunc)

@@ -32,15 +32,21 @@ pub fn mknodat(dirfd: i32, pointer: u64, mode: u32, rdev: u64) -> i64 {
         let perm = mode & 0o7777 & !vfs::current_umask();
         let created = match mode & vfs::abi::S_IFMT {
             vfs::abi::S_IFCHR | vfs::abi::S_IFBLK => {
-                // Linux vfs_mknod(): device nodes need CAP_MKNOD.
-                if !crate::sched::cap::current_capable(crate::sched::cap::CAP_MKNOD) {
-                    return Err(VfsError::NotPermitted);
-                }
+                // The dev argument to Linux mknodat is unsigned int.
+                let rdev = rdev as u32 as u64;
                 let kind = if mode & vfs::abi::S_IFMT == vfs::abi::S_IFCHR {
                     InodeKind::CharDevice
                 } else {
                     InodeKind::BlockDevice
                 };
+                // vfs_mknod exempts character 0:0 (WHITEOUT_DEV) from
+                // both the capability check and devcgroup_inode_mknod.
+                if kind != InodeKind::CharDevice || rdev != 0 {
+                    if !crate::sched::cap::current_capable(crate::sched::cap::CAP_MKNOD) {
+                        return Err(VfsError::NotPermitted);
+                    }
+                    vfs::device_permission(kind, rdev, crate::bpf::cgroup::BPF_DEVCG_ACC_MKNOD)?;
+                }
                 // The filesystem stores type + rdev; opening the node is
                 // routed to the owning driver by the VFS.
                 parent.mknod_device(&name, kind, perm, rdev)?

@@ -537,6 +537,8 @@ fn dispatch_inner(
         SYS_EXIT => sys_exit(arg0 as i32, false),
         SYS_EXIT_GROUP => sys_exit(arg0 as i32, true),
         SYS_SET_TID_ADDRESS => sys_set_tid_address(arg0),
+        #[cfg(target_arch = "x86_64")]
+        SYS_MKNOD => metadata::mknodat(abi::AT_FDCWD, arg0, arg1 as u32, arg2),
         SYS_MKNODAT => metadata::mknodat(arg0 as i32, arg1, arg2 as u32, arg3),
         SYS_FCHMOD => metadata::fchmod(arg0 as i32, arg1 as u32),
         SYS_FCHMODAT2 => metadata::fchmodat(arg0 as i32, arg1, arg2 as u32, arg3 as u32),
