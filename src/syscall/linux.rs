@@ -642,10 +642,7 @@ fn ioprio_targets(which: i32, who: i32) -> Result<Vec<sched::TaskRef>, i64> {
                 return Err(-abi::ESRCH);
             } else {
                 let id = who as u64;
-                match sched::find_by_ltid(id)
-                    .or_else(|| sched::find_tgid(id))
-                    .or_else(|| sched::find_task(id))
-                {
+                match sched::find_by_ltid(id) {
                     Some(task) => alloc::vec![task],
                     None => return Err(-abi::ESRCH),
                 }
@@ -685,25 +682,6 @@ fn ioprio_targets(which: i32, who: i32) -> Result<Vec<sched::TaskRef>, i64> {
     }
 }
 
-fn ioprio_best(a: u16, b: u16) -> u16 {
-    if a == 0 {
-        return b;
-    }
-    if b == 0 {
-        return a;
-    }
-    let ca = (a >> IOPRIO_CLASS_SHIFT) & IOPRIO_CLASS_MASK;
-    let cb = (b >> IOPRIO_CLASS_SHIFT) & IOPRIO_CLASS_MASK;
-    if ca != cb {
-        return if ca < cb { a } else { b };
-    }
-    if (a & IOPRIO_LEVEL_MASK) <= (b & IOPRIO_LEVEL_MASK) {
-        a
-    } else {
-        b
-    }
-}
-
 pub fn ioprio_set(which: i32, who: i32, ioprio: i32) -> i64 {
     if ioprio < 0 || ioprio > i32::from(u16::MAX) {
         return -abi::EINVAL;
@@ -732,16 +710,13 @@ pub fn ioprio_set(which: i32, who: i32, ioprio: i32) -> i64 {
         Err(error) => return error,
     };
     let current = sched::current().unwrap();
-    let privileged = sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN)
-        || sched::cap::current_capable(sched::cap::CAP_SYS_NICE);
+    let privileged = sched::cap::current_capable(sched::cap::CAP_SYS_NICE);
     let cur_creds = current.credentials();
-    for task in &tasks {
+    for task in tasks {
         let tgt_uid = task.credentials().uid;
         if !privileged && cur_creds.euid != tgt_uid && cur_creds.uid != tgt_uid {
             return -abi::EPERM;
         }
-    }
-    for task in tasks {
         task.set_ioprio(prio);
     }
     0
@@ -752,11 +727,21 @@ pub fn ioprio_get(which: i32, who: i32) -> i64 {
         Ok(tasks) => tasks,
         Err(error) => return error,
     };
-    let mut best = 0u16;
-    for task in tasks {
-        best = ioprio_best(best, task.ioprio());
-    }
-    i64::from(best)
+    // Only WHO_PROCESS exposes the raw unset value. For groups Linux
+    // compares the effective priority, including the I/O hint bits.
+    tasks
+        .iter()
+        .map(|task| {
+            let raw = task.ioprio();
+            if which != IOPRIO_WHO_PROCESS && raw >> IOPRIO_CLASS_SHIFT == IOPRIO_CLASS_NONE {
+                (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT)
+                    | ((task.stats().nice.clamp(-20, 19) + 20) / 5) as u16
+            } else {
+                raw
+            }
+        })
+        .min()
+        .map_or(-abi::ESRCH, i64::from)
 }
 
 // ------------------------------------------------------------- filesystem
