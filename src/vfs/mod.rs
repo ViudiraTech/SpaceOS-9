@@ -405,7 +405,7 @@ pub const FS_TYPES: &[&str] = &[
 pub fn create_fs(source: &str, fstype: &str, data: &str) -> Result<Arc<dyn FileSystem>, VfsError> {
     let fs: Arc<dyn FileSystem> = match fstype {
         "ramfs" => Arc::new(ramfs::RamFs::new()),
-        "tmpfs" => Arc::new(ramfs::RamFs::new_tmpfs()),
+        "tmpfs" => Arc::new(ramfs::RamFs::mount_tmpfs(data)?),
         "devfs" | "devtmpfs" => Arc::new(devtmpfs::DevTmpFs),
         "sysfs" => Arc::new(sysfs::SysFs),
         "cgroup2" => {
@@ -1884,6 +1884,19 @@ pub fn init() {
 
 #[cfg(feature = "boot-self-test")]
 pub fn run_self_test() {
+    let runtime = create_fs("tmpfs", "tmpfs", "mode=0700,uid=1000,gid=1001,size=1M").unwrap();
+    let stat = runtime.root_inode().metadata().unwrap();
+    assert_eq!(
+        (stat.mode & 0o7777, stat.uid, stat.gid),
+        (0o700, 1000, 1001)
+    );
+    for invalid in ["mode=0780", "uid=-1", "gid=4294967295"] {
+        assert!(matches!(
+            create_fs("tmpfs", "tmpfs", invalid),
+            Err(VfsError::InvalidArgument)
+        ));
+    }
+
     // 1. Test RamFS create, write, read, symlink, readlink, unlink
     // systemd recursively chowns runtime directories via O_PATH, even
     // when they already contain socket activation endpoints.

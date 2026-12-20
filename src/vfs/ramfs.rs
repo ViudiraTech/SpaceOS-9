@@ -494,6 +494,37 @@ impl RamFs {
         }
     }
 
+    /// Mount options describe the new root, not the covered directory.
+    pub fn mount_tmpfs(options: &str) -> Result<Self, VfsError> {
+        let mut mode = 0o1777;
+        let (mut uid, mut gid) = crate::sched::current().map_or((0, 0), |task| {
+            let cred = task.credentials();
+            (cred.fsuid, cred.fsgid)
+        });
+        let parse_id = |value: &str| {
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|&id| id != u32::MAX)
+                .ok_or(VfsError::InvalidArgument)
+        };
+        for opt in options.split(',') {
+            let (key, value) = opt.split_once('=').unwrap_or((opt, ""));
+            match key {
+                "mode" => {
+                    mode = u32::from_str_radix(value, 8).map_err(|_| VfsError::InvalidArgument)?
+                        & 0o7777;
+                }
+                "uid" => uid = parse_id(value)?,
+                "gid" => gid = parse_id(value)?,
+                _ => {}
+            }
+        }
+        let root = RamInode::new_dir(mode);
+        root.chown(uid, gid)?;
+        Ok(Self { root, tmpfs: true })
+    }
+
     pub fn new_tmpfs() -> Self {
         Self {
             root: RamInode::new_dir(0o755),
