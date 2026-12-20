@@ -14,13 +14,7 @@
 //! firmware) without panicking, with strict recursion, call-depth, loop, and
 //! operation budgets.
 
-use alloc::{
-    collections::BTreeMap,
-    format,
-    string::String,
-    vec,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
 use super::sdt::{HEADER_SIZE, Table, le_u16, le_u32, le_u64, mapped_acpi};
 use crate::mm::{pmm, vmm};

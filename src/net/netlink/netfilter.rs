@@ -19,7 +19,9 @@ use super::{
 use crate::{
     net::{
         ip::{IpAddr, Ipv4Addr, Ipv6Addr},
-        nat::{self, FilterRule, Hook, NatAction, NatRule, NfChain, NfRuleRecord, NfTable, Verdict},
+        nat::{
+            self, FilterRule, Hook, NatAction, NatRule, NfChain, NfRuleRecord, NfTable, Verdict,
+        },
     },
     sync::SpinLock,
     vfs::{VfsError, abi},
@@ -256,7 +258,10 @@ fn encode_rule(rule: &NfRuleRecord, flags: u16, seq: u32, portid: u32) -> Vec<u8
     msg.put_str(NFTA_RULE_CHAIN, &rule.chain);
     msg.put_attr(NFTA_RULE_HANDLE, &rule.handle.to_be_bytes());
     if !rule.raw_exprs.is_empty() {
-        msg.put_attr(NFTA_RULE_EXPRESSIONS | super::msg::NLA_F_NESTED, &rule.raw_exprs);
+        msg.put_attr(
+            NFTA_RULE_EXPRESSIONS | super::msg::NLA_F_NESTED,
+            &rule.raw_exprs,
+        );
     }
     msg.finish()
 }

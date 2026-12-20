@@ -16,7 +16,10 @@
 //! * Programs real hardware GMMU page tables through [`NouveauBackend`] and
 //!   flushes the GPU MMU TLB once per `VM_BIND` batch.
 
-use super::{NouveauBackend, abi, bo::{NouveauBo, PAGE}};
+use super::{
+    NouveauBackend, abi,
+    bo::{NouveauBo, PAGE},
+};
 use crate::{drm::GemObject, sync::SpinLock, vfs::VfsError};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
@@ -174,9 +177,7 @@ impl NouveauVm {
                 }
                 abi::VM_BIND_OP_MAP => {
                     let bo = bo_opt.as_ref().ok_or(VfsError::InvalidArgument)?;
-                    let nbo = bo
-                        .backing::<NouveauBo>()
-                        .ok_or(VfsError::InvalidArgument)?;
+                    let nbo = bo.backing::<NouveauBo>().ok_or(VfsError::InvalidArgument)?;
                     if op.bo_offset % PAGE != 0
                         || op
                             .bo_offset
@@ -205,8 +206,14 @@ impl NouveauVm {
                             }
                             run += PAGE;
                         }
-                        self.backend
-                            .vm_map(state.hw_vas, op.addr + off, phys, run, is_vram, nbo.tile_flags)?;
+                        self.backend.vm_map(
+                            state.hw_vas,
+                            op.addr + off,
+                            phys,
+                            run,
+                            is_vram,
+                            nbo.tile_flags,
+                        )?;
                         off += run;
                     }
                     state.mappings.insert(
@@ -259,8 +266,11 @@ impl NouveauVm {
             merged_start = merged_start.min(s);
             merged_end = merged_end.max(e);
         }
-        self.backend.vm_map_sparse(state.hw_vas, start, end - start)?;
-        state.sparse.insert(merged_start, SparseRange { end: merged_end });
+        self.backend
+            .vm_map_sparse(state.hw_vas, start, end - start)?;
+        state
+            .sparse
+            .insert(merged_start, SparseRange { end: merged_end });
         Ok(())
     }
 

@@ -14,7 +14,6 @@ mod device;
 
 pub use device::{TtyDevice, poll_serial, read, readable, receive, set_termios, termios, write};
 
-
 use super::{
     fbcon::{FbConsole, VT_COUNT},
     line::LineDiscipline,
@@ -106,7 +105,11 @@ pub fn init() {
     // paints the whole splash (logo included) instead of the text console.
     // The framebuffer may still be missing here: a GPU driver installs its
     // console later (`install_gpu_console`) and then paints the splash.
-    if vt.is_some() && boot::cmdline().split_ascii_whitespace().any(|w| w == "splash") {
+    if vt.is_some()
+        && boot::cmdline()
+            .split_ascii_whitespace()
+            .any(|w| w == "splash")
+    {
         super::fbcon::splash::enable();
     }
     // Allocate terminal buffers before taking the console lock. Nothing in

@@ -132,12 +132,8 @@ pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
         forward(dev, skb, &meta);
         return;
     }
-    if super::super::nat::hook_ipv4(
-        super::super::nat::Hook::LocalIn,
-        Some(dev),
-        None,
-        &mut skb,
-    ) == super::super::nat::Verdict::Drop
+    if super::super::nat::hook_ipv4(super::super::nat::Hook::LocalIn, Some(dev), None, &mut skb)
+        == super::super::nat::Verdict::Drop
     {
         IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
         return;

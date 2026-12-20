@@ -864,8 +864,12 @@ impl Inode for Fat32Inode {
             }
             m.size = size as u32;
             if m.dir_cluster >= 2 {
-                self.vol
-                    .update_dir_entry_meta(m.dir_cluster, m.dir_offset, m.first_cluster, m.size)?;
+                self.vol.update_dir_entry_meta(
+                    m.dir_cluster,
+                    m.dir_offset,
+                    m.first_cluster,
+                    m.size,
+                )?;
             }
             *self.shared.chain.lock() = None;
             old

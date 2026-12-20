@@ -1207,7 +1207,9 @@ impl FuseConnection {
             inner.pending.clear();
             inner.async_in_flight.clear();
             inner.init_unique = None;
-            core::mem::take(&mut inner.in_flight).into_values().collect()
+            core::mem::take(&mut inner.in_flight)
+                .into_values()
+                .collect()
         };
         for slot in slots {
             slot.complete(Err(VfsError::NotConnected));
@@ -1485,7 +1487,8 @@ const FUSE_INTERNAL_QUERY_IOC: u64 = 0x5350_4655_5345_0001;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DEV_ID: AtomicU64 = AtomicU64::new(0xF500);
-static FUSE_SESSIONS: SpinLock<BTreeMap<u64, Weak<FuseConnection>>> = SpinLock::new(BTreeMap::new());
+static FUSE_SESSIONS: SpinLock<BTreeMap<u64, Weak<FuseConnection>>> =
+    SpinLock::new(BTreeMap::new());
 
 #[inline]
 fn internal_cookie() -> u64 {
@@ -1663,7 +1666,10 @@ pub fn mount_from_options(data: &str) -> Result<Arc<FuseFs>, VfsError> {
 
     for token in data.split(',').filter(|s| !s.is_empty()) {
         if let Some(val) = token.strip_prefix("fd=") {
-            fd_opt = Some(val.parse::<usize>().map_err(|_| VfsError::InvalidArgument)?);
+            fd_opt = Some(
+                val.parse::<usize>()
+                    .map_err(|_| VfsError::InvalidArgument)?,
+            );
         } else if let Some(val) = token.strip_prefix("rootmode=") {
             root_mode = u32::from_str_radix(val, 8).map_err(|_| VfsError::InvalidArgument)?;
         } else if let Some(val) = token.strip_prefix("user_id=") {
@@ -1935,7 +1941,13 @@ impl FuseNodeInner {
         self.conn.send_async(opcode, self.nodeid, &rel, true);
     }
 
-    fn read_with_fh(&self, fh: u64, flags: u32, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+    fn read_with_fh(
+        &self,
+        fh: u64,
+        flags: u32,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, VfsError> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -1964,7 +1976,13 @@ impl FuseNodeInner {
         Ok(done)
     }
 
-    fn write_with_fh(&self, fh: u64, flags: u32, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+    fn write_with_fh(
+        &self,
+        fh: u64,
+        flags: u32,
+        offset: u64,
+        buf: &[u8],
+    ) -> Result<usize, VfsError> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -2020,9 +2038,7 @@ impl FuseNodeInner {
                 let dirent = FuseDirent::parse(&reply[pos..])?;
                 let namelen = dirent.namelen as usize;
                 let name_start = pos + size_of::<FuseDirent>();
-                let name_end = name_start
-                    .checked_add(namelen)
-                    .ok_or(VfsError::IoError)?;
+                let name_end = name_start.checked_add(namelen).ok_or(VfsError::IoError)?;
                 if name_end > reply.len() {
                     return Err(VfsError::IoError);
                 }
@@ -2225,8 +2241,7 @@ impl FuseNodeInner {
             return Err(VfsError::NotADirectory);
         }
         Self::check_name(name)?;
-        let (target_conn, oldnodeid) =
-            extract_fuse_node(target).ok_or(VfsError::CrossDevice)?;
+        let (target_conn, oldnodeid) = extract_fuse_node(target).ok_or(VfsError::CrossDevice)?;
         if !Arc::ptr_eq(&target_conn, &self.conn) {
             return Err(VfsError::CrossDevice);
         }
@@ -2239,7 +2254,8 @@ impl FuseNodeInner {
         if entry.nodeid != 0 && entry.nodeid != FUSE_ROOT_ID {
             let mut forget = Vec::with_capacity(size_of::<FuseForgetIn>());
             FuseForgetIn { nlookup: 1 }.write_to(&mut forget);
-            self.conn.send_async(FUSE_FORGET, entry.nodeid, &forget, false);
+            self.conn
+                .send_async(FUSE_FORGET, entry.nodeid, &forget, false);
         }
         Ok(())
     }
@@ -2256,14 +2272,14 @@ impl FuseNodeInner {
         }
         Self::check_name(old_name)?;
         Self::check_name(new_name)?;
-        let (dest_conn, newdir) =
-            extract_fuse_node(new_parent).ok_or(VfsError::CrossDevice)?;
+        let (dest_conn, newdir) = extract_fuse_node(new_parent).ok_or(VfsError::CrossDevice)?;
         if !Arc::ptr_eq(&dest_conn, &self.conn) {
             return Err(VfsError::CrossDevice);
         }
         if no_replace {
-            let mut body =
-                Vec::with_capacity(size_of::<FuseRename2In>() + old_name.len() + new_name.len() + 2);
+            let mut body = Vec::with_capacity(
+                size_of::<FuseRename2In>() + old_name.len() + new_name.len() + 2,
+            );
             FuseRename2In {
                 newdir,
                 flags: RENAME_NOREPLACE,
@@ -3197,16 +3213,24 @@ pub fn self_test() {
         .expect("fuse open failed")
         .expect("fuse open must return handle");
     let msg = b"SpaceKernel FUSE v7.31 OK!";
-    assert_eq!(handle.write_at(0, msg).expect("fuse write failed"), msg.len());
+    assert_eq!(
+        handle.write_at(0, msg).expect("fuse write failed"),
+        msg.len()
+    );
     let mut rbuf = vec![0u8; msg.len()];
-    assert_eq!(handle.read_at(0, &mut rbuf).expect("fuse read failed"), msg.len());
+    assert_eq!(
+        handle.read_at(0, &mut rbuf).expect("fuse read failed"),
+        msg.len()
+    );
     assert_eq!(&rbuf, msg);
 
     handle
         .setxattr("user.fuse_tag", b"v7.31", 1)
         .expect("fuse setxattr failed");
     assert_eq!(
-        handle.getxattr("user.fuse_tag").expect("fuse getxattr failed"),
+        handle
+            .getxattr("user.fuse_tag")
+            .expect("fuse getxattr failed"),
         b"v7.31"
     );
     assert_eq!(
@@ -3221,8 +3245,16 @@ pub fn self_test() {
 
     let subdir = root.mkdir("subdir", 0o755).expect("fuse mkdir failed");
     let entries = root.readdir().expect("fuse readdir failed");
-    assert!(entries.iter().any(|e| e.name == "hello.txt" && e.kind == InodeKind::Regular));
-    assert!(entries.iter().any(|e| e.name == "subdir" && e.kind == InodeKind::Directory));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == "hello.txt" && e.kind == InodeKind::Regular)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == "subdir" && e.kind == InodeKind::Directory)
+    );
 
     drop(looked);
     drop(created);

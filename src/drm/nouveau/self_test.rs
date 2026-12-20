@@ -9,9 +9,7 @@
  */
 
 use super::{
-    NouveauBackend, NouveauDevice, NouveauFile, NouveauInfo, abi,
-    bo::PAGE,
-    chan::NouveauChannel,
+    NouveauBackend, NouveauDevice, NouveauFile, NouveauInfo, abi, bo::PAGE, chan::NouveauChannel,
     vmm::NouveauVm,
 };
 use crate::{
@@ -277,9 +275,8 @@ pub fn run() {
     );
 
     // 2. Allocate GR channel and verify subchannel classes match TU117.
-    let (chan, resp) =
-        NouveauChannel::alloc(backend.clone(), vm.clone(), 1, abi::FIFO_ENGINE_GR)
-            .expect("channel alloc");
+    let (chan, resp) = NouveauChannel::alloc(backend.clone(), vm.clone(), 1, abi::FIFO_ENGINE_GR)
+        .expect("channel alloc");
     assert_eq!(resp.nr_subchan, 3);
     assert_eq!(resp.subchan[0].grclass, abi::TU102_3D);
     assert_eq!(resp.subchan[1].grclass, abi::TU102_COMPUTE);

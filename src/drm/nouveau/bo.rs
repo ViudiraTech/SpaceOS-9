@@ -79,7 +79,10 @@ impl NouveauBo {
         if domain_req & !abi::GEM_DOMAIN_MASK != 0 {
             return Err(VfsError::InvalidArgument);
         }
-        let aligned_size = size.checked_add(PAGE - 1).ok_or(VfsError::InvalidArgument)? & !(PAGE - 1);
+        let aligned_size = size
+            .checked_add(PAGE - 1)
+            .ok_or(VfsError::InvalidArgument)?
+            & !(PAGE - 1);
         if aligned_size > MAX_BO_SIZE {
             return Err(VfsError::NoMemory);
         }

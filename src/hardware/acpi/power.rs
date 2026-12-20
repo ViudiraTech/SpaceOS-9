@@ -15,12 +15,7 @@
 //! - Sysfs data providers for `/sys/class/power_supply`, `/sys/class/backlight`, and
 //!   `/sys/devices/system/cpu/cpufreq`.
 
-use alloc::{
-    format,
-    string::String,
-    vec,
-    vec::Vec,
-};
+use alloc::{format, string::String, vec, vec::Vec};
 
 use super::{
     Acpi, GAS_PCI_CONFIG, GAS_SYSTEM_IO, GAS_SYSTEM_MEMORY, GenericAddress,

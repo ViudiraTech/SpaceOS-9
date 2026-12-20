@@ -194,7 +194,14 @@ impl RxQueue {
 
     fn set_irq_masked(&self, masked: bool) {
         let avail_base = self.ring.virt + 4096;
-        wr16(avail_base, if masked { VRING_AVAIL_F_NO_INTERRUPT } else { 0 });
+        wr16(
+            avail_base,
+            if masked {
+                VRING_AVAIL_F_NO_INTERRUPT
+            } else {
+                0
+            },
+        );
     }
 
     fn has_used(&self) -> bool {
@@ -285,7 +292,14 @@ impl TxQueue {
 
     fn set_irq_masked(&self, masked: bool) {
         let avail_base = self.ring.virt + 4096;
-        wr16(avail_base, if masked { VRING_AVAIL_F_NO_INTERRUPT } else { 0 });
+        wr16(
+            avail_base,
+            if masked {
+                VRING_AVAIL_F_NO_INTERRUPT
+            } else {
+                0
+            },
+        );
     }
 
     fn has_used(&self) -> bool {
@@ -654,7 +668,11 @@ impl NetDeviceOps for VirtioNetOps {
     }
 }
 
-fn bar_span(cfg: &mut pci::ConfigSpace<'_>, device: &DeviceInfo, index: usize) -> Option<(u64, u64)> {
+fn bar_span(
+    cfg: &mut pci::ConfigSpace<'_>,
+    device: &DeviceInfo,
+    index: usize,
+) -> Option<(u64, u64)> {
     let (base, is_64) = match device.bars.get(index).copied().flatten() {
         Some(Bar::Memory32 { base, .. }) if base != 0 => (u64::from(base), false),
         Some(Bar::Memory64 { base, .. }) if base != 0 => (base, true),
@@ -800,7 +818,10 @@ fn setup_irq(device: &DeviceInfo, caps: &[pci::Capability]) -> (IrqKind, u32) {
                 let table_reg = cfg.read_u32(cap_off + 4).ok()?;
                 let (bar_base, bar_size) = bar_span(&mut cfg, device, (table_reg & 7) as usize)?;
                 let table_offset = u64::from(table_reg & !7);
-                if table_offset.checked_add(16).is_none_or(|end| end > bar_size) {
+                if table_offset
+                    .checked_add(16)
+                    .is_none_or(|end| end > bar_size)
+                {
                     return None;
                 }
                 let table_phys = bar_base.checked_add(table_offset)?;
@@ -916,7 +937,10 @@ fn probe_device(device: &DeviceInfo) -> Option<Arc<NetDevice>> {
         core::hint::spin_loop();
     }
 
-    wr8(common + 20, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
+    wr8(
+        common + 20,
+        VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
+    );
 
     wr32(common, 0);
     let feat_lo = rd32(common + 4);
@@ -1015,7 +1039,10 @@ fn probe_device(device: &DeviceInfo) -> Option<Arc<NetDevice>> {
     *vnet.napi.lock() = Some(Arc::downgrade(&napi));
 
     if let Err(err) = dev::register_netdev(&netdev) {
-        kwarn!("virtio-net: register_netdev failed on {}: {err:?}", device.address);
+        kwarn!(
+            "virtio-net: register_netdev failed on {}: {err:?}",
+            device.address
+        );
         return None;
     }
 

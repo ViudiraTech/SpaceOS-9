@@ -888,8 +888,7 @@ pub unsafe extern "C" fn spk_firmware_read(
         return -(crate::vfs::abi::EINVAL as isize);
     };
     if buffer.is_null() && max_len == 0 {
-        return match crate::vfs::lookup_abs(path_str, true)
-            .and_then(|(inode, _)| inode.metadata())
+        return match crate::vfs::lookup_abs(path_str, true).and_then(|(inode, _)| inode.metadata())
         {
             Ok(meta) => meta.size as isize,
             Err(err) => err.to_errno() as isize,

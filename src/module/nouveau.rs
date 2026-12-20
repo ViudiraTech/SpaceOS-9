@@ -100,10 +100,12 @@ pub struct CSpkNouveauOps {
             tile_flags: u32,
         ) -> c_int,
     >,
-    pub vm_map_sparse:
-        Option<unsafe extern "C" fn(priv_data: *mut c_void, hw_vas: u64, va: u64, size: u64) -> c_int>,
-    pub vm_unmap:
-        Option<unsafe extern "C" fn(priv_data: *mut c_void, hw_vas: u64, va: u64, size: u64) -> c_int>,
+    pub vm_map_sparse: Option<
+        unsafe extern "C" fn(priv_data: *mut c_void, hw_vas: u64, va: u64, size: u64) -> c_int,
+    >,
+    pub vm_unmap: Option<
+        unsafe extern "C" fn(priv_data: *mut c_void, hw_vas: u64, va: u64, size: u64) -> c_int,
+    >,
     pub vm_tlb_flush: Option<unsafe extern "C" fn(priv_data: *mut c_void, hw_vas: u64) -> c_int>,
     pub channel_alloc: Option<
         unsafe extern "C" fn(
@@ -177,19 +179,27 @@ impl FenceSource for ModuleFence {
         let Some(f) = self.backend.ops.fence_status else {
             return 1;
         };
-        unsafe { f(self.backend.priv_data as *mut c_void, self.hw_chan, self.fence_id) }
+        unsafe {
+            f(
+                self.backend.priv_data as *mut c_void,
+                self.hw_chan,
+                self.fence_id,
+            )
+        }
     }
 
     fn wait(&self) -> Result<(), VfsError> {
         let Some(f) = self.backend.ops.fence_wait else {
             return Ok(());
         };
-        let rc = unsafe { f(self.backend.priv_data as *mut c_void, self.hw_chan, self.fence_id) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(c_errno(rc))
-        }
+        let rc = unsafe {
+            f(
+                self.backend.priv_data as *mut c_void,
+                self.hw_chan,
+                self.fence_id,
+            )
+        };
+        if rc == 0 { Ok(()) } else { Err(c_errno(rc)) }
     }
 }
 
@@ -240,7 +250,14 @@ impl NouveauBackend for ModuleNouveauBackend {
     fn vm_create(&self, kernel_addr: u64, kernel_size: u64) -> Result<u64, VfsError> {
         let f = self.ops.vm_create.ok_or(VfsError::NotSupported)?;
         let mut vas = 0u64;
-        let rc = unsafe { f(self.priv_data as *mut c_void, kernel_addr, kernel_size, &mut vas) };
+        let rc = unsafe {
+            f(
+                self.priv_data as *mut c_void,
+                kernel_addr,
+                kernel_size,
+                &mut vas,
+            )
+        };
         if rc == 0 { Ok(vas) } else { Err(c_errno(rc)) }
     }
 

@@ -89,7 +89,11 @@ const RATELIMIT_BURST: u32 = 10;
 
 impl Ratelimit {
     const fn new() -> Self {
-        Self { begin_us: 0, printed: 0, missed: 0 }
+        Self {
+            begin_us: 0,
+            printed: 0,
+            missed: 0,
+        }
     }
     fn admit(&mut self) -> bool {
         let now = crate::time::uptime_micros().max(1);
@@ -105,7 +109,10 @@ impl Ratelimit {
                 crate::printk::record_with_facility(
                     0,
                     crate::printk::Level::Warn,
-                    format_args!("{}: {} output lines suppressed due to ratelimiting", comm, self.missed),
+                    format_args!(
+                        "{}: {} output lines suppressed due to ratelimiting",
+                        comm, self.missed
+                    ),
                 );
             }
             self.begin_us = now;

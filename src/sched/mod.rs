@@ -14,18 +14,18 @@
 //! no CPU can migrate, wake or free the outgoing task before its registers and
 //! stack pointer are saved. No ordinary spinlock guard survives a switch.
 
+pub mod cap;
 mod eevdf;
 mod lb_model;
 mod loadbalance;
 #[cfg(feature = "boot-self-test")]
 mod model_tests;
+pub mod ns;
 mod pelt;
 mod rbtree;
 #[cfg(feature = "boot-self-test")]
 pub mod sched_test;
 mod task;
-pub mod cap;
-pub mod ns;
 mod wait;
 
 use crate::{

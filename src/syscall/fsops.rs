@@ -92,7 +92,8 @@ pub fn copy_file_range(
         };
         // Same file: overlapping source and destination ranges are invalid.
         let same = Arc::ptr_eq(&input.file, &output.file)
-            || (in_meta.ino == out_meta.ino && in_meta.dev == out_meta.dev
+            || (in_meta.ino == out_meta.ino
+                && in_meta.dev == out_meta.dev
                 && input.file.abs_path == output.file.abs_path);
         if same && len > 0 {
             let a = pos_in.unwrap_or_else(|| input.file.offset());

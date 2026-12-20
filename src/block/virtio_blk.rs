@@ -212,7 +212,12 @@ struct VirtioBlkQueue {
 unsafe impl Send for VirtioBlkQueue {}
 
 impl VirtioBlkQueue {
-    fn submit_sync(&mut self, req_type: u32, sector: u64, data_len: usize) -> Result<(), BlockError> {
+    fn submit_sync(
+        &mut self,
+        req_type: u32,
+        sector: u64,
+        data_len: usize,
+    ) -> Result<(), BlockError> {
         let header = VirtioBlkReqHeader {
             type_: req_type.to_le(),
             reserved: 0,
@@ -296,10 +301,7 @@ impl VirtioBlkQueue {
                 if now >= deadline {
                     break;
                 }
-                if irq_armed
-                    && crate::sched::current().is_some()
-                    && crate::arch::irqs_enabled()
-                {
+                if irq_armed && crate::sched::current().is_some() && crate::arch::irqs_enabled() {
                     let slice_deadline = deadline.min(now.saturating_add(IRQ_WAIT_SLICE_MICROS));
                     let res = self.irq.wait.wait_event(
                         || rd16(used_idx_addr) != expected_old,
@@ -452,7 +454,11 @@ impl BlockDevice for VirtioBlkDevice {
     }
 }
 
-fn bar_span(cfg: &mut pci::ConfigSpace<'_>, device: &DeviceInfo, index: usize) -> Option<(u64, u64)> {
+fn bar_span(
+    cfg: &mut pci::ConfigSpace<'_>,
+    device: &DeviceInfo,
+    index: usize,
+) -> Option<(u64, u64)> {
     let (base, is_64) = match device.bars.get(index).copied().flatten() {
         Some(Bar::Memory32 { base, .. }) if base != 0 => (u64::from(base), false),
         Some(Bar::Memory64 { base, .. }) if base != 0 => (base, true),
@@ -571,7 +577,10 @@ fn configure_irq(device: &DeviceInfo, caps: &[pci::Capability], isr: u64) -> Arc
                 let table_reg = cfg.read_u32(cap_off + 4).ok()?;
                 let (bar_base, bar_size) = bar_span(&mut cfg, device, (table_reg & 7) as usize)?;
                 let table_offset = u64::from(table_reg & !7);
-                if table_offset.checked_add(16).is_none_or(|end| end > bar_size) {
+                if table_offset
+                    .checked_add(16)
+                    .is_none_or(|end| end > bar_size)
+                {
                     return None;
                 }
                 let table_phys = bar_base.checked_add(table_offset)?;
@@ -699,7 +708,10 @@ fn probe_device(device: &DeviceInfo) -> Option<Arc<dyn BlockDevice>> {
     }
 
     // ACKNOWLEDGE | DRIVER
-    wr8(common + 20, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
+    wr8(
+        common + 20,
+        VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
+    );
 
     // Feature negotiation
     wr32(common, 0);
@@ -764,7 +776,11 @@ fn probe_device(device: &DeviceInfo) -> Option<Arc<dyn BlockDevice>> {
     wr16(common + 22, 0);
     let queue_max = rd16(common + 24) as usize;
     if queue_max < 4 {
-        kwarn!("virtio-blk: {} queue too small ({})", device.address, queue_max);
+        kwarn!(
+            "virtio-blk: {} queue too small ({})",
+            device.address,
+            queue_max
+        );
         return None;
     }
     let queue_size = if queue_max >= MAX_QUEUE_SIZE {

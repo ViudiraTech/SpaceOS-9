@@ -399,8 +399,9 @@ pub fn bridge_fdb_lookup(bridge_ifindex: u32, mac: [u8; ether::ETH_ALEN]) -> Opt
     let core = BRIDGES.lock().get(&bridge_ifindex).cloned()?;
     let now = time::uptime_micros();
     let fdb = core.fdb.lock();
-    fdb.get(&mac)
-        .and_then(|entry| (now.saturating_sub(entry.updated_us) <= FDB_AGE_US).then_some(entry.port_ifindex))
+    fdb.get(&mac).and_then(|entry| {
+        (now.saturating_sub(entry.updated_us) <= FDB_AGE_US).then_some(entry.port_ifindex)
+    })
 }
 
 /// Delete a virtual link (`veth` pair or `bridge`) for `RTM_DELLINK`.
@@ -565,7 +566,10 @@ pub fn self_test() {
     dev::dev_open(&va).expect("open va");
     assert!(!va.carrier_ok(), "carrier stays off until peer is up");
     dev::dev_open(&vb).expect("open vb");
-    assert!(va.carrier_ok() && vb.carrier_ok(), "carrier on when both up");
+    assert!(
+        va.carrier_ok() && vb.carrier_ok(),
+        "carrier on when both up"
+    );
 
     let mut frame = SkBuff::alloc(super::skb::DEFAULT_HEADROOM, 32).expect("skb");
     frame.put(16).expect("put").fill(0x42);
@@ -600,7 +604,12 @@ pub fn self_test() {
     // Frame from host 1 -> broadcast: bridge learns mac1 -> p1_br and floods to p2_br & p3_br.
     let mut bcast = SkBuff::alloc(super::skb::DEFAULT_HEADROOM, 32).expect("bcast");
     bcast.put(8).unwrap().fill(0xaa);
-    assert!(ether::push_header(&mut bcast, &ether::BROADCAST, &mac1, TEST_PROTO));
+    assert!(ether::push_header(
+        &mut bcast,
+        &ether::BROADCAST,
+        &mac1,
+        TEST_PROTO
+    ));
     dev::queue_xmit(&p1_host, bcast).expect("bcast xmit");
     dev::process_pending();
     assert_eq!(bridge_fdb_lookup(br.ifindex(), mac1), Some(p1_br.ifindex()));

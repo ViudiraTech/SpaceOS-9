@@ -30,10 +30,7 @@ use crate::{
     },
     mm::pmm,
     net::{
-        ipv4::raw::RawSocket,
-        ipv6::raw::Raw6Socket,
-        socket::InetSocket,
-        tcp::TcpSocket,
+        ipv4::raw::RawSocket, ipv6::raw::Raw6Socket, socket::InetSocket, tcp::TcpSocket,
         udp::UdpSocket,
     },
     sched::WaitQueue,
@@ -375,7 +372,8 @@ impl Drop for IoUringInode {
 
 impl IoUringInode {
     fn create(sq_entries: u32, cq_entries: u32) -> Result<Arc<Self>, VfsError> {
-        let sq_array_offset = RING_OFF_CQES + (cq_entries as usize) * core::mem::size_of::<IoUringCqe>();
+        let sq_array_offset =
+            RING_OFF_CQES + (cq_entries as usize) * core::mem::size_of::<IoUringCqe>();
         let rings_bytes = sq_array_offset + (sq_entries as usize) * core::mem::size_of::<u32>();
         let rings_pages = rings_bytes.div_ceil(4096);
         let sqes_bytes = (sq_entries as usize) * core::mem::size_of::<IoUringSqe>();
@@ -443,7 +441,11 @@ impl IoUringInode {
     fn read_sq_array(&self, idx: u32) -> u32 {
         let slot = (idx & self.sq_mask) as usize;
         // SAFETY: `slot < self.sq_entries`, within allocated `rings_virt`.
-        unsafe { ((self.rings_virt + self.sq_array_offset) as *const u32).add(slot).read_volatile() }
+        unsafe {
+            ((self.rings_virt + self.sq_array_offset) as *const u32)
+                .add(slot)
+                .read_volatile()
+        }
     }
 
     #[inline]
@@ -452,7 +454,11 @@ impl IoUringInode {
             return None;
         }
         // SAFETY: `sqe_idx < self.sq_entries`, within allocated `sqes_virt`.
-        Some(unsafe { (self.sqes_virt as *const IoUringSqe).add(sqe_idx as usize).read_volatile() })
+        Some(unsafe {
+            (self.sqes_virt as *const IoUringSqe)
+                .add(sqe_idx as usize)
+                .read_volatile()
+        })
     }
 
     #[inline]
@@ -467,8 +473,12 @@ impl IoUringInode {
     }
 
     fn flush_overflow_locked(&self, overflow: &mut VecDeque<IoUringCqe>) {
-        let cq_head = self.ring_atomic_u32(RING_OFF_CQ_HEAD).load(Ordering::Acquire);
-        let mut cq_tail = self.ring_atomic_u32(RING_OFF_CQ_TAIL).load(Ordering::Relaxed);
+        let cq_head = self
+            .ring_atomic_u32(RING_OFF_CQ_HEAD)
+            .load(Ordering::Acquire);
+        let mut cq_tail = self
+            .ring_atomic_u32(RING_OFF_CQ_TAIL)
+            .load(Ordering::Relaxed);
         while let Some(cqe) = overflow.front().copied() {
             if cq_tail.wrapping_sub(cq_head) >= self.cq_entries {
                 break;
@@ -503,8 +513,12 @@ impl IoUringInode {
             if !overflow.is_empty() {
                 self.flush_overflow_locked(&mut overflow);
             }
-            let cq_head = self.ring_atomic_u32(RING_OFF_CQ_HEAD).load(Ordering::Acquire);
-            let cq_tail = self.ring_atomic_u32(RING_OFF_CQ_TAIL).load(Ordering::Relaxed);
+            let cq_head = self
+                .ring_atomic_u32(RING_OFF_CQ_HEAD)
+                .load(Ordering::Acquire);
+            let cq_tail = self
+                .ring_atomic_u32(RING_OFF_CQ_TAIL)
+                .load(Ordering::Relaxed);
             if overflow.is_empty() && cq_tail.wrapping_sub(cq_head) < self.cq_entries {
                 self.write_cqe_slot(cq_tail, cqe);
                 self.ring_atomic_u32(RING_OFF_CQ_TAIL)
@@ -532,14 +546,22 @@ impl IoUringInode {
     /// Number of unconsumed CQEs currently visible in the CQ ring.
     pub fn cq_ready(&self) -> u32 {
         self.flush_overflow();
-        let head = self.ring_atomic_u32(RING_OFF_CQ_HEAD).load(Ordering::Acquire);
-        let tail = self.ring_atomic_u32(RING_OFF_CQ_TAIL).load(Ordering::Acquire);
+        let head = self
+            .ring_atomic_u32(RING_OFF_CQ_HEAD)
+            .load(Ordering::Acquire);
+        let tail = self
+            .ring_atomic_u32(RING_OFF_CQ_TAIL)
+            .load(Ordering::Acquire);
         tail.wrapping_sub(head)
     }
 
     fn sq_has_space(&self) -> bool {
-        let head = self.ring_atomic_u32(RING_OFF_SQ_HEAD).load(Ordering::Acquire);
-        let tail = self.ring_atomic_u32(RING_OFF_SQ_TAIL).load(Ordering::Acquire);
+        let head = self
+            .ring_atomic_u32(RING_OFF_SQ_HEAD)
+            .load(Ordering::Acquire);
+        let tail = self
+            .ring_atomic_u32(RING_OFF_SQ_TAIL)
+            .load(Ordering::Acquire);
         tail.wrapping_sub(head) < self.sq_entries
     }
 
@@ -604,7 +626,9 @@ impl IoUringInode {
             let mut idx = 0usize;
             while idx < async_ops.timeouts.len() {
                 let t = &async_ops.timeouts[idx];
-                if t.target_completions.is_some_and(|target| done_total >= target) {
+                if t.target_completions
+                    .is_some_and(|target| done_total >= target)
+                {
                     timeout_done.push((t.user_data, 0));
                     async_ops.timeouts.remove(idx);
                 } else if now >= t.deadline_us {
@@ -970,10 +994,13 @@ impl IoUringInode {
                 Err(e) => return e.to_errno() as i32,
             };
             let accepted_file = crate::net::socket::socket_file(inode, "socket:inet", nonblock);
-            let new_fd = match vfs::current_fd_table()
-                .lock()
-                .alloc_fd(0, FdEntry { file: accepted_file, cloexec })
-            {
+            let new_fd = match vfs::current_fd_table().lock().alloc_fd(
+                0,
+                FdEntry {
+                    file: accepted_file,
+                    cloexec,
+                },
+            ) {
                 Ok(fd) => fd,
                 Err(e) => return e.to_errno() as i32,
             };
@@ -1209,7 +1236,10 @@ impl IoUringInode {
                 let res = if (sqe.op_flags & !IORING_FSYNC_DATASYNC) != 0 {
                     -(abi::EINVAL as i32)
                 } else {
-                    match self.resolve_file(sqe.fd, fixed).and_then(|f| f.inode.sync()) {
+                    match self
+                        .resolve_file(sqe.fd, fixed)
+                        .and_then(|f| f.inode.sync())
+                    {
                         Ok(()) => 0,
                         Err(e) => e.to_errno() as i32,
                     }
@@ -1408,11 +1438,7 @@ impl Inode for IoUringInode {
         if length > max_bytes {
             return Err(VfsError::InvalidArgument);
         }
-        let owner: Arc<dyn Inode> = self
-            .self_ref
-            .lock()
-            .upgrade()
-            .ok_or(VfsError::NoDevice)?;
+        let owner: Arc<dyn Inode> = self.self_ref.lock().upgrade().ok_or(VfsError::NoDevice)?;
         space.map_lazy(address, length, prot, 7, Some(owner), offset, true)
     }
 
@@ -1424,11 +1450,7 @@ impl Inode for IoUringInode {
         prot: u32,
     ) -> Result<(), VfsError> {
         let frame = self.phys_for_offset(offset, 0).ok_or(VfsError::Fault)?;
-        let owner: Arc<dyn Inode> = self
-            .self_ref
-            .lock()
-            .upgrade()
-            .ok_or(VfsError::NoDevice)?;
+        let owner: Arc<dyn Inode> = self.self_ref.lock().upgrade().ok_or(VfsError::NoDevice)?;
         space
             .map_external(page, frame, prot, owner)
             .map_err(|_| VfsError::NoMemory)
@@ -1630,8 +1652,12 @@ pub fn io_uring_enter(
     let mut submitted = 0u32;
     if to_submit > 0 {
         let _sq_guard = ring.sq_lock.lock();
-        let mut head = ring.ring_atomic_u32(RING_OFF_SQ_HEAD).load(Ordering::Relaxed);
-        let tail = ring.ring_atomic_u32(RING_OFF_SQ_TAIL).load(Ordering::Acquire);
+        let mut head = ring
+            .ring_atomic_u32(RING_OFF_SQ_HEAD)
+            .load(Ordering::Relaxed);
+        let tail = ring
+            .ring_atomic_u32(RING_OFF_SQ_TAIL)
+            .load(Ordering::Acquire);
         let avail = tail.wrapping_sub(head).min(ring.sq_entries);
         let count = to_submit.min(avail);
         batch.reserve(count as usize);
@@ -1877,8 +1903,7 @@ pub fn io_uring_register(fd: u32, opcode: u32, arg: u64, nr_args: u32) -> i64 {
             }
             let mut buffers = Vec::with_capacity(nr_args as usize);
             for i in 0..nr_args as usize {
-                let Some(ptr) = arg
-                    .checked_add((i * core::mem::size_of::<abi::IoVec>()) as u64)
+                let Some(ptr) = arg.checked_add((i * core::mem::size_of::<abi::IoVec>()) as u64)
                 else {
                     return -abi::EFAULT;
                 };
@@ -2006,7 +2031,10 @@ pub fn self_test() {
                 .expect("io_uring sqes mmap_page failed");
             let mut mask_bytes = [0u8; 4];
             locked
-                .read_bytes(ring_va + u64::from(params.sq_off.ring_mask), &mut mask_bytes)
+                .read_bytes(
+                    ring_va + u64::from(params.sq_off.ring_mask),
+                    &mut mask_bytes,
+                )
                 .expect("read mapped sq_ring_mask");
             assert_eq!(u32::from_le_bytes(mask_bytes), 7);
             locked.unmap(ring_va, ring_len).expect("unmap ring");
@@ -2108,7 +2136,11 @@ pub fn self_test() {
         assert_eq!(cqe.res, 0);
 
         // Verify eventfd was signaled on completion.
-        let efd_file = vfs::current_fd_table().lock().get(efd as usize).unwrap().file;
+        let efd_file = vfs::current_fd_table()
+            .lock()
+            .get(efd as usize)
+            .unwrap()
+            .file;
         let mut efd_val = [0u8; 8];
         assert_eq!(efd_file.read(&mut efd_val).unwrap(), 8);
         assert!(u64::from_le_bytes(efd_val) >= 1);
@@ -2122,11 +2154,23 @@ pub fn self_test() {
         let (pipe_r, pipe_w) = vfs::create_pipe_pair_with_flags(abi::O_NONBLOCK);
         let rfd = vfs::current_fd_table()
             .lock()
-            .alloc_fd(0, FdEntry { file: pipe_r, cloexec: true })
+            .alloc_fd(
+                0,
+                FdEntry {
+                    file: pipe_r,
+                    cloexec: true,
+                },
+            )
             .unwrap() as i32;
         let wfd = vfs::current_fd_table()
             .lock()
-            .alloc_fd(0, FdEntry { file: pipe_w, cloexec: true })
+            .alloc_fd(
+                0,
+                FdEntry {
+                    file: pipe_w,
+                    cloexec: true,
+                },
+            )
             .unwrap() as i32;
 
         let mut reg_fds = [0u8; 8];
@@ -2186,7 +2230,11 @@ pub fn self_test() {
         assert!(pop_cqe().is_none(), "POLL_ADD fired on empty pipe");
 
         // Write 1 byte to wake POLL_ADD.
-        let wfile = vfs::current_fd_table().lock().get(wfd as usize).unwrap().file;
+        let wfile = vfs::current_fd_table()
+            .lock()
+            .get(wfd as usize)
+            .unwrap()
+            .file;
         assert_eq!(wfile.write(b"x").unwrap(), 1);
         assert_eq!(
             io_uring_enter(ring_fd_u32, 0, 1, IORING_ENTER_GETEVENTS, 0, 0),

@@ -425,9 +425,7 @@ pub fn nft_chains(family: u8, table: Option<&str>) -> Vec<NfChain> {
     NF_CHAINS
         .lock()
         .iter()
-        .filter(|c| {
-            (family == 0 || c.family == family) && table.is_none_or(|t| c.table == t)
-        })
+        .filter(|c| (family == 0 || c.family == family) && table.is_none_or(|t| c.table == t))
         .cloned()
         .collect()
 }
@@ -980,9 +978,7 @@ pub fn hook_ipv4(
                 };
                 let target = match snat_action {
                     Some(NatAction::Snat { addr: ip, port }) => Some((ip, port)),
-                    Some(NatAction::Masquerade) => {
-                        addr::first_on(out_idx).map(|ip| (ip, None))
-                    }
+                    Some(NatAction::Masquerade) => addr::first_on(out_idx).map(|ip| (ip, None)),
                     _ => None,
                 };
                 if let Some((nat_ip, req_port)) = target {
@@ -1127,7 +1123,9 @@ pub fn self_test() {
         ether, fib, ipv4, neigh,
         netlink::{
             self,
-            msg::{Messages, MsgBuilder, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR},
+            msg::{
+                Messages, MsgBuilder, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR,
+            },
             netfilter::NFNL_SUBSYS_NFTABLES,
         },
     };
@@ -1259,16 +1257,35 @@ pub fn self_test() {
     let wan_frames = core::mem::take(&mut *wan_cap.frames.lock());
     assert_eq!(wan_frames.len(), 1, "expected 1 masqueraded packet on WAN");
     let mut forwarded = wan_frames.into_iter().next().unwrap();
-    assert!(ether::type_trans(&mut forwarded, &[2, 0xbb, 0, 0, 0, 50], true));
+    assert!(ether::type_trans(
+        &mut forwarded,
+        &[2, 0xbb, 0, 0, 0, 50],
+        true
+    ));
     let fhdr = Ipv4Header::parse(forwarded.data()).expect("forwarded ip hdr");
-    assert_eq!(fhdr.source, wan_ip, "MASQUERADE must rewrite src IP to WAN IP");
+    assert_eq!(
+        fhdr.source, wan_ip,
+        "MASQUERADE must rewrite src IP to WAN IP"
+    );
     assert_eq!(fhdr.destination, remote_ip);
     assert_eq!(fhdr.ttl, 63, "forwarding must decrement TTL");
-    assert!(fhdr.verify(forwarded.data()), "rewritten IPv4 checksum valid");
+    assert!(
+        fhdr.verify(forwarded.data()),
+        "rewritten IPv4 checksum valid"
+    );
     let fl4 = &forwarded.data()[fhdr.header_len()..];
     let nat_sport = u16::from_be_bytes([fl4[0], fl4[1]]);
-    let udp_seed = ip::pseudo_v4(fhdr.source, fhdr.destination, ip::IPPROTO_UDP, fl4.len() as u16);
-    assert_eq!(ip::checksum(udp_seed, fl4), 0, "rewritten UDP checksum valid");
+    let udp_seed = ip::pseudo_v4(
+        fhdr.source,
+        fhdr.destination,
+        ip::IPPROTO_UDP,
+        fl4.len() as u16,
+    );
+    assert_eq!(
+        ip::checksum(udp_seed, fl4),
+        0,
+        "rewritten UDP checksum valid"
+    );
 
     // 2. Feed reverse reply packet (remote:8080 -> wan_ip:nat_sport) into WAN:
     //    PreRouting conntrack must un-NAT destination back to lan_host:50001 and forward to LAN!
@@ -1280,12 +1297,20 @@ pub fn self_test() {
     assert!(ether::type_trans(&mut unnat, &[2, 0xaa, 0, 0, 0, 2], true));
     let rhdr = Ipv4Header::parse(unnat.data()).expect("reply ip hdr");
     assert_eq!(rhdr.source, remote_ip);
-    assert_eq!(rhdr.destination, lan_host, "reverse conntrack must restore LAN dst IP");
+    assert_eq!(
+        rhdr.destination, lan_host,
+        "reverse conntrack must restore LAN dst IP"
+    );
     assert_eq!(rhdr.ttl, 63);
     assert!(rhdr.verify(unnat.data()), "un-NATed IPv4 checksum valid");
     let rl4 = &unnat.data()[rhdr.header_len()..];
     assert_eq!(u16::from_be_bytes([rl4[2], rl4[3]]), 50001);
-    let rseed = ip::pseudo_v4(rhdr.source, rhdr.destination, ip::IPPROTO_UDP, rl4.len() as u16);
+    let rseed = ip::pseudo_v4(
+        rhdr.source,
+        rhdr.destination,
+        ip::IPPROTO_UDP,
+        rl4.len() as u16,
+    );
     assert_eq!(ip::checksum(rseed, rl4), 0, "un-NATed UDP checksum valid");
 
     let ct_entries = conntrack_snapshot();
@@ -1297,7 +1322,12 @@ pub fn self_test() {
     nf.bind(&netlink::encoded_source(0, 0)).expect("nf bind");
 
     // NFT_MSG_NEWTABLE (0)
-    let mut new_tbl = MsgBuilder::new(((NFNL_SUBSYS_NFTABLES as u16) << 8) | 0, NLM_F_REQUEST | NLM_F_ACK, 1, 0);
+    let mut new_tbl = MsgBuilder::new(
+        ((NFNL_SUBSYS_NFTABLES as u16) << 8) | 0,
+        NLM_F_REQUEST | NLM_F_ACK,
+        1,
+        0,
+    );
     new_tbl.put_payload(&[2, 0, 0, 0]);
     new_tbl.put_str(1, "selftest_tbl");
     nf.send(&[], &new_tbl.finish()).expect("send newtable");
@@ -1308,7 +1338,12 @@ pub fn self_test() {
     assert!(nft_get_table(2, "selftest_tbl").is_some());
 
     // NFT_MSG_GETTABLE (1) with NLM_F_DUMP must list selftest_tbl.
-    let mut get_tbl = MsgBuilder::new(((NFNL_SUBSYS_NFTABLES as u16) << 8) | 1, NLM_F_REQUEST | NLM_F_DUMP, 2, 0);
+    let mut get_tbl = MsgBuilder::new(
+        ((NFNL_SUBSYS_NFTABLES as u16) << 8) | 1,
+        NLM_F_REQUEST | NLM_F_DUMP,
+        2,
+        0,
+    );
     get_tbl.put_payload(&[2, 0, 0, 0]);
     nf.send(&[], &get_tbl.finish()).expect("send gettable dump");
     let mut saw_tbl = false;
@@ -1318,7 +1353,9 @@ pub fn self_test() {
             if hdr.kind == NLMSG_DONE {
                 break 'tbl_dump;
             }
-            if netlink::msg::Attrs::find(&body[4..], 1).and_then(|a| a.string()) == Some("selftest_tbl") {
+            if netlink::msg::Attrs::find(&body[4..], 1).and_then(|a| a.string())
+                == Some("selftest_tbl")
+            {
                 saw_tbl = true;
             }
         }
@@ -1326,7 +1363,12 @@ pub fn self_test() {
     assert!(saw_tbl, "NFT_MSG_GETTABLE dump missed selftest_tbl");
 
     // NFT_MSG_DELTABLE (2)
-    let mut del_tbl = MsgBuilder::new(((NFNL_SUBSYS_NFTABLES as u16) << 8) | 2, NLM_F_REQUEST | NLM_F_ACK, 3, 0);
+    let mut del_tbl = MsgBuilder::new(
+        ((NFNL_SUBSYS_NFTABLES as u16) << 8) | 2,
+        NLM_F_REQUEST | NLM_F_ACK,
+        3,
+        0,
+    );
     del_tbl.put_payload(&[2, 0, 0, 0]);
     del_tbl.put_str(1, "selftest_tbl");
     nf.send(&[], &del_tbl.finish()).expect("send deltable");

@@ -18,19 +18,19 @@ pub mod ip;
 pub mod ipv4;
 pub mod ipv6;
 pub mod loopback;
-pub mod nat;
-pub mod tun;
-pub mod veth;
-pub mod virtio_net;
-pub mod wireless;
 pub mod module_api;
+pub mod nat;
 pub mod neigh;
 pub mod netlink;
 pub mod skb;
 pub mod socket;
 pub mod tcp;
 pub mod timer;
+pub mod tun;
 pub mod udp;
+pub mod veth;
+pub mod virtio_net;
+pub mod wireless;
 
 #[cfg(feature = "boot-self-test")]
 pub mod self_test;

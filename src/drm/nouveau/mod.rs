@@ -32,14 +32,7 @@ use super::{
     syncobj::{self, Fence, FenceSource},
 };
 use crate::{sync::SpinLock, user::uaccess, vfs::VfsError};
-use alloc::{
-    collections::BTreeMap,
-    format,
-    string::String,
-    sync::Arc,
-    vec,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
 use bo::NouveauBo;
 use chan::NouveauChannel;
 use core::sync::atomic::{AtomicI32, Ordering};
@@ -384,11 +377,7 @@ impl NouveauFile {
     }
 
     pub fn channel_free(&self, id: i32) -> Result<(), VfsError> {
-        let chan = self
-            .channels
-            .lock()
-            .remove(&id)
-            .ok_or(VfsError::NotFound)?;
+        let chan = self.channels.lock().remove(&id).ok_or(VfsError::NotFound)?;
         drop(chan);
         Ok(())
     }

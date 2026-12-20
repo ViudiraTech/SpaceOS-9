@@ -151,7 +151,15 @@ impl FbConsole {
         );
     }
 
-    pub(super) fn draw_mask(&self, x: usize, y: usize, width: usize, mask: &[u8], fg: u32, bg: u32) {
+    pub(super) fn draw_mask(
+        &self,
+        x: usize,
+        y: usize,
+        width: usize,
+        mask: &[u8],
+        fg: u32,
+        bg: u32,
+    ) {
         // All assets use one-byte coverage. Blend in integer RGB before
         // packing into the framebuffer's negotiated pixel format.
         let colors = [self.pack(bg), self.pack(fg)];

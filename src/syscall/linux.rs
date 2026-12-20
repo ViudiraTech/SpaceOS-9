@@ -397,10 +397,10 @@ pub fn current_nofile_limit() -> usize {
         return usize::MAX;
     };
     let tgid = current.stats().tgid;
-    let soft = LIMITS
-        .lock()
-        .get(&tgid)
-        .map_or_else(|| default_limits()[RLIMIT_NOFILE][0], |table| table[RLIMIT_NOFILE][0]);
+    let soft = LIMITS.lock().get(&tgid).map_or_else(
+        || default_limits()[RLIMIT_NOFILE][0],
+        |table| table[RLIMIT_NOFILE][0],
+    );
     usize::try_from(soft).unwrap_or(usize::MAX)
 }
 

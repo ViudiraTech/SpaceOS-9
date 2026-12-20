@@ -247,8 +247,7 @@ impl TunHandle {
                 return Err(VfsError::InvalidArgument);
             }
             core.open_handles.fetch_add(1, Ordering::AcqRel);
-            self.no_pi
-                .store(flags & IFF_NO_PI != 0, Ordering::Release);
+            self.no_pi.store(flags & IFF_NO_PI != 0, Ordering::Release);
             *self.attached.lock() = Some(core);
             return Ok(dev.name());
         }
@@ -285,8 +284,7 @@ impl TunHandle {
         let actual_name = dev.name();
         *core.dev.lock() = Some(Arc::downgrade(&dev));
         core.open_handles.store(1, Ordering::Release);
-        self.no_pi
-            .store(flags & IFF_NO_PI != 0, Ordering::Release);
+        self.no_pi.store(flags & IFF_NO_PI != 0, Ordering::Release);
         TUN_DEVICES
             .lock()
             .insert(actual_name.clone(), (core.clone(), dev));
@@ -426,8 +424,12 @@ impl Drop for TunHandle {
         let Some(core) = self.attached.lock().take() else {
             return;
         };
-        let remaining = core.open_handles.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
-        if remaining == 0 && !core.persist.load(Ordering::Acquire)
+        let remaining = core
+            .open_handles
+            .fetch_sub(1, Ordering::AcqRel)
+            .saturating_sub(1);
+        if remaining == 0
+            && !core.persist.load(Ordering::Acquire)
             && let Some(dev) = core.device()
         {
             let name = dev.name();

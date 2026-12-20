@@ -71,9 +71,19 @@ impl PseudoFs {
         let mut mode = 0o1777;
         for option in options.split(',').filter(|o| !o.is_empty()) {
             if let Some(value) = option.strip_prefix("mode=") {
-                mode = u32::from_str_radix(value, 8).map_err(|_| VfsError::InvalidArgument)?
-                    & 0o7777;
-            } else if !matches!(option.split('=').next(), Some("uid" | "gid" | "delegate_cmds" | "delegate_maps" | "delegate_progs" | "delegate_attachs")) {
+                mode =
+                    u32::from_str_radix(value, 8).map_err(|_| VfsError::InvalidArgument)? & 0o7777;
+            } else if !matches!(
+                option.split('=').next(),
+                Some(
+                    "uid"
+                        | "gid"
+                        | "delegate_cmds"
+                        | "delegate_maps"
+                        | "delegate_progs"
+                        | "delegate_attachs"
+                )
+            ) {
                 return Err(VfsError::InvalidArgument);
             }
         }

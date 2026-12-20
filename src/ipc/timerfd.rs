@@ -199,7 +199,11 @@ impl Inode for TimerFd {
             if self.nonblock.load(Ordering::Acquire) {
                 return Err(VfsError::WouldBlock);
             }
-            let deadline = self.state.lock().deadline.map(|d| self.monotonic_deadline(d));
+            let deadline = self
+                .state
+                .lock()
+                .deadline
+                .map(|d| self.monotonic_deadline(d));
             let result = self.wait.wait_event(|| self.readable(), true, deadline);
             if result == crate::sched::WaitResult::Interrupted {
                 return Err(VfsError::Interrupted);

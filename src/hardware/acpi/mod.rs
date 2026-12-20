@@ -19,9 +19,7 @@ mod rsdp;
 mod sdt;
 mod srat;
 
-pub use fadt::{
-    Fadt, GAS_PCI_CONFIG, GAS_SYSTEM_IO, GAS_SYSTEM_MEMORY, GenericAddress,
-};
+pub use fadt::{Fadt, GAS_PCI_CONFIG, GAS_SYSTEM_IO, GAS_SYSTEM_MEMORY, GenericAddress};
 pub use madt::Madt;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use madt::MadtEntry;

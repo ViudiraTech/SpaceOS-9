@@ -204,9 +204,9 @@ struct CubicState {
     last_max_cwnd: u64, // segments (for fast convergence)
     k_ms: u64,          // inflection point K in milliseconds
     epoch_start_us: u64,
-    origin_point: u64,  // segments
-    tcp_cwnd: u64,      // segments (Reno-friendly estimate)
-    ack_cnt: u64,       // ACKed bytes accumulator for fractional growth
+    origin_point: u64, // segments
+    tcp_cwnd: u64,     // segments (Reno-friendly estimate)
+    ack_cnt: u64,      // ACKed bytes accumulator for fractional growth
     min_rtt_us: u64,
     // HyStart delay detection
     hystart_round_start_us: u64,
@@ -759,7 +759,12 @@ impl State {
             let max_blocks = room.saturating_sub(4) / 8;
             let count = blocks.len().min(max_blocks);
             if count > 0 {
-                opts.extend_from_slice(&[OPTION_NOP, OPTION_NOP, OPTION_SACK, (2 + count * 8) as u8]);
+                opts.extend_from_slice(&[
+                    OPTION_NOP,
+                    OPTION_NOP,
+                    OPTION_SACK,
+                    (2 + count * 8) as u8,
+                ]);
                 for &(left, right) in &blocks[..count] {
                     opts.extend_from_slice(&left.to_be_bytes());
                     opts.extend_from_slice(&right.to_be_bytes());
@@ -888,7 +893,14 @@ impl State {
         if avail == 0 {
             return None;
         }
-        Some(self.snd_buf.iter().skip(offset).take(avail).copied().collect())
+        Some(
+            self.snd_buf
+                .iter()
+                .skip(offset)
+                .take(avail)
+                .copied()
+                .collect(),
+        )
     }
 }
 
@@ -901,8 +913,7 @@ fn cc_on_ack(state: &mut State, acked: usize, rtt_sample_us: Option<u64>, now_us
             if state.cwnd < state.ssthresh {
                 state.cwnd = (state.cwnd + acked).min(MAX_CWND);
             } else {
-                state.cwnd =
-                    (state.cwnd + (mss * acked).max(1) / state.cwnd.max(1)).min(MAX_CWND);
+                state.cwnd = (state.cwnd + (mss * acked).max(1) / state.cwnd.max(1)).min(MAX_CWND);
             }
         }
         CongAlg::Cubic => cubic_on_ack(state, acked, rtt_sample_us, now_us),
@@ -995,8 +1006,8 @@ fn cubic_on_ack(state: &mut State, acked: usize, rtt_sample_us: Option<u64>, now
                 && state.cubic.hystart_sample_cnt >= HYSTART_MIN_SAMPLES
                 && state.cubic.min_rtt_us > 0
             {
-                let threshold = (state.cubic.min_rtt_us / 8)
-                    .clamp(HYSTART_DELAY_MIN_US, HYSTART_DELAY_MAX_US);
+                let threshold =
+                    (state.cubic.min_rtt_us / 8).clamp(HYSTART_DELAY_MIN_US, HYSTART_DELAY_MAX_US);
                 if state.cubic.hystart_curr_rtt_us
                     > state.cubic.min_rtt_us.saturating_add(threshold)
                 {
@@ -1027,11 +1038,7 @@ fn cubic_on_ack(state: &mut State, acked: usize, rtt_sample_us: Option<u64>, now
         state.cubic.tcp_cwnd = cwnd_segs;
     }
 
-    let rtt_us = state
-        .cubic
-        .min_rtt_us
-        .max(state.srtt_us)
-        .max(1_000);
+    let rtt_us = state.cubic.min_rtt_us.max(state.srtt_us).max(1_000);
     let t_us = now_us
         .saturating_sub(state.cubic.epoch_start_us)
         .saturating_add(rtt_us);
@@ -1040,8 +1047,8 @@ fn cubic_on_ack(state: &mut State, acked: usize, rtt_sample_us: Option<u64>, now
 
     // W_cubic(t) = W_max +/- C * |t - K|^3
     let delta_cube = (delta_ms as u128) * (delta_ms as u128) * (delta_ms as u128);
-    let offs = ((CUBIC_C_NUM as u128) * delta_cube
-        / ((CUBIC_C_DEN as u128) * 1_000_000_000u128)) as u64;
+    let offs =
+        ((CUBIC_C_NUM as u128) * delta_cube / ((CUBIC_C_DEN as u128) * 1_000_000_000u128)) as u64;
     let w_cubic = if t_ms < state.cubic.k_ms {
         state.cubic.origin_point.saturating_sub(offs)
     } else {
@@ -1074,9 +1081,7 @@ fn cubic_on_ack(state: &mut State, acked: usize, rtt_sample_us: Option<u64>, now
 
 fn bbr_on_ack(state: &mut State, acked: usize, rtt_sample_us: Option<u64>, now_us: u64) {
     let mss = state.mss.max(1);
-    let rtt_us = rtt_sample_us
-        .unwrap_or(state.srtt_us)
-        .max(1);
+    let rtt_us = rtt_sample_us.unwrap_or(state.srtt_us).max(1);
 
     // 1. Update delivered byte counter and round counter.
     state.bbr.delivered_bytes = state.bbr.delivered_bytes.saturating_add(acked as u64);
@@ -1108,7 +1113,10 @@ fn bbr_on_ack(state: &mut State, acked: usize, rtt_sample_us: Option<u64>, now_u
         };
         state.bbr.bw_filter_idx = (idx + 1) % BBR_BW_FILTER_LEN;
 
-        let min_round = state.bbr.round_count.saturating_sub(BBR_BW_FILTER_LEN as u64);
+        let min_round = state
+            .bbr
+            .round_count
+            .saturating_sub(BBR_BW_FILTER_LEN as u64);
         let mut max_bw = 0u64;
         for entry in &state.bbr.bw_filter {
             if entry.round >= min_round && entry.bw_bps > max_bw {
@@ -1422,7 +1430,9 @@ impl TcpSocket {
 
     pub fn peer_address(&self) -> Option<Vec<u8>> {
         let state = self.state.lock();
-        if state.status == Status::Closed || state.status == Status::Listen || state.remote.port == 0
+        if state.status == Status::Closed
+            || state.status == Status::Listen
+            || state.remote.port == 0
         {
             return None;
         }
@@ -2190,12 +2200,8 @@ fn route_mss(destination: IpAddr) -> Option<usize> {
 
 fn addresses_conflict(a: IpAddr, a_v6only: bool, b: IpAddr, b_v6only: bool) -> bool {
     match (a, b) {
-        (IpAddr::V4(va), IpAddr::V4(vb)) => {
-            va.is_unspecified() || vb.is_unspecified() || va == vb
-        }
-        (IpAddr::V6(va), IpAddr::V6(vb)) => {
-            va.is_unspecified() || vb.is_unspecified() || va == vb
-        }
+        (IpAddr::V4(va), IpAddr::V4(vb)) => va.is_unspecified() || vb.is_unspecified() || va == vb,
+        (IpAddr::V6(va), IpAddr::V6(vb)) => va.is_unspecified() || vb.is_unspecified() || va == vb,
         (IpAddr::V6(v6), IpAddr::V4(_)) => v6.is_unspecified() && !a_v6only,
         (IpAddr::V4(_), IpAddr::V6(v6)) => v6.is_unspecified() && !b_v6only,
     }
@@ -2233,12 +2239,7 @@ fn port_in_use(address: IpAddr, port: u16, v6only: bool) -> bool {
     false
 }
 
-fn check_port(
-    address: IpAddr,
-    port: u16,
-    reuseaddr: bool,
-    v6only: bool,
-) -> Result<u16, VfsError> {
+fn check_port(address: IpAddr, port: u16, reuseaddr: bool, v6only: bool) -> Result<u16, VfsError> {
     if port_in_use(address, port, v6only) && !reuseaddr {
         return Err(VfsError::AddressInUse);
     }
@@ -2872,7 +2873,8 @@ fn deliver_segment(
         if header.has(RST) {
             return;
         }
-        if header.has(SYN) && !header.has(ACK)
+        if header.has(SYN)
+            && !header.has(ACK)
             && let Some(listener) = find_listener(dst, header.destination_port)
         {
             accept_syn(&listener, dst, remote, header, payload);
@@ -2922,7 +2924,15 @@ fn accept_syn(
     header: &TcpHeader,
     _payload: &[u8],
 ) {
-    let (local, backlog, parent, inherited_ip_opts, inherited_alg, inherited_rcvbuf, listener_domain) = {
+    let (
+        local,
+        backlog,
+        parent,
+        inherited_ip_opts,
+        inherited_alg,
+        inherited_rcvbuf,
+        listener_domain,
+    ) = {
         let state = listener.state.lock();
         (
             Endpoint {
@@ -2959,7 +2969,9 @@ fn accept_syn(
         IpAddr::V6(_) => DEFAULT_MSS_V6,
     };
     let peer_mss = parsed.mss.unwrap_or(default_mss).min(max_mss);
-    let local_mss = route_mss(remote.address).unwrap_or(default_mss).min(max_mss);
+    let local_mss = route_mss(remote.address)
+        .unwrap_or(default_mss)
+        .min(max_mss);
     let iss = random_sequence();
     let now = time::uptime_micros();
     let (ctx, syn_win, options) = {
@@ -3856,8 +3868,22 @@ pub fn self_test() {
         let mut st = server6.state.lock();
         let base = st.rcv_nxt;
         let mut plans = Vec::new();
-        queue_data(&mut st, base.wrapping_add(100), b"BBBB", false, 1_000, &mut plans);
-        queue_data(&mut st, base.wrapping_add(200), b"CCCC", false, 2_000, &mut plans);
+        queue_data(
+            &mut st,
+            base.wrapping_add(100),
+            b"BBBB",
+            false,
+            1_000,
+            &mut plans,
+        );
+        queue_data(
+            &mut st,
+            base.wrapping_add(200),
+            b"CCCC",
+            false,
+            2_000,
+            &mut plans,
+        );
         let blocks = st.build_sack_blocks();
         assert_eq!(blocks.len(), 2);
         // Most recent OOO segment must appear first per RFC 2018.

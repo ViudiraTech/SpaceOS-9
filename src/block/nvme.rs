@@ -109,11 +109,7 @@ fn nvme_msix_irq(vector: u32) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn register_msix_route(
-    vector: u8,
-    wait_queue: Arc<WaitQueueHead>,
-    irq_epoch: Arc<AtomicU32>,
-) {
+fn register_msix_route(vector: u8, wait_queue: Arc<WaitQueueHead>, irq_epoch: Arc<AtomicU32>) {
     MSIX_ROUTES.lock().push(MsixRoute {
         vector: u32::from(vector),
         wait_queue,
@@ -612,7 +608,10 @@ fn setup_msix(dev: &pci::DeviceInfo, desired_vectors: usize) -> Option<Vec<u8>> 
 
     let (control, table_reg) = {
         let cfg = pci::config_for(dev.address).ok()?;
-        (cfg.read_u16(cap_off + 2).ok()?, cfg.read_u32(cap_off + 4).ok()?)
+        (
+            cfg.read_u16(cap_off + 2).ok()?,
+            cfg.read_u32(cap_off + 4).ok()?,
+        )
     };
 
     let table_size = usize::from(control & 0x07FF) + 1;
