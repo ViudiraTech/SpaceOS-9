@@ -102,6 +102,7 @@ pub extern "C" fn kmain() -> ! {
     kinfo!("exception state prepared for {} CPUs", prepared_cpus);
     kinfo!("kernel_cmdline: {}", boot::cmdline());
     let console = tty::status();
+    let had_boot_fbcon = console.framebuffer;
     kinfo!(
         "console: serial={} fbcon={} tty{} {}x{}",
         console.serial,
@@ -112,9 +113,6 @@ pub extern "C" fn kmain() -> ! {
     );
     if console.invalid_argument {
         kwarn!("invalid console= argument ignored");
-    }
-    if console.framebuffer_unavailable {
-        kwarn!("framebuffer console unavailable; using ttyS0");
     }
     kinfo!(
         "HHDM={:#x} kernel={:#x} phys={:#x}",
@@ -215,6 +213,17 @@ pub extern "C" fn kmain() -> ! {
         sound::init();
     });
     step(BootStep::Display, &mut || drm::virtio::init());
+    let console = tty::status();
+    if console.framebuffer_unavailable {
+        kwarn!("framebuffer console unavailable; using ttyS0");
+    } else if !had_boot_fbcon && console.framebuffer {
+        kinfo!(
+            "console: fbcon attached via GPU tty{} {}x{}",
+            console.active_vt,
+            console.columns,
+            console.rows
+        );
+    }
     step(BootStep::Input, &mut || input::init());
     #[cfg(feature = "boot-self-test")]
     self_test::run_early();
