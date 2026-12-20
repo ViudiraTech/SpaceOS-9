@@ -24,7 +24,13 @@ struct State {
     frames: usize,
     free: usize,
     hint: usize,
+    /// Frames a driver owns for the life of the system (queue rings, DMA
+    /// pages). Like Linux's `PageReserved`, freeing one is a bad-page bug in
+    /// the caller, never a legitimate free.
+    pinned: [usize; MAX_PINNED],
 }
+
+const MAX_PINNED: usize = 64;
 
 impl State {
     const fn empty() -> Self {
@@ -35,6 +41,7 @@ impl State {
             frames: 0,
             free: 0,
             hint: 0,
+            pinned: [0; MAX_PINNED],
         }
     }
 
@@ -248,6 +255,59 @@ fn span(physical: u64, pages: usize) -> Result<(usize, usize), &'static str> {
     Ok((first, end))
 }
 
+fn pinned_in(state: &State, first: usize, end: usize) -> Option<usize> {
+    state
+        .pinned
+        .iter()
+        .copied()
+        .find(|&frame| frame != 0 && (first..end).contains(&frame))
+}
+
+/// Report a free of a pinned frame the way Linux's `bad_page()` does, but
+/// stop: the frame is still in use by its driver, so returning it to the pool
+/// would let two owners write it. Called with the allocator lock dropped.
+#[cold]
+fn bad_page(frame: usize, physical: u64, pages: usize) -> ! {
+    panic!(
+        "pmm: bad page: freeing pinned frame {:#x} (span {:#x}+{} pages)",
+        frame as u64 * PAGE_SIZE,
+        physical,
+        pages
+    );
+}
+
+/// Drop the pin before the owning driver frees the span itself.
+pub fn unpin(physical: u64, pages: usize) {
+    let Ok((first, end)) = span(physical, pages) else {
+        return;
+    };
+    let mut state = PMM.lock();
+    for slot in state.pinned.iter_mut() {
+        if (first..end).contains(slot) {
+            *slot = 0;
+        }
+    }
+}
+
+/// Mark an allocated span as owned for good by a driver; see `State::pinned`.
+/// Returns false when the table is full, which only loses the check.
+pub fn pin(physical: u64, pages: usize) -> bool {
+    let Ok((first, end)) = span(physical, pages) else {
+        return false;
+    };
+    let mut state = PMM.lock();
+    if check_allocated(&state, first, end).is_err() {
+        return false;
+    }
+    for frame in first..end {
+        let Some(slot) = state.pinned.iter_mut().find(|slot| **slot == 0) else {
+            return false;
+        };
+        *slot = frame;
+    }
+    true
+}
+
 fn check_allocated(state: &State, first: usize, end: usize) -> Result<(), &'static str> {
     if first == 0 || end > state.frames {
         return Err("frame span out of bounds");
@@ -337,6 +397,10 @@ pub fn free(physical: u64, pages: usize) -> Result<(), &'static str> {
     let (first, end) = span(physical, pages)?;
     let mut state = PMM.lock();
     check_allocated(&state, first, end)?;
+    if let Some(frame) = pinned_in(&state, first, end) {
+        drop(state);
+        bad_page(frame, physical, pages);
+    }
     for frame in first..end {
         if state.ref_count(frame) != 1 {
             return Err("frame is shared");
@@ -372,6 +436,12 @@ pub fn release(physical: u64, pages: usize) -> Result<(), &'static str> {
     let (first, end) = span(physical, pages)?;
     let mut state = PMM.lock();
     check_allocated(&state, first, end)?;
+    if let Some(frame) = pinned_in(&state, first, end)
+        && state.ref_count(frame) == 1
+    {
+        drop(state);
+        bad_page(frame, physical, pages);
+    }
     let mut freed = 0;
     for frame in first..end {
         let next = state.ref_count(frame) - 1;

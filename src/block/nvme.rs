@@ -22,7 +22,7 @@ use crate::{
     boot, kinfo, kwarn,
     mm::{pmm, vmm},
     pci,
-    sched::{WaitQueueHead, WaitResult},
+    sched::WaitQueueHead,
     sync::Mutex,
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
@@ -166,10 +166,14 @@ struct QueuePair {
     wait_queue: Arc<WaitQueueHead>,
     irq_epoch: Arc<AtomicU32>,
     irq_enabled: bool,
+    /// A command that timed out but still belongs to the controller.
+    abandoned: Option<u16>,
 }
 
 impl Drop for QueuePair {
     fn drop(&mut self) {
+        pmm::unpin(self.sq_phys, 1);
+        pmm::unpin(self.cq_phys, 1);
         let _ = pmm::free(self.sq_phys, 1);
         let _ = pmm::free(self.cq_phys, 1);
     }
@@ -189,6 +193,9 @@ impl QueuePair {
             core::ptr::write_bytes(sq_virt as *mut u8, 0, 4096);
             core::ptr::write_bytes(cq_virt as *mut u8, 0, 4096);
         }
+        // The controller DMAs into these for as long as the queue exists.
+        pmm::pin(sq_phys, 1);
+        pmm::pin(cq_phys, 1);
         Some(Self {
             qid,
             depth,
@@ -203,7 +210,77 @@ impl QueuePair {
             wait_queue: Arc::new(WaitQueueHead::new()),
             irq_epoch: Arc::new(AtomicU32::new(0)),
             irq_enabled: false,
+            abandoned: None,
         })
+    }
+
+    /// Whether the entry at the CQ head carries the current phase tag.
+    fn cqe_pending(&self) -> bool {
+        let cq_ptr = self.cq_virt as *const NvmeCompletion;
+        // SAFETY: `cq_head < self.depth <= 64`, within the 1-page CQ buffer.
+        let status = unsafe {
+            core::ptr::addr_of!((*cq_ptr.add(self.cq_head as usize)).status).read_volatile()
+        };
+        (status & 1) == self.phase
+    }
+
+    /// Wait until the CQ head holds a new entry and return a copy of it, or
+    /// `None` at `deadline`. Spins briefly for sub-10us NVMe latency before
+    /// sleeping on the MSI-X wait queue or polling during early boot.
+    fn wait_cqe(&self, deadline: u64) -> Option<NvmeCompletion> {
+        let mut pending = (0..FAST_SPIN_ITERS).any(|_| {
+            let ready = self.cqe_pending();
+            if !ready {
+                core::hint::spin_loop();
+            }
+            ready
+        });
+        let mut spins = 0u32;
+        while !pending {
+            let now = crate::time::uptime_micros();
+            if now >= deadline {
+                return None;
+            }
+            if self.irq_enabled && crate::sched::current().is_some() && crate::arch::irqs_enabled()
+            {
+                let slice_deadline = deadline.min(now.saturating_add(IRQ_WAIT_SLICE_MICROS));
+                let _ =
+                    self.wait_queue
+                        .wait_event(|| self.cqe_pending(), false, Some(slice_deadline));
+            } else {
+                spins = spins.saturating_add(1);
+                // Interrupts off means a spin lock is held somewhere up the stack;
+                // whoever needs that lock could stop this CPU from scheduling back.
+                if spins > 2000 && crate::sched::current().is_some() && crate::arch::irqs_enabled()
+                {
+                    crate::sched::yield_now();
+                } else {
+                    core::hint::spin_loop();
+                }
+            }
+            pending = self.cqe_pending();
+        }
+        // The phase tag is read before the rest of the entry and before any
+        // DMA payload it completes (Linux: dma_rmb() in nvme_poll_cq()).
+        fence(Ordering::Acquire);
+        let cq_ptr = self.cq_virt as *const NvmeCompletion;
+        // SAFETY: as in `cqe_pending`.
+        Some(unsafe { cq_ptr.add(self.cq_head as usize).read_volatile() })
+    }
+
+    /// Advance the CQ head past the entry `wait_cqe` returned, flipping the
+    /// phase on wrap, and tell the controller the slot is free.
+    fn consume_cqe(&mut self, mmio_base: usize, db_stride: usize) {
+        self.cq_head += 1;
+        if self.cq_head >= self.depth {
+            self.cq_head = 0;
+            self.phase ^= 1;
+        }
+        let cq_db_offset = NVME_REG_DBS + (2 * usize::from(self.qid) + 1) * db_stride;
+        // SAFETY: doorbell offset fits within the mapped BAR0 region.
+        unsafe {
+            ((mmio_base + cq_db_offset) as *mut u32).write_volatile(u32::from(self.cq_head));
+        }
     }
 
     fn submit_and_wait(
@@ -212,14 +289,14 @@ impl QueuePair {
         db_stride: usize,
         mut cmd: NvmeCommand,
     ) -> Result<u32, BlockError> {
-        let cid = self.next_cid;
-        self.next_cid = self.next_cid.wrapping_add(1).max(1);
+        let mut cid = self.next_cid;
+        if self.abandoned == Some(cid) {
+            cid = cid.wrapping_add(1).max(1);
+        }
+        self.next_cid = cid.wrapping_add(1).max(1);
         cmd.cdw0 = (cmd.cdw0 & 0xFFFF) | (u32::from(cid) << 16);
 
         let sq_ptr = self.sq_virt as *mut NvmeCommand;
-        let cq_ptr = self.cq_virt as *const NvmeCompletion;
-        let cq_head = self.cq_head as usize;
-        let expected_phase = self.phase;
 
         // SAFETY: `sq_tail < self.depth <= 64`, within the 1-page SQ buffer.
         unsafe {
@@ -234,100 +311,41 @@ impl QueuePair {
             ((mmio_base + sq_db_offset) as *mut u32).write_volatile(u32::from(self.sq_tail));
         }
 
-        // Wait for Completion Queue Entry with matching Phase Tag.
-        // Spin briefly for sub-10us NVMe latency before sleeping on the MSI-X
-        // wait queue or falling back to bounded polling during early boot.
-        let mut cqe = NvmeCompletion::default();
-        let mut completed = false;
-        for _ in 0..FAST_SPIN_ITERS {
-            // SAFETY: `cq_head < self.depth <= 64`, within the 1-page CQ buffer.
-            cqe = unsafe { cq_ptr.add(cq_head).read_volatile() };
-            if (cqe.status & 1) == expected_phase {
-                completed = true;
-                break;
+        // Reap completions in order until ours arrives. As in Linux's
+        // nvme_poll_cq()/nvme_handle_cqe(), every entry is matched by its
+        // command identifier, and an identifier we did not issue is reported
+        // and consumed instead of being taken as this command's result.
+        let deadline = crate::time::uptime_micros().saturating_add(COMMAND_TIMEOUT_MICROS);
+        let cqe = loop {
+            let Some(cqe) = self.wait_cqe(deadline) else {
+                // The command is still owned by the controller and may yet
+                // complete; remember it so its late completion is recognised.
+                self.abandoned = Some(cid);
+                return Err(BlockError::Timeout);
+            };
+            self.consume_cqe(mmio_base, db_stride);
+            if cqe.cid == cid {
+                break cqe;
             }
-            core::hint::spin_loop();
-        }
-
-        if !completed {
-            let started = crate::time::uptime_micros();
-            let deadline = started.saturating_add(COMMAND_TIMEOUT_MICROS);
-            let mut spins = 0u32;
-            loop {
-                // SAFETY: `cq_head < self.depth <= 64`, within the 1-page CQ buffer.
-                cqe = unsafe { cq_ptr.add(cq_head).read_volatile() };
-                if (cqe.status & 1) == expected_phase {
-                    completed = true;
-                    break;
-                }
-                let now = crate::time::uptime_micros();
-                if now >= deadline {
-                    break;
-                }
-                if self.irq_enabled
-                    && crate::sched::current().is_some()
-                    && crate::arch::irqs_enabled()
-                {
-                    let slice_deadline = deadline.min(now.saturating_add(IRQ_WAIT_SLICE_MICROS));
-                    let result = self.wait_queue.wait_event(
-                        || {
-                            // SAFETY: `cq_head < self.depth <= 64`.
-                            (unsafe { cq_ptr.add(cq_head).read_volatile().status } & 1)
-                                == expected_phase
-                        },
-                        false,
-                        Some(slice_deadline),
-                    );
-                    if result == WaitResult::Ready {
-                        // SAFETY: `cq_head < self.depth <= 64`.
-                        cqe = unsafe { cq_ptr.add(cq_head).read_volatile() };
-                        completed = true;
-                        break;
-                    }
-                } else {
-                    spins = spins.saturating_add(1);
-                    // Interrupts off means a spin lock is held somewhere up the stack;
-                    // whoever needs that lock could stop this CPU from scheduling back.
-                    if spins > 2000
-                        && crate::sched::current().is_some()
-                        && crate::arch::irqs_enabled()
-                    {
-                        crate::sched::yield_now();
-                    } else {
-                        core::hint::spin_loop();
-                    }
-                }
+            if self.abandoned == Some(cqe.cid) {
+                self.abandoned = None;
+                continue;
             }
-        }
-
-        if !completed {
-            return Err(BlockError::Timeout);
-        }
-
-        // Ensure DMA payload written by the controller is observed after the CQE phase bit.
-        fence(Ordering::Acquire);
-
-        // Advance CQ Head and flip Phase Tag on wrap-around.
-        self.cq_head += 1;
-        if self.cq_head >= self.depth {
-            self.cq_head = 0;
-            self.phase ^= 1;
-        }
-
-        let cq_db_offset = NVME_REG_DBS + (2 * usize::from(self.qid) + 1) * db_stride;
-        // SAFETY: doorbell offset fits within the mapped BAR0 region.
-        unsafe {
-            ((mmio_base + cq_db_offset) as *mut u32).write_volatile(u32::from(self.cq_head));
-        }
+            kwarn!(
+                "NVMe: invalid id {} completed on queue {} (waiting for {})",
+                cqe.cid,
+                self.qid,
+                cid
+            );
+        };
 
         let status_code = cqe.status >> 1;
-        if status_code != 0 || cqe.cid != cid {
+        if status_code != 0 {
             kwarn!(
-                "NVMe: q{} command {:#x} failed: status={:#x} cid={} expected={} sq_head={} cdw10={:#x} cdw12={:#x}",
+                "NVMe: q{} command {:#x} failed: status={:#x} cid={} sq_head={} cdw10={:#x} cdw12={:#x}",
                 self.qid,
                 cmd.cdw0 & 0xFF,
                 status_code,
-                cqe.cid,
                 cid,
                 cqe.sq_head,
                 cmd.cdw10,
@@ -344,6 +362,8 @@ struct IoQueue {
     qp: QueuePair,
     dma_page_phys: u64,
     dma_page_virt: usize,
+    /// No safe bounce page is left after a timeout; the queue refuses I/O.
+    broken: bool,
 }
 
 impl IoQueue {
@@ -355,16 +375,53 @@ impl IoQueue {
         unsafe {
             core::ptr::write_bytes(dma_page_virt as *mut u8, 0, 4096);
         }
+        pmm::pin(dma_page_phys, 1);
         Some(Self {
             qp,
             dma_page_phys,
             dma_page_virt,
+            broken: false,
         })
+    }
+}
+
+impl IoQueue {
+    /// Submit an I/O command that transfers through the bounce page. When it
+    /// times out the controller may still write that page, so it is retired
+    /// (left allocated and pinned, never reused) and a fresh one takes over,
+    /// as Linux keeps a timed-out request's pages until the controller is
+    /// reset.
+    fn submit_dma(
+        &mut self,
+        mmio: usize,
+        stride: usize,
+        cmd: NvmeCommand,
+    ) -> Result<u32, BlockError> {
+        if self.broken {
+            return Err(BlockError::IoError);
+        }
+        let result = self.qp.submit_and_wait(mmio, stride, cmd);
+        if matches!(result, Err(BlockError::Timeout)) {
+            kwarn!(
+                "NVMe: q{} retiring bounce page {:#x} after a timeout",
+                self.qp.qid,
+                self.dma_page_phys
+            );
+            if let Some(phys) = pmm::alloc(1) {
+                pmm::pin(phys, 1);
+                self.dma_page_phys = phys;
+                self.dma_page_virt = pmm::phys_to_virt(phys);
+            } else {
+                self.broken = true;
+            }
+        }
+        result
     }
 }
 
 impl Drop for IoQueue {
     fn drop(&mut self) {
+        pmm::unpin(self.dma_page_phys, 1);
         let _ = pmm::free(self.dma_page_phys, 1);
     }
 }
@@ -416,14 +473,13 @@ impl BlockDevice for NvmeNamespace {
         let max_blocks_per_page = (4096 / block_size).max(1);
         let mmio = self.ctrl.mmio_base;
         let stride = self.ctrl.db_stride;
-        let dma_phys = ioq.dma_page_phys;
-        let dma_virt = ioq.dma_page_virt;
         let mut done = 0usize;
 
         while done < count {
             let batch = (count - done).min(max_blocks_per_page);
             let bytes = batch * block_size;
             let cur_lba = lba + done as u64;
+            let (dma_phys, dma_virt) = (ioq.dma_page_phys, ioq.dma_page_virt);
 
             let cmd = NvmeCommand {
                 cdw0: u32::from(NVME_IO_READ),
@@ -435,7 +491,7 @@ impl BlockDevice for NvmeNamespace {
                 ..NvmeCommand::default()
             };
 
-            ioq.qp.submit_and_wait(mmio, stride, cmd)?;
+            ioq.submit_dma(mmio, stride, cmd)?;
 
             let off = done * block_size;
             // SAFETY: `dma_virt` is exclusively owned under `ioq` and `bytes <= 4096`.
@@ -470,8 +526,6 @@ impl BlockDevice for NvmeNamespace {
         let max_blocks_per_page = (4096 / block_size).max(1);
         let mmio = self.ctrl.mmio_base;
         let stride = self.ctrl.db_stride;
-        let dma_phys = ioq.dma_page_phys;
-        let dma_virt = ioq.dma_page_virt;
         let mut done = 0usize;
 
         while done < count {
@@ -479,6 +533,7 @@ impl BlockDevice for NvmeNamespace {
             let bytes = batch * block_size;
             let cur_lba = lba + done as u64;
             let off = done * block_size;
+            let (dma_phys, dma_virt) = (ioq.dma_page_phys, ioq.dma_page_virt);
 
             // SAFETY: `dma_virt` is exclusively owned under `ioq` and `bytes <= 4096`.
             unsafe {
@@ -499,7 +554,7 @@ impl BlockDevice for NvmeNamespace {
                 ..NvmeCommand::default()
             };
 
-            ioq.qp.submit_and_wait(mmio, stride, cmd)?;
+            ioq.submit_dma(mmio, stride, cmd)?;
             done += batch;
         }
         Ok(())
@@ -514,7 +569,7 @@ impl BlockDevice for NvmeNamespace {
         };
         let mmio = self.ctrl.mmio_base;
         let stride = self.ctrl.db_stride;
-        ioq.qp.submit_and_wait(mmio, stride, cmd)?;
+        ioq.submit_dma(mmio, stride, cmd)?;
         Ok(())
     }
 }
