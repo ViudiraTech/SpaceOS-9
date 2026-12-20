@@ -590,6 +590,7 @@ fn face_to_id(face: Face) -> u8 {
         Face::Mono => 8,
         Face::CyberDisplay => 9,
         Face::CyberMono => 10,
+        Face::MonoBold => 11,
     }
 }
 

@@ -1325,9 +1325,12 @@ struct TermMetrics {
 }
 
 fn compute_metrics(text: &mut TextRenderer, font_size: i32) -> TermMetrics {
-    let font_px = (font_size.clamp(11, 20) as f32) - 0.5;
-    let cell_h = ((font_px * 1.48).round() as i32).max(16);
-    let baseline_off = (cell_h as f32 * 0.75).round();
+    // Whole pixel sizes keep stems on the pixel grid. DejaVu Sans Mono spans
+    // 0.928em above and 0.236em below the baseline; centre that box in a
+    // row with a little leading so Han glyphs from the CJK fallback fit too.
+    let font_px = font_size.clamp(11, 20) as f32;
+    let cell_h = ((font_px * 1.3).round() as i32).max(15);
+    let baseline_off = (cell_h as f32 * 0.5 + font_px * 0.346).round();
     let cell_w = text.mono_advance(font_px).round().max(7.0) as i32;
     TermMetrics {
         font_px,
@@ -1841,12 +1844,21 @@ fn draw_terminal(
                 if cell.dim {
                     fg = crate::draw::mix(fg, default_bg, 0.38);
                 }
-                let face = if cell.bold { Face::Bold } else { Face::Mono };
+                let face = if cell.bold {
+                    Face::MonoBold
+                } else {
+                    Face::Mono
+                };
                 let s = cell.ch.encode_utf8(&mut buf);
+                // A fallback glyph rarely matches the cell pitch: centre it
+                // in the cells it owns, as VTE and Konsole do.
+                let span = cell_w * char_display_width(cell.ch).max(1) as i32;
+                let advance = text.glyph(face, cell.ch, font_px).advance;
+                let pad = ((span as f32 - advance) * 0.5).max(0.0).round();
                 text.draw(
                     c,
                     s,
-                    (origin_x + c_idx as i32 * cell_w) as f32,
+                    (origin_x + c_idx as i32 * cell_w) as f32 + pad,
                     baseline,
                     font_px,
                     fg,

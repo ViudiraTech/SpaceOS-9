@@ -8,8 +8,10 @@
  *
  */
 
-//! Fonts are real TTF/TTC files from the Alpine font packages: Noto Sans CJK
-//! supplies the Chinese interface, Noto Sans Mono CJK the terminal. Instead of
+//! Fonts are real TTF/TTC files from the distribution font packages: Noto Sans
+//! CJK supplies the Chinese interface; the terminal and editors use DejaVu Sans
+//! Mono, falling back to Noto Sans Mono CJK for Han glyphs (what fontconfig's
+//! `monospace` resolves to on a stock desktop). Instead of
 //! eagerly reading ~38 MB of CJK font collections into heap vectors at process
 //! start, we `mmap(..., MAP_PRIVATE)` them lazily so font initialization drops
 //! from ~2.5 s to under 1 ms.
@@ -36,6 +38,7 @@ pub enum Face {
     SerifItalic,
     SerifBoldItalic,
     Mono,
+    MonoBold,
     CyberDisplay,
     CyberMono,
 }
@@ -282,6 +285,9 @@ pub struct TextRenderer {
     serif: Option<Font>,
     serif_bold: Option<Font>,
     mono: Font,
+    mono_bold: Font,
+    /// Monospace CJK face that fills the gaps of a Latin-only mono family.
+    mono_cjk: Font,
     cyber_display: Option<Font>,
     cyber_mono: Option<Font>,
     ui_scale: f32,
@@ -586,8 +592,11 @@ impl TextRenderer {
             .or_else(|_| load(theme::FONT_UI, "CJK SC", &mut files))?;
         let mut serif = load(theme::FONT_SERIF, "CJK SC", &mut files).ok();
         let mut serif_bold = load(theme::FONT_SERIF_BOLD, "CJK SC", &mut files).ok();
-        let mut mono = load(theme::FONT_MONO, "Mono CJK SC", &mut files)
-            .or_else(|_| load(theme::FONT_MONO, "CJK SC", &mut files))?;
+        let mono_cjk = load(theme::FONT_MONO_CJK, "Mono CJK SC", &mut files)
+            .or_else(|_| load(theme::FONT_MONO_CJK, "CJK SC", &mut files))?;
+        let mut mono = load(theme::FONT_MONO, "", &mut files).unwrap_or_else(|_| mono_cjk.clone());
+        let mut mono_bold = load(theme::FONT_MONO_BOLD, "", &mut files)
+            .unwrap_or_else(|_| mono.clone());
         let cyber_display = load(theme::FONT_CYBER_DISPLAY, "", &mut files).ok();
         let cyber_mono = load(theme::FONT_CYBER_MONO, "", &mut files).ok();
         let fallback = ui.clone();
@@ -629,6 +638,11 @@ impl TextRenderer {
                 .and_then(|name| crate::fonts::resolve(&families, name))
             {
                 if let Ok(face) = load_at(&family.regular, &mut files) {
+                    mono_bold = family
+                        .bold
+                        .as_ref()
+                        .and_then(|index| load_at(index, &mut files).ok())
+                        .unwrap_or_else(|| face.clone());
                     mono = face;
                 }
             }
@@ -640,6 +654,8 @@ impl TextRenderer {
             serif,
             serif_bold,
             mono,
+            mono_bold,
+            mono_cjk,
             cyber_display,
             cyber_mono,
             ui_scale: 1.0,
@@ -672,6 +688,7 @@ impl TextRenderer {
                 .or(self.serif.as_ref())
                 .unwrap_or(&self.bold),
             Face::Mono => &self.mono,
+            Face::MonoBold => &self.mono_bold,
             Face::CyberDisplay => self
                 .cyber_display
                 .as_ref()
@@ -687,6 +704,11 @@ impl TextRenderer {
         // glyph from the bundled CJK face instead of rendering tofu.
         let font = if font.has_glyph(ch) {
             font
+        } else if matches!(face, Face::Mono | Face::MonoBold | Face::CyberMono)
+            && self.mono_cjk.has_glyph(ch)
+        {
+            // Keep CJK in the terminal grid at exactly two cells.
+            &self.mono_cjk
         } else if self.fallback.has_glyph(ch) {
             &self.fallback
         } else {
@@ -1175,6 +1197,8 @@ mod tests {
             bold,
             serif: None,
             serif_bold: None,
+            mono_bold: mono.clone(),
+            mono_cjk: mono.clone(),
             mono,
             cyber_display: None,
             cyber_mono: None,
