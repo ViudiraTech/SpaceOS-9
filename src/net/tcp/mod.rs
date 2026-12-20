@@ -1210,6 +1210,7 @@ fn bbr_on_ack(state: &mut State, acked: usize, rtt_sample_us: Option<u64>, now_u
 // ---- Socket Table ----------------------------------------------------------
 
 pub struct TcpSocket {
+    filter: SpinLock<super::skb::SocketFilter>,
     ino: u64,
     domain: u64,
     nonblock: AtomicBool,
@@ -1287,6 +1288,7 @@ impl TcpSocket {
             Endpoint::unspecified(0)
         };
         let socket = Arc::new_cyclic(|me| Self {
+            filter: SpinLock::new(Default::default()),
             ino: vfs::tree::ino(),
             domain,
             nonblock: AtomicBool::new(nonblock),
@@ -1872,6 +1874,11 @@ impl TcpSocket {
     }
 
     pub fn setsockopt(&self, level: u64, name: u64, value: &[u8]) -> Result<(), VfsError> {
+        use super::skb::{SO_ATTACH_BPF, SO_DETACH_FILTER, SO_LOCK_FILTER};
+        if level == SOL_SOCKET && matches!(name, SO_ATTACH_BPF | SO_DETACH_FILTER | SO_LOCK_FILTER)
+        {
+            return self.filter.lock().set(name, value);
+        }
         let bool_val = || -> Result<bool, VfsError> {
             if value.is_empty() {
                 return Err(VfsError::InvalidArgument);
@@ -2058,6 +2065,9 @@ impl TcpSocket {
     }
 
     pub fn getsockopt(&self, level: u64, name: u64) -> Result<Vec<u8>, VfsError> {
+        if level == SOL_SOCKET && name == super::skb::SO_LOCK_FILTER {
+            return Ok(i32::from(self.filter.lock().locked).to_ne_bytes().to_vec());
+        }
         let int = |value: u32| Ok(value.to_le_bytes().to_vec());
         match level {
             SOL_IP => {
@@ -2863,17 +2873,19 @@ fn deliver_segment(
     skb: &SkBuff,
 ) {
     let payload = &skb.data()[header.header_len..];
-    let allowed = |socket: &TcpSocket| {
+    let filtered = |socket: &TcpSocket| {
         let state = socket.state.lock();
         if state.tx.bound_ifindex != 0 && state.tx.bound_ifindex != dev.ifindex() {
-            return false;
-        }
-        if !crate::bpf::cgroup::skb_hooks_enabled(true) {
-            return true;
+            return None;
         }
         let cg = state.tx.cgroup.clone();
         drop(state);
-        skb.inet_ingress(dev.ifindex(), &cg)
+        if crate::bpf::cgroup::skb_hooks_enabled(true) && !skb.inet_ingress(dev.ifindex(), &cg) {
+            return None;
+        }
+        let filter = socket.filter.lock().clone();
+        let n = filter.accepted_len(skb, dev.ifindex(), header.header_len)?;
+        Some(&skb.data()[header.header_len..n])
     };
     let remote = Endpoint {
         address: src,
@@ -2887,7 +2899,7 @@ fn deliver_segment(
             && !header.has(ACK)
             && let Some(listener) = find_listener(dst, header.destination_port)
         {
-            if allowed(&listener) {
+            if let Some(payload) = filtered(&listener) {
                 accept_syn(&listener, dst, remote, header, payload);
             }
             return;
@@ -2895,10 +2907,9 @@ fn deliver_segment(
         send_reset(dst, remote, header, payload.len());
         return;
     };
-    if !allowed(&socket) {
-        return;
+    if let Some(payload) = filtered(&socket) {
+        on_segment(&socket, dst, remote, header, payload);
     }
-    on_segment(&socket, dst, remote, header, payload);
     socket.notify();
 }
 
@@ -2975,6 +2986,8 @@ fn accept_syn(
         parent_state.syn_pending += 1;
     }
     let child = TcpSocket::create_with_domain(listener_domain, true, inherited_tx);
+    let filter = listener.filter.lock().clone();
+    *child.filter.lock() = filter;
     let parsed = parse_options(&header.options);
     let max_mss = match remote.address {
         IpAddr::V4(_) => MAX_MSS_V4,

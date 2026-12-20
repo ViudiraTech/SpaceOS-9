@@ -39,6 +39,7 @@ use super::{
     ctx::{
         self, BPF_CGROUP_INET_EGRESS, BPF_OBJ_FILE, BPF_OBJ_INODE, BPF_OBJ_SUPER_BLOCK,
         BPF_PROG_TYPE_CGROUP_DEVICE, BPF_PROG_TYPE_CGROUP_SKB, BPF_PROG_TYPE_LSM,
+        BPF_PROG_TYPE_SOCKET_FILTER,
     },
     insn::*,
     map::{BpfMap, Errno},
@@ -92,7 +93,10 @@ fn helper_allowed(prog_type: u32, id: i32) -> bool {
         | FUNC_GET_CURRENT_UID_GID
         | FUNC_GET_CURRENT_COMM
         | FUNC_GET_CURRENT_CGROUP_ID => true,
-        FUNC_SKB_LOAD_BYTES => prog_type == BPF_PROG_TYPE_CGROUP_SKB,
+        FUNC_SKB_LOAD_BYTES => matches!(
+            prog_type,
+            BPF_PROG_TYPE_CGROUP_SKB | BPF_PROG_TYPE_SOCKET_FILTER
+        ),
         FUNC_PROBE_READ_KERNEL | FUNC_PROBE_READ_KERNEL_STR => prog_type == BPF_PROG_TYPE_LSM,
         _ => false,
     }
@@ -1619,7 +1623,10 @@ impl Verifier<'_> {
                 ),
             ));
         };
-        if self.prog_type == BPF_PROG_TYPE_LSM {
+        if matches!(
+            self.prog_type,
+            BPF_PROG_TYPE_LSM | BPF_PROG_TYPE_SOCKET_FILTER
+        ) {
             return Ok(());
         }
         let (min, max) = retval_range(self.prog_type, self.expected_attach_type);
@@ -2257,6 +2264,9 @@ pub fn prog_digest(insns: &[Insn]) -> [u8; 32] {
 pub fn prog_type_supported(prog_type: u32) -> bool {
     matches!(
         prog_type,
-        BPF_PROG_TYPE_CGROUP_SKB | BPF_PROG_TYPE_CGROUP_DEVICE | BPF_PROG_TYPE_LSM
+        BPF_PROG_TYPE_CGROUP_SKB
+            | BPF_PROG_TYPE_CGROUP_DEVICE
+            | BPF_PROG_TYPE_LSM
+            | BPF_PROG_TYPE_SOCKET_FILTER
     )
 }

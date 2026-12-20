@@ -83,6 +83,7 @@ struct State {
 }
 
 pub struct UdpSocket {
+    filter: SpinLock<super::skb::SocketFilter>,
     ino: u64,
     nonblock: AtomicBool,
     state: SpinLock<State>,
@@ -110,6 +111,7 @@ fn privileged() -> bool {
 impl UdpSocket {
     pub fn create(nonblock: bool) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
+            filter: SpinLock::new(Default::default()),
             ino: vfs::tree::ino(),
             nonblock: AtomicBool::new(nonblock),
             state: SpinLock::new(State {
@@ -391,6 +393,11 @@ impl UdpSocket {
     }
 
     pub fn setsockopt(&self, level: u64, name: u64, value: &[u8]) -> Result<(), VfsError> {
+        use super::skb::{SO_ATTACH_BPF, SO_DETACH_FILTER, SO_LOCK_FILTER};
+        if level == SOL_SOCKET && matches!(name, SO_ATTACH_BPF | SO_DETACH_FILTER | SO_LOCK_FILTER)
+        {
+            return self.filter.lock().set(name, value);
+        }
         match level {
             SOL_IP => self.state.lock().ip_opts.set(SOCK_DGRAM, name, value),
             SOL_SOCKET => {
@@ -498,6 +505,9 @@ impl UdpSocket {
     }
 
     pub fn getsockopt(&self, level: u64, name: u64) -> Result<Vec<u8>, VfsError> {
+        if level == SOL_SOCKET && name == super::skb::SO_LOCK_FILTER {
+            return Ok(i32::from(self.filter.lock().locked).to_ne_bytes().to_vec());
+        }
         let int = |value: u32| Ok(value.to_le_bytes().to_vec());
         match level {
             SOL_IP => {
@@ -748,6 +758,11 @@ pub fn receive(dev: &Arc<NetDevice>, meta: &IpMeta, mut skb: SkBuff) {
             return;
         }
     }
+    let filter = socket.filter.lock().clone();
+    let Some(accepted) = filter.accepted_len(&skb, dev.ifindex(), UDP_HEADER_LEN) else {
+        return;
+    };
+    skb.trim(accepted);
     let ip_options = if meta.header_len > IPV4_HLEN
         && let Some(net) = skb.network_slice()
         && let Some(raw_opts) = net.get(IPV4_HLEN..meta.header_len)

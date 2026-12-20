@@ -14,6 +14,7 @@
 
 pub const BPF_PROG_TYPE_CGROUP_SKB: u32 = 8;
 pub const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+pub const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
 pub const BPF_PROG_TYPE_LSM: u32 = 29;
 
 pub const BPF_CGROUP_INET_INGRESS: u32 = 0;
@@ -96,7 +97,7 @@ pub fn ctx_read_ok(prog_type: u32, off: i64, size: usize) -> bool {
     let off = off as u32;
     let size = size as u32;
     match prog_type {
-        BPF_PROG_TYPE_CGROUP_SKB => {
+        BPF_PROG_TYPE_CGROUP_SKB | BPF_PROG_TYPE_SOCKET_FILTER => {
             let field = off & !3;
             SKB_FIELDS.contains(&field) && size <= 4
         }
@@ -151,6 +152,7 @@ pub struct DevCtx {
 }
 
 pub enum Ctx<'a> {
+    Socket(SkbCtx<'a>),
     Skb(SkbCtx<'a>),
     Dev(DevCtx),
     LsmFileOpen { magic: u64, ret: i32 },
@@ -159,6 +161,7 @@ pub enum Ctx<'a> {
 impl Ctx<'_> {
     pub fn prog_type(&self) -> u32 {
         match self {
+            Ctx::Socket(_) => BPF_PROG_TYPE_SOCKET_FILTER,
             Ctx::Skb(_) => BPF_PROG_TYPE_CGROUP_SKB,
             Ctx::Dev(_) => BPF_PROG_TYPE_CGROUP_DEVICE,
             Ctx::LsmFileOpen { .. } => BPF_PROG_TYPE_LSM,
@@ -173,7 +176,7 @@ impl Ctx<'_> {
         }
         let field = off & !3;
         let value = match self {
-            Ctx::Skb(skb) => skb.field(field),
+            Ctx::Skb(skb) | Ctx::Socket(skb) => skb.field(field),
             Ctx::Dev(dev) => match field {
                 DEV_ACCESS_TYPE => dev.access_type,
                 DEV_MAJOR => dev.major,

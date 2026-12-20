@@ -776,7 +776,7 @@ impl Machine<'_, '_> {
                 None => errno(abi::EINVAL),
             },
             FUNC_SKB_LOAD_BYTES => {
-                let Ctx::Skb(skb) = self.ctx else {
+                let (Ctx::Skb(skb) | Ctx::Socket(skb)) = self.ctx else {
                     return Err("skb helper without an skb");
                 };
                 if self.reg(1)? != Val::Ptr(Region::Ctx, 0) {

@@ -400,6 +400,16 @@ fn map_from_fd(fd: i32) -> Result<(Arc<BpfMap>, Arc<OpenFile>), Errno> {
     Ok((map, file))
 }
 
+pub(crate) fn socket_filter(fd: i32) -> Result<Arc<BpfProg>, VfsError> {
+    prog_from_fd(fd, Some(ctx::BPF_PROG_TYPE_SOCKET_FILTER)).map_err(|e| {
+        if e == abi::EBADF {
+            VfsError::BadFileDescriptor
+        } else {
+            VfsError::InvalidArgument
+        }
+    })
+}
+
 /// `bpf_prog_get_type`.
 fn prog_from_fd(fd: i32, prog_type: Option<u32>) -> Result<Arc<BpfProg>, Errno> {
     let file = open_file(fd)?;

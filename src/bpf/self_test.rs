@@ -935,6 +935,33 @@ fn test_hooks() {
     assert_eq!(send().unwrap(), 3);
     dev::process_pending();
     assert_eq!(rx.receive(8, 0).unwrap().0, b"bpf");
+    // SO_ATTACH_BPF holds a reference independently of the loading fd.
+    use crate::net::{
+        skb::{SO_ATTACH_BPF, SO_DETACH_FILTER},
+        socket::SOL_SOCKET,
+    };
+    for limit in [0, 10] {
+        let prog = load(
+            &[mov64_imm(R0, limit), exit()],
+            super::ctx::BPF_PROG_TYPE_SOCKET_FILTER,
+            0,
+            &[],
+        )
+        .unwrap();
+        let fd = super::prog_fd_install(prog).unwrap() as i32;
+        rx.setsockopt(SOL_SOCKET, SO_ATTACH_BPF, &fd.to_ne_bytes())
+            .unwrap();
+        vfs::current_fd_table().lock().close(fd as usize).unwrap();
+        assert_eq!(send().unwrap(), 3);
+        dev::process_pending();
+        if limit == 0 {
+            assert!(matches!(rx.receive(8, 0), Err(VfsError::WouldBlock)));
+        } else {
+            assert_eq!(rx.receive(8, 0).unwrap().0, b"bp");
+        }
+    }
+    rx.setsockopt(SOL_SOCKET, SO_DETACH_FILTER, &0i32.to_ne_bytes())
+        .unwrap();
 }
 
 fn test_lsm_and_btf() {

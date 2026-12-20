@@ -19,6 +19,56 @@ use crate::{
 };
 use alloc::{sync::Arc, vec::Vec};
 
+pub const SO_ATTACH_BPF: u64 = 50;
+pub const SO_DETACH_FILTER: u64 = 27;
+pub const SO_LOCK_FILTER: u64 = 44;
+
+/// Per-socket receive filter. Snapshot the program before running helpers;
+/// they may need locks unrelated to the packet receive path.
+#[derive(Clone, Default)]
+pub struct SocketFilter {
+    prog: Option<Arc<crate::bpf::prog::BpfProg>>,
+    pub locked: bool,
+}
+
+impl SocketFilter {
+    pub fn set(&mut self, opt: u64, value: &[u8]) -> Result<(), VfsError> {
+        let bytes = value.get(..4).ok_or(VfsError::InvalidArgument)?;
+        let arg = i32::from_ne_bytes(bytes.try_into().unwrap());
+        if self.locked && !(opt == SO_LOCK_FILTER && arg != 0) {
+            return Err(VfsError::NotPermitted);
+        }
+        match opt {
+            SO_LOCK_FILTER => self.locked = arg != 0,
+            SO_ATTACH_BPF if value.len() == 4 => self.prog = Some(crate::bpf::socket_filter(arg)?),
+            SO_DETACH_FILTER => {
+                self.prog.take().ok_or(VfsError::NotFound)?;
+            }
+            _ => return Err(VfsError::InvalidArgument),
+        }
+        Ok(())
+    }
+
+    /// sk_filter_trim_cap: the program sees the transport header, returns
+    /// the snapshot length, or drops the packet with zero.
+    pub fn accepted_len(&self, skb: &SkBuff, ifindex: u32, header: usize) -> Option<usize> {
+        use crate::bpf::ctx::{Ctx, SkbCtx};
+        let Some(prog) = &self.prog else {
+            return Some(skb.len());
+        };
+        let n = prog.run(&Ctx::Socket(SkbCtx {
+            data: skb.data(),
+            pkt_type: skb.pkt_type as u32,
+            mark: skb.mark,
+            protocol_be: skb.protocol,
+            priority: skb.priority,
+            ingress_ifindex: ifindex,
+            ifindex,
+        })) as u32 as usize;
+        (n != 0).then(|| n.max(header).min(skb.len()))
+    }
+}
+
 /// Socket identity at transmit time, including for deferred TCP sends.
 #[derive(Clone)]
 pub struct SocketTx {
