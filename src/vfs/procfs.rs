@@ -610,7 +610,7 @@ fn system(name: &str) -> Result<String, VfsError> {
         "cmdline" => format!("{}\n", boot::cmdline()),
         "mounts" => mounts(),
         "filesystems" => String::from(
-            "nodev\tramfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tsecurityfs\nnodev\tpstore\nnodev\tbpf\nnodev\tcgroup2\nnodev\tdevpts\nnodev\toverlay\nnodev\tfuse\n\text4\n\tvfat\n",
+            "nodev\tramfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tsecurityfs\nnodev\tpstore\nnodev\tbpf\nnodev\tcgroup2\nnodev\tdevpts\nnodev\toverlay\nnodev\tfuse\nnodev\tautofs\n\text4\n\tvfat\n",
         ),
         "swaps" => block::zram::proc_swaps(),
         "meminfo" => {

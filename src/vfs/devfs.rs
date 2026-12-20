@@ -502,6 +502,7 @@ impl Inode for DevRootInode {
             "ttyS0" => Ok(Arc::new(ConsoleInode::with_ino(18))),
             "kmsg" => Ok(Arc::new(KmsgInode)),
             "fuse" => Ok(super::fuse::dev_inode()),
+            "autofs" => Ok(super::autofs::dev_inode()),
             "net" => Ok(Arc::new(NetDirInode)),
             _ => {
                 if let Some((dev_id, dev)) = block::find_device(name) {
@@ -528,6 +529,7 @@ impl Inode for DevRootInode {
         for (idx, name) in [
             "null", "zero", "full", "random", "urandom", "console", "tty", "tty0", "ttyS0", "ptmx",
             "tty1", "tty2", "tty3", "tty4", "tty5", "tty6", "tty7", "tty8", "kmsg", "fuse",
+            "autofs",
         ]
         .iter()
         .enumerate()

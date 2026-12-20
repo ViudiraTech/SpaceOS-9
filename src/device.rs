@@ -744,7 +744,7 @@ fn publish_legacy(name: &str, kind: InodeKind, backend: Arc<dyn Inode>) {
         "null" | "zero" | "full" | "random" | "urandom" | "kmsg"
     ) {
         "mem"
-    } else if name == "rtc0" {
+    } else if name == "rtc0" || name == "autofs" {
         "misc"
     } else {
         "tty"

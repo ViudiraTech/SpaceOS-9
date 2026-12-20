@@ -13,6 +13,7 @@
 //! ProcFS (`/proc`), and FAT32 (`/mnt`).
 
 pub mod abi;
+pub mod autofs;
 pub mod cgroup;
 pub mod dcache;
 pub mod devfs;
@@ -379,6 +380,8 @@ pub const FS_TYPES: &[&str] = &[
     "bpf",
     "overlay",
     "fuse",
+    "autofs",
+    "autofs4",
     "devpts",
     "proc",
     "procfs",
@@ -408,6 +411,7 @@ pub fn create_fs(source: &str, fstype: &str, data: &str) -> Result<Arc<dyn FileS
         "bpf" => pseudofs::PseudoFs::bpf(data)?,
         "overlay" => overlay::OverlayFs::parse_options_and_mount(data)?,
         "fuse" => fuse::mount_from_options(data)?,
+        "autofs" | "autofs4" => autofs::mount_from_options(data)?,
         "devpts" => Arc::new(crate::tty::pty::DevPts),
         "proc" | "procfs" => {
             let hidepid = data
