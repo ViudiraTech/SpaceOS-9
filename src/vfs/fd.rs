@@ -19,7 +19,7 @@ use crate::{
     tty::{self, ReadError, TtyDevice},
 };
 use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// `fs.nr_open`: the most descriptors a table may hold and the ceiling for
 /// `RLIMIT_NOFILE` (Linux fs/file.c, default 1024 * 1024).
@@ -713,6 +713,18 @@ impl Inode for PipeEndInode {
         self.nonblock.store(nonblock, Ordering::Release);
         Ok(())
     }
+
+    /// Linux `pipe_ioctl()`: `FIONREAD` on either end stores the bytes held in
+    /// the pipe ring as an `int`; every other request is `ENOTTY`.
+    fn ioctl(&self, cmd: u64, arg: u64) -> Result<u64, VfsError> {
+        const FIONREAD: u64 = 0x541B;
+        if cmd != FIONREAD {
+            return Err(VfsError::NotATty);
+        }
+        let count = self.shared.lock().queue.len();
+        crate::user::uaccess::write_value(arg, &(count as i32))?;
+        Ok(0)
+    }
 }
 
 impl Drop for PipeEndInode {
@@ -780,6 +792,9 @@ pub struct OpenFile {
     dir_cursor: SpinLock<usize>,
     /// `flock` key held by this description, released when it is destroyed.
     flock_key: SpinLock<Option<(u64, u64)>>,
+    /// Whether an inotify watch could see this file's events, cached as
+    /// `generation << 1 | watched` against the inotify watch-set generation.
+    watched: AtomicU64,
 }
 
 impl Drop for OpenFile {
@@ -787,9 +802,14 @@ impl Drop for OpenFile {
         if let Some(key) = *self.flock_key.lock() {
             crate::syscall::flock_release(key, self as *const Self as u64);
         }
-        if self.can_write() {
-            crate::ipc::inotify::notify(&self.abs_path, crate::ipc::inotify::IN_CLOSE_WRITE);
-        }
+        // fsnotify_close(): FMODE_WRITE decides CLOSE_WRITE over CLOSE_NOWRITE.
+        use crate::ipc::inotify::{IN_CLOSE_NOWRITE, IN_CLOSE_WRITE};
+        let mask = if self.can_write() {
+            IN_CLOSE_WRITE
+        } else {
+            IN_CLOSE_NOWRITE
+        };
+        self.fsnotify_inode(mask);
     }
 }
 
@@ -809,6 +829,39 @@ impl OpenFile {
             offset: Mutex::new(0),
             dir_cursor: SpinLock::new(0),
             flock_key: SpinLock::new(None),
+            watched: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether a file event on this description reaches any inotify watch.
+    /// `fsnotify_file()` never reports for `O_PATH` descriptors.
+    fn fsnotify_wanted(&self) -> bool {
+        use crate::ipc::inotify;
+        if !self.abs_path.starts_with('/') || self.flags() & abi::O_PATH != 0 {
+            return false;
+        }
+        let generation = inotify::generation();
+        let cached = self.watched.load(Ordering::Acquire);
+        if cached >> 1 == generation {
+            return cached & 1 != 0;
+        }
+        let watched = inotify::watched(&self.abs_path);
+        self.watched
+            .store(generation << 1 | u64::from(watched), Ordering::Release);
+        watched
+    }
+
+    /// Report a file event on this description (`fsnotify_file()`).
+    pub fn fsnotify(&self, mask: u32) {
+        if self.fsnotify_wanted() {
+            crate::ipc::inotify::notify(&self.abs_path, mask);
+        }
+    }
+
+    /// [`Self::fsnotify`], adding `IN_ISDIR` for a directory.
+    pub fn fsnotify_inode(&self, mask: u32) {
+        if self.fsnotify_wanted() {
+            crate::ipc::inotify::notify_inode(&self.abs_path, mask, &*self.inode);
         }
     }
 
@@ -854,15 +907,20 @@ impl OpenFile {
         if meta.kind == InodeKind::Directory {
             return Err(VfsError::IsADirectory);
         }
-        if matches!(meta.kind, InodeKind::Regular | InodeKind::BlockDevice) {
+        let n = if matches!(meta.kind, InodeKind::Regular | InodeKind::BlockDevice) {
             let mut off = self.offset.lock();
             let n = self.inode.read_at(*off, buf)?;
             *off = off.saturating_add(n as u64);
-            return Ok(n);
+            n
+        } else {
+            // Sockets, pipes and character devices may block; their inode offset
+            // is unused, so never hold the open-file offset lock across the call.
+            self.inode.read_at(0, buf)?
+        };
+        // vfs_read(): fsnotify_access() once something was read.
+        if n > 0 {
+            self.fsnotify(crate::ipc::inotify::IN_ACCESS);
         }
-        // Sockets, pipes and character devices may block; their inode offset is
-        // unused, so never hold the open-file offset lock across the call.
-        let n = self.inode.read_at(0, buf)?;
         Ok(n)
     }
 
@@ -880,17 +938,23 @@ impl OpenFile {
         if meta.kind == InodeKind::Directory {
             return Err(VfsError::IsADirectory);
         }
-        if matches!(meta.kind, InodeKind::Regular | InodeKind::BlockDevice) {
+        let n = if matches!(meta.kind, InodeKind::Regular | InodeKind::BlockDevice) {
             let mut off = self.offset.lock();
             if (self.flags() & abi::O_APPEND) != 0 {
                 *off = meta.size;
             }
             let n = self.inode.write_at(*off, buf)?;
             *off = off.saturating_add(n as u64);
-            return Ok(n);
+            n
+        } else {
+            // Blocking socket/pipe writes must not hold up other users of the position.
+            self.inode.write_at(0, buf)?
+        };
+        // vfs_write(): fsnotify_modify() once something was written.
+        if n > 0 {
+            self.fsnotify(crate::ipc::inotify::IN_MODIFY);
         }
-        // Blocking socket/pipe writes must not hold up other users of the position.
-        self.inode.write_at(0, buf)
+        Ok(n)
     }
 
     pub fn pread(&self, pos: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -907,7 +971,11 @@ impl OpenFile {
         ) {
             return Err(VfsError::IllegalSeek);
         }
-        self.inode.read_at(pos, buf)
+        let n = self.inode.read_at(pos, buf)?;
+        if n > 0 {
+            self.fsnotify(crate::ipc::inotify::IN_ACCESS);
+        }
+        Ok(n)
     }
 
     pub fn pwrite(&self, pos: u64, buf: &[u8]) -> Result<usize, VfsError> {
@@ -930,7 +998,11 @@ impl OpenFile {
         ) {
             return Err(VfsError::IllegalSeek);
         }
-        self.inode.write_at(pos, buf)
+        let n = self.inode.write_at(pos, buf)?;
+        if n > 0 {
+            self.fsnotify(crate::ipc::inotify::IN_MODIFY);
+        }
+        Ok(n)
     }
 
     pub fn seek(&self, offset: i64, whence: u32) -> Result<u64, VfsError> {
@@ -961,6 +1033,8 @@ impl OpenFile {
 
     pub fn getdents64(&self, out_buf: &mut [u8]) -> Result<usize, VfsError> {
         let entries: Vec<DirEntry> = super::readdir_with_mounts(&self.abs_path, &self.inode)?;
+        // iterate_dir(): fsnotify_access() on every pass over a live directory.
+        self.fsnotify(crate::ipc::inotify::IN_ACCESS | crate::ipc::inotify::IN_ISDIR);
         let mut cursor = self.dir_cursor.lock();
         if *cursor >= entries.len() {
             return Ok(0);

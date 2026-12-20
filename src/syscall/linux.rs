@@ -794,14 +794,40 @@ fn read_timespecs(pointer: u64) -> Result<(Option<(i64, i64)>, Option<(i64, i64)
     Ok((decode(raw[0], raw[1])?, decode(raw[2], raw[3])?))
 }
 
+/// Set the times and report them as `fsnotify_change()` does: both times
+/// are `IN_ATTRIB`, the access time alone `IN_ACCESS`, the modification
+/// time alone `IN_MODIFY`; with neither nothing changes.
+fn set_times_notify(
+    inode: &alloc::sync::Arc<dyn vfs::Inode>,
+    path: &str,
+    atime: Option<(i64, i64)>,
+    mtime: Option<(i64, i64)>,
+) -> Result<(), VfsError> {
+    use crate::ipc::inotify::{IN_ACCESS, IN_ATTRIB, IN_MODIFY};
+    let mask = match (atime.is_some(), mtime.is_some()) {
+        (true, true) => IN_ATTRIB,
+        (true, false) => IN_ACCESS,
+        (false, true) => IN_MODIFY,
+        (false, false) => return Ok(()),
+    };
+    inode.set_times(atime, mtime)?;
+    crate::ipc::inotify::notify_inode(path, mask, &**inode);
+    Ok(())
+}
+
 pub fn utimensat(dirfd: i32, pointer: u64, times: u64, flags: u32) -> i64 {
     if flags & !(abi::AT_SYMLINK_NOFOLLOW | 0x1000) != 0 {
         return -abi::EINVAL;
     }
     status((|| {
         let (atime, mtime) = read_timespecs(times)?;
-        let inode = if pointer == 0 {
-            super::get_open_file(dirfd)?.file.inode.clone()
+        // "Nothing to do, we must not even check the path."
+        if atime.is_none() && mtime.is_none() {
+            return Ok(());
+        }
+        let (inode, path) = if pointer == 0 {
+            let entry = super::get_open_file(dirfd)?;
+            (entry.file.inode.clone(), entry.file.abs_path.clone())
         } else {
             super::fsops::resolve(
                 dirfd,
@@ -809,9 +835,8 @@ pub fn utimensat(dirfd: i32, pointer: u64, times: u64, flags: u32) -> i64 {
                 flags & abi::AT_EMPTY_PATH != 0,
                 flags & abi::AT_SYMLINK_NOFOLLOW == 0,
             )?
-            .0
         };
-        inode.set_times(atime, mtime)
+        set_times_notify(&inode, &path, atime, mtime)
     })())
 }
 
@@ -827,7 +852,8 @@ pub fn futimesat(dirfd: i32, pointer: u64, times: u64) -> i64 {
             (Some((raw[0], raw[1] * 1000)), Some((raw[2], raw[3] * 1000)))
         };
         let path = path_at(dirfd, pointer)?;
-        vfs::lookup_abs(&path, true)?.0.set_times(atime, mtime)
+        let (inode, resolved) = vfs::lookup_abs(&path, true)?;
+        set_times_notify(&inode, &resolved, atime, mtime)
     })())
 }
 
@@ -840,7 +866,8 @@ pub fn utime(pointer: u64, times: u64) -> i64 {
             (Some((raw[0], 0)), Some((raw[1], 0)))
         };
         let path = path_at(abi::AT_FDCWD, pointer)?;
-        vfs::lookup_abs(&path, true)?.0.set_times(atime, mtime)
+        let (inode, resolved) = vfs::lookup_abs(&path, true)?;
+        set_times_notify(&inode, &resolved, atime, mtime)
     })())
 }
 
@@ -855,16 +882,23 @@ pub fn fchdir(fd: i32) -> i64 {
     })())
 }
 
+/// Linux `do_sys_truncate()`: a negative length is `EINVAL` before the path
+/// is even looked up ("sorry, but loff_t says...").
 pub fn truncate(pointer: u64, length: u64) -> i64 {
+    if (length as i64) < 0 {
+        return -abi::EINVAL;
+    }
     status((|| {
         let path = path_at(abi::AT_FDCWD, pointer)?;
-        let (inode, _) = vfs::lookup_abs(&path, true)?;
+        let (inode, resolved) = vfs::lookup_abs(&path, true)?;
         match inode.metadata()?.kind {
             InodeKind::Directory => return Err(VfsError::IsADirectory),
             InodeKind::Regular => {}
             _ => return Err(VfsError::InvalidArgument),
         }
-        inode.truncate(length)
+        inode.truncate(length)?;
+        crate::ipc::inotify::notify(&resolved, crate::ipc::inotify::IN_MODIFY);
+        Ok(())
     })())
 }
 
@@ -1155,6 +1189,8 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, length: i64) -> i64 {
         if end > meta.size && mode & FALLOC_FL_KEEP_SIZE == 0 {
             entry.file.inode.truncate(end)?;
         }
+        // vfs_fallocate(): fsnotify_modify() on success.
+        entry.file.fsnotify(crate::ipc::inotify::IN_MODIFY);
         Ok(())
     })())
 }
@@ -1403,14 +1439,20 @@ pub fn membarrier(command: u32, _flags: u32) -> i64 {
 fn lookup_xattr_inode(
     path_ptr: u64,
     follow: bool,
-) -> Result<alloc::sync::Arc<dyn vfs::Inode>, VfsError> {
+) -> Result<(alloc::sync::Arc<dyn vfs::Inode>, alloc::string::String), VfsError> {
     let path = uaccess::string(path_ptr, 4096)?;
     let full = vfs::resolve_at_path(&vfs::current_fd_table().lock(), abi::AT_FDCWD, &path)?;
-    Ok(vfs::lookup_abs(&full, follow)?.0)
+    vfs::lookup_abs(&full, follow)
+}
+
+/// `fsnotify_xattr()`: a changed extended attribute reports `IN_ATTRIB`.
+fn xattr_changed(inode: &alloc::sync::Arc<dyn vfs::Inode>, path: &str) {
+    crate::ipc::inotify::notify_inode(path, crate::ipc::inotify::IN_ATTRIB, &**inode);
 }
 
 fn setxattr_on_inode(
     inode: &alloc::sync::Arc<dyn vfs::Inode>,
+    path: &str,
     name_ptr: u64,
     value_ptr: u64,
     size: u64,
@@ -1425,7 +1467,9 @@ fn setxattr_on_inode(
     } else {
         uaccess::read_vec(value_ptr, size as usize, 65536)?
     };
-    inode.setxattr(&name, &value, flags)
+    inode.setxattr(&name, &value, flags)?;
+    xattr_changed(inode, path);
+    Ok(())
 }
 
 fn getxattr_on_inode(
@@ -1472,32 +1516,42 @@ fn listxattr_on_inode(
 
 fn removexattr_on_inode(
     inode: &alloc::sync::Arc<dyn vfs::Inode>,
+    path: &str,
     name_ptr: u64,
 ) -> Result<(), VfsError> {
     let name = uaccess::string(name_ptr, 256)?;
     if name.is_empty() {
         return Err(VfsError::InvalidArgument);
     }
-    inode.removexattr(&name)
+    inode.removexattr(&name)?;
+    xattr_changed(inode, path);
+    Ok(())
 }
 
 pub fn setxattr(path: u64, name: u64, value: u64, size: u64, flags: u32, follow: bool) -> i64 {
     status((|| {
-        let inode = lookup_xattr_inode(path, follow)?;
-        setxattr_on_inode(&inode, name, value, size, flags)
+        let (inode, path) = lookup_xattr_inode(path, follow)?;
+        setxattr_on_inode(&inode, &path, name, value, size, flags)
     })())
 }
 
 pub fn fsetxattr(fd: i32, name: u64, value: u64, size: u64, flags: u32) -> i64 {
     status((|| {
         let file = super::get_open_file(fd)?;
-        setxattr_on_inode(&file.file.inode, name, value, size, flags)
+        setxattr_on_inode(
+            &file.file.inode,
+            &file.file.abs_path,
+            name,
+            value,
+            size,
+            flags,
+        )
     })())
 }
 
 pub fn getxattr(path: u64, name: u64, value: u64, size: u64, follow: bool) -> i64 {
     match (|| {
-        let inode = lookup_xattr_inode(path, follow)?;
+        let (inode, _) = lookup_xattr_inode(path, follow)?;
         getxattr_on_inode(&inode, name, value, size)
     })() {
         Ok(n) => n as i64,
@@ -1517,7 +1571,7 @@ pub fn fgetxattr(fd: i32, name: u64, value: u64, size: u64) -> i64 {
 
 pub fn listxattr(path: u64, list: u64, size: u64, follow: bool) -> i64 {
     match (|| {
-        let inode = lookup_xattr_inode(path, follow)?;
+        let (inode, _) = lookup_xattr_inode(path, follow)?;
         listxattr_on_inode(&inode, list, size)
     })() {
         Ok(n) => n as i64,
@@ -1537,15 +1591,15 @@ pub fn flistxattr(fd: i32, list: u64, size: u64) -> i64 {
 
 pub fn removexattr(path: u64, name: u64, follow: bool) -> i64 {
     status((|| {
-        let inode = lookup_xattr_inode(path, follow)?;
-        removexattr_on_inode(&inode, name)
+        let (inode, path) = lookup_xattr_inode(path, follow)?;
+        removexattr_on_inode(&inode, &path, name)
     })())
 }
 
 pub fn fremovexattr(fd: i32, name: u64) -> i64 {
     status((|| {
         let file = super::get_open_file(fd)?;
-        removexattr_on_inode(&file.file.inode, name)
+        removexattr_on_inode(&file.file.inode, &file.file.abs_path, name)
     })())
 }
 
@@ -1809,7 +1863,7 @@ pub fn xattrat(nr: u64, args: [u64; 6]) -> i64 {
         if flags & !(abi::AT_EMPTY_PATH | abi::AT_SYMLINK_NOFOLLOW) != 0 {
             return Err(VfsError::InvalidArgument);
         }
-        let (inode, _) = super::fsops::resolve(
+        let (inode, resolved) = super::fsops::resolve(
             fd as i32,
             path,
             flags & abi::AT_EMPTY_PATH != 0,
@@ -1819,7 +1873,7 @@ pub fn xattrat(nr: u64, args: [u64; 6]) -> i64 {
             return listxattr_on_inode(&inode, name, ptr);
         }
         if nr == SYS_REMOVEXATTRAT {
-            return removexattr_on_inode(&inode, name).map(|_| 0);
+            return removexattr_on_inode(&inode, &resolved, name).map(|_| 0);
         }
         if len < 16 {
             return Err(VfsError::InvalidArgument);
@@ -1838,7 +1892,7 @@ pub fn xattrat(nr: u64, args: [u64; 6]) -> i64 {
             if mode & !3 != 0 {
                 return Err(VfsError::InvalidArgument);
             }
-            setxattr_on_inode(&inode, name, value, size, mode).map(|_| 0)
+            setxattr_on_inode(&inode, &resolved, name, value, size, mode).map(|_| 0)
         } else if mode != 0 {
             Err(VfsError::InvalidArgument)
         } else {

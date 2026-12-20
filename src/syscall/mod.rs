@@ -1773,6 +1773,7 @@ fn decode_termios(bytes: &[u8]) -> crate::tty::Termios {
     }
 }
 
+const FIONREAD: u64 = 0x541B;
 const FIONBIO: u64 = 0x5421;
 const FIONCLEX: u64 = 0x5450;
 const FIOCLEX: u64 = 0x5451;
@@ -1818,6 +1819,16 @@ fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
             };
         }
         FIOASYNC => return 0,
+        // do_vfs_ioctl(): a regular file answers FIONREAD itself with
+        // i_size - f_pos; every other file type defers to its own ioctl.
+        FIONREAD => {
+            if let Ok(meta) = entry.file.inode.metadata()
+                && meta.kind == vfs::InodeKind::Regular
+            {
+                let remaining = (meta.size as i64).wrapping_sub(entry.file.offset() as i64) as i32;
+                return uaccess::write_value(arg, &remaining).map_or_else(|e| e.to_errno(), |_| 0);
+            }
+        }
         _ => {}
     }
     let console_vt = entry.file.inode.console_vt();
@@ -2281,16 +2292,35 @@ fn sys_faccessat(dirfd: i32, path_ptr: *const u8, mode: u32, flags: u32) -> i64 
     }
 }
 
+/// Linux `do_sys_ftruncate()` / `do_ftruncate()`: a negative length is
+/// refused before the descriptor is looked up, an `O_PATH` descriptor is
+/// `EBADF` (`fdget()`), and only a regular file opened for writing may be
+/// truncated.
 fn sys_ftruncate(fd: i32, length: u64) -> i64 {
+    if (length as i64) < 0 {
+        return -abi::EINVAL;
+    }
     let entry = match get_open_file(fd) {
         Ok(e) => e,
         Err(e) => return e.to_errno(),
     };
-    if !entry.file.can_write() {
+    if entry.file.flags() & abi::O_PATH != 0 {
+        return -abi::EBADF;
+    }
+    let regular = entry
+        .file
+        .inode
+        .metadata()
+        .is_ok_and(|meta| meta.kind == vfs::InodeKind::Regular);
+    if !regular || !entry.file.can_write() {
         return -abi::EINVAL;
     }
     match entry.file.inode.truncate(length) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // notify_change(ATTR_SIZE) reports FS_MODIFY.
+            crate::ipc::inotify::notify(&entry.file.abs_path, crate::ipc::inotify::IN_MODIFY);
+            0
+        }
         Err(e) => e.to_errno(),
     }
 }

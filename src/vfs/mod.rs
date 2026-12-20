@@ -1367,6 +1367,7 @@ fn open_inode_inner(
     if must_dir && meta.kind != InodeKind::Directory {
         return Err(VfsError::NotADirectory);
     }
+    let mut truncated = false;
     if !path_op {
         if meta.kind == InodeKind::Directory
             && (acc == abi::O_WRONLY || acc == abi::O_RDWR || trunc)
@@ -1390,6 +1391,7 @@ fn open_inode_inner(
         if trunc && meta.kind == InodeKind::Regular && (acc == abi::O_WRONLY || acc == abi::O_RDWR)
         {
             inode.truncate(0)?;
+            truncated = true;
         }
     }
     let inode = if path_op {
@@ -1397,7 +1399,22 @@ fn open_inode_inner(
     } else {
         inode.open(flags)?.unwrap_or(inode)
     };
-    Ok(Arc::new(OpenFile::new(inode, final_path, flags)))
+    let file = Arc::new(OpenFile::new(inode, final_path, flags));
+    // do_open(): vfs_open() reports fsnotify_open(), then handle_truncate()'s
+    // notify_change(ATTR_SIZE) reports FS_MODIFY. O_PATH reports neither.
+    if !path_op {
+        use crate::ipc::inotify::{IN_ISDIR, IN_MODIFY, IN_OPEN};
+        let isdir = if meta.kind == InodeKind::Directory {
+            IN_ISDIR
+        } else {
+            0
+        };
+        file.fsnotify(IN_OPEN | isdir);
+        if truncated {
+            file.fsnotify(IN_MODIFY);
+        }
+    }
+    Ok(file)
 }
 
 fn check_writable(path: &str) -> Result<(), VfsError> {
@@ -1458,7 +1475,7 @@ pub fn open_abs_opts(
                 mode & 0o7777 & !current_umask(),
             )?;
             publish_created(mount_id, parent_meta.ino, &filename, &created, &norm);
-            crate::ipc::inotify::notify(&norm, crate::ipc::inotify::IN_CREATE);
+            crate::ipc::inotify::created(&norm, false);
             (created, norm, true)
         }
         Err(e) => return Err(e),
@@ -1476,7 +1493,7 @@ pub fn create_socket_abs(abs_path: &str) -> Result<(), VfsError> {
     let mount_id = find_mount(&parent_path)?.0.sb;
     let created = parent.create(&name, InodeKind::Socket, 0o777 & !current_umask())?;
     publish_created(mount_id, parent_meta.ino, &name, &created, &norm);
-    crate::ipc::inotify::notify(&norm, crate::ipc::inotify::IN_CREATE);
+    crate::ipc::inotify::created(&norm, false);
     Ok(())
 }
 
@@ -1493,10 +1510,7 @@ pub fn mkdir_abs(abs_path: &str, mode: u32) -> Result<Arc<dyn Inode>, VfsError> 
     let mount_id = find_mount(&parent_path)?.0.sb;
     let created = parent_inode.mkdir(&name, mode & 0o7777 & !current_umask())?;
     publish_created(mount_id, parent_meta.ino, &name, &created, &norm);
-    crate::ipc::inotify::notify(
-        &norm,
-        crate::ipc::inotify::IN_CREATE | crate::ipc::inotify::IN_ISDIR,
-    );
+    crate::ipc::inotify::created(&norm, true);
     Ok(created)
 }
 
@@ -1521,7 +1535,10 @@ pub fn bpf_mkobj_abs(abs_path: &str, inode: Arc<dyn Inode>) -> Result<(), VfsErr
     check_writable(&norm)?;
     parent_inode.insert_node(&name, inode.clone())?;
     publish_created(mount.sb, parent_meta.ino, &name, &inode, &norm);
-    crate::ipc::inotify::notify(&norm, crate::ipc::inotify::IN_CREATE);
+    let is_dir = inode
+        .metadata()
+        .is_ok_and(|meta| meta.kind == InodeKind::Directory);
+    crate::ipc::inotify::created(&norm, is_dir);
     Ok(())
 }
 
@@ -1536,10 +1553,10 @@ pub fn unlink_abs(abs_path: &str, remove_dir: bool) -> Result<(), VfsError> {
     let (parent_inode, _) = lookup_abs(&parent_path, true)?;
     let parent_meta = parent_inode.metadata()?;
     let mount_id = find_mount(&parent_path)?.0.sb;
-    let target_ino = lookup_abs(&norm, false)
+    let target_meta = lookup_abs(&norm, false)
         .ok()
-        .and_then(|(inode, _)| inode.metadata().ok())
-        .map(|meta| meta.ino);
+        .and_then(|(inode, _)| inode.metadata().ok());
+    let target_ino = target_meta.as_ref().map(|meta| meta.ino);
     if remove_dir {
         parent_inode.rmdir(&name)?;
     } else {
@@ -1556,13 +1573,15 @@ pub fn unlink_abs(abs_path: &str, remove_dir: bool) -> Result<(), VfsError> {
     if let Some(ino) = target_ino {
         dcache::icache_remove(mount_id, ino);
     }
-    crate::ipc::inotify::notify(&norm, crate::ipc::inotify::IN_DELETE);
+    // Not every filesystem refreshes nlink on unlink: count from before.
+    let links = target_meta.map_or(0, |meta| meta.nlink.saturating_sub(1));
+    crate::ipc::inotify::unlinked(&norm, remove_dir, links);
     Ok(())
 }
 
 /// Create the hard link `new_abs` to the existing file `old_abs`.
 pub fn link_abs(old_abs: &str, new_abs: &str, follow: bool) -> Result<(), VfsError> {
-    let (target, _) = lookup_abs(old_abs, follow)?;
+    let (target, target_path) = lookup_abs(old_abs, follow)?;
     let norm = normalize_path("/", new_abs);
     check_writable(&norm)?;
     if lookup_abs(&norm, false).is_ok() {
@@ -1577,7 +1596,7 @@ pub fn link_abs(old_abs: &str, new_abs: &str, follow: bool) -> Result<(), VfsErr
     let mount_id = find_mount(&parent_path)?.0.sb;
     parent_inode.link(&name, &target)?;
     dcache::invalidate(&dcache::DentryKey::new(mount_id, parent_meta.ino, &name));
-    crate::ipc::inotify::notify(&norm, crate::ipc::inotify::IN_CREATE);
+    crate::ipc::inotify::linked(&target_path, &norm);
     Ok(())
 }
 
@@ -1607,11 +1626,12 @@ pub fn rename_abs(old_abs: &str, new_abs: &str, no_replace: bool) -> Result<(), 
     let old_dir_ino = old_dir.metadata()?.ino;
     let new_dir_ino = new_dir.metadata()?.ino;
     let moved = lookup_abs(&old, false)?.0;
-    let moved_ino = moved.metadata()?.ino;
-    let replaced_ino = lookup_abs(&new, false)
+    let moved_meta = moved.metadata()?;
+    let moved_ino = moved_meta.ino;
+    let replaced_meta = lookup_abs(&new, false)
         .ok()
-        .and_then(|(inode, _)| inode.metadata().ok())
-        .map(|meta| meta.ino);
+        .and_then(|(inode, _)| inode.metadata().ok());
+    let replaced_ino = replaced_meta.as_ref().map(|meta| meta.ino);
     old_dir.rename(&old_name, &new_dir, &new_name, no_replace)?;
     let sb = mount.sb;
     dcache::invalidate(&dcache::DentryKey::new(sb, old_dir_ino, &old_name));
@@ -1624,8 +1644,21 @@ pub fn rename_abs(old_abs: &str, new_abs: &str, no_replace: bool) -> Result<(), 
         dcache::invalidate_children(sb, ino);
         dcache::icache_remove(sb, ino);
     }
-    crate::ipc::inotify::notify(&old, crate::ipc::inotify::IN_MOVED_FROM);
-    crate::ipc::inotify::notify(&new, crate::ipc::inotify::IN_MOVED_TO);
+    // The replaced inode, if a different one, has lost the name `new`.
+    let replaced = replaced_meta
+        .filter(|meta| meta.ino != moved_ino)
+        .map(|meta| {
+            (
+                meta.kind == InodeKind::Directory,
+                meta.nlink.saturating_sub(1),
+            )
+        });
+    crate::ipc::inotify::renamed(
+        &old,
+        &new,
+        moved_meta.kind == InodeKind::Directory,
+        replaced,
+    );
     Ok(())
 }
 
@@ -1642,7 +1675,7 @@ pub fn symlink_abs(target: &str, link_abs: &str) -> Result<Arc<dyn Inode>, VfsEr
     let mount_id = find_mount(&parent_path)?.0.sb;
     let created = parent_inode.symlink(&name, target)?;
     publish_created(mount_id, parent_meta.ino, &name, &created, &norm);
-    crate::ipc::inotify::notify(&norm, crate::ipc::inotify::IN_CREATE);
+    crate::ipc::inotify::created(&norm, false);
     Ok(created)
 }
 

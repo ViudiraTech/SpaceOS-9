@@ -1587,8 +1587,12 @@ pub fn memfd_create(name: u64, flags: u32) -> i64 {
     if flags & !(memfd::MFD_CLOEXEC | memfd::MFD_ALLOW_SEALING) != 0 {
         return -abi::EINVAL;
     }
+    // mm/memfd.c: the name is at most MFD_NAME_MAX_LEN (NAME_MAX minus
+    // "memfd:", 249) bytes plus its NUL; strnlen_user() finding no NUL in
+    // that span is EINVAL, not ENAMETOOLONG.
     let name = match uaccess::string(name, 250) {
         Ok(name) => name,
+        Err(VfsError::NameTooLong) => return -abi::EINVAL,
         Err(error) => return error.to_errno(),
     };
     let (memfd, cloexec) = match memfd::MemFd::create(name, flags) {

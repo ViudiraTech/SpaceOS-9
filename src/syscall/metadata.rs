@@ -60,25 +60,37 @@ pub fn mknodat(dirfd: i32, pointer: u64, mode: u32, rdev: u64) -> i64 {
             let cred = task.credentials();
             let _ = created.chown(cred.fsuid, cred.fsgid);
         }
+        // vfs_mknod(): fsnotify_create().
+        crate::ipc::inotify::created(&path, false);
         Ok(())
     })())
 }
+/// `notify_change()` with `ATTR_MODE`, `ATTR_UID` or `ATTR_GID` reports
+/// `IN_ATTRIB` (`fsnotify_change()`).
+fn attrib(inode: &alloc::sync::Arc<dyn vfs::Inode>, path: &str) {
+    crate::ipc::inotify::notify_inode(path, crate::ipc::inotify::IN_ATTRIB, &**inode);
+}
 pub fn fchmod(fd: i32, mode: u32) -> i64 {
-    result(super::get_open_file(fd).and_then(|f| f.file.inode.chmod(mode)))
+    result(super::get_open_file(fd).and_then(|f| {
+        f.file.inode.chmod(mode)?;
+        attrib(&f.file.inode, &f.file.abs_path);
+        Ok(())
+    }))
 }
 pub fn fchmodat(dirfd: i32, pointer: u64, mode: u32, flags: u32) -> i64 {
     result((|| {
         if flags & !(vfs::abi::AT_SYMLINK_NOFOLLOW | vfs::abi::AT_EMPTY_PATH) != 0 {
             return Err(VfsError::InvalidArgument);
         }
-        super::fsops::resolve(
+        let (inode, path) = super::fsops::resolve(
             dirfd,
             pointer,
             flags & vfs::abi::AT_EMPTY_PATH != 0,
             flags & vfs::abi::AT_SYMLINK_NOFOLLOW == 0,
-        )?
-        .0
-        .chmod(mode)
+        )?;
+        inode.chmod(mode)?;
+        attrib(&inode, &path);
+        Ok(())
     })())
 }
 pub fn fchown(fd: i32, uid: u32, gid: u32) -> i64 {
@@ -87,7 +99,12 @@ pub fn fchown(fd: i32, uid: u32, gid: u32) -> i64 {
         f.file.inode.chown(
             if uid == u32::MAX { stat.uid } else { uid },
             if gid == u32::MAX { stat.gid } else { gid },
-        )
+        )?;
+        // chown_common(): with neither id given only ATTR_CTIME is set.
+        if uid != u32::MAX || gid != u32::MAX {
+            attrib(&f.file.inode, &f.file.abs_path);
+        }
+        Ok(())
     }))
 }
 pub fn fchownat(dirfd: i32, pointer: u64, uid: u32, gid: u32, flags: u32) -> i64 {
@@ -95,7 +112,7 @@ pub fn fchownat(dirfd: i32, pointer: u64, uid: u32, gid: u32, flags: u32) -> i64
         if flags & !(vfs::abi::AT_SYMLINK_NOFOLLOW | vfs::abi::AT_EMPTY_PATH) != 0 {
             return Err(VfsError::InvalidArgument);
         }
-        let (inode, _) = super::fsops::resolve(
+        let (inode, path) = super::fsops::resolve(
             dirfd,
             pointer,
             flags & vfs::abi::AT_EMPTY_PATH != 0,
@@ -105,6 +122,10 @@ pub fn fchownat(dirfd: i32, pointer: u64, uid: u32, gid: u32, flags: u32) -> i64
         inode.chown(
             if uid == u32::MAX { stat.uid } else { uid },
             if gid == u32::MAX { stat.gid } else { gid },
-        )
+        )?;
+        if uid != u32::MAX || gid != u32::MAX {
+            attrib(&inode, &path);
+        }
+        Ok(())
     })())
 }

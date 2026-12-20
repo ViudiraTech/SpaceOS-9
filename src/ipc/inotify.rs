@@ -9,8 +9,19 @@
  */
 
 //! Watches are keyed by resolved absolute path because the VFS hooks report
-//! changes by path. A watched directory receives child events with a name, and
-//! a watched file receives its own events without one.
+//! changes by path. Event routing follows Linux fsnotify
+//! (include/linux/fsnotify.h, fs/notify/fsnotify.c):
+//!
+//! * file events (`fsnotify_parent()`: open, access, modify, attrib, close)
+//!   reach the object's own watch without a name and its parent directory's
+//!   watch with the final component, the parent first;
+//! * directory-entry events (`fsnotify_name()`: create, delete, moved_from,
+//!   moved_to) reach only the parent directory's watch;
+//! * inode events (`fsnotify_inode()`: delete_self, move_self and the
+//!   link-count attrib) reach only the object's own watch.
+//!
+//! A queued event is dropped when it repeats the last queued one
+//! (`inotify_merge()`), and a full queue ends with a single `IN_Q_OVERFLOW`.
 
 use crate::{
     sync::SpinLock,
@@ -22,16 +33,22 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+pub const IN_ACCESS: u32 = 0x0000_0001;
 pub const IN_MODIFY: u32 = 0x0000_0002;
+pub const IN_ATTRIB: u32 = 0x0000_0004;
 pub const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+pub const IN_CLOSE_NOWRITE: u32 = 0x0000_0010;
+pub const IN_OPEN: u32 = 0x0000_0020;
 pub const IN_MOVED_FROM: u32 = 0x0000_0040;
 pub const IN_MOVED_TO: u32 = 0x0000_0080;
 pub const IN_CREATE: u32 = 0x0000_0100;
 pub const IN_DELETE: u32 = 0x0000_0200;
 pub const IN_DELETE_SELF: u32 = 0x0000_0400;
+pub const IN_MOVE_SELF: u32 = 0x0000_0800;
 const IN_ALL_EVENTS: u32 = 0x0000_0FFF;
+const IN_UNMOUNT: u32 = 0x0000_2000;
 const IN_Q_OVERFLOW: u32 = 0x0000_4000;
 const IN_IGNORED: u32 = 0x0000_8000;
 const IN_ONLYDIR: u32 = 0x0100_0000;
@@ -43,6 +60,9 @@ pub const IN_ISDIR: u32 = 0x4000_0000;
 const IN_ONESHOT: u32 = 0x8000_0000;
 const WATCH_FLAGS: u32 =
     IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK | IN_MASK_CREATE | IN_MASK_ADD | IN_ONESHOT;
+/// `inotify_mask_to_arg()`: the bits an event reports to user space.
+const REPORTED_BITS: u32 = IN_ALL_EVENTS | IN_ISDIR | IN_UNMOUNT | IN_IGNORED | IN_Q_OVERFLOW;
+/// `fs.inotify.max_queued_events` default.
 const QUEUE_LIMIT: usize = 16384;
 
 struct Watch {
@@ -53,6 +73,7 @@ struct Watch {
 struct Event {
     wd: i32,
     mask: u32,
+    cookie: u32,
     name: String,
 }
 
@@ -60,6 +81,8 @@ struct State {
     watches: BTreeMap<i32, Watch>,
     next_wd: i32,
     queue: VecDeque<Event>,
+    /// The group's single overflow event sits somewhere in `queue`.
+    overflow_queued: bool,
     nonblock: bool,
 }
 
@@ -70,8 +93,139 @@ pub struct Inotify {
     wait: crate::sched::WaitQueue,
 }
 
+/// Which watches an event is reported to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// `fsnotify_parent()`: the object's watch and its parent's.
+    Both,
+    /// `fsnotify_name()` directory-entry events: the parent only.
+    Parent,
+    /// `fsnotify_inode()`: the object's own watch only.
+    Own,
+}
+
 static INSTANCES: SpinLock<Vec<Weak<Inotify>>> = SpinLock::new(Vec::new());
 static ACTIVE_WATCHES: AtomicUsize = AtomicUsize::new(0);
+/// Watched paths and how many watches name each one. Lock order: an
+/// instance's `state` before `WATCHED`.
+static WATCHED: SpinLock<BTreeMap<String, usize>> = SpinLock::new(BTreeMap::new());
+/// Bumped whenever the set of watched paths changes, so open files can
+/// cache whether their path is watched.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+/// `fsnotify_get_cookie()`: rename pairs share one, the first being 1.
+static COOKIE: AtomicU32 = AtomicU32::new(0);
+
+fn watched_insert(path: &str) {
+    *WATCHED.lock().entry(String::from(path)).or_insert(0) += 1;
+    ACTIVE_WATCHES.fetch_add(1, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
+fn watched_remove(path: &str) {
+    let mut watched = WATCHED.lock();
+    if let Some(count) = watched.get_mut(path) {
+        *count -= 1;
+        if *count == 0 {
+            watched.remove(path);
+        }
+    }
+    drop(watched);
+    ACTIVE_WATCHES.fetch_sub(1, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// `/a/b` -> (`/a`, `b`), `/b` -> (`/`, `b`); the root has no parent.
+fn parent_of(path: &str) -> Option<(&str, &str)> {
+    let index = path.rfind('/')?;
+    let name = &path[index + 1..];
+    if name.is_empty() {
+        return None;
+    }
+    Some((if index == 0 { "/" } else { &path[..index] }, name))
+}
+
+fn is_within(path: &str, root: &str) -> bool {
+    path == root
+        || (path.len() > root.len()
+            && path.starts_with(root)
+            && (root == "/" || path.as_bytes()[root.len()] == b'/'))
+}
+
+/// Whether any watch names `root` or a path below it.
+fn watched_within(root: &str) -> bool {
+    if ACTIVE_WATCHES.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    WATCHED
+        .lock()
+        .range::<str, _>((
+            core::ops::Bound::Included(root),
+            core::ops::Bound::Unbounded,
+        ))
+        .take_while(|(path, _)| path.starts_with(root))
+        .any(|(path, _)| is_within(path, root))
+}
+
+fn interested(path: &str, route: Route) -> bool {
+    if ACTIVE_WATCHES.load(Ordering::Relaxed) == 0 || !path.starts_with('/') {
+        return false;
+    }
+    let watched = WATCHED.lock();
+    (route != Route::Parent && watched.contains_key(path))
+        || (route != Route::Own
+            && parent_of(path).is_some_and(|(parent, _)| watched.contains_key(parent)))
+}
+
+/// Current watch-set generation; see [`watched`].
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// Whether a file event on `path` would reach any watch. Callers that cache
+/// the answer read [`generation`] first and recheck once it moves.
+pub fn watched(path: &str) -> bool {
+    interested(path, Route::Both)
+}
+
+impl State {
+    /// `fsnotify_add_event()` with `inotify_merge()`.
+    fn queue(&mut self, event: Event) {
+        if self.queue.len() >= QUEUE_LIMIT {
+            if !self.overflow_queued {
+                self.overflow_queued = true;
+                self.queue.push_back(Event {
+                    wd: -1,
+                    mask: IN_Q_OVERFLOW,
+                    cookie: 0,
+                    name: String::new(),
+                });
+            }
+            return;
+        }
+        if let Some(last) = self.queue.back()
+            && last.mask & IN_IGNORED == 0
+            && last.mask == event.mask
+            && last.wd == event.wd
+            && last.name == event.name
+        {
+            return;
+        }
+        self.queue.push_back(event);
+    }
+
+    /// Drop the watch and report `IN_IGNORED` (`inotify_ignored_and_remove_idr()`).
+    fn drop_watch(&mut self, wd: i32) {
+        if let Some(watch) = self.watches.remove(&wd) {
+            watched_remove(&watch.path);
+            self.queue(Event {
+                wd,
+                mask: IN_IGNORED,
+                cookie: 0,
+                name: String::new(),
+            });
+        }
+    }
+}
 
 impl Inotify {
     pub fn create(nonblock: bool) -> Arc<Self> {
@@ -80,6 +234,7 @@ impl Inotify {
                 watches: BTreeMap::new(),
                 next_wd: 1,
                 queue: VecDeque::new(),
+                overflow_queued: false,
                 nonblock,
             }),
             ino: vfs::tree::ino(),
@@ -95,7 +250,6 @@ impl Inotify {
         // Linux inotify_add_watch(): only a mask with no ALL_INOTIFY_BITS bit
         // is invalid; event-type bits such as IN_ISDIR are accepted and
         // filtered out of the watch mask (inotify_arg_to_mask()).
-        const IN_UNMOUNT: u32 = 0x0000_2000;
         const ALL_INOTIFY_BITS: u32 =
             IN_ALL_EVENTS | IN_UNMOUNT | IN_Q_OVERFLOW | IN_IGNORED | IN_ISDIR | WATCH_FLAGS;
         if mask & ALL_INOTIFY_BITS == 0 {
@@ -127,6 +281,7 @@ impl Inotify {
         }
         let wd = state.next_wd;
         state.next_wd = state.next_wd.checked_add(1).ok_or(VfsError::NoSpace)?;
+        watched_insert(&resolved);
         state.watches.insert(
             wd,
             Watch {
@@ -134,100 +289,202 @@ impl Inotify {
                 mask: events,
             },
         );
-        ACTIVE_WATCHES.fetch_add(1, Ordering::Relaxed);
         Ok(wd)
     }
 
     pub fn remove_watch(&self, wd: i32) -> Result<(), VfsError> {
         let mut state = self.state.lock();
-        if state.watches.remove(&wd).is_none() {
+        if !state.watches.contains_key(&wd) {
             return Err(VfsError::InvalidArgument);
         }
-        ACTIVE_WATCHES.fetch_sub(1, Ordering::Relaxed);
-        state.queue.push_back(Event {
-            wd,
-            mask: IN_IGNORED,
-            name: String::new(),
-        });
+        state.drop_watch(wd);
         drop(state);
         self.wait.wake_all();
         Ok(())
     }
 
-    fn record(&self, directory: &str, name: &str, full: &str, mask: u32) {
+    fn record(&self, path: &str, mask: u32, cookie: u32, route: Route) {
+        let parent = parent_of(path);
+        // inotify never reported IN_ISDIR with the self events.
+        let mask = if mask & (IN_MOVE_SELF | IN_DELETE_SELF) != 0 {
+            mask & !IN_ISDIR
+        } else {
+            mask
+        };
         let mut state = self.state.lock();
-        let mut queued: Vec<Event> = Vec::new();
-        let mut removed = Vec::new();
-        for (&wd, watch) in state.watches.iter() {
-            let (hit, event_name) = if watch.path == directory {
-                (true, name)
-            } else if watch.path == full {
-                (true, "")
-            } else {
-                (false, "")
-            };
-            if !hit || watch.mask & mask & IN_ALL_EVENTS == 0 {
-                continue;
-            }
-            queued.push(Event {
-                wd,
-                mask,
-                name: String::from(event_name),
-            });
-            if watch.mask & IN_ONESHOT != 0 {
-                removed.push(wd);
-            }
-        }
-        for event in queued {
-            if state.queue.len() >= QUEUE_LIMIT {
-                if state
-                    .queue
-                    .back()
-                    .is_none_or(|last| last.mask != IN_Q_OVERFLOW)
-                {
-                    state.queue.push_back(Event {
-                        wd: -1,
-                        mask: IN_Q_OVERFLOW,
-                        name: String::new(),
-                    });
+        let mut queued: Vec<(i32, &str)> = Vec::new();
+        // fsnotify_handle_event(): the parent's mark first, then the inode's.
+        if route != Route::Own
+            && let Some((directory, name)) = parent
+        {
+            for (&wd, watch) in state.watches.iter() {
+                if watch.path == directory && watch.mask & mask & IN_ALL_EVENTS != 0 {
+                    queued.push((wd, name));
                 }
-                break;
             }
-            state.queue.push_back(event);
         }
-        for wd in removed {
-            state.watches.remove(&wd);
-            ACTIVE_WATCHES.fetch_sub(1, Ordering::Relaxed);
-            state.queue.push_back(Event {
+        if route != Route::Parent {
+            for (&wd, watch) in state.watches.iter() {
+                if watch.path == path && watch.mask & mask & IN_ALL_EVENTS != 0 {
+                    queued.push((wd, ""));
+                }
+            }
+        }
+        for (wd, name) in queued {
+            let Some(oneshot) = state.watches.get(&wd).map(|w| w.mask & IN_ONESHOT != 0) else {
+                continue;
+            };
+            state.queue(Event {
                 wd,
-                mask: IN_IGNORED,
-                name: String::new(),
+                mask: mask & REPORTED_BITS,
+                cookie,
+                name: String::from(name),
             });
+            if oneshot {
+                state.drop_watch(wd);
+            }
+        }
+    }
+
+    /// Drop every watch on `root` or below it, as their inodes are gone.
+    fn forget(&self, root: &str) {
+        let mut state = self.state.lock();
+        let gone: Vec<i32> = state
+            .watches
+            .iter()
+            .filter(|(_, watch)| is_within(&watch.path, root))
+            .map(|(&wd, _)| wd)
+            .collect();
+        for wd in gone {
+            state.drop_watch(wd);
+        }
+    }
+
+    /// Watches follow their inode across a rename.
+    fn relocate(&self, old: &str, new: &str) {
+        let mut state = self.state.lock();
+        for watch in state.watches.values_mut() {
+            if is_within(&watch.path, old) {
+                let moved = alloc::format!("{}{}", new, &watch.path[old.len()..]);
+                watched_remove(&watch.path);
+                watched_insert(&moved);
+                watch.path = moved;
+            }
         }
     }
 }
 
 impl Drop for Inotify {
     fn drop(&mut self) {
-        let count = self.state.lock().watches.len();
-        ACTIVE_WATCHES.fetch_sub(count, Ordering::Relaxed);
+        let state = self.state.lock();
+        for watch in state.watches.values() {
+            watched_remove(&watch.path);
+        }
     }
 }
 
-/// Report a change of `path` to interested watches. Cheap when nothing watches.
-pub fn notify(path: &str, mask: u32) {
-    if ACTIVE_WATCHES.load(Ordering::Relaxed) == 0 {
+fn instances() -> Vec<Arc<Inotify>> {
+    INSTANCES.lock().iter().filter_map(Weak::upgrade).collect()
+}
+
+fn deliver(path: &str, mask: u32, cookie: u32, route: Route) {
+    if !interested(path, route) {
         return;
     }
-    let Some((directory, name)) = vfs::split_parent_name(path) else {
-        return;
-    };
-    let instances: Vec<Arc<Inotify>> = INSTANCES.lock().iter().filter_map(Weak::upgrade).collect();
-    for instance in instances {
-        instance.record(&directory, &name, path, mask);
+    for instance in instances() {
+        instance.record(path, mask, cookie, route);
         instance.wait.wake_all();
     }
     crate::ipc::wake_pollers();
+}
+
+/// A file event on `path` (`fsnotify_parent()`); the caller includes
+/// `IN_ISDIR` when the object is a directory. Cheap when nothing watches.
+pub fn notify(path: &str, mask: u32) {
+    deliver(path, mask, 0, Route::Both);
+}
+
+/// [`notify`] for an object whose type is only read when someone watches.
+pub fn notify_inode(path: &str, mask: u32, inode: &dyn Inode) {
+    if !interested(path, Route::Both) {
+        return;
+    }
+    let is_dir = inode
+        .metadata()
+        .is_ok_and(|meta| meta.kind == InodeKind::Directory);
+    notify(path, mask | if is_dir { IN_ISDIR } else { 0 });
+}
+
+/// `fsnotify_create()` / `fsnotify_mkdir()`: `path` was linked into its parent.
+pub fn created(path: &str, is_dir: bool) {
+    let mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
+    deliver(path, mask, 0, Route::Parent);
+}
+
+/// `fsnotify_link()`: a new name `new` for the inode at `old`.
+pub fn linked(old: &str, new: &str) {
+    deliver(old, IN_ATTRIB, 0, Route::Own);
+    deliver(new, IN_CREATE, 0, Route::Parent);
+}
+
+/// `fsnotify_inoderemove()`: the inode last named `path` is gone; its
+/// watches see `IN_DELETE_SELF` and are dropped with `IN_IGNORED`.
+fn removed(path: &str) {
+    if !watched_within(path) {
+        return;
+    }
+    deliver(path, IN_DELETE_SELF, 0, Route::Own);
+    for instance in instances() {
+        instance.forget(path);
+        instance.wait.wake_all();
+    }
+    crate::ipc::wake_pollers();
+}
+
+/// `vfs_unlink()` / `vfs_rmdir()`: `fsnotify_link_count()` on a file, then
+/// `d_delete_notify()`, whose `d_delete()` drops the last link's inode
+/// (`fsnotify_inoderemove()`) before `fsnotify_delete()` tells the parent.
+/// `links` is what the inode has left.
+pub fn unlinked(path: &str, is_dir: bool, links: u32) {
+    if !is_dir {
+        deliver(path, IN_ATTRIB, 0, Route::Own);
+    }
+    if is_dir || links == 0 {
+        removed(path);
+    }
+    let mask = IN_DELETE | if is_dir { IN_ISDIR } else { 0 };
+    deliver(path, mask, 0, Route::Parent);
+}
+
+/// `fsnotify_move()` for `old` renamed to `new`. `replaced` describes the
+/// inode `new` named before, as (is a directory, links it has left).
+pub fn renamed(old: &str, new: &str, is_dir: bool, replaced: Option<(bool, u32)>) {
+    if ACTIVE_WATCHES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let cookie = COOKIE.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let isdir = if is_dir { IN_ISDIR } else { 0 };
+    deliver(old, IN_MOVED_FROM | isdir, cookie, Route::Parent);
+    deliver(new, IN_MOVED_TO | isdir, cookie, Route::Parent);
+    if let Some((target_dir, _)) = replaced {
+        deliver(
+            new,
+            IN_ATTRIB | if target_dir { IN_ISDIR } else { 0 },
+            0,
+            Route::Own,
+        );
+    }
+    deliver(old, IN_MOVE_SELF, 0, Route::Own);
+    if let Some((target_dir, links)) = replaced
+        && (target_dir || links == 0)
+    {
+        removed(new);
+    }
+    if watched_within(old) {
+        for instance in instances() {
+            instance.relocate(old, new);
+        }
+    }
 }
 
 impl Inode for Inotify {
@@ -251,7 +508,11 @@ impl Inode for Inotify {
                         }
                         encode(event, &mut buffer[written..written + size]);
                         written += size;
-                        state.queue.pop_front();
+                        if let Some(event) = state.queue.pop_front()
+                            && event.mask == IN_Q_OVERFLOW
+                        {
+                            state.overflow_queued = false;
+                        }
                     }
                     return Ok(written);
                 }
@@ -291,20 +552,22 @@ impl Inode for Inotify {
     }
 }
 
+/// `round_event_name_len()`: the name and its NUL padded to 16 bytes.
 fn encoded_len(event: &Event) -> usize {
     if event.name.is_empty() {
         16
     } else {
-        16 + ((event.name.len() + 1).div_ceil(16)) * 16
+        16 + (event.name.len() + 1).div_ceil(16) * 16
     }
 }
 
 fn encode(event: &Event, out: &mut [u8]) {
     out.fill(0);
-    out[0..4].copy_from_slice(&event.wd.to_le_bytes());
-    out[4..8].copy_from_slice(&event.mask.to_le_bytes());
+    out[0..4].copy_from_slice(&event.wd.to_ne_bytes());
+    out[4..8].copy_from_slice(&event.mask.to_ne_bytes());
+    out[8..12].copy_from_slice(&event.cookie.to_ne_bytes());
     let length = out.len() as u32 - 16;
-    out[12..16].copy_from_slice(&length.to_le_bytes());
+    out[12..16].copy_from_slice(&length.to_ne_bytes());
     out[16..16 + event.name.len()].copy_from_slice(event.name.as_bytes());
 }
 
