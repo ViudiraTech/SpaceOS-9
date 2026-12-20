@@ -90,7 +90,7 @@ const VLNEXT: usize = 15;
 
 const QUEUE_LIMIT: usize = 64 * 1024;
 const LINE_LIMIT: usize = 4095;
-const PTS_MAJOR: u64 = 136;
+pub(crate) const PTS_MAJOR: u64 = 136;
 const PTMX_RDEV: u64 = makedev(5, 2);
 const MAX_PTYS: usize = 4096;
 

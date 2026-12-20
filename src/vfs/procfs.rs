@@ -23,6 +23,7 @@ const SYSTEM: &[&str] = &[
     "version",
     "mounts",
     "filesystems",
+    "devices",
     "partitions",
     "diskstats",
     "cmdline",
@@ -658,6 +659,7 @@ fn system(name: &str) -> Result<String, VfsError> {
             }
             out
         }
+        "devices" => crate::device::proc_devices(),
         "partitions" => {
             let mut out = String::from("major minor  #blocks  name\n\n");
             for (id, dev) in block::devices_with_ids() {

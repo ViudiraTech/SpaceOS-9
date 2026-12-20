@@ -254,6 +254,42 @@ pub fn records() -> Vec<Arc<Device>> {
     init_empty();
     MANAGER.lock().as_ref().unwrap().records.clone()
 }
+
+/// /proc/devices (Linux devinfo_show). Group active device numbers by
+/// registered subsystem; devpts allocates its slave minors on demand and
+/// has a major even before the first pty is opened.
+pub fn proc_devices() -> String {
+    use core::fmt::Write;
+    let devices = records();
+    let mut chars = alloc::collections::BTreeSet::new();
+    let mut blocks = alloc::collections::BTreeSet::new();
+    chars.insert((crate::tty::pty::PTS_MAJOR, "pts"));
+    for dev in &devices {
+        if dev.node.is_none() || !dev.active.load(Ordering::Acquire) || dev.rdev == 0 {
+            continue;
+        }
+        let entry = (crate::vfs::abi::major(dev.rdev), dev.subsystem.as_str());
+        match dev.metadata.lock().kind {
+            InodeKind::CharDevice => {
+                chars.insert(entry);
+            }
+            InodeKind::BlockDevice => {
+                blocks.insert(entry);
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::from("Character devices:\n");
+    for (major, name) in chars {
+        let _ = writeln!(out, "{major:3} {name}");
+    }
+    out.push_str("\nBlock devices:\n");
+    for (major, name) in blocks {
+        let _ = writeln!(out, "{major:3} {name}");
+    }
+    out
+}
+
 fn descend(root: Arc<dyn Inode>, parts: &[&str]) -> Result<Arc<dyn Inode>, VfsError> {
     let mut node = root;
     for part in parts {
