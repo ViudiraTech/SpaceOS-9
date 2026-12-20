@@ -16,7 +16,10 @@
 use alloc::vec::Vec;
 
 use crate::{
-    sched::{self, Credentials, TaskRef},
+    sched::{
+        self, Credentials, TaskRef,
+        cap::{self, CAP_SETGID, CAP_SETUID},
+    },
     user::uaccess,
     vfs::{self, abi},
 };
@@ -28,14 +31,27 @@ fn current() -> Result<TaskRef, i64> {
     sched::current().ok_or(-abi::ESRCH)
 }
 
-fn with_creds(mut update: impl FnMut(&mut Credentials) -> Result<(), i64>) -> i64 {
+/// Change the caller's ids like Linux `__sys_set*id`: `cap` (CAP_SETUID or
+/// CAP_SETGID) in the effective set is what makes the caller privileged, not
+/// euid 0, so a task that kept its capabilities across a uid change with
+/// PR_SET_KEEPCAPS (setpriv, sudo, systemd) may still set any id. A uid
+/// change then runs `cap_emulate_setxuid()` on the capability sets.
+fn with_creds(cap: u32, mut update: impl FnMut(&mut Credentials, bool) -> Result<(), i64>) -> i64 {
     let task = match current() {
         Ok(task) => task,
         Err(error) => return error,
     };
-    let mut creds = task.credentials();
-    if let Err(error) = update(&mut creds) {
+    let old = task.credentials();
+    let mut caps = task.caps();
+    let mut creds = old;
+    if let Err(error) = update(&mut creds, caps.has(cap)) {
         return error;
+    }
+    if cap == CAP_SETUID {
+        cap::apply_uid_change(
+            &mut caps, old.euid, old.uid, old.suid, creds.euid, creds.uid, creds.suid, false,
+        );
+        task.set_caps(caps);
     }
     task.set_credentials(creds);
     0
@@ -77,8 +93,8 @@ pub fn setuid(uid: u32) -> i64 {
     if let Err(error) = valid_id(uid) {
         return error;
     }
-    with_creds(|creds| {
-        if creds.euid == 0 {
+    with_creds(CAP_SETUID, |creds, privileged| {
+        if privileged {
             creds.uid = uid;
             creds.euid = uid;
             creds.suid = uid;
@@ -98,11 +114,11 @@ pub fn setgid(gid: u32) -> i64 {
     if let Err(error) = valid_id(gid) {
         return error;
     }
-    with_creds(|creds| {
-        // Linux grants setgid privilege from CAP_SETGID (euid 0 here), not
-        // from the effective group itself. A setuid-root sudo therefore may
-        // setgid even though it carries the caller's egid.
-        if creds.euid == 0 {
+    with_creds(CAP_SETGID, |creds, privileged| {
+        // Linux grants setgid privilege from CAP_SETGID, not from the
+        // effective group itself. A setuid-root sudo therefore may setgid
+        // even though it carries the caller's egid.
+        if privileged {
             creds.gid = gid;
             creds.egid = gid;
             creds.sgid = gid;
@@ -124,9 +140,8 @@ pub fn setreuid(ruid: u32, euid: u32) -> i64 {
     {
         return -abi::EINVAL;
     }
-    with_creds(|creds| {
+    with_creds(CAP_SETUID, |creds, privileged| {
         let old_uid = creds.uid;
-        let privileged = creds.euid == 0;
         let new_ruid = if ruid == INVALID_ID { old_uid } else { ruid };
         let new_euid = if euid == INVALID_ID { creds.euid } else { euid };
         if ruid != INVALID_ID
@@ -167,9 +182,8 @@ pub fn setregid(rgid: u32, egid: u32) -> i64 {
     {
         return -abi::EINVAL;
     }
-    with_creds(|creds| {
+    with_creds(CAP_SETGID, |creds, privileged| {
         let old_gid = creds.gid;
-        let privileged = creds.euid == 0;
         let new_rgid = if rgid == INVALID_ID { old_gid } else { rgid };
         let new_egid = if egid == INVALID_ID { creds.egid } else { egid };
         if rgid != INVALID_ID
@@ -210,8 +224,7 @@ pub fn setresuid(ruid: u32, euid: u32, suid: u32) -> i64 {
             return -abi::EINVAL;
         }
     }
-    with_creds(|creds| {
-        let privileged = creds.euid == 0;
+    with_creds(CAP_SETUID, |creds, privileged| {
         for id in [ruid, euid, suid] {
             if id != INVALID_ID
                 && !privileged
@@ -242,8 +255,7 @@ pub fn setresgid(rgid: u32, egid: u32, sgid: u32) -> i64 {
             return -abi::EINVAL;
         }
     }
-    with_creds(|creds| {
-        let privileged = creds.euid == 0;
+    with_creds(CAP_SETGID, |creds, privileged| {
         for id in [rgid, egid, sgid] {
             if id != INVALID_ID
                 && !privileged
@@ -307,13 +319,16 @@ pub fn setfsuid(uid: u32) -> i64 {
     };
     let mut creds = task.credentials();
     let old = creds.fsuid;
-    if creds.euid == 0
+    let mut caps = task.caps();
+    if caps.has(CAP_SETUID)
         || uid == creds.uid
         || uid == creds.euid
         || uid == creds.suid
         || uid == creds.fsuid
     {
         creds.fsuid = uid;
+        cap::apply_fsuid_change(&mut caps, old, uid);
+        task.set_caps(caps);
         task.set_credentials(creds);
     }
     old as i64
@@ -329,7 +344,7 @@ pub fn setfsgid(gid: u32) -> i64 {
     };
     let mut creds = task.credentials();
     let old = creds.fsgid;
-    if creds.euid == 0
+    if task.caps().has(CAP_SETGID)
         || gid == creds.gid
         || gid == creds.egid
         || gid == creds.sgid
@@ -366,7 +381,7 @@ pub fn setgroups(size: u32, list: u64) -> i64 {
         Ok(task) => task,
         Err(error) => return error,
     };
-    if task.credentials().euid != 0 {
+    if !task.caps().has(CAP_SETGID) {
         return -abi::EPERM;
     }
     let count = size as usize;
