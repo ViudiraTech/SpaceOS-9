@@ -698,12 +698,14 @@ impl Daemon {
             }
         };
         let locale = read_locale();
-        let desktop_names = if session.desktop_names.is_empty() {
-            "SPUI".to_string()
-        } else {
-            session.desktop_names.clone()
-        };
-        let env = vec![
+        let desktop_names = session
+            .desktop_names
+            .split(';')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>()
+            .join(":");
+        let mut env = vec![
             ("HOME".to_string(), user.home.clone()),
             ("USER".to_string(), user.name.clone()),
             ("LOGNAME".to_string(), user.name.clone()),
@@ -735,7 +737,15 @@ impl Daemon {
                 "XDG_CONFIG_DIRS".to_string(),
                 "/etc/xdg:/usr/share/xdg".to_string(),
             ),
-            ("XDG_CURRENT_DESKTOP".to_string(), desktop_names),
+            (
+                "XDG_CURRENT_DESKTOP".to_string(),
+                if desktop_names.is_empty() {
+                    session.id.clone()
+                } else {
+                    desktop_names
+                },
+            ),
+            ("XDG_SESSION_DESKTOP".to_string(), session.id.clone()),
             ("DESKTOP_SESSION".to_string(), session.id.clone()),
             ("LANG".to_string(), locale),
             ("XMODIFIERS".to_string(), "@im=spime".to_string()),
@@ -743,6 +753,14 @@ impl Daemon {
             ("XDG_VTNR".to_string(), "1".to_string()),
             ("MAIL".to_string(), format!("/var/mail/{}", user.name)),
         ];
+        let bus = runtime.join("bus");
+        use std::os::unix::fs::FileTypeExt;
+        if bus.metadata().is_ok_and(|m| m.file_type().is_socket()) {
+            env.push((
+                "DBUS_SESSION_BUS_ADDRESS".into(),
+                format!("unix:path={}", bus.display()),
+            ));
+        }
         let mut argv = vec!["/bin/sh".to_string()];
         argv.push("-c".to_string());
         argv.push(session.exec.clone());

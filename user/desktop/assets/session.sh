@@ -12,10 +12,13 @@
 # script must not start another X server and must not run anything as root.
 
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-export XDG_CURRENT_DESKTOP=SPUI
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-SPUI}"
 export XMODIFIERS="@im=spime"
 
 # XDG autostart entries are started by the shell (SPUI), which also picks up
 # entries that a package installs while the session is running.
 
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -x /usr/bin/dbus-run-session ]; then
+    exec /usr/bin/dbus-run-session -- /usr/bin/spui shell
+fi
 exec /usr/bin/spui shell

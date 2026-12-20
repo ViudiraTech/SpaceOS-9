@@ -948,6 +948,39 @@ struct Pty {
     child_pid: i32,
 }
 
+fn shell_environment(shell: &str, workdir: &Path) -> Vec<CString> {
+    use std::os::unix::ffi::OsStrExt;
+    // Build before fork, retaining non-UTF8 entries and all session variables.
+    let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+    env.insert("SHELL".into(), shell.into());
+    env.insert("PWD".into(), workdir.into());
+    env.insert("TERM".into(), "xterm-256color".into());
+    env.insert("COLORTERM".into(), "truecolor".into());
+    let prompt = match shell.rsplit('/').next() {
+        Some("bash") => r"\u@\h:\w\$ ",
+        Some("zsh") => "%n@%m:%~%# ",
+        Some("sh" | "dash" | "ash") => {
+            if unsafe { libc::geteuid() } == 0 {
+                "${USER}@${HOSTNAME}:${PWD}# "
+            } else {
+                "${USER}@${HOSTNAME}:${PWD}$ "
+            }
+        }
+        _ => "",
+    };
+    if !prompt.is_empty() {
+        env.entry("PS1".into()).or_insert_with(|| prompt.into());
+        env.entry("PS2".into()).or_insert_with(|| "> ".into());
+    }
+    env.into_iter()
+        .map(|(mut name, value)| {
+            name.push("=");
+            name.push(value);
+            CString::new(name.as_bytes()).expect("environment cannot contain NUL")
+        })
+        .collect()
+}
+
 impl Pty {
     fn spawn(
         workdir: &Path,
@@ -956,6 +989,21 @@ impl Pty {
         xpixel: u16,
         ypixel: u16,
     ) -> std::result::Result<Self, String> {
+        let uid = unsafe { libc::getuid() };
+        let shell = std::env::var("USER")
+            .ok()
+            .and_then(|name| crate::ddm::auth::lookup_user(&name))
+            .filter(|record| record.uid == uid && !record.shell.is_empty())
+            .map(|record| record.shell)
+            .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "/bin/sh".into());
+        let path = Path::new(&shell);
+        if !path.is_absolute() || !path.is_file() {
+            return Err(format!("无效的账户 Shell: {shell}"));
+        }
+        let sh_path = CString::new(shell.as_bytes()).map_err(|e| e.to_string())?;
+        let sh_arg0 = CString::new(path.file_name().unwrap().as_encoded_bytes())
+            .map_err(|e| e.to_string())?;
         let ptmx = CString::new("/dev/ptmx").unwrap();
         let master_fd = unsafe {
             libc::open(
@@ -998,39 +1046,8 @@ impl Pty {
         } else {
             std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
         };
+        let env_strings = shell_environment(&shell, Path::new(&dir_str));
         let workdir_c = CString::new(dir_str).unwrap_or_else(|_| CString::new("/").unwrap());
-        let sh_path = CString::new("/bin/sh").unwrap();
-        let sh_arg0 = CString::new("-sh").unwrap();
-
-        let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-        let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-        let logname = std::env::var("LOGNAME").unwrap_or_else(|_| user.clone());
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let lang = std::env::var("LANG").unwrap_or_else(|_| "zh_CN.UTF-8".to_string());
-        let mut env_strings = vec![
-            CString::new("PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin").unwrap(),
-            CString::new(format!("HOME={home}"))
-                .unwrap_or_else(|_| CString::new("HOME=/").unwrap()),
-            CString::new(format!("USER={user}"))
-                .unwrap_or_else(|_| CString::new("USER=user").unwrap()),
-            CString::new(format!("LOGNAME={logname}"))
-                .unwrap_or_else(|_| CString::new("LOGNAME=user").unwrap()),
-            CString::new(format!("SHELL={shell}"))
-                .unwrap_or_else(|_| CString::new("SHELL=/bin/sh").unwrap()),
-            CString::new("TERM=xterm-256color").unwrap(),
-            CString::new("COLORTERM=truecolor").unwrap(),
-            CString::new(format!("LANG={lang}"))
-                .unwrap_or_else(|_| CString::new("LANG=C").unwrap()),
-            CString::new(format!("DISPLAY={display}")).unwrap(),
-        ];
-        for key in ["XAUTHORITY", "TZ", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE"] {
-            if let Ok(value) = std::env::var(key) {
-                if let Ok(entry) = CString::new(format!("{key}={value}")) {
-                    env_strings.push(entry);
-                }
-            }
-        }
         let mut env_ptrs: Vec<*const libc::c_char> =
             env_strings.iter().map(|s| s.as_ptr()).collect();
         env_ptrs.push(std::ptr::null());
