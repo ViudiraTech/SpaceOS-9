@@ -49,6 +49,14 @@ int unlink(const char *path) {
     return __sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
 }
 
+int chmod(const char *path, mode_t mode) {
+    return __sc2(SYS_CHMOD, (long)path, mode);
+}
+
+int sethostname(const char *name, size_t len) {
+    return __sc2(SYS_SETHOSTNAME, (long)name, (long)len);
+}
+
 int rmdir(const char *path) {
     return __sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, AT_REMOVEDIR);
 }

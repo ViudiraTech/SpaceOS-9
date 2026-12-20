@@ -484,6 +484,8 @@ int mkdir(const char *path, mode_t mode);
 int mknod(const char *path, mode_t mode, dev_t dev);
 int unlink(const char *path);
 int rmdir(const char *path);
+int sethostname(const char *name, size_t len);
+int chmod(const char *path, mode_t mode);
 int rename(const char *oldpath, const char *newpath);
 int symlink(const char *target, const char *linkpath);
 int chdir(const char *path);

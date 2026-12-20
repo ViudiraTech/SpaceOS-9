@@ -13,6 +13,7 @@
 
 #define MAX_UNITS 32
 #define MAX_DEPS 8
+#define MAX_RUNTIME_DIRS 4
 #define MAX_MOUNTS 64
 #define MNT_DETACH 2
 #define SOCK_PATH "/run/systemg.sock"
@@ -34,6 +35,15 @@ struct unit {
     char wants[MAX_DEPS][64];
     int wants_count;
     int type;
+    /* RemainAfterExit=: a finished oneshot stays active instead of going
+     * back to inactive (systemd.service(5)). */
+    int remain_after_exit;
+    /* A oneshot whose start job is still running ("activating (start)"). */
+    int activating;
+    /* RuntimeDirectory=/RuntimeDirectoryMode= (systemd.exec(5)). */
+    char runtime_dirs[MAX_RUNTIME_DIRS][64];
+    int runtime_dir_count;
+    mode_t runtime_dir_mode;
     int restart;
     int restart_sec;
     pid_t pid;
@@ -60,6 +70,40 @@ static u64 kernel_finish_usec;
 static u64 userspace_start_usec;
 static u64 userspace_finish_usec;
 static const char *g_sock_path = SOCK_PATH;
+static int g_target_reached;
+
+/* ActiveState/SubState as systemctl shows them (systemd.unit(5)). */
+static const char *unit_active_state(const struct unit *u) {
+    if (u->activating) {
+        return "activating";
+    }
+    if (u->pid > 0) {
+        return "active";
+    }
+    if (u->failed) {
+        return "failed";
+    }
+    if (u->type == TYPE_ONESHOT && u->remain_after_exit && u->started && u->ever_started) {
+        return "active";
+    }
+    return "inactive";
+}
+
+static const char *unit_sub_state(const struct unit *u) {
+    if (u->activating) {
+        return "start";
+    }
+    if (u->pid > 0) {
+        return "running";
+    }
+    if (u->failed) {
+        return "failed";
+    }
+    if (u->type == TYPE_ONESHOT && u->remain_after_exit && u->started && u->ever_started) {
+        return "exited";
+    }
+    return "dead";
+}
 
 static void child_handler(int signal_number) {
     (void)signal_number;
@@ -387,6 +431,126 @@ static void add_dependency(char list[MAX_DEPS][64], int *count, const char *valu
     }
 }
 
+/* RuntimeDirectory= takes space-separated relative paths below /run; an
+ * empty assignment resets the list. Absolute paths and ".." are invalid. */
+static void add_runtime_directories(struct unit *unit, const char *value) {
+    char buffer[256];
+    copy_name(buffer, sizeof(buffer), value);
+    if (*trim(buffer) == 0) {
+        unit->runtime_dir_count = 0;
+        return;
+    }
+    char *cursor = buffer;
+    while (*cursor != 0) {
+        while (*cursor == ' ' || *cursor == '\t') {
+            cursor++;
+        }
+        if (*cursor == 0) {
+            break;
+        }
+        char *end = cursor;
+        while (*end != 0 && *end != ' ' && *end != '\t') {
+            end++;
+        }
+        char saved = *end;
+        *end = 0;
+        if (*cursor != '/' && strstr(cursor, "..") == NULL
+            && unit->runtime_dir_count < MAX_RUNTIME_DIRS) {
+            copy_name(unit->runtime_dirs[unit->runtime_dir_count], 64, cursor);
+            unit->runtime_dir_count++;
+        }
+        *end = saved;
+        cursor = end;
+    }
+}
+
+/* Create /run/<dir> and any missing parents before the unit starts. */
+static int create_runtime_directories(struct unit *unit) {
+    for (int index = 0; index < unit->runtime_dir_count; index++) {
+        char path[128];
+        snprintf(path, sizeof(path), "/run/%s", unit->runtime_dirs[index]);
+        for (char *slash = path + 5; (slash = strchr(slash, '/')) != NULL; slash++) {
+            *slash = 0;
+            mkdir(path, 0755);
+            *slash = '/';
+        }
+        if (mkdir(path, unit->runtime_dir_mode) < 0 && errno != EEXIST) {
+            int err = errno;
+            journal_log(LOG_ERR, unit->name, "Failed to set up runtime directory %s: %s",
+                        path, strerror(err));
+            printf("systemg[1]: %s: Failed to set up runtime directory %s: %s\n",
+                   unit->name, path, strerror(err));
+            return -1;
+        }
+        chmod(path, unit->runtime_dir_mode);
+    }
+    return 0;
+}
+
+static void remove_tree(const char *path) {
+    DIR *directory = opendir(path);
+    if (directory != NULL) {
+        struct dirent *entry;
+        while ((entry = readdir(directory)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+                continue;
+            }
+            char child[256];
+            snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
+            if (entry->d_type == DT_DIR) {
+                remove_tree(child);
+            } else {
+                unlink(child);
+            }
+        }
+        closedir(directory);
+    }
+    rmdir(path);
+}
+
+/* RuntimeDirectoryPreserve=no: the directories go away with the unit. */
+static void remove_runtime_directories(struct unit *unit) {
+    for (int index = 0; index < unit->runtime_dir_count; index++) {
+        char path[128];
+        snprintf(path, sizeof(path), "/run/%s", unit->runtime_dirs[index]);
+        remove_tree(path);
+    }
+}
+
+/* Set the static hostname from /etc/hostname, as systemd does in PID 1:
+ * the first line that is not a comment, if it is a valid name. */
+static void setup_hostname(void) {
+    int fd = open("/etc/hostname", O_RDONLY);
+    if (fd < 0) {
+        return;
+    }
+    char content[256];
+    ssize_t count = read(fd, content, sizeof(content) - 1);
+    close(fd);
+    if (count <= 0) {
+        return;
+    }
+    content[count] = 0;
+    char *line = content;
+    while (line != NULL && *line != 0) {
+        char *next = strchr(line, '\n');
+        if (next != NULL) {
+            *next++ = 0;
+        }
+        char *name = trim(line);
+        if (*name != 0 && *name != '#') {
+            size_t length = strlen(name);
+            if (length <= 64 && sethostname(name, length) < 0) {
+                printf("systemg[1]: Failed to set hostname to <%s>: %s\n", name, strerror(errno));
+            } else if (length <= 64) {
+                printf("Hostname set to <%s>.\n", name);
+            }
+            return;
+        }
+        line = next;
+    }
+}
+
 static int unit_index(const char *name) {
     for (int index = 0; index < unit_count; index++) {
         if (strcmp(units[index].name, name) == 0) {
@@ -425,6 +589,9 @@ static int load_unit(const char *path, const char *name) {
     }
     content[count] = 0;
 
+    unit->remain_after_exit = 0;
+    unit->runtime_dir_count = 0;
+    unit->runtime_dir_mode = 0755;
     int section = 0;
     char *line = content;
     while (line != NULL && *line != 0) {
@@ -477,6 +644,13 @@ static int load_unit(const char *path, const char *name) {
                         } else {
                             unit->restart = RESTART_NO;
                         }
+                    } else if (strcmp(key, "RuntimeDirectory") == 0) {
+                        add_runtime_directories(unit, value);
+                    } else if (strcmp(key, "RuntimeDirectoryMode") == 0) {
+                        unit->runtime_dir_mode = (mode_t)strtol(value, NULL, 8) & 07777;
+                    } else if (strcmp(key, "RemainAfterExit") == 0) {
+                        unit->remain_after_exit = strcmp(value, "yes") == 0 || strcmp(value, "true") == 0
+                                                  || strcmp(value, "on") == 0 || strcmp(value, "1") == 0;
                     } else if (strcmp(key, "RestartSec") == 0) {
                         unit->restart_sec = atoi(value);
                     }
@@ -556,20 +730,48 @@ static int split_arguments(char *command, char *arguments[], int maximum) {
     return count;
 }
 
+/* After= and Requires= order this unit behind the other's start job, which
+ * for a oneshot lasts until its process exits (systemd.unit(5)). */
 static int dependencies_ready(const struct unit *unit) {
     for (int index = 0; index < unit->after_count; index++) {
         int other = unit_index(unit->after[index]);
-        if (other >= 0 && !units[other].started) {
+        if (other >= 0 && (!units[other].started || units[other].activating)) {
             return 0;
         }
     }
     for (int index = 0; index < unit->requires_count; index++) {
         int other = unit_index(unit->requires[index]);
-        if (other >= 0 && !units[other].started) {
+        if (other >= 0 && (!units[other].started || units[other].activating)) {
             return 0;
         }
     }
     return 1;
+}
+
+/* Report how a oneshot start job ended, once its process has exited. */
+static void finish_oneshot(struct unit *unit, int status) {
+    unit->pid = 0;
+    unit->activating = 0;
+    unit->exit_status = status;
+    unit->failed = !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    log_process_exit(unit, "Main process", status);
+    unit->active_ts = get_monotonic_usec();
+    if (unit->active_ts >= unit->start_ts) {
+        unit->duration_us = unit->active_ts - unit->start_ts;
+    }
+    if (unit->duration_us == 0) {
+        unit->duration_us = 1;
+    }
+    if (unit->failed) {
+        print_unit_status("[\033[1;31mFAILED\033[0m]", "Failed to start", unit, ".");
+        printf("systemg[1]: %s: Failed with result 'exit-code'.\n", unit->name);
+        journal_log(LOG_ERR, unit->name, "%s: Failed with result 'exit-code'.", unit->name);
+    } else {
+        print_unit_status("[  \033[1;32mOK\033[0m  ]", "Finished", unit, ".");
+    }
+    if (unit->failed || !unit->remain_after_exit) {
+        remove_runtime_directories(unit);
+    }
 }
 
 static pid_t start_unit(struct unit *unit) {
@@ -587,6 +789,12 @@ static pid_t start_unit(struct unit *unit) {
         return -1;
     }
     print_unit_status("        ", "Starting", unit, "...");
+    if (create_runtime_directories(unit) < 0) {
+        unit->failed = 1;
+        unit->started = 1;
+        print_unit_status("[\033[1;31mFAILED\033[0m]", "Failed to start", unit, ".");
+        return -1;
+    }
     pid_t pid = fork();
     if (pid == 0) {
         for (int fd = 3; fd < 256; fd++) {
@@ -637,38 +845,20 @@ static pid_t start_unit(struct unit *unit) {
         }
         print_unit_status("[  \033[1;32mOK\033[0m  ]", "Started", unit, ".");
     }
-    if (unit->type == TYPE_ONESHOT) {
-        int status = 0;
-        if (waitpid(pid, &status, 0) == pid) {
-            unit->pid = 0;
-            unit->exit_status = status;
-            unit->failed = !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-            log_process_exit(unit, "Control process", status);
-        } else {
-            unit->pid = 0;
-            unit->failed = 1;
-        }
-        unit->active_ts = get_monotonic_usec();
-        if (unit->active_ts >= unit->start_ts) {
-            unit->duration_us = unit->active_ts - unit->start_ts;
-        }
-        if (unit->duration_us == 0) {
-            unit->duration_us = 1;
-        }
-        if (unit->failed) {
-            print_unit_status("[\033[1;31mFAILED\033[0m]", "Failed to start", unit, ".");
-            printf("systemg[1]: %s: Failed with result 'exit-code'.\n", unit->name);
-            journal_log(LOG_ERR, unit->name, "%s: Failed with result 'exit-code'.", unit->name);
-        } else {
-            print_unit_status("[  \033[1;32mOK\033[0m  ]", "Started", unit, ".");
-        }
-    }
+    /* A oneshot stays "activating" until its process exits; the main loop
+     * reaps it in finish_oneshot() and keeps serving the control socket
+     * meanwhile, so the job may itself talk to systemg. */
+    unit->activating = unit->type == TYPE_ONESHOT;
     return pid;
 }
 
 static int stop_unit(struct unit *unit) {
     unit->pending_restart = 0;
     unit->started = 0;
+    if (unit->pid <= 0) {
+        /* A finished RemainAfterExit= oneshot still owns its directories. */
+        remove_runtime_directories(unit);
+    }
     if (unit->pid > 0) {
         kill(unit->pid, SIGTERM);
         printf("systemg[1]: Stopping %s (PID %d)...\n", unit->name, (int)unit->pid);
@@ -693,6 +883,9 @@ static int restart_unit(struct unit *unit) {
     }
 }
 
+/* Start every unit whose ordering dependencies are satisfied. Once nothing
+ * is starting and nothing more can start, fail units whose Requires= never
+ * came up and announce the default target, once. */
 static void start_ready_units(void) {
     int progress = 1;
     while (progress) {
@@ -702,11 +895,29 @@ static void start_ready_units(void) {
             if (unit->started) {
                 continue;
             }
-            if (!dependencies_ready(unit)) {
+            for (int dependency = 0; dependency < unit->requires_count; dependency++) {
+                int other = unit_index(unit->requires[dependency]);
+                if (other >= 0 && units[other].started && !units[other].activating
+                    && units[other].failed) {
+                    print_unit_status("[\033[1;33mDEPEND\033[0m]", "Dependency failed for", unit, ".");
+                    unit->failed = 1;
+                    unit->started = 1;
+                    break;
+                }
+            }
+            if (unit->started || !dependencies_ready(unit)) {
                 continue;
             }
             start_unit(unit);
             progress = 1;
+        }
+    }
+    if (g_target_reached) {
+        return;
+    }
+    for (int index = 0; index < unit_count; index++) {
+        if (units[index].activating) {
+            return;
         }
     }
     for (int index = 0; index < unit_count; index++) {
@@ -724,6 +935,8 @@ static void start_ready_units(void) {
             }
         }
     }
+    g_target_reached = 1;
+    userspace_finish_usec = get_monotonic_usec();
     int has_ddm = 0;
     int ddm_idx = unit_index("ddm");
     if (ddm_idx >= 0 && units[ddm_idx].started && !units[ddm_idx].failed) {
@@ -1181,11 +1394,8 @@ static void handle_ipc_client(int client_fd) {
         dprintf(client_fd, "COUNT:%d\n", unit_count);
         for (int i = 0; i < unit_count; i++) {
             struct unit *u = &units[i];
-            const char *state = (u->pid > 0 || (u->type == TYPE_ONESHOT && u->started && !u->failed))
-                                    ? "active"
-                                    : (u->failed ? "failed" : "inactive");
-            const char *sub = (u->pid > 0) ? "running"
-                                           : ((u->type == TYPE_ONESHOT && !u->failed && u->ever_started) ? "exited" : "dead");
+            const char *state = unit_active_state(u);
+            const char *sub = unit_sub_state(u);
             const char *type_str = (u->type == TYPE_ONESHOT) ? "oneshot"
                                  : ((u->type == TYPE_EXEC) ? "exec" : "simple");
 
@@ -1246,9 +1456,9 @@ static void handle_ipc_client(int client_fd) {
                     continue;
                 }
             }
-            const char *state = (u->pid > 0 || (u->type == TYPE_ONESHOT && u->started && !u->failed))
-                                    ? "active (running)"
-                                    : (u->failed ? "failed (result 'exit-code')" : "inactive (dead)");
+            char state[48];
+            snprintf(state, sizeof(state), "%s (%s)", unit_active_state(u),
+                     u->failed ? "Result: exit-code" : unit_sub_state(u));
             const char *type_str = (u->type == TYPE_ONESHOT) ? "oneshot"
                                  : ((u->type == TYPE_EXEC) ? "exec" : "simple");
             const char *rst_str = (u->restart == RESTART_ALWAYS) ? "always"
@@ -1315,11 +1525,8 @@ static void handle_ipc_client(int client_fd) {
         int offset = snprintf(resp, sizeof(resp), "COUNT:%d\n", unit_count);
         for (int i = 0; i < unit_count && offset < (int)sizeof(resp) - 128; i++) {
             struct unit *u = &units[i];
-            const char *state = (u->pid > 0 || (u->type == TYPE_ONESHOT && u->started && !u->failed))
-                                    ? "active"
-                                    : (u->failed ? "failed" : "inactive");
-            const char *sub = (u->pid > 0) ? "running"
-                                           : ((u->type == TYPE_ONESHOT && !u->failed && u->ever_started) ? "exited" : "dead");
+            const char *state = unit_active_state(u);
+            const char *sub = unit_sub_state(u);
             offset += snprintf(resp + offset, sizeof(resp) - offset,
                                "%s.service|loaded|%s|%s|%d|%s\n",
                                u->name, state, sub, (int)u->pid, u->description);
@@ -1333,9 +1540,9 @@ static void handle_ipc_client(int client_fd) {
                 snprintf(resp, sizeof(resp), "ERR:unit not found\n");
             } else {
                 struct unit *u = &units[idx];
-                const char *state = (u->pid > 0 || (u->type == TYPE_ONESHOT && u->started && !u->failed))
-                                        ? "active (running)"
-                                        : (u->failed ? "failed (result 'exit-code')" : "inactive (dead)");
+                char state[48];
+                snprintf(state, sizeof(state), "%s (%s)", unit_active_state(u),
+                         u->failed ? "Result: exit-code" : unit_sub_state(u));
                 time_t now = get_uptime_seconds();
                 time_t uptime = (u->started_at > 0 && now >= u->started_at) ? (now - u->started_at) : 0;
                 snprintf(resp, sizeof(resp),
@@ -1393,13 +1600,7 @@ static void handle_ipc_client(int client_fd) {
             snprintf(resp, sizeof(resp), "inactive\n");
         } else {
             int idx = unit_index(arg);
-            if (idx >= 0 && (units[idx].pid > 0 || (units[idx].type == TYPE_ONESHOT && units[idx].started && !units[idx].failed))) {
-                snprintf(resp, sizeof(resp), "active\n");
-            } else if (idx >= 0 && units[idx].failed) {
-                snprintf(resp, sizeof(resp), "failed\n");
-            } else {
-                snprintf(resp, sizeof(resp), "inactive\n");
-            }
+            snprintf(resp, sizeof(resp), "%s\n", idx >= 0 ? unit_active_state(&units[idx]) : "inactive");
         }
     } else if (strcmp(cmd, "IS_FAILED") == 0) {
         if (arg == NULL || *arg == 0) {
@@ -1516,6 +1717,7 @@ int main(int argc, char **argv, char **envp) {
     printf("SYSTEMG_OK pid=%d\n", getpid());
     journal_log(LOG_INFO, "systemg.service",
                 "SpaceOS systemg PID %d initialized.", (int)getpid());
+    setup_hostname();
     load_kernel_modules();
 
     /* Initialize control socket */
@@ -1542,7 +1744,6 @@ int main(int argc, char **argv, char **envp) {
 
     reload_all_units();
     start_ready_units();
-    userspace_finish_usec = get_monotonic_usec();
     flush_journal_queue();
 
     for (;;) {
@@ -1565,8 +1766,14 @@ int main(int argc, char **argv, char **envp) {
                 continue;
             }
             struct unit *unit = unit_for_pid(pid);
-            if (unit != NULL) {
+            if (unit != NULL && unit->activating) {
+                finish_oneshot(unit, status);
+                if (should_restart(unit)) {
+                    unit->pending_restart = 1;
+                }
+            } else if (unit != NULL) {
                 unit->pid = 0;
+                remove_runtime_directories(unit);
                 unit->exit_status = status;
                 unit->failed = !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
                 log_process_exit(unit, "Main process", status);
@@ -1599,6 +1806,7 @@ int main(int argc, char **argv, char **envp) {
                 start_unit(unit);
             }
         }
+        start_ready_units();
         flush_journal_queue();
 
         /* Poll IPC server socket with 100ms timeout */

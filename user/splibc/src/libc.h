@@ -61,6 +61,8 @@
 #define SYS_CHDIR 80
 #define SYS_RENAME 82
 #define SYS_MKDIR 83
+#define SYS_SETHOSTNAME 170
+#define SYS_CHMOD 90
 #define SYS_RMDIR 84
 #define SYS_UNLINK 87
 #define SYS_SYMLINK 88

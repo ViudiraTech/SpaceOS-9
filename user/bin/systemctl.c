@@ -71,7 +71,8 @@ static int send_command(const char *cmd, const char *arg, char *resp, size_t res
         if (strcmp(resp, "OK\n") == 0 || strncmp(resp, "ERR:", 4) == 0) {
             break;
         }
-        if (strcmp(resp, "active\n") == 0 || strcmp(resp, "inactive\n") == 0 || strcmp(resp, "failed\n") == 0) {
+        if (strcmp(resp, "active\n") == 0 || strcmp(resp, "inactive\n") == 0 || strcmp(resp, "failed\n") == 0
+            || strcmp(resp, "activating\n") == 0) {
             break;
         }
     }
@@ -144,6 +145,8 @@ static int cmd_list_units(void) {
                             bullet = "\033[1;32m●\033[0m";
                         } else if (strcmp(active, "failed") == 0) {
                             bullet = "\033[1;31m●\033[0m";
+                        } else if (strcmp(active, "activating") == 0) {
+                            bullet = "●";
                         } else {
                             bullet = "\033[2m○\033[0m";
                         }
@@ -213,10 +216,15 @@ static int cmd_status(const char *unit_name) {
 
     const char *bullet;
     const char *state_color;
-    if (strstr(state, "active") != NULL) {
+    /* STATE is "<ActiveState> (<SubState>)"; "inactive" also contains
+     * "active", so match the leading word. */
+    if (strncmp(state, "active ", 7) == 0) {
         bullet = "\033[1;32m●\033[0m";
         state_color = "\033[1;32m";
-    } else if (strstr(state, "failed") != NULL) {
+    } else if (strncmp(state, "activating ", 11) == 0) {
+        bullet = "●";
+        state_color = "";
+    } else if (strncmp(state, "failed ", 7) == 0) {
         bullet = "\033[1;31m●\033[0m";
         state_color = "\033[1;31m";
     } else {
@@ -244,7 +252,7 @@ static int cmd_status(const char *unit_name) {
     if (r > 0) {
         printf("   Restarts: %d\n", r);
     }
-    return (strstr(state, "active") != NULL) ? 0 : 3;
+    return (strncmp(state, "active ", 7) == 0) ? 0 : 3;
 }
 
 static int cmd_simple(const char *cmd, const char *unit_name) {
