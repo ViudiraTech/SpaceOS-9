@@ -56,6 +56,25 @@ pub struct RamInode {
 }
 
 impl RamInode {
+    /// Like inode_init_owner(), sample the caller's filesystem credentials
+    /// before taking the children lock. A setgid directory propagates its
+    /// group and, for subdirectories, the setgid bit itself.
+    fn child_owner(&self, kind: InodeKind, mode: u32) -> (u32, u32, u32) {
+        let (uid, gid) = crate::sched::current().map_or((0, 0), |task| {
+            let cred = task.credentials();
+            (cred.fsuid, cred.fsgid)
+        });
+        if *self.mode.lock() & 0o2000 == 0 {
+            return (uid, gid, mode);
+        }
+        let inherit = if kind == InodeKind::Directory {
+            0o2000
+        } else {
+            0
+        };
+        (uid, self.owner.lock().1, mode | inherit)
+    }
+
     // Like Linux shmem, ordinary I/O and MAP_SHARED use the same pages.
     fn shmem(&self) -> Result<Arc<crate::ipc::memfd::MemFd>, VfsError> {
         match &*self.data.lock() {
@@ -140,7 +159,13 @@ impl Inode for RamInode {
         Ok(())
     }
     fn chown(&self, uid: u32, gid: u32) -> Result<(), VfsError> {
-        *self.owner.lock() = (uid, gid);
+        let mut owner = self.owner.lock();
+        if uid != u32::MAX {
+            owner.0 = uid;
+        }
+        if gid != u32::MAX {
+            owner.1 = gid;
+        }
         Ok(())
     }
 
@@ -203,6 +228,7 @@ impl Inode for RamInode {
         {
             return Err(VfsError::InvalidArgument);
         }
+        let (uid, gid, mode) = self.child_owner(kind, mode);
         match &mut *self.data.lock() {
             RamNodeData::Directory(children) => {
                 if children.contains_key(name) {
@@ -215,6 +241,9 @@ impl Inode for RamInode {
                     InodeKind::Socket => RamInode::new_socket(mode),
                     _ => return Err(VfsError::NotSupported),
                 };
+                if kind != InodeKind::Fifo {
+                    node.chown(uid, gid)?;
+                }
                 children.insert(String::from(name), node.clone());
                 Ok(node)
             }
@@ -233,7 +262,9 @@ impl Inode for RamInode {
         mode: u32,
         rdev: u64,
     ) -> Result<Arc<dyn Inode>, VfsError> {
+        let (uid, gid, mode) = self.child_owner(kind, mode);
         let node: Arc<dyn Inode> = super::special::SpecialInode::new(kind, mode, rdev)?;
+        node.chown(uid, gid)?;
         self.insert_node(name, node.clone())?;
         Ok(node)
     }
@@ -350,12 +381,14 @@ impl Inode for RamInode {
         {
             return Err(VfsError::InvalidArgument);
         }
+        let (uid, gid, _) = self.child_owner(InodeKind::Symlink, 0o777);
         match &mut *self.data.lock() {
             RamNodeData::Directory(children) => {
                 if children.contains_key(name) {
                     return Err(VfsError::AlreadyExists);
                 }
                 let node = RamInode::new_symlink(target);
+                node.chown(uid, gid)?;
                 children.insert(String::from(name), node.clone());
                 Ok(node)
             }
