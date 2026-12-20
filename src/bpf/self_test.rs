@@ -1195,6 +1195,24 @@ fn test_lsm_and_btf() {
             vfs::open_abs("/dev/null", abi::O_RDONLY, 0),
             Err(VfsError::NotPermitted)
         ));
+        let pass = load(
+            &[ldx_mem(BPF_DW, R0, R1, 8), exit()],
+            BPF_PROG_TYPE_LSM,
+            BPF_LSM_MAC,
+            &[],
+        )
+        .unwrap();
+        let next = lsm::attach_file_open(pass);
+        assert_eq!(lsm::file_open(1), Err(VfsError::NotPermitted));
+        let allow = load(
+            &[mov64_imm(R0, 0), exit()],
+            BPF_PROG_TYPE_LSM,
+            BPF_LSM_MAC,
+            &[],
+        )
+        .unwrap();
+        next.update(allow, None).unwrap();
+        assert_eq!(lsm::file_open(1), Ok(()));
     }
     vfs::open_abs("/dev/null", abi::O_RDONLY, 0).unwrap();
 }

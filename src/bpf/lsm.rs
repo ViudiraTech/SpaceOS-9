@@ -36,14 +36,15 @@ struct LinkEntry {
     prog: SpinLock<Arc<BpfProg>>,
 }
 
-/// Fd-backed tracing link for `lsm/file_open`; supports atomic `LINK_UPDATE`
-/// and explicit `LINK_DETACH`, and detaches automatically on final `Drop`.
+/// Fd-backed tracing link. The internal slot supports replacement and
+/// teardown; Linux exposes only last-reference release for tracing links.
 pub struct BpfLink {
     pub id: u32,
     pub link_type: u32,
     pub attach_type: u32,
     pub target_obj_id: u32,
     pub target_btf_id: u32,
+    pub cookie: u64,
     entry: Arc<LinkEntry>,
     detached: AtomicBool,
 }
@@ -58,10 +59,10 @@ impl BpfLink {
         new_prog: Arc<BpfProg>,
         old_prog: Option<&Arc<BpfProg>>,
     ) -> Result<(), Errno> {
+        let mut slot = self.entry.prog.lock();
         if self.detached.load(Ordering::Acquire) {
             return Err(abi::EINVAL);
         }
-        let mut slot = self.entry.prog.lock();
         if let Some(expected) = old_prog
             && !Arc::ptr_eq(&slot, expected)
         {
@@ -89,6 +90,10 @@ impl Drop for BpfLink {
 }
 
 pub fn attach_file_open(prog: Arc<BpfProg>) -> Arc<BpfLink> {
+    attach_file_open_with_cookie(prog, 0)
+}
+
+pub fn attach_file_open_with_cookie(prog: Arc<BpfProg>, cookie: u64) -> Arc<BpfLink> {
     let id = NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed);
     let entry = Arc::new(LinkEntry {
         id,
@@ -105,6 +110,7 @@ pub fn attach_file_open(prog: Arc<BpfProg>) -> Arc<BpfLink> {
         attach_type: BPF_LSM_MAC,
         target_obj_id: VMLINUX_BTF_ID,
         target_btf_id: BTF_ID_LSM_FILE_OPEN,
+        cookie,
         entry,
         detached: AtomicBool::new(false),
     });
@@ -145,17 +151,13 @@ pub fn file_open(magic: u64) -> Result<(), VfsError> {
         .collect();
     let mut ret: i32 = 0;
     for prog in progs {
-        let verdict = prog.run(&Ctx::LsmFileOpen { magic, ret }) as i32;
-        if verdict != 0 {
-            ret = verdict;
-        }
+        ret = prog.run(&Ctx::LsmFileOpen { magic, ret }) as i32;
     }
-    if ret < 0 {
-        match -ret as i64 {
-            abi::EACCES => Err(VfsError::PermissionDenied),
-            _ => Err(VfsError::NotPermitted),
-        }
-    } else {
-        Ok(())
+    match -i64::from(ret) {
+        0 => Ok(()),
+        abi::EACCES => Err(VfsError::PermissionDenied),
+        abi::EPERM => Err(VfsError::NotPermitted),
+        errno @ 1..=4095 => Err(VfsError::HookErrno(errno as u16)),
+        _ => Err(VfsError::NotPermitted),
     }
 }

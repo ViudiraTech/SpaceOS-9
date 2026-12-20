@@ -74,6 +74,8 @@ pub enum VfsError {
     Overflow,
     /// E2BIG: argument structure larger than supported with non-zero tail.
     TooBig,
+    /// A valid Linux errno supplied by a filesystem or security hook.
+    HookErrno(u16),
 }
 
 impl VfsError {
@@ -128,6 +130,7 @@ impl VfsError {
             Self::NoBuffers => -105,
             Self::Overflow => -75,
             Self::TooBig => -7,
+            Self::HookErrno(errno) => -i64::from(errno),
             Self::NetworkUnreachable => -abi::ENETUNREACH,
             Self::HostUnreachable => -abi::EHOSTUNREACH,
             Self::NetworkDown => -abi::ENETDOWN,

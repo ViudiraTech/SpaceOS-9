@@ -1627,6 +1627,9 @@ impl Verifier<'_> {
                 ),
             ));
         };
+        if self.prog_type == BPF_PROG_TYPE_LSM && lo == hi && !(-4095..=0).contains(&(lo as i32)) {
+            return Err(self.reject(abi::EINVAL, format_args!("LSM return outside [-4095, 0]\n")));
+        }
         if matches!(
             self.prog_type,
             BPF_PROG_TYPE_LSM | BPF_PROG_TYPE_SOCKET_FILTER

@@ -96,10 +96,10 @@ const INFO_END: usize = 16; // info.info
 const NEXT_ID_END: usize = 8; // next_id
 const PROG_FD_BY_ID_END: usize = 4; // prog_id
 const MAP_FD_BY_ID_END: usize = 12; // open_flags
-const RAW_TP_END: usize = 12; // raw_tracepoint.prog_fd
+const RAW_TP_END: usize = 24; // raw_tracepoint.cookie
 const BTF_LOAD_END: usize = 28; // btf_log_level
 const BTF_FD_BY_ID_END: usize = 4; // btf_id
-const LINK_CREATE_END: usize = 20; // link_create.target_btf_id
+const LINK_CREATE_END: usize = 64; // link_create.uprobe_multi.path_fd
 const LINK_UPDATE_END: usize = 16; // link_update.old_prog_fd
 const LINK_FD_BY_ID_END: usize = 4; // link_id
 const LINK_DETACH_END: usize = 4; // link_detach.link_fd
@@ -1096,7 +1096,7 @@ fn raw_tracepoint_open(attr: &Attr) -> Result<i64, Errno> {
         return Err(abi::EINVAL);
     }
     let prog = prog_from_fd(attr.i32(8), Some(ctx::BPF_PROG_TYPE_LSM))?;
-    let link = lsm::attach_file_open(prog);
+    let link = lsm::attach_file_open_with_cookie(prog, attr.u64(16));
     link_fd_install(link)
 }
 
@@ -1106,10 +1106,10 @@ fn link_create(attr: &Attr) -> Result<i64, Errno> {
     let target_fd = attr.u32(4);
     let attach_type = attr.u32(8);
     let flags = attr.u32(12);
-    if target_fd != 0 || flags != 0 || (attach_type != 0 && attach_type != ctx::BPF_LSM_MAC) {
+    if target_fd != 0 || attr.u32(16) != 0 || flags != 0 || attach_type != ctx::BPF_LSM_MAC {
         return Err(abi::EINVAL);
     }
-    let link = lsm::attach_file_open(prog);
+    let link = lsm::attach_file_open_with_cookie(prog, attr.u64(24));
     link_fd_install(link)
 }
 
@@ -1120,14 +1120,19 @@ fn link_update(attr: &Attr) -> Result<i64, Errno> {
         return Err(abi::EINVAL);
     }
     let link = link_from_fd(attr.i32(0))?;
-    let new_prog = prog_from_fd(attr.i32(4), Some(ctx::BPF_PROG_TYPE_LSM))?;
+    let new_prog = prog_from_fd(attr.i32(4), None)?;
     let old_prog = if flags & cgroup::BPF_F_REPLACE != 0 {
-        Some(prog_from_fd(attr.i32(12), Some(ctx::BPF_PROG_TYPE_LSM))?)
+        Some(prog_from_fd(attr.i32(12), None)?)
     } else if attr.u32(12) != 0 {
         return Err(abi::EINVAL);
     } else {
         None
     };
+    // Linux bpf_tracing_link_lops has neither update_prog nor detach.
+    // Validate descriptors first, like link_update in kernel/bpf/syscall.c.
+    if link.link_type == lsm::BPF_LINK_TYPE_TRACING {
+        return Err(abi::EINVAL);
+    }
     link.update(new_prog, old_prog.as_ref())?;
     Ok(0)
 }
@@ -1135,6 +1140,9 @@ fn link_update(attr: &Attr) -> Result<i64, Errno> {
 fn link_detach(attr: &Attr) -> Result<i64, Errno> {
     attr.check(LINK_DETACH_END)?;
     let link = link_from_fd(attr.i32(0))?;
+    if link.link_type == lsm::BPF_LINK_TYPE_TRACING {
+        return Err(abi::EOPNOTSUPP);
+    }
     link.detach()?;
     Ok(0)
 }
@@ -1215,6 +1223,7 @@ fn link_info(link: &lsm::BpfLink, pointer: u64, user_len: usize) -> Result<usize
     put32(&mut info, 16, link.attach_type);
     put32(&mut info, 20, link.target_obj_id);
     put32(&mut info, 24, link.target_btf_id);
+    put64(&mut info, 32, link.cookie);
     uaccess::write(pointer, &info[..len]).map_err(verr)?;
     Ok(len)
 }
