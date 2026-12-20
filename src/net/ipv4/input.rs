@@ -85,6 +85,7 @@ pub fn receive(dev: &Arc<NetDevice>, mut skb: SkBuff) {
 
 /// `ip_local_deliver` / `ip_forward`: classify a complete datagram.
 pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
+    skb.protocol = super::super::ether::ETH_P_IP;
     let Some(header) = Ipv4Header::parse(skb.data()) else {
         IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
         return;

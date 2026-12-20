@@ -193,6 +193,7 @@ pub fn send_with_options(
             if !prepend_header(&mut skb, &header) {
                 return Err(VfsError::NoBuffers);
             }
+            skb.inet_egress(dev.ifindex(), super::super::ether::ETH_P_IP)?;
             return transmit(&dev, skb, destination, destination);
         }
         None => return Err(VfsError::NetworkUnreachable),
@@ -219,6 +220,7 @@ pub fn send_with_options(
             if !prepend_header(&mut skb, &header) {
                 return Err(VfsError::NoBuffers);
             }
+            skb.inet_egress(dev.ifindex(), super::super::ether::ETH_P_IP)?;
             input::deliver(&dev, skb);
             Ok(())
         }
@@ -241,6 +243,7 @@ pub fn send_with_options(
             if !prepend_header(&mut skb, &header) {
                 return Err(VfsError::NoBuffers);
             }
+            skb.inet_egress(dev.ifindex(), super::super::ether::ETH_P_IP)?;
             if dev.flags() & dev::IFF_LOOPBACK == 0
                 && dev.is_up()
                 && let Some(wire_copy) = skb.duplicate()
@@ -272,21 +275,6 @@ pub fn send_with_options(
             };
             let mtu = dev.mtu() as usize;
             let id = next_id();
-            if payload.len() + hlen > mtu {
-                if template.dont_fragment {
-                    return Err(VfsError::MessageTooLong);
-                }
-                return super::fragment::send(
-                    &dev,
-                    src,
-                    destination,
-                    next_hop,
-                    &template,
-                    id,
-                    payload,
-                    mtu,
-                );
-            }
             let Some(header) = build_header_with_options(
                 &template,
                 options,
@@ -302,6 +290,24 @@ pub fn send_with_options(
             if !prepend_header(&mut skb, &header) {
                 return Err(VfsError::NoBuffers);
             }
+            skb.inet_egress(dev.ifindex(), super::super::ether::ETH_P_IP)?;
+            if skb.len() > mtu {
+                if template.dont_fragment {
+                    return Err(VfsError::MessageTooLong);
+                }
+                // The fragmenter consumes transport data only.
+                skb.pull(header.len()).ok_or(VfsError::InvalidArgument)?;
+                return super::fragment::send(
+                    &dev,
+                    src,
+                    destination,
+                    next_hop,
+                    &template,
+                    id,
+                    skb,
+                    mtu,
+                );
+            }
             transmit(&dev, skb, destination, next_hop)
         }
     }
@@ -309,7 +315,11 @@ pub fn send_with_options(
 
 /// Transmit a complete user-supplied IPv4 datagram (`raw_send_hdrinc` in
 /// `net/ipv4/raw.c`, used when `IP_HDRINCL` or `IPPROTO_RAW` is active).
-pub fn send_hdrincl(destination: Ipv4Addr, packet: &[u8]) -> Result<(), VfsError> {
+pub fn send_hdrincl(
+    destination: Ipv4Addr,
+    packet: &[u8],
+    tx: &super::super::skb::SocketTx,
+) -> Result<(), VfsError> {
     if packet.len() < IPV4_HLEN {
         return Err(VfsError::InvalidArgument);
     }
@@ -343,6 +353,8 @@ pub fn send_hdrincl(destination: Ipv4Addr, packet: &[u8]) -> Result<(), VfsError
     let sum = ip::checksum(0, &bytes[..hlen]);
     bytes[10..12].copy_from_slice(&sum.to_be_bytes());
     skb.mark_network_header();
+    skb.set_socket(tx);
+    skb.inet_egress(dev.ifindex(), super::super::ether::ETH_P_IP)?;
     match route.kind {
         RTN_LOCAL => {
             input::deliver(&dev, skb);

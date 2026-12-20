@@ -13,7 +13,29 @@
 //! them off on receive without copying. Scatter/gather fragments are not used;
 //! drivers that need them map the linear area.
 
-use alloc::vec::Vec;
+use crate::{
+    bpf::cgroup as bpf,
+    vfs::{VfsError, cgroup::CgroupNode},
+};
+use alloc::{sync::Arc, vec::Vec};
+
+/// Socket identity at transmit time, including for deferred TCP sends.
+#[derive(Clone)]
+pub struct SocketTx {
+    pub cgroup: Arc<CgroupNode>,
+    pub mark: u32,
+    pub priority: u32,
+}
+
+impl SocketTx {
+    pub fn current() -> Self {
+        Self {
+            cgroup: crate::vfs::cgroup::current_cgroup(),
+            mark: 0,
+            priority: 0,
+        }
+    }
+}
 
 /// Largest buffer a single skb may own. Matches the 64 KiB IPv4 datagram limit
 /// plus link-layer headroom.
@@ -25,13 +47,14 @@ pub const DEFAULT_HEADROOM: usize = 128;
 
 /// `skb->pkt_type`, the classification `eth_type_trans` produces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum PacketType {
     Host,
     Broadcast,
     Multicast,
     OtherHost,
     Outgoing,
-    Loopback,
+    Loopback = 5,
 }
 
 /// `skb->ip_summed`.
@@ -60,6 +83,7 @@ pub struct SkBuff {
     pub mark: u32,
     pub priority: u32,
     pub timestamp_us: u64,
+    sk_cgroup: Option<Arc<CgroupNode>>,
     /// Offset of the network header relative to the start of the data area at
     /// the time `mark_network_header` was called.
     network_offset: Option<usize>,
@@ -101,9 +125,54 @@ impl SkBuff {
             mark: 0,
             priority: 0,
             timestamp_us: 0,
+            sk_cgroup: None,
             network_offset: None,
             transport_offset: None,
         }
+    }
+
+    pub fn set_socket(&mut self, tx: &SocketTx) {
+        self.sk_cgroup = Some(tx.cgroup.clone());
+        self.mark = tx.mark;
+        self.priority = tx.priority;
+    }
+
+    fn packet<'a>(&self, data: &'a [u8], ifindex: u32, ingress: bool) -> bpf::Packet<'a> {
+        bpf::Packet {
+            data,
+            ethertype: self.protocol,
+            pkt_type: self.pkt_type as u32,
+            mark: self.mark,
+            priority: self.priority,
+            ifindex,
+            ingress_ifindex: if ingress { ifindex } else { 0 },
+        }
+    }
+
+    /// Run once on the complete IP datagram, before local delivery,
+    /// duplication or fragmentation. Kernel-generated traffic has no sk.
+    pub fn inet_egress(&mut self, ifindex: u32, ethertype: u16) -> Result<(), VfsError> {
+        self.protocol = ethertype;
+        if bpf::skb_hooks_enabled(false)
+            && let Some(cg) = &self.sk_cgroup
+        {
+            bpf::inet_egress(cg, &self.packet(self.data(), ifindex, false)).map_err(|e| {
+                if e == crate::vfs::abi::ENOBUFS {
+                    VfsError::NoBuffers
+                } else {
+                    VfsError::NotPermitted
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Filter for the receiving socket, not the sender or the current task.
+    pub fn inet_ingress(&self, ifindex: u32, cg: &Arc<CgroupNode>) -> bool {
+        !bpf::skb_hooks_enabled(true)
+            || self.network_slice().is_some_and(|data| {
+                bpf::inet_ingress(cg, &self.packet(data, ifindex, true)).is_ok()
+            })
     }
 
     pub fn len(&self) -> usize {
@@ -226,6 +295,7 @@ impl SkBuff {
         copy.csum_start = self.csum_start;
         copy.csum_offset = self.csum_offset;
         copy.ifindex = self.ifindex;
+        copy.sk_cgroup = self.sk_cgroup.clone();
         copy.mark = self.mark;
         copy.priority = self.priority;
         copy.timestamp_us = self.timestamp_us;

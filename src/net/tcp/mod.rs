@@ -610,8 +610,7 @@ struct State {
     rcvtimeo_us: u64,
     sndtimeo_us: u64,
     bound_ifindex: u32,
-    mark: u32,
-    priority: u32,
+    tx: super::skb::SocketTx,
     timestamp: TimestampOpt,
     ip_opts: Ip4SockOpts,
     time_wait_deadline_us: u64,
@@ -619,6 +618,7 @@ struct State {
 }
 
 struct TxCtx {
+    owner: Option<super::skb::SocketTx>,
     local: Endpoint,
     remote: Endpoint,
     template: TxTemplate,
@@ -630,6 +630,7 @@ struct TxCtx {
 impl TxCtx {
     fn plain(local: Endpoint, remote: Endpoint) -> Self {
         Self {
+            owner: None,
             local,
             remote,
             template: TxTemplate {
@@ -653,6 +654,7 @@ impl State {
             self.hop_limit as u8
         };
         TxCtx {
+            owner: Some(self.tx.clone()),
             local: self.local,
             remote,
             template: TxTemplate {
@@ -1274,7 +1276,7 @@ fn linux_tcp_state(status: Status) -> u8 {
 }
 
 impl TcpSocket {
-    fn create_with_domain(domain: u64, nonblock: bool) -> Arc<Self> {
+    fn create_with_domain(domain: u64, nonblock: bool, tx: super::skb::SocketTx) -> Arc<Self> {
         let mss = if domain == AF_INET6 {
             DEFAULT_MSS_V6
         } else {
@@ -1363,8 +1365,7 @@ impl TcpSocket {
                 rcvtimeo_us: 0,
                 sndtimeo_us: 0,
                 bound_ifindex: 0,
-                mark: 0,
-                priority: 0,
+                tx,
                 timestamp: TimestampOpt::Off,
                 ip_opts: Ip4SockOpts::default(),
                 time_wait_deadline_us: 0,
@@ -1379,11 +1380,11 @@ impl TcpSocket {
     }
 
     pub fn create(nonblock: bool) -> Arc<Self> {
-        Self::create_with_domain(AF_INET, nonblock)
+        Self::create_with_domain(AF_INET, nonblock, super::skb::SocketTx::current())
     }
 
     pub fn create_v6(nonblock: bool) -> Arc<Self> {
-        Self::create_with_domain(AF_INET6, nonblock)
+        Self::create_with_domain(AF_INET6, nonblock, super::skb::SocketTx::current())
     }
 
     pub fn ino(&self) -> u64 {
@@ -2004,11 +2005,11 @@ impl TcpSocket {
                     if !privileged() {
                         return Err(VfsError::NotPermitted);
                     }
-                    self.state.lock().mark = u32_val()?;
+                    self.state.lock().tx.mark = u32_val()?;
                     Ok(())
                 }
                 SO_PRIORITY => {
-                    self.state.lock().priority = u32_val()?;
+                    self.state.lock().tx.priority = u32_val()?;
                     Ok(())
                 }
                 13 => {
@@ -2105,8 +2106,8 @@ impl TcpSocket {
                     SO_KEEPALIVE => int(u32::from(state.keepalive)),
                     SO_BROADCAST => int(u32::from(state.broadcast)),
                     SO_DONTROUTE => int(u32::from(state.dontroute)),
-                    SO_MARK => int(state.mark),
-                    SO_PRIORITY => int(state.priority),
+                    SO_MARK => int(state.tx.mark),
+                    SO_PRIORITY => int(state.tx.priority),
                     SO_TIMESTAMP_OLD | SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_OLD
                     | SO_TIMESTAMPNS_NEW => int(state.timestamp.get(name)),
                     SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW => Ok(encode_timeval_us(state.rcvtimeo_us)),
@@ -2369,6 +2370,9 @@ fn transmit_segment(
     }
     let length = header_len + payload.len();
     let mut skb = SkBuff::alloc(super::skb::DEFAULT_HEADROOM, length).ok_or(VfsError::NoBuffers)?;
+    if let Some(tx) = &ctx.owner {
+        skb.set_socket(tx);
+    }
     let segment = skb.put(length).ok_or(VfsError::NoBuffers)?;
     segment[0..2].copy_from_slice(&local.port.to_be_bytes());
     segment[2..4].copy_from_slice(&remote.port.to_be_bytes());
@@ -2816,7 +2820,7 @@ fn reset_connection(state: &mut State, error: i32) {
 }
 
 /// `tcp_v4_rcv`.
-pub fn receive(dev: &Arc<NetDevice>, meta: &IpMeta, mut skb: SkBuff) {
+pub fn receive(dev: &Arc<NetDevice>, meta: &IpMeta, skb: SkBuff) {
     let Some(header) = TcpHeader::parse(skb.data()) else {
         return;
     };
@@ -2832,19 +2836,17 @@ pub fn receive(dev: &Arc<NetDevice>, meta: &IpMeta, mut skb: SkBuff) {
             return;
         }
     }
-    let payload = skb.data()[header.header_len..].to_vec();
-    skb.trim(header.header_len);
     deliver_segment(
         dev,
         IpAddr::V4(meta.source),
         IpAddr::V4(meta.destination),
         &header,
-        &payload,
+        &skb,
     );
 }
 
 /// `tcp_v6_rcv`: IPv6 TCP receive entry point called from `ipv6::input`.
-pub fn input_v6(dev: &Arc<NetDevice>, mut skb: SkBuff, src: Ipv6Addr, dst: Ipv6Addr) {
+pub fn input_v6(dev: &Arc<NetDevice>, skb: SkBuff, src: Ipv6Addr, dst: Ipv6Addr) {
     let Some(header) = TcpHeader::parse(skb.data()) else {
         return;
     };
@@ -2853,9 +2855,7 @@ pub fn input_v6(dev: &Arc<NetDevice>, mut skb: SkBuff, src: Ipv6Addr, dst: Ipv6A
     if ip::checksum(seed, skb.data()) != 0 {
         return;
     }
-    let payload = skb.data()[header.header_len..].to_vec();
-    skb.trim(header.header_len);
-    deliver_segment(dev, IpAddr::V6(src), IpAddr::V6(dst), &header, &payload);
+    deliver_segment(dev, IpAddr::V6(src), IpAddr::V6(dst), &header, &skb);
 }
 
 fn deliver_segment(
@@ -2863,8 +2863,16 @@ fn deliver_segment(
     src: IpAddr,
     dst: IpAddr,
     header: &TcpHeader,
-    payload: &[u8],
+    skb: &SkBuff,
 ) {
+    let payload = &skb.data()[header.header_len..];
+    let allowed = |socket: &TcpSocket| {
+        if !crate::bpf::cgroup::skb_hooks_enabled(true) {
+            return true;
+        }
+        let cg = socket.state.lock().tx.cgroup.clone();
+        skb.inet_ingress(dev.ifindex(), &cg)
+    };
     let remote = Endpoint {
         address: src,
         port: header.source_port,
@@ -2877,15 +2885,19 @@ fn deliver_segment(
             && !header.has(ACK)
             && let Some(listener) = find_listener(dst, header.destination_port)
         {
-            accept_syn(&listener, dst, remote, header, payload);
+            if allowed(&listener) {
+                accept_syn(&listener, dst, remote, header, payload);
+            }
             return;
         }
         send_reset(dst, remote, header, payload.len());
         return;
     };
+    if !allowed(&socket) {
+        return;
+    }
     on_segment(&socket, dst, remote, header, payload);
     socket.notify();
-    let _ = dev;
 }
 
 fn send_reset(local: IpAddr, remote: Endpoint, source: &TcpHeader, payload_len: usize) {
@@ -2932,6 +2944,7 @@ fn accept_syn(
         inherited_alg,
         inherited_rcvbuf,
         listener_domain,
+        inherited_tx,
     ) = {
         let state = listener.state.lock();
         (
@@ -2949,6 +2962,7 @@ fn accept_syn(
             state.cong_alg,
             state.rcvbuf,
             listener.domain,
+            state.tx.clone(),
         )
     };
     {
@@ -2958,7 +2972,7 @@ fn accept_syn(
         }
         parent_state.syn_pending += 1;
     }
-    let child = TcpSocket::create_with_domain(listener_domain, true);
+    let child = TcpSocket::create_with_domain(listener_domain, true, inherited_tx);
     let parsed = parse_options(&header.options);
     let max_mss = match remote.address {
         IpAddr::V4(_) => MAX_MSS_V4,

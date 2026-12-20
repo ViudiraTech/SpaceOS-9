@@ -119,6 +119,7 @@ pub fn send_on_device(
     if !prepend_header(&mut payload, &header) {
         return Err(VfsError::NoBuffers);
     }
+    payload.inet_egress(dev.ifindex(), super::super::ether::ETH_P_IPV6)?;
     if addr::is_local(destination) || dev.dev_type == dev::ARPHRD_LOOPBACK {
         input::deliver(dev, payload);
         return Ok(());
@@ -163,6 +164,7 @@ pub fn send(
             if !prepend_header(&mut skb, &header) {
                 return Err(VfsError::NoBuffers);
             }
+            skb.inet_egress(dev.ifindex(), super::super::ether::ETH_P_IPV6)?;
             input::deliver(&dev, skb);
             Ok(())
         }
@@ -181,8 +183,18 @@ pub fn send(
                 _ => destination,
             };
             let mtu = dev.mtu() as usize;
-            if payload.len() + IPV6_HLEN > mtu {
+            let Some(header) = build_header(&template, source, destination, payload.len()) else {
+                return Err(VfsError::MessageTooLong);
+            };
+            let mut skb = payload;
+            if !prepend_header(&mut skb, &header) {
+                return Err(VfsError::NoBuffers);
+            }
+            skb.inet_egress(dev.ifindex(), super::super::ether::ETH_P_IPV6)?;
+            if skb.len() > mtu {
                 let id = next_frag_id();
+                // The fragmenter consumes transport data only.
+                skb.pull(header.len()).ok_or(VfsError::InvalidArgument)?;
                 return super::fragment::send(
                     &dev,
                     source,
@@ -190,16 +202,9 @@ pub fn send(
                     next_hop,
                     &template,
                     id,
-                    payload,
+                    skb,
                     mtu,
                 );
-            }
-            let Some(header) = build_header(&template, source, destination, payload.len()) else {
-                return Err(VfsError::MessageTooLong);
-            };
-            let mut skb = payload;
-            if !prepend_header(&mut skb, &header) {
-                return Err(VfsError::NoBuffers);
             }
             transmit(&dev, skb, destination, next_hop)
         }

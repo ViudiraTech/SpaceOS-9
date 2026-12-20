@@ -80,8 +80,7 @@ struct State {
     bound_ifindex: u32,
     rcvtimeo_us: u64,
     sndtimeo_us: u64,
-    mark: u32,
-    priority: u32,
+    tx: super::skb::SocketTx,
 }
 
 pub struct UdpSocket {
@@ -136,8 +135,7 @@ impl UdpSocket {
                 bound_ifindex: 0,
                 rcvtimeo_us: 0,
                 sndtimeo_us: 0,
-                mark: 0,
-                priority: 0,
+                tx: super::skb::SocketTx::current(),
             }),
             me: me.clone(),
             events: core::sync::atomic::AtomicU64::new(0),
@@ -268,7 +266,7 @@ impl UdpSocket {
             }
         }
         self.bind_ephemeral()?;
-        let (source, ttl, tos, dont_fragment, ip_options, local_port) = {
+        let (source, ttl, tos, dont_fragment, ip_options, local_port, tx) = {
             let state = self.state.lock();
             (
                 (!state.local_address.is_unspecified()).then_some(state.local_address),
@@ -277,6 +275,7 @@ impl UdpSocket {
                 state.ip_opts.dont_fragment(),
                 state.ip_opts.ip_options.clone(),
                 state.local_port,
+                state.tx.clone(),
             )
         };
         send_with_options(
@@ -289,6 +288,7 @@ impl UdpSocket {
             dont_fragment,
             &ip_options,
             payload,
+            Some(&tx),
         )?;
         OUT_DATAGRAMS.fetch_add(1, Ordering::Relaxed);
         Ok(payload.len())
@@ -487,11 +487,11 @@ impl UdpSocket {
                         if !privileged() {
                             return Err(VfsError::NotPermitted);
                         }
-                        self.state.lock().mark = u32_val()?;
+                        self.state.lock().tx.mark = u32_val()?;
                         Ok(())
                     }
                     SO_PRIORITY => {
-                        self.state.lock().priority = u32_val()?;
+                        self.state.lock().tx.priority = u32_val()?;
                         Ok(())
                     }
                     _ => Err(VfsError::NoProtocolOption),
@@ -523,8 +523,8 @@ impl UdpSocket {
                     SO_BROADCAST => int(u32::from(state.broadcast)),
                     SO_DONTROUTE => int(u32::from(state.dontroute)),
                     SO_KEEPALIVE => int(u32::from(state.keepalive)),
-                    SO_MARK => int(state.mark),
-                    SO_PRIORITY => int(state.priority),
+                    SO_MARK => int(state.tx.mark),
+                    SO_PRIORITY => int(state.tx.priority),
                     SO_TIMESTAMP_OLD | SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_OLD
                     | SO_TIMESTAMPNS_NEW => int(state.timestamp.get(name)),
                     SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW => Ok(encode_timeval_us(state.rcvtimeo_us)),
@@ -643,6 +643,7 @@ pub fn send(
         false,
         &[],
         payload,
+        None,
     )
 }
 
@@ -656,6 +657,7 @@ fn send_with_options(
     dont_fragment: bool,
     ip_options: &[u8],
     payload: &[u8],
+    tx: Option<&super::skb::SocketTx>,
 ) -> Result<(), VfsError> {
     let source = source.unwrap_or_else(|| {
         super::fib::lookup(super::ip::IpAddr::V4(destination))
@@ -688,6 +690,9 @@ fn send_with_options(
         protocol: ip::IPPROTO_UDP,
         dont_fragment,
     };
+    if let Some(tx) = tx {
+        skb.set_socket(tx);
+    }
     output::send_with_options(Some(source), destination, template, ip_options, skb)
 }
 
@@ -737,6 +742,12 @@ pub fn receive(dev: &Arc<NetDevice>, meta: &IpMeta, mut skb: SkBuff) {
         }
         if state.connected && (state.peer_port != source_port || state.peer_address != meta.source)
         {
+            return;
+        }
+    }
+    if crate::bpf::cgroup::skb_hooks_enabled(true) {
+        let cg = socket.state.lock().tx.cgroup.clone();
+        if !skb.inet_ingress(dev.ifindex(), &cg) {
             return;
         }
     }

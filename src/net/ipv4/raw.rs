@@ -68,6 +68,7 @@ struct State {
 }
 
 struct RawInner {
+    cgroup: Arc<vfs::cgroup::CgroupNode>,
     /// Bumped by `notify` when a packet is queued.
     events: AtomicU64,
     wait: crate::sched::WaitQueue,
@@ -141,6 +142,7 @@ impl RawSocket {
             ip_opts.hdrincl = true;
         }
         let inner = Arc::new(RawInner {
+            cgroup: vfs::cgroup::current_cgroup(),
             events: AtomicU64::new(0),
             wait: crate::sched::WaitQueue::new(),
             ino: vfs::tree::ino(),
@@ -321,7 +323,7 @@ impl RawSocket {
         if data.len() > super::super::skb::MAX_SKB {
             return Err(VfsError::MessageTooLong);
         }
-        let (tos, ttl, dont_fragment, hdrincl, ip_options, broadcast) = {
+        let (tos, ttl, dont_fragment, hdrincl, ip_options, broadcast, tx) = {
             let state = self.inner.state.lock();
             (
                 state.ip_opts.tos,
@@ -330,13 +332,18 @@ impl RawSocket {
                 state.ip_opts.hdrincl,
                 state.ip_opts.ip_options.clone(),
                 state.broadcast,
+                super::super::skb::SocketTx {
+                    cgroup: self.inner.cgroup.clone(),
+                    mark: state.mark,
+                    priority: state.priority,
+                },
             )
         };
         if address.is_broadcast() && !broadcast && !privileged() {
             return Err(VfsError::PermissionDenied);
         }
         if !self.inner.is_ping && (hdrincl || self.inner.protocol == ip::IPPROTO_RAW) {
-            output::send_hdrincl(address, data)?;
+            output::send_hdrincl(address, data, &tx)?;
             return Ok(data.len());
         }
         let mut skb = SkBuff::alloc(super::super::skb::DEFAULT_HEADROOM, data.len())
@@ -357,6 +364,7 @@ impl RawSocket {
             protocol: self.inner.protocol,
             dont_fragment,
         };
+        skb.set_socket(&tx);
         output::send_with_options(
             source.filter(|address| !address.is_unspecified()),
             address,
@@ -760,7 +768,7 @@ pub fn deliver(dev: &Arc<NetDevice>, meta: &IpMeta, full: &SkBuff) {
             ip_options,
             timestamp_us: 0,
         };
-        if inner.is_ping {
+        let bytes = if inner.is_ping {
             let Some(icmp_payload) = packet.get(meta.header_len..) else {
                 continue;
             };
@@ -772,7 +780,7 @@ pub fn deliver(dev: &Arc<NetDevice>, meta: &IpMeta, full: &SkBuff) {
             if want_id == 0 || pkt_id != want_id {
                 continue;
             }
-            socket.enqueue(icmp_payload.to_vec(), rx_meta);
+            icmp_payload
         } else {
             if inner.protocol == ip::IPPROTO_ICMP
                 && let Some(icmp_hdr) = packet.get(meta.header_len..)
@@ -784,8 +792,12 @@ pub fn deliver(dev: &Arc<NetDevice>, meta: &IpMeta, full: &SkBuff) {
                     continue;
                 }
             }
-            socket.enqueue(packet.to_vec(), rx_meta);
+            packet
+        };
+        if !full.inet_ingress(dev.ifindex(), &inner.cgroup) {
+            continue;
         }
+        socket.enqueue(bytes.to_vec(), rx_meta);
         DELIVERED.fetch_add(1, Ordering::Relaxed);
     }
 }

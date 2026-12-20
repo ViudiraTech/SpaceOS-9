@@ -114,6 +114,7 @@ pub fn receive(dev: &Arc<NetDevice>, mut skb: SkBuff) {
 
 /// `ip6_input`: classify and deliver an unfragmented or reassembled IPv6 packet.
 pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
+    skb.protocol = super::super::ether::ETH_P_IPV6;
     let Some(header) = Ipv6Header::parse(skb.data()) else {
         IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
         return;

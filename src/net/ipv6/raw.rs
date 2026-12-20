@@ -115,6 +115,7 @@ struct State {
 }
 
 struct Raw6Inner {
+    cgroup: Arc<vfs::cgroup::CgroupNode>,
     /// Bumped by `notify` when a packet is queued.
     events: AtomicU64,
     wait: crate::sched::WaitQueue,
@@ -185,6 +186,7 @@ impl Raw6Socket {
 
     fn new_inner(protocol: u8, is_ping: bool, nonblock: bool) -> Result<Arc<Self>, VfsError> {
         let inner = Arc::new(Raw6Inner {
+            cgroup: vfs::cgroup::current_cgroup(),
             events: AtomicU64::new(0),
             wait: crate::sched::WaitQueue::new(),
             ino: vfs::tree::ino(),
@@ -382,7 +384,15 @@ impl Raw6Socket {
             let sum = ip::checksum(seed, payload);
             payload[2..4].copy_from_slice(&sum.to_be_bytes());
         }
-        let tclass = self.inner.state.lock().tclass;
+        let tclass = {
+            let state = self.inner.state.lock();
+            skb.set_socket(&super::super::skb::SocketTx {
+                cgroup: self.inner.cgroup.clone(),
+                mark: state.mark,
+                priority: state.priority,
+            });
+            state.tclass
+        };
         let template = Tx6Template {
             traffic_class: tclass,
             flow_label: 0,
@@ -1044,6 +1054,9 @@ pub fn deliver(dev: &Arc<NetDevice>, meta: &Ip6Meta, skb: &SkBuff) {
             if (filter[(icmp_type >> 5) as usize] & (1u32 << (icmp_type & 31))) != 0 {
                 continue;
             }
+        }
+        if !skb.inet_ingress(dev.ifindex(), &inner.cgroup) {
+            continue;
         }
         let mut state = inner.state.lock();
         if state.rmem + payload.len() + OVERHEAD <= state.rcvbuf {
