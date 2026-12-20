@@ -398,6 +398,23 @@ fn take_narrowest(queue: &mut Vec<Signal>, blocked: u64) -> Option<Signal> {
     best.map(|index| queue.remove(index))
 }
 
+pub fn remove_timer_signals(tgid: u64, timer_id: i32) {
+    let tid_bits = timer_id as u32;
+    let tasks = sched::tasks_in_group(tgid);
+    if let Some(first) = tasks.first() {
+        first
+            .signals()
+            .shared_pending()
+            .retain(|sig| !(sig.code == SI_TIMER && sig.pid == tid_bits));
+    }
+    for task in tasks {
+        task.thread_signals()
+            .lock()
+            .pending
+            .retain(|sig| !(sig.code == SI_TIMER && sig.pid == tid_bits));
+    }
+}
+
 pub fn send_to_thread(task: &sched::TaskRef, signal: Signal) {
     if signal.number == 0 || signal.number as u64 > SIGRTMAX as u64 {
         return;

@@ -8,7 +8,10 @@
  *
  */
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::{
@@ -22,9 +25,15 @@ use crate::{
 
 const CLOCK_REALTIME: u32 = 0;
 const CLOCK_MONOTONIC: u32 = 1;
+const CLOCK_PROCESS_CPUTIME_ID: u32 = 2;
+const CLOCK_THREAD_CPUTIME_ID: u32 = 3;
+const CLOCK_MONOTONIC_RAW: u32 = 4;
+const CLOCK_REALTIME_COARSE: u32 = 5;
+const CLOCK_MONOTONIC_COARSE: u32 = 6;
 const CLOCK_BOOTTIME: u32 = 7;
 const CLOCK_REALTIME_ALARM: u32 = 8;
 const CLOCK_BOOTTIME_ALARM: u32 = 9;
+const CLOCK_TAI: u32 = 11;
 
 const SIGEV_SIGNAL: i32 = 0;
 const SIGEV_NONE: i32 = 1;
@@ -43,6 +52,7 @@ enum Notify {
 #[derive(Clone)]
 struct PosixTimer {
     clock: u32,
+    thread_ltid: u64,
     notify: Notify,
     interval_ns: u64,
     /// Expiry timestamp in `clock`'s nanosecond domain; `0` means disarmed.
@@ -52,6 +62,7 @@ struct PosixTimer {
 
 static TIMERS: SpinLock<BTreeMap<(u64, i32), PosixTimer>> = SpinLock::new(BTreeMap::new());
 static NEXT_TIMER_ID: SpinLock<BTreeMap<u64, i32>> = SpinLock::new(BTreeMap::new());
+static FREE_TIMER_IDS: SpinLock<BTreeMap<u64, BTreeSet<i32>>> = SpinLock::new(BTreeMap::new());
 static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static WAIT: sched::WaitQueueHead = sched::WaitQueueHead::new();
@@ -66,32 +77,91 @@ fn supported_clock(clock: i32) -> Result<u32, i64> {
         return Err(-abi::EINVAL);
     }
     match clock as u32 {
-        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME => Ok(clock as u32),
+        CLOCK_REALTIME
+        | CLOCK_MONOTONIC
+        | CLOCK_PROCESS_CPUTIME_ID
+        | CLOCK_THREAD_CPUTIME_ID
+        | CLOCK_BOOTTIME
+        | CLOCK_TAI => Ok(clock as u32),
         CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM => {
             if !sched::cap::current_capable(sched::cap::CAP_WAKE_ALARM) {
                 return Err(-abi::EPERM);
             }
             Ok(clock as u32)
         }
+        CLOCK_MONOTONIC_RAW | CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => {
+            Err(-abi::EOPNOTSUPP)
+        }
         _ => Err(-abi::EINVAL),
     }
 }
 
-fn clock_now_ns(clock: u32) -> u64 {
+pub(crate) fn process_cputime_ns(tgid: u64) -> u64 {
+    sched::tasks_in_group(tgid)
+        .into_iter()
+        .fold(0u64, |acc, task| {
+            acc.saturating_add(task.stats().runtime_ns)
+        })
+}
+
+fn timer_clock_now_ns(tgid: u64, thread_ltid: u64, clock: u32) -> u64 {
     match clock {
-        CLOCK_REALTIME | CLOCK_REALTIME_ALARM => time::realtime_micros().saturating_mul(1000),
+        CLOCK_REALTIME | CLOCK_REALTIME_ALARM => time::realtime_nanos(),
+        CLOCK_TAI => time::tai_nanos(),
+        CLOCK_PROCESS_CPUTIME_ID => process_cputime_ns(tgid),
+        CLOCK_THREAD_CPUTIME_ID => {
+            sched::find_by_ltid(thread_ltid).map_or(0, |t| t.stats().runtime_ns)
+        }
         _ => time::uptime_nanos(),
     }
 }
 
-fn expiry_to_uptime_us(clock: u32, expiry_ns: u64) -> u64 {
+fn expiry_to_uptime_us(tgid: u64, thread_ltid: u64, clock: u32, expiry_ns: u64) -> u64 {
     let now_up_ns = time::uptime_nanos();
-    let now_clk_ns = clock_now_ns(clock);
+    let now_clk_ns = timer_clock_now_ns(tgid, thread_ltid, clock);
     if expiry_ns <= now_clk_ns {
         return now_up_ns / 1000;
     }
-    let delta_ns = expiry_ns - now_clk_ns;
+    let mut delta_ns = expiry_ns - now_clk_ns;
+    // CPU-time clocks advance at variable rates (0 when idle, >1x with multiple threads).
+    if matches!(clock, CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID) {
+        delta_ns = delta_ns.min(10_000_000);
+    }
     now_up_ns.saturating_add(delta_ns).div_ceil(1000)
+}
+
+fn alloc_timer_id(tgid: u64) -> Result<i32, i64> {
+    if let Some(reused) = FREE_TIMER_IDS
+        .lock()
+        .get_mut(&tgid)
+        .and_then(BTreeSet::pop_first)
+    {
+        return Ok(reused);
+    }
+    let mut next_map = NEXT_TIMER_ID.lock();
+    let entry = next_map.entry(tgid).or_insert(0);
+    let timers = TIMERS.lock();
+    let start = *entry;
+    let mut candidate = start;
+    loop {
+        let next = if candidate == i32::MAX - 1 {
+            0
+        } else {
+            candidate + 1
+        };
+        if !timers.contains_key(&(tgid, candidate)) {
+            *entry = next;
+            return Ok(candidate);
+        }
+        candidate = next;
+        if candidate == start {
+            return Err(-abi::EAGAIN);
+        }
+    }
+}
+
+fn free_timer_id(tgid: u64, id: i32) {
+    FREE_TIMER_IDS.lock().entry(tgid).or_default().insert(id);
 }
 
 fn start_thread() {
@@ -110,7 +180,7 @@ fn start_thread() {
                     if timer.expiry_ns == 0 {
                         continue;
                     }
-                    let now_ns = clock_now_ns(timer.clock);
+                    let now_ns = timer_clock_now_ns(tgid, timer.thread_ltid, timer.clock);
                     if timer.expiry_ns <= now_ns {
                         let overrun = if timer.interval_ns == 0 {
                             timer.expiry_ns = 0;
@@ -126,7 +196,12 @@ fn start_thread() {
                         fired.push((tgid, id, timer.notify, overrun));
                     }
                     if timer.expiry_ns != 0 {
-                        let due_us = expiry_to_uptime_us(timer.clock, timer.expiry_ns);
+                        let due_us = expiry_to_uptime_us(
+                            tgid,
+                            timer.thread_ltid,
+                            timer.clock,
+                            timer.expiry_ns,
+                        );
                         earliest = Some(earliest.map_or(due_us, |cur| cur.min(due_us)));
                     }
                 }
@@ -180,11 +255,13 @@ fn read_itimerspec(ptr: u64) -> Result<(u64, u64), i64> {
     Ok((interval_ns, value_ns))
 }
 
-fn write_itimerspec(ptr: u64, timer: &PosixTimer) -> Result<(), i64> {
+fn write_itimerspec(ptr: u64, tgid: u64, timer: &PosixTimer) -> Result<(), i64> {
     let remain = if timer.expiry_ns == 0 {
         0
     } else {
-        timer.expiry_ns.saturating_sub(clock_now_ns(timer.clock))
+        timer
+            .expiry_ns
+            .saturating_sub(timer_clock_now_ns(tgid, timer.thread_ltid, timer.clock))
     };
     let raw = [
         timer.interval_ns / NSEC_PER_SEC,
@@ -203,6 +280,7 @@ pub fn cleanup_process(tgid: u64) {
         timers.len() != before
     };
     NEXT_TIMER_ID.lock().remove(&tgid);
+    FREE_TIMER_IDS.lock().remove(&tgid);
     if had_any {
         wake();
     }
@@ -216,22 +294,11 @@ pub fn timer_create(clock_id: i32, sevp: u64, timer_id_ptr: u64) -> i64 {
     let Some(task) = sched::current() else {
         return -abi::ESRCH;
     };
-    let tgid = task.stats().tgid;
-    let id = {
-        let mut next_map = NEXT_TIMER_ID.lock();
-        let entry = next_map.entry(tgid).or_insert(0);
-        let id = *entry;
-        if id == i32::MAX {
-            return -abi::EAGAIN;
-        }
-        *entry += 1;
-        id
-    };
-    let notify = if sevp == 0 {
-        Notify::Signal {
-            signo: signal::SIGALRM,
-            value: id as u64,
-        }
+    let stats = task.stats();
+    let tgid = stats.tgid;
+    let thread_ltid = stats.ltid;
+    let (sevp_value, sevp_signo, sevp_method, sevp_tid) = if sevp == 0 {
+        (0u64, signal::SIGALRM as i32, SIGEV_SIGNAL, 0i32)
     } else {
         let value: u64 = match uaccess::read_value(sevp) {
             Ok(v) => v,
@@ -245,50 +312,66 @@ pub fn timer_create(clock_id: i32, sevp: u64, timer_id_ptr: u64) -> i64 {
             Ok(v) => v,
             Err(e) => return e.to_errno(),
         };
-        match method {
-            SIGEV_NONE => Notify::None,
-            SIGEV_SIGNAL => {
-                if !(1..=64).contains(&signo) {
-                    return -abi::EINVAL;
-                }
-                Notify::Signal {
-                    signo: signo as u32,
-                    value,
-                }
+        let tid: i32 = if method == SIGEV_THREAD_ID {
+            match uaccess::read_value(sevp + 16) {
+                Ok(v) => v,
+                Err(e) => return e.to_errno(),
             }
-            SIGEV_THREAD_ID => {
-                if !(1..=64).contains(&signo) {
-                    return -abi::EINVAL;
-                }
-                let tid: i32 = match uaccess::read_value(sevp + 16) {
-                    Ok(v) => v,
-                    Err(e) => return e.to_errno(),
-                };
-                if tid <= 0 {
-                    return -abi::EINVAL;
-                }
-                let Some(target) = sched::find_by_ltid(tid as u64) else {
-                    return -abi::EINVAL;
-                };
-                if target.stats().tgid != tgid {
-                    return -abi::EINVAL;
-                }
-                Notify::Thread {
-                    tid: tid as u64,
-                    signo: signo as u32,
-                    value,
-                }
+        } else {
+            0
+        };
+        (value, signo, method, tid)
+    };
+    let notify = match sevp_method {
+        SIGEV_NONE => Notify::None,
+        SIGEV_SIGNAL => {
+            if !(1..=64).contains(&sevp_signo) {
+                return -abi::EINVAL;
             }
-            _ => return -abi::EINVAL,
+            Notify::Signal {
+                signo: sevp_signo as u32,
+                value: sevp_value,
+            }
         }
+        SIGEV_THREAD_ID => {
+            if !(1..=64).contains(&sevp_signo) || sevp_tid <= 0 {
+                return -abi::EINVAL;
+            }
+            let Some(target) = sched::find_by_ltid(sevp_tid as u64) else {
+                return -abi::EINVAL;
+            };
+            if target.stats().tgid != tgid {
+                return -abi::EINVAL;
+            }
+            Notify::Thread {
+                tid: sevp_tid as u64,
+                signo: sevp_signo as u32,
+                value: sevp_value,
+            }
+        }
+        _ => return -abi::EINVAL,
+    };
+    let id = match alloc_timer_id(tgid) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    let notify = if sevp == 0 {
+        Notify::Signal {
+            signo: signal::SIGALRM,
+            value: id as u64,
+        }
+    } else {
+        notify
     };
     if let Err(e) = uaccess::write_value(timer_id_ptr, &id) {
+        free_timer_id(tgid, id);
         return e.to_errno();
     }
     TIMERS.lock().insert(
         (tgid, id),
         PosixTimer {
             clock,
+            thread_ltid,
             notify,
             interval_ns: 0,
             expiry_ns: 0,
@@ -323,12 +406,13 @@ pub fn timer_settime(timer_id: i32, flags: u32, new_value: u64, old_value: u64) 
         } else if flags & TIMER_ABSTIME != 0 {
             timer.expiry_ns = value_ns;
         } else {
-            timer.expiry_ns = clock_now_ns(timer.clock).saturating_add(value_ns);
+            timer.expiry_ns =
+                timer_clock_now_ns(tgid, timer.thread_ltid, timer.clock).saturating_add(value_ns);
         }
         (old, value_ns != 0)
     };
     if let Some(old) = old_timer
-        && let Err(e) = write_itimerspec(old_value, &old)
+        && let Err(e) = write_itimerspec(old_value, tgid, &old)
     {
         return e;
     }
@@ -351,7 +435,7 @@ pub fn timer_gettime(timer_id: i32, curr_value: u64) -> i64 {
             None => return -abi::EINVAL,
         }
     };
-    match write_itimerspec(curr_value, &timer) {
+    match write_itimerspec(curr_value, tgid, &timer) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -376,6 +460,8 @@ pub fn timer_delete(timer_id: i32) -> i64 {
     if TIMERS.lock().remove(&(tgid, timer_id)).is_none() {
         return -abi::EINVAL;
     }
+    signal::remove_timer_signals(tgid, timer_id);
+    free_timer_id(tgid, timer_id);
     wake();
     0
 }

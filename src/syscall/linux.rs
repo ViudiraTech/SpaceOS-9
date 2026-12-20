@@ -55,7 +55,11 @@ pub fn clock_now(clock: u32) -> Result<u64, VfsError> {
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
             crate::time::uptime_nanos()
         }
-        CLOCK_PROCESS_CPUTIME | CLOCK_THREAD_CPUTIME => {
+        CLOCK_PROCESS_CPUTIME => {
+            let task = sched::current().ok_or(VfsError::InvalidArgument)?;
+            super::posix_timers::process_cputime_ns(task.stats().tgid)
+        }
+        CLOCK_THREAD_CPUTIME => {
             let task = sched::current().ok_or(VfsError::InvalidArgument)?;
             task.stats().runtime_ns
         }
