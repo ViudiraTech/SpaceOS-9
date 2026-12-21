@@ -1075,9 +1075,17 @@ fn run_deferred() -> bool {
     }
 }
 
+/// Held for a whole rx pass. Linux runs `net_rx_action` per CPU on that CPU's
+/// backlog, so a frame cannot be dequeued and still be in flight elsewhere.
+/// Here one backlog feeds the worker thread and `process_pending`, so a
+/// caller of `process_pending` must wait until the worker has delivered the
+/// frames it already dequeued.
+static RX_ACTION: Mutex<()> = Mutex::new(());
+
 /// One pass of the rx softirq (`net_rx_action`): NAPI polls first, then the
 /// non-NAPI backlog, bounded by `RX_BUDGET` frames.
 fn net_rx_action() -> bool {
+    let _pass = RX_ACTION.lock();
     let mut did = run_deferred();
     let mut budget = RX_BUDGET;
     loop {

@@ -278,13 +278,23 @@ fn migration() {
     let done = Arc::new(AtomicUsize::new(0));
     let moved = Arc::new(AtomicUsize::new(0));
     let origin = smp::current_cpu();
+    // Already halted CPUs pull only at their next periodic balance, so bound
+    // the test by time, not by a yield count that a fast host finishes first.
+    let deadline = time::uptime_micros() + 2_000_000;
     for _ in 0..24 {
         let (done, moved) = (done.clone(), moved.clone());
         super::spawn_placed(
             origin,
             move || {
-                for _ in 0..128 {
+                let mut yields = 0;
+                while yields < 128
+                    || (moved.load(Ordering::Relaxed) == 0 && time::uptime_micros() < deadline)
+                {
                     yield_now();
+                    yields += 1;
+                    if yields >= 128 && current().unwrap().lock().migrations > 0 {
+                        break;
+                    }
                 }
                 if current().unwrap().lock().migrations > 0 {
                     moved.fetch_add(1, Ordering::Relaxed);
