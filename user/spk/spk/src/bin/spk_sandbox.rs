@@ -20,6 +20,7 @@ const MS_NOEXEC: libc::c_ulong = 8;
 const MS_REC: libc::c_ulong = 16384;
 const MS_PRIVATE: libc::c_ulong = 1 << 18;
 const MS_BIND: libc::c_ulong = 4096;
+const MS_REMOUNT: libc::c_ulong = 32;
 const MNT_DETACH: libc::c_int = 2;
 
 const CLONE_NEWNS: libc::c_int = 0x0002_0000;
@@ -339,14 +340,14 @@ fn mount(source: &str, target: &Path, fstype: &str, flags: libc::c_ulong, data: 
     }
 }
 
+/// Linux ignores every flag but MS_REC when creating a bind mount
+/// (do_loopback), so per-mount flags such as MS_RDONLY need a second
+/// MS_REMOUNT | MS_BIND call, as util-linux and bubblewrap do.
 fn bind(source: &Path, target: &Path, flags: libc::c_ulong) {
-    mount(
-        source.to_string_lossy().as_ref(),
-        target,
-        "none",
-        MS_BIND | flags,
-        "",
-    );
+    mount(source.to_string_lossy().as_ref(), target, "none", MS_BIND, "");
+    if flags != 0 {
+        mount("none", target, "none", MS_REMOUNT | MS_BIND | flags, "");
+    }
 }
 
 fn mkdir(path: &Path) {
