@@ -431,7 +431,12 @@ impl Sudoers {
         if let Some(prefix) = spec.strip_suffix('*') {
             return program.starts_with(prefix);
         }
+        // `program` is the resolved executable. As sudo's
+        // command_matches_normal compares the files, not the spellings, a
+        // rule naming /bin/su also matches when /bin/su links to /bin/bbsuid.
         spec == program
+            || (spec.starts_with('/')
+                && std::fs::canonicalize(spec).is_ok_and(|path| path.as_os_str() == program))
     }
 
     pub fn check(
@@ -701,6 +706,29 @@ mod tests {
             policy.check(&user(), &[], &root_user(), &[], "/usr/bin/other"),
             Decision::Denied
         );
+    }
+
+    #[test]
+    fn sudoers_path_matches_the_resolved_file() {
+        let dir = std::env::temp_dir().join(format!("sudo-match-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let applet = dir.join("bbsuid");
+        let link = dir.join("su");
+        std::fs::write(&applet, b"").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink("bbsuid", &link).unwrap();
+        let resolved = std::fs::canonicalize(&applet).unwrap();
+        let policy = Sudoers::parse(&format!(
+            "alice ALL=(root) NOPASSWD: {}\n",
+            std::fs::canonicalize(&dir).unwrap().join("su").display()
+        ))
+        .unwrap();
+        let program = resolved.to_str().unwrap();
+        assert_eq!(
+            policy.check(&user(), &[], &root_user(), &[], program),
+            Decision::Allowed { nopass: true }
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
