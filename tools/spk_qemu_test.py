@@ -436,9 +436,10 @@ def build_rootfs(key_id: str, http_base: str) -> None:
     if ca_bundle.is_file():
         shutil.copy2(ca_bundle, stage / "etc/ssl/certs/ca-certificates.crt")
         (stage / "etc/ssl/certs/ca-certificates.crt").chmod(0o644)
+    # Schema 2 repositories keep per-package history files under pkg/<xx>/<yy>/,
+    # so copy the whole tree rather than the top-level files.
     for directory in ("base", "update", "bad"):
-        for package in (BUILD / f"repo-{directory}").iterdir():
-            shutil.copy2(package, stage / "repo" / directory / package.name)
+        shutil.copytree(BUILD / f"repo-{directory}", stage / "repo" / directory, dirs_exist_ok=True)
     probe = ROOT / "build" / "spk-tests" / "setuid-probe"
     if not probe.exists():
         raise SystemExit(f"missing {probe}; run packages/spk-tests/build.sh")
@@ -475,13 +476,17 @@ def build_rootfs(key_id: str, http_base: str) -> None:
     (stage / "etc/shadow").write_text(
         f"root:!::0:::::\ntest:{hash_value}:20000:0:99999:7:::\nempty::20000:0:99999:7:::\n"
     )
-    (stage / "etc/sudoers").write_text(
+    # sudo ships /etc/sudoers as a conffile, so an unowned copy on disk would
+    # be a file conflict. The guest driver installs this policy over the
+    # packaged one after `spk install sudo`, as an administrator would.
+    (stage / "etc/sudoers.qemu-test").write_text(
         "Defaults lecture=never,timestamp_timeout=15,timestamp_type=global,"
         "secure_path=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\n"
         "test ALL=(root) NOPASSWD: /usr/bin/sudo-probe\n"
         "test ALL=(empty) NOPASSWD: /usr/bin/sudo-probe\n"
         "test ALL=(root) /usr/bin/sudo-probe-pw\n"
         "test ALL=(root) sudoedit\n"
+        "test ALL=(root) NOPASSWD: /bin/su\n"
         "empty ALL=(root) /usr/bin/sudo-probe-pw\n"
     )
     (stage / "etc/doas.conf").write_text(
@@ -504,7 +509,7 @@ def build_rootfs(key_id: str, http_base: str) -> None:
     for name in ("etc/passwd", "etc/group"):
         (stage / name).chmod(0o644)
     (stage / "etc/shadow").chmod(0o600)
-    for name in ("etc/sudoers", "etc/doas.conf"):
+    for name in ("etc/sudoers.qemu-test", "etc/doas.conf"):
         (stage / name).chmod(0o440)
     (stage / "etc/spk/setuid.allow").chmod(0o644)
     (stage / "etc/test-edit").chmod(0o644)

@@ -49,7 +49,7 @@ fn install_matrix() -> Result<(), String> {
     expect_ok("verify", &output)?;
     expect_ok("check before install", &spk(&["check"])?)?;
 
-    let output = spk(&["install", "--noconfirm", "hello=0.1.0-1"])?;
+    let output = spk(&["install", "--noconfirm", "hello=0.1.0-2"])?;
     expect_ok("install hello 0.1", &output)?;
     if !fs::metadata("/usr/bin/hello")
         .map(|m| m.is_file())
@@ -58,7 +58,7 @@ fn install_matrix() -> Result<(), String> {
         return Err("hello is missing after install".into());
     }
 
-    let output = spk(&["install", "--noconfirm", "hello=0.2.0-1"])?;
+    let output = spk(&["install", "--noconfirm", "hello=0.2.0-2"])?;
     expect_ok("upgrade hello 0.2", &output)?;
     let version = fs::read_to_string("/usr/share/hello/version")
         .map_err(|error| format!("hello version file: {error}"))?;

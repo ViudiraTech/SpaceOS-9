@@ -230,11 +230,10 @@ def main() -> int:
     if target.exists():
         shutil.rmtree(target)
     if arguments.local_repo is not None:
-        target.mkdir(parents=True)
-        for item in sorted(arguments.local_repo.iterdir(), key=lambda path: path.name):
-            if item.is_file():
-                shutil.copy2(item, target / item.name)
-                (target / item.name).chmod(0o644)
+        # Copy the whole tree: schema 2 keeps package histories in pkg/<xx>/<yy>/.
+        shutil.copytree(arguments.local_repo, target)
+        for path in target.rglob("*"):
+            path.chmod(0o755 if path.is_dir() else 0o644)
         print(f"embedded local repository {arguments.local_repo} into {stage}")
     # A previous local-validation overlay may have installed this unit.
     (stage / "etc/systemg/spk-verify.service").unlink(missing_ok=True)

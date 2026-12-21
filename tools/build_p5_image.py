@@ -190,9 +190,9 @@ def rootfs_skeleton(
     )
     target = stage / "var/lib/spk/repo/x86_64"
     target.mkdir(parents=True, exist_ok=True)
-    for item in repo.iterdir():
-        if item.is_file():
-            shutil.copy2(item, target / item.name)
+    # Schema 2 repositories keep per-package history files under
+    # pkg/<xx>/<yy>/; without them the offline copy cannot resolve anything.
+    shutil.copytree(repo, target, dirs_exist_ok=True)
 
 
 def set_times(root: pathlib.Path, epoch: int) -> None:

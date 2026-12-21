@@ -84,7 +84,7 @@ fn phase_install() -> Result<(), String> {
             "--repo",
             "/repo/base",
             "--noconfirm",
-            "hello=0.1.0-1",
+            "hello=0.1.0-2",
         ],
     )?;
     if nonroot.status.success() {
@@ -98,7 +98,7 @@ fn phase_install() -> Result<(), String> {
         "--repo",
         "/repo/base",
         "--noconfirm",
-        "hello=0.1.0-1",
+        "hello=0.1.0-2",
     ])?;
     expect_ok("install hello 0.1", &output)?;
     expect_contains("install hello 0.1", &output, "正在安装 hello")?;
@@ -106,11 +106,11 @@ fn phase_install() -> Result<(), String> {
 
     let output = spk(&["list"])?;
     expect_ok("list", &output)?;
-    expect_contains("list", &output, "hello 0.1.0-1")?;
+    expect_contains("list", &output, "hello 0.1.0-2")?;
 
     let output = spk_zh(&["info", "hello"])?;
     expect_ok("info hello", &output)?;
-    expect_contains("info hello", &output, "0.1.0-1")?;
+    expect_contains("info hello", &output, "0.1.0-2")?;
 
     let output = spk(&["files", "hello"])?;
     expect_ok("files hello", &output)?;
@@ -134,16 +134,16 @@ fn phase_install() -> Result<(), String> {
         "--repo",
         "/repo/base",
         "--noconfirm",
-        "hello=0.1.0-1",
+        "hello=0.1.0-2",
     ])?;
     expect_ok("install --needed", &output)?;
     expect_contains("install --needed", &output, "今日无事可做")?;
 
     let hold = spk_zh(&["hold", "hello"])?;
     expect_ok("hold hello", &hold)?;
-    expect_contains("hold hello", &hold, "0.1.0-1")?;
+    expect_contains("hold hello", &hold, "0.1.0-2")?;
     let hold_list = spk(&["hold"])?;
-    expect_contains("hold list", &hold_list, "hello 0.1.0-1")?;
+    expect_contains("hold list", &hold_list, "hello 0.1.0-2")?;
     expect_ok("check after hold", &spk(&["check"])?)?;
 
     // sudo is installed by spk as a setuid package; the whitelist lives in
@@ -151,6 +151,10 @@ fn phase_install() -> Result<(), String> {
     let output = spk_zh(&["install", "--repo", "/repo/base", "--noconfirm", "sudo"])?;
     expect_ok("install sudo", &output)?;
     expect_contains("install sudo", &output, "正在安装 sudo")?;
+    // Replace the packaged conffile with the test policy (root:root 0440,
+    // like the packaged file), so later upgrades must keep the local edit.
+    fs::rename("/etc/sudoers.qemu-test", "/etc/sudoers")
+        .map_err(|error| format!("cannot install the test sudoers: {error}"))?;
     let metadata =
         fs::metadata("/usr/bin/sudo").map_err(|error| format!("sudo is missing: {error}"))?;
     if metadata.uid() != 0 || metadata.gid() != 0 {
@@ -205,7 +209,7 @@ fn phase_install() -> Result<(), String> {
 fn phase_upgrade_and_repair() -> Result<(), String> {
     expect_ok("check after reboot", &spk(&["check"])?)?;
     let list = spk(&["list"])?;
-    expect_contains("list after reboot", &list, "hello 0.1.0-1")?;
+    expect_contains("list after reboot", &list, "hello 0.1.0-2")?;
 
     let held = spk_zh(&[
         "upgrade",
@@ -217,10 +221,10 @@ fn phase_upgrade_and_repair() -> Result<(), String> {
     ])?;
     expect_ok("held upgrade", &held)?;
     expect_contains("held upgrade", &held, "被锁定")?;
-    expect_contains("held upgrade", &held, "0.1.0-1")?;
+    expect_contains("held upgrade", &held, "0.1.0-2")?;
     print_output("held upgrade", &held);
     let list = spk(&["list"])?;
-    expect_contains("list after held upgrade", &list, "hello 0.1.0-1")?;
+    expect_contains("list after held upgrade", &list, "hello 0.1.0-2")?;
     expect_ok("check after held upgrade", &spk(&["check"])?)?;
 
     let unhold = spk_zh(&["unhold", "hello"])?;
@@ -257,7 +261,7 @@ fn phase_upgrade_and_repair() -> Result<(), String> {
         "--repo",
         "/repo/update",
         "--noconfirm",
-        "hello=0.1.0-1",
+        "hello=0.1.0-2",
     ])?;
     expect_ok("downgrade", &output)?;
     expect_contains("downgrade", &output, "正在降级 hello")?;
@@ -287,7 +291,7 @@ fn phase_upgrade_and_repair() -> Result<(), String> {
     print_output("repair", &repair);
     expect_ok("check after repair", &spk(&["check"])?)?;
     let list = spk(&["list"])?;
-    expect_contains("list after repair", &list, "hello 0.1.0-1")?;
+    expect_contains("list after repair", &list, "hello 0.1.0-2")?;
     let hello = Command::new("/usr/bin/hello")
         .stdin(Stdio::inherit())
         .output()
@@ -315,7 +319,7 @@ fn phase_upgrade_and_repair() -> Result<(), String> {
 fn phase_conflicts_and_cleanup() -> Result<(), String> {
     expect_ok("check after reboot", &spk(&["check"])?)?;
     let list = spk(&["list"])?;
-    expect_contains("list after reboot", &list, "hello 0.2.0-1")?;
+    expect_contains("list after reboot", &list, "hello 0.2.0-2")?;
 
     let output = spk_zh(&["remove", "--noconfirm", "hello"])?;
     expect_ok("remove hello", &output)?;
@@ -562,12 +566,18 @@ fn netlink_request(kind: u16, payload: Vec<u8>) -> Result<(), String> {
             return Err(format!("bind netlink: {}", std::io::Error::last_os_error()));
         }
         let length = 16 + payload.len();
+        // Like iproute2: `ip link set` changes an existing link, so
+        // RTM_NEWLINK must not carry CREATE|EXCL (Linux answers EEXIST);
+        // `ip addr add` and `ip route add` do.
+        let flags = if kind == 16 {
+            NLM_F_REQUEST | NLM_F_ACK
+        } else {
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
+        };
         let mut message = Vec::with_capacity(length);
         message.extend_from_slice(&(length as u32).to_le_bytes());
         message.extend_from_slice(&kind.to_le_bytes());
-        message.extend_from_slice(
-            &(NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL).to_le_bytes(),
-        );
+        message.extend_from_slice(&flags.to_le_bytes());
         message.extend_from_slice(&1u32.to_le_bytes());
         message.extend_from_slice(&0u32.to_le_bytes());
         message.extend_from_slice(&payload);
@@ -590,7 +600,7 @@ fn netlink_request(kind: u16, payload: Vec<u8>) -> Result<(), String> {
         }
         let error = i32::from_le_bytes([reply[16], reply[17], reply[18], reply[19]]);
         if error != 0 {
-            return Err(format!("netlink error {error}"));
+            return Err(format!("netlink message type {kind}: error {error}"));
         }
         Ok(())
     })();
@@ -903,7 +913,7 @@ fn run_p3_script_tests() -> Result<(), String> {
         "--repo",
         "/repo/base",
         "--noconfirm",
-        "sudo=0.1.0-2",
+        "sudo=0.1.0-5",
     ])?;
     expect_ok("sudo downgrade", &output)?;
     expect_contains("sudo downgrade", &output, "正在降级 sudo")?;
