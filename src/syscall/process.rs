@@ -958,6 +958,55 @@ pub fn pidfd_open(pid: i64, flags: u32) -> i64 {
     }
 }
 
+pub fn pidfd_getfd(pidfd: i32, fd: i32, flags: u32) -> i64 {
+    if flags != 0 {
+        return -abi::EINVAL;
+    }
+    let pid = match pidfd_from_fd(pidfd) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let Some(target) = pid.target().upgrade() else {
+        return -abi::ESRCH;
+    };
+    let Some(current) = crate::sched::current() else {
+        return -abi::ESRCH;
+    };
+    let caller = current.credentials();
+    let caps = current.caps();
+    let group = current.stats().tgid;
+    // PTRACE_MODE_ATTACH_REALCREDS. Snapshot the checked task's files
+    // together with its credentials, then release it before allocating.
+    let files = {
+        let task = target.lock();
+        if matches!(
+            task.state,
+            crate::sched::TaskState::Zombie | crate::sched::TaskState::Dead
+        ) {
+            return -abi::ESRCH;
+        }
+        let c = &task.creds;
+        if group != task.tgid
+            && !caps.has(crate::sched::cap::CAP_SYS_PTRACE)
+            && (!task.dumpable
+                || [c.uid, c.euid, c.suid] != [caller.uid; 3]
+                || [c.gid, c.egid, c.sgid] != [caller.gid; 3]
+                || task.caps.permitted & !caps.permitted != 0)
+        {
+            return -abi::EPERM;
+        }
+        task.fd_table.clone()
+    };
+    let Some(mut entry) = files.lock().get(fd as usize) else {
+        return -abi::EBADF;
+    };
+    entry.cloexec = true;
+    crate::vfs::current_fd_table()
+        .lock()
+        .alloc_fd(0, entry)
+        .map_or_else(|e| e.to_errno(), |n| n as i64)
+}
+
 pub fn pidfd_send_signal(pidfd: i32, sig: i32, _info: u64, flags: u32) -> i64 {
     if flags != 0 || sig < 0 || sig > crate::signal::SIGRTMAX as i32 {
         return -abi::EINVAL;

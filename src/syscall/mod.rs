@@ -341,7 +341,21 @@ fn dispatch_inner(
             arg2 as *mut LinuxStat,
             arg3 as u32,
         ),
-        SYS_GETDENTS64 => sys_getdents64(arg0 as i32, arg1 as *mut u8, arg2 as usize),
+        #[cfg(target_arch = "x86_64")]
+        SYS_GETDENTS => sys_getdents(arg0 as i32, arg1, arg2 as u32, true),
+        SYS_GETDENTS64 => sys_getdents(arg0 as i32, arg1, arg2 as u32, false),
+        SYS_SYNC_FILE_RANGE => {
+            sys_sync_file_range(arg0 as i32, arg1 as i64, arg2 as i64, arg3 as u32)
+        }
+        SYS_RECVMMSG => crate::ipc::recvmmsg(
+            arg0 as u32 as u64,
+            arg1,
+            arg2 as u32,
+            arg3 as u32 as u64,
+            arg4,
+        ),
+        SYS_PIDFD_GETFD => process::pidfd_getfd(arg0 as i32, arg1 as i32, arg2 as u32),
+        SYS_MSEAL => memory::mseal(arg0, arg1, arg2),
         SYS_MKDIRAT => sys_mkdirat(arg0 as i32, arg1 as *const u8, arg2 as u32),
         SYS_UNLINKAT => sys_unlinkat(arg0 as i32, arg1 as *const u8, arg2 as u32),
         SYS_SYMLINKAT => sys_symlinkat(arg0 as *const u8, arg1 as i32, arg2 as *const u8),
@@ -1058,6 +1072,9 @@ fn sys_lseek(fd: i32, offset: i64, whence: u32) -> i64 {
 }
 
 fn sys_pread64(fd: i32, buf: *mut u8, count: usize, pos: u64) -> i64 {
+    if (pos as i64) < 0 {
+        return -abi::EINVAL;
+    }
     let entry = match get_open_file(fd) {
         Ok(e) => e,
         Err(e) => return e.to_errno(),
@@ -1084,6 +1101,9 @@ fn sys_pread64(fd: i32, buf: *mut u8, count: usize, pos: u64) -> i64 {
 }
 
 fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, pos: u64) -> i64 {
+    if (pos as i64) < 0 {
+        return -abi::EINVAL;
+    }
     let entry = match get_open_file(fd) {
         Ok(e) => e,
         Err(e) => return e.to_errno(),
@@ -1135,6 +1155,47 @@ fn read_user_iovecs(
     Ok(result)
 }
 
+// One vector is one pipe operation. In particular, an iovec boundary
+// must neither end a packet nor discard the rest of a short read.
+fn pipe_iov(
+    file: &vfs::OpenFile,
+    ptr: *const IoVec,
+    count: usize,
+    write: bool,
+) -> Result<i64, i64> {
+    let iovs = read_user_iovecs(ptr, count)?;
+    let len = iovs.iter().map(|v| v.1).sum::<usize>().min(IO_CHUNK);
+    let mut buf = vec![0; len];
+    let mut pos = 0;
+    for &(base, size) in &iovs {
+        let n = size.min(len - pos);
+        if n == 0 {
+            break;
+        }
+        if write {
+            uaccess::read(base, &mut buf[pos..pos + n])
+        } else {
+            uaccess::check(base, n, true)
+        }
+        .map_err(|e| e.to_errno())?;
+        pos += n;
+    }
+    if write {
+        return file.write(&buf).map(|n| n as i64).map_err(|e| e.to_errno());
+    }
+    let read = file.read(&mut buf).map_err(|e| e.to_errno())?;
+    pos = 0;
+    for (base, size) in iovs {
+        let n = size.min(read - pos);
+        if n == 0 {
+            break;
+        }
+        uaccess::write(base, &buf[pos..pos + n]).map_err(|e| e.to_errno())?;
+        pos += n;
+    }
+    Ok(read as i64)
+}
+
 fn sys_readv(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
     let entry = match get_open_file(fd) {
         Ok(entry) => entry,
@@ -1148,6 +1209,9 @@ fn sys_readv(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
     }
     if iov_ptr.is_null() {
         return -abi::EFAULT;
+    }
+    if entry.file.pipe().is_some() {
+        return pipe_iov(&entry.file, iov_ptr, iovcnt, false).unwrap_or_else(|e| e);
     }
     if entry
         .file
@@ -1221,6 +1285,9 @@ fn sys_writev(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
     }
     if iov_ptr.is_null() {
         return -abi::EFAULT;
+    }
+    if entry.file.pipe().is_some() {
+        return pipe_iov(&entry.file, iov_ptr, iovcnt, true).unwrap_or_else(|e| e);
     }
     if entry
         .file
@@ -1393,7 +1460,7 @@ fn sys_dup3(oldfd: i32, newfd: i32, flags: u32) -> i64 {
 }
 
 fn sys_pipe2(pipefd_ptr: *mut i32, flags: u32) -> i64 {
-    if (flags & !(abi::O_CLOEXEC | abi::O_NONBLOCK)) != 0 {
+    if (flags & !(abi::O_CLOEXEC | abi::O_NONBLOCK | abi::O_DIRECT)) != 0 {
         return -abi::EINVAL;
     }
     if pipefd_ptr.is_null() {
@@ -2126,29 +2193,41 @@ fn sys_newfstatat(dirfd: i32, path_ptr: *const u8, stat_ptr: *mut LinuxStat, fla
     }
 }
 
-fn sys_getdents64(fd: i32, dirp: *mut u8, count: usize) -> i64 {
-    if dirp.is_null() {
-        return -abi::EFAULT;
-    }
-    if count < 32 {
-        return -abi::EINVAL;
-    }
+fn sys_getdents(fd: i32, dirp: u64, count: u32, legacy: bool) -> i64 {
     let entry = match get_open_file(fd) {
-        Ok(e) => e,
-        Err(e) => return e.to_errno(),
+        Ok(e) if e.file.flags() & abi::O_PATH == 0 => e,
+        _ => return -abi::EBADF,
     };
-    let mut kbuf = vec![0u8; count.min(32768)];
-    match entry.file.getdents64(&mut kbuf) {
-        Ok(written) => {
-            if written > 0 {
-                if let Err(e) = uaccess::write(dirp as u64, &kbuf[..written]) {
-                    return e.to_errno();
-                }
-            }
-            written as i64
-        }
+    let mut kbuf = vec![0; count.min(32768) as usize];
+    match entry
+        .file
+        .getdents(&mut kbuf, legacy, |bytes| uaccess::write(dirp, bytes))
+    {
+        Ok(n) => n as i64,
         Err(e) => e.to_errno(),
     }
+}
+
+fn sys_sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> i64 {
+    let entry = match get_open_file(fd) {
+        Ok(e) if e.file.flags() & abi::O_PATH == 0 => e,
+        _ => return -abi::EBADF,
+    };
+    if flags & !7 != 0 || offset < 0 || len < 0 || offset.checked_add(len).is_none() {
+        return -abi::EINVAL;
+    }
+    use vfs::InodeKind::*;
+    match entry.file.inode.metadata() {
+        Ok(m) if matches!(m.kind, Regular | Directory | BlockDevice | Symlink) => {}
+        Ok(_) => return -abi::ESPIPE,
+        Err(e) => return e.to_errno(),
+    }
+    let end = if len == 0 { i64::MAX } else { offset + len - 1 };
+    entry
+        .file
+        .inode
+        .sync_file_range(offset as u64, end as u64, flags)
+        .map_or_else(|e| e.to_errno(), |_| 0)
 }
 
 fn sys_mkdirat(dirfd: i32, path_ptr: *const u8, mode: u32) -> i64 {

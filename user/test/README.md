@@ -18,3 +18,25 @@ target with `include_bytes!`. The ELF files are checked in because the kernel
 build does not require cross binutils. When changing a `.S` file, rebuild the
 matching `.elf` with the target toolchain and preserve the existing load
 address and entry layout.
+
+## StrictABI regression test
+
+Build the standalone x86-64 test with a Linux musl toolchain and run it
+inside SpaceOS-9 with sysfs mounted and a writable temporary directory.
+
+```sh
+musl-gcc -static -O2 -Wall -Wextra -Werror user/test/strict_abi_x86_64.c -o strict-abi
+```
+
+The test checks packet pipes, negative offsets, block device links,
+cross-process futex wakeups and syscall numbers 78, 277, 299, 438 and 462.
+Success prints `STRICT_ABI_REGRESSION_OK`. When booted as PID 1 on a writable
+test image, it leaves the range test file on the root filesystem and
+waits after printing the result so the VM can be stopped by its harness.
+
+For the disk check, boot with a writable ext4 root and stop the VM as
+soon as the success marker appears, before periodic writeback runs.
+Replay the journal on a copy of the disk image. The printed file should
+contain three 4096-byte pages filled with `0`, `A` and `B`, respectively.
+The first page was dirtied with `X` outside the requested range. A later
+background flush can legitimately write that page too.

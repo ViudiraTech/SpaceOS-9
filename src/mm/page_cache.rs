@@ -212,6 +212,10 @@ struct PageEntry {
     last_access: u64,
     /// Monotonic counter incremented on every write to detect races during writeback.
     dirty_gen: u64,
+    // Published before submission. Also serializes fsync and reclaim with
+    // range writes so an older snapshot cannot overwrite newer data.
+    writing: Option<Arc<sched::Completion>>,
+    write_error: Option<VfsError>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -224,6 +228,8 @@ struct ReadaheadState {
 
 struct PageCacheState {
     pages: BTreeMap<PageKey, PageEntry>,
+    pending: alloc::collections::VecDeque<PendingWrite>,
+    worker_running: bool,
     /// Inactive LRU ordered by ascending `last_access` (oldest at front).
     inactive_lru: BTreeMap<u64, PageKey>,
     /// Active LRU ordered by ascending `last_access` (oldest at front).
@@ -245,6 +251,8 @@ impl PageCacheState {
     const fn new() -> Self {
         Self {
             pages: BTreeMap::new(),
+            pending: alloc::collections::VecDeque::new(),
+            worker_running: false,
             inactive_lru: BTreeMap::new(),
             active_lru: BTreeMap::new(),
             readahead: BTreeMap::new(),
@@ -313,6 +321,8 @@ impl PageCacheState {
                 pinned: 0,
                 last_access: clock,
                 dirty_gen: u64::from(dirty),
+                writing: None,
+                write_error: None,
             },
         );
     }
@@ -874,64 +884,186 @@ pub fn unpin_page(key: PageKey) -> bool {
     }
 }
 
+// One worker drains queued pages, with at most one outstanding request
+// per cache entry. A replaced page cannot inherit an old page's request.
+struct WriteRequest {
+    key: PageKey,
+    done: Arc<sched::Completion>,
+}
+
+impl WriteRequest {
+    fn owns(&self, page: &PageEntry) -> bool {
+        page.writing
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &self.done))
+    }
+
+    fn run(
+        &self,
+        buf: &mut [u8; PAGE_SIZE],
+        writer: &mut impl FnMut(u64, &[u8; PAGE_SIZE]) -> Result<(), VfsError>,
+        defer_error: bool,
+    ) -> Result<bool, VfsError> {
+        let generation = {
+            let cache = PAGE_CACHE.lock();
+            let Some(page) = cache.pages.get(&self.key).filter(|p| self.owns(p)) else {
+                drop(cache);
+                self.done.complete();
+                return Ok(false);
+            };
+            // SAFETY: PAGE_CACHE protects this frame during the snapshot.
+            unsafe { copy_from_phys(page.phys, 0, &mut buf[..]) };
+            page.dirty_gen
+        };
+        let result = writer(self.key.index, buf);
+        let mut cache = PAGE_CACHE.lock();
+        if let Some(page) = cache.pages.get_mut(&self.key).filter(|p| self.owns(p)) {
+            page.writing = None;
+            if let Err(e) = result {
+                if defer_error {
+                    page.write_error = Some(e);
+                }
+            } else if page.dirty && page.dirty_gen == generation {
+                page.dirty = false;
+                cache.dirty_pages -= 1;
+            }
+        }
+        if result.is_ok() {
+            cache.writeback_count = cache.writeback_count.saturating_add(1);
+        }
+        drop(cache);
+        self.done.complete();
+        result.map(|_| true)
+    }
+}
+
+type PendingWrite = (WriteRequest, Arc<dyn PageWriteback>);
+
+fn drain_writes() {
+    let mut buf = Box::new([0u8; PAGE_SIZE]);
+    loop {
+        let mut cache = PAGE_CACHE.lock();
+        let Some((request, flusher)) = cache.pending.pop_front() else {
+            cache.worker_running = false;
+            break;
+        };
+        drop(cache);
+        let _ = request.run(
+            &mut buf,
+            &mut |idx, data| flusher.write_page(idx, data),
+            true,
+        );
+    }
+}
+
+fn wait_range(lo: PageKey, hi: PageKey) -> Result<(), VfsError> {
+    let pending: Vec<_> = PAGE_CACHE
+        .lock()
+        .pages
+        .range(lo..=hi)
+        .filter_map(|(_, p)| p.writing.clone())
+        .collect();
+    for done in pending {
+        done.wait();
+    }
+    let mut error = None;
+    for (_, page) in PAGE_CACHE.lock().pages.range_mut(lo..=hi) {
+        if let Some(e) = page.write_error.take() {
+            error = Some(e);
+        }
+    }
+    error.map_or(Ok(()), Err)
+}
+
+pub fn sync_file_range(
+    dev_id: u64,
+    ino: u64,
+    start: u64,
+    end: u64,
+    flags: u32,
+) -> Result<(), VfsError> {
+    const WAIT_BEFORE: u32 = 1;
+    const WRITE: u32 = 2;
+    const WAIT_AFTER: u32 = 4;
+    let lo = PageKey::new(dev_id, ino, start / PAGE_SIZE as u64);
+    let hi = PageKey::new(dev_id, ino, end / PAGE_SIZE as u64);
+    if flags & WAIT_BEFORE != 0 {
+        wait_range(lo, hi)?;
+    }
+    if flags & WRITE != 0 {
+        let mut cache = PAGE_CACHE.lock();
+        if let Some(flusher) = cache.writebacks.get(&(dev_id, ino)).cloned() {
+            let PageCacheState { pending, pages, .. } = &mut *cache;
+            for (&key, page) in pages.range_mut(lo..=hi) {
+                if !page.dirty || page.writing.is_some() {
+                    continue;
+                }
+                let done = Arc::new(sched::Completion::new());
+                page.writing = Some(done.clone());
+                pending.push_back((WriteRequest { key, done }, flusher.clone()));
+            }
+            let start_worker = !pending.is_empty() && !cache.worker_running;
+            if start_worker {
+                cache.worker_running = true;
+            }
+            drop(cache);
+            // Early boot and resource exhaustion can require inline submission.
+            if start_worker && sched::spawn(drain_writes, 0).is_err() {
+                drain_writes();
+            }
+        }
+    }
+    if flags & WAIT_AFTER != 0 {
+        wait_range(lo, hi)?;
+    }
+    Ok(())
+}
+
 fn sync_inode_limited(
     dev_id: u64,
     ino: u64,
     writer: &mut impl FnMut(u64, &[u8; PAGE_SIZE]) -> Result<(), VfsError>,
     limit: usize,
 ) -> Result<usize, VfsError> {
-    let dirty_indices: Vec<u64> = {
-        let cache = PAGE_CACHE.lock();
-        let lo = PageKey::new(dev_id, ino, 0);
-        let hi = PageKey::new(dev_id, ino, u64::MAX);
-        cache
-            .pages
-            .range(lo..=hi)
-            .filter(|(_, entry)| entry.dirty)
-            .take(limit)
-            .map(|(k, _)| k.index)
-            .collect()
-    };
-
-    if dirty_indices.is_empty() {
+    let lo = PageKey::new(dev_id, ino, 0);
+    let hi = PageKey::new(dev_id, ino, u64::MAX);
+    let dirty: Vec<_> = PAGE_CACHE
+        .lock()
+        .pages
+        .range(lo..=hi)
+        .filter(|(_, p)| p.dirty)
+        .take(limit)
+        .map(|(&key, _)| key)
+        .collect();
+    if dirty.is_empty() {
         return Ok(0);
     }
-
     let mut buf = Box::new([0u8; PAGE_SIZE]);
-    let mut flushed = 0usize;
-
-    for index in dirty_indices {
-        let key = PageKey::new(dev_id, ino, index);
-        let snapshot = {
-            let cache = PAGE_CACHE.lock();
-            cache.pages.get(&key).and_then(|entry| {
-                if !entry.dirty {
-                    return None;
-                }
-                // SAFETY: `entry.phys` is owned by the cache while `PAGE_CACHE` is held.
-                unsafe { copy_from_phys(entry.phys, 0, &mut buf[..]) };
-                Some(entry.dirty_gen)
-            })
-        };
-
-        let Some(dirty_gen) = snapshot else {
-            continue;
-        };
-
-        writer(index, &buf)?;
-
-        let mut cache = PAGE_CACHE.lock();
-        cache.writeback_count = cache.writeback_count.saturating_add(1);
-        if let Some(entry) = cache.pages.get_mut(&key)
-            && entry.dirty
-            && entry.dirty_gen == dirty_gen
-        {
-            entry.dirty = false;
-            cache.dirty_pages = cache.dirty_pages.saturating_sub(1);
+    let mut flushed = 0;
+    for key in dirty {
+        loop {
+            let mut cache = PAGE_CACHE.lock();
+            let Some(page) = cache.pages.get_mut(&key) else {
+                break;
+            };
+            if let Some(done) = page.writing.clone() {
+                drop(cache);
+                done.wait();
+                continue;
+            }
+            if let Some(e) = page.write_error.take() {
+                return Err(e);
+            }
+            if !page.dirty {
+                break;
+            }
+            let done = Arc::new(sched::Completion::new());
+            page.writing = Some(done.clone());
+            drop(cache);
+            flushed += usize::from(WriteRequest { key, done }.run(&mut buf, writer, false)?);
+            break;
         }
-        flushed += 1;
     }
-
     Ok(flushed)
 }
 
@@ -1202,42 +1334,29 @@ fn reclaim_dirty_pages(target: usize) -> Vec<u64> {
             if !entry.dirty || entry.pinned > 0 || pmm::refcount(entry.phys).unwrap_or(2) > 1 {
                 continue;
             }
-            entry.pinned = entry.pinned.saturating_add(1);
-            // SAFETY: `entry.phys` is owned by the cache and pinned while `PAGE_CACHE` is held.
-            unsafe { copy_from_phys(entry.phys, 0, &mut buf[..]) };
-            Some((flusher, entry.dirty_gen))
+            if entry.writing.is_some() || entry.write_error.is_some() {
+                continue;
+            }
+            let done = Arc::new(sched::Completion::new());
+            entry.writing = Some(done.clone());
+            (WriteRequest { key, done }, flusher)
         };
-
-        let Some((flusher, dirty_gen)) = prep else {
+        let (request, flusher) = prep;
+        if request.run(
+            &mut buf,
+            &mut |idx, data| flusher.write_page(idx, data),
+            true,
+        ) != Ok(true)
+        {
             continue;
-        };
-
-        let write_res = flusher.write_page(key.index, &buf);
-
-        let mut cache = PAGE_CACHE.lock();
-        let mut cleared_dirty = false;
-        let mut can_evict = false;
-        if let Some(entry) = cache.pages.get_mut(&key) {
-            entry.pinned = entry.pinned.saturating_sub(1);
-            if write_res.is_ok() {
-                if entry.dirty && entry.dirty_gen == dirty_gen {
-                    entry.dirty = false;
-                    cleared_dirty = true;
-                }
-                can_evict = !entry.dirty
-                    && entry.pinned == 0
-                    && pmm::refcount(entry.phys).unwrap_or(2) == 1;
-            }
         }
-        if write_res.is_ok() {
-            cache.writeback_count = cache.writeback_count.saturating_add(1);
-            if cleared_dirty {
-                cache.dirty_pages = cache.dirty_pages.saturating_sub(1);
-            }
-            if can_evict && let Some(phys) = cache.remove_entry(key) {
-                cache.reclaimed_pages = cache.reclaimed_pages.saturating_add(1);
-                evicted.push(phys);
-            }
+        let mut cache = PAGE_CACHE.lock();
+        if cache.pages.get(&key).is_some_and(|entry| {
+            !entry.dirty && entry.pinned == 0 && pmm::refcount(entry.phys).unwrap_or(2) == 1
+        }) && let Some(phys) = cache.remove_entry(key)
+        {
+            cache.reclaimed_pages = cache.reclaimed_pages.saturating_add(1);
+            evicted.push(phys);
         }
     }
 
@@ -1597,9 +1716,34 @@ pub fn self_test() {
     let hook = Arc::new(MemWriteback(SpinLock::new(Vec::new())));
     register_writeback(TEST_DEV, INO_WRITE, hook.clone());
     assert!(mark_dirty(PageKey::new(TEST_DEV, INO_WRITE, 0)));
+    assert!(mark_dirty(PageKey::new(TEST_DEV, INO_WRITE, 1)));
+    // Unaligned one-byte writeback at the very end of page zero.
+    sync_file_range(TEST_DEV, INO_WRITE, 4095, 4095, 1).unwrap();
+    assert!(hook.0.lock().is_empty());
+    sync_file_range(TEST_DEV, INO_WRITE, 4095, 4095, 2).unwrap();
+    sync_file_range(TEST_DEV, INO_WRITE, 0, 4095, 4).unwrap();
+    assert_eq!(&*hook.0.lock(), &[0]);
+    assert!(PAGE_CACHE.lock().pages[&PageKey::new(TEST_DEV, INO_WRITE, 1)].dirty);
     let synced_all = sync_all().expect("page_cache: sync_all failed");
     assert!(synced_all >= 1);
-    assert!(hook.0.lock().contains(&0));
+    assert_eq!(&*hook.0.lock(), &[0, 1]);
+    struct FailingWrite;
+    impl PageWriteback for FailingWrite {
+        fn write_page(&self, _: u64, _: &[u8; PAGE_SIZE]) -> Result<(), VfsError> {
+            Err(VfsError::NoSpace)
+        }
+    }
+    register_writeback(TEST_DEV, INO_WRITE, Arc::new(FailingWrite));
+    assert!(mark_dirty(PageKey::new(TEST_DEV, INO_WRITE, 1)));
+    sync_file_range(TEST_DEV, INO_WRITE, 4096, u64::MAX, 2).unwrap();
+    sync_file_range(TEST_DEV, INO_WRITE, 0, 4095, 4).unwrap();
+    assert_eq!(
+        sync_file_range(TEST_DEV, INO_WRITE, 4096, u64::MAX, 1),
+        Err(VfsError::NoSpace)
+    );
+    register_writeback(TEST_DEV, INO_WRITE, hook.clone());
+    sync_file_range(TEST_DEV, INO_WRITE, 4096, u64::MAX, 7).unwrap();
+    assert_eq!(&*hook.0.lock(), &[0, 1, 1]);
     unregister_writeback(TEST_DEV, INO_WRITE);
     let _ = invalidate_inode(TEST_DEV, INO_WRITE);
 

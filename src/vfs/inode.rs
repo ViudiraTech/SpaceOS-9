@@ -411,6 +411,12 @@ pub trait Inode: Send + Sync + core::any::Any {
         Ok(())
     }
 
+    /// Submit and/or wait for data writeback over an inclusive byte range.
+    /// Memory-only and write-through inodes have no cached writes to drain.
+    fn sync_file_range(&self, _start: u64, _end: u64, _flags: u32) -> Result<(), VfsError> {
+        Ok(())
+    }
+
     fn sync(&self) -> Result<(), VfsError> {
         Ok(())
     }

@@ -876,6 +876,13 @@ impl Inode for OverlayInode {
         upper.removexattr(name)
     }
 
+    fn sync_file_range(&self, start: u64, end: u64, flags: u32) -> Result<(), VfsError> {
+        if let Some(upper) = self.sync_upper() {
+            upper.sync_file_range(start, end, flags)?;
+        }
+        Ok(())
+    }
+
     fn sync(&self) -> Result<(), VfsError> {
         if let Some(upper) = self.sync_upper() {
             upper.sync()?;

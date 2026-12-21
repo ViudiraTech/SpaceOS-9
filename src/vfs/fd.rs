@@ -322,6 +322,9 @@ impl Inode for ConsoleInode {
 
 pub(crate) struct PipeBuffer {
     pub(crate) queue: VecDeque<u8>,
+    // Half-open packet ranges relative to the queue head. Gaps are
+    // stream bytes, including writes made after clearing O_DIRECT.
+    packets: VecDeque<(usize, usize)>,
     capacity: usize,
     // File I/O and user access may sleep. Keep the head stable and reserve
     // tail space until the exact number of transferred bytes is known.
@@ -337,7 +340,28 @@ pub(crate) struct PipeBuffer {
 
 impl PipeBuffer {
     fn available_write(&self) -> usize {
-        self.capacity - self.queue.len() - self.reserved
+        self.capacity - self.used()
+    }
+
+    fn used(&self) -> usize {
+        self.queue.len()
+            + self.reserved
+            + self
+                .packets
+                .iter()
+                .map(|&(a, b)| PIPE_BUF - (b - a))
+                .sum::<usize>()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.queue.drain(..n);
+        while self.packets.front().is_some_and(|&(_, end)| end <= n) {
+            self.packets.pop_front();
+        }
+        for (start, end) in &mut self.packets {
+            *start = start.saturating_sub(n);
+            *end -= n;
+        }
     }
 
     fn readable_len(&self) -> usize {
@@ -355,6 +379,7 @@ impl PipeBuffer {
     pub(crate) fn new(readers: u32, writers: u32) -> Self {
         Self {
             queue: VecDeque::new(),
+            packets: VecDeque::new(),
             capacity: 64 * 1024,
             reading: false,
             reserved: 0,
@@ -392,9 +417,16 @@ pub(crate) fn pipe_read(
     loop {
         let mut pipe = shared.lock();
         if pipe.readable_len() != 0 {
-            let count = buf.len().min(pipe.queue.len());
+            let mut count = buf.len().min(pipe.queue.len());
+            let mut consumed = count;
+            if let Some(&(start, end)) = pipe.packets.front()
+                && count > start
+            {
+                count = count.min(end);
+                consumed = end;
+            }
             pipe.peek(&mut buf[..count]);
-            pipe.queue.drain(..count);
+            pipe.consume(consumed);
             let writable = pipe.writable.clone();
             drop(pipe);
             writable.wake_all();
@@ -422,6 +454,7 @@ pub(crate) fn pipe_read(
 pub(crate) fn pipe_write(
     shared: &SpinLock<PipeBuffer>,
     nonblock: bool,
+    direct: bool,
     buf: &[u8],
 ) -> Result<usize, VfsError> {
     if buf.is_empty() {
@@ -435,7 +468,9 @@ pub(crate) fn pipe_write(
             return Err(VfsError::BrokenPipe);
         }
         let available = pipe.available_write();
-        let count = if buf.len() <= PIPE_BUF {
+        let count = if direct {
+            (available / PIPE_BUF * PIPE_BUF).min(buf.len())
+        } else if buf.len() <= PIPE_BUF {
             if available >= buf.len() { buf.len() } else { 0 }
         } else {
             available.min(buf.len())
@@ -445,6 +480,16 @@ pub(crate) fn pipe_write(
             pipe.queue
                 .try_reserve(reserve)
                 .map_err(|_| VfsError::NoMemory)?;
+            if direct {
+                pipe.packets
+                    .try_reserve(count.div_ceil(PIPE_BUF))
+                    .map_err(|_| VfsError::NoMemory)?;
+                let base = pipe.queue.len();
+                for offset in (0..count).step_by(PIPE_BUF) {
+                    pipe.packets
+                        .push_back((base + offset, base + (offset + PIPE_BUF).min(count)));
+                }
+            }
             pipe.queue.extend(&buf[..count]);
             let readable = pipe.readable.clone();
             drop(pipe);
@@ -458,7 +503,13 @@ pub(crate) fn pipe_write(
             return Err(VfsError::WouldBlock);
         }
         // Wait for the space this write needs (atomic writes need it all).
-        let needed = if buf.len() <= PIPE_BUF { buf.len() } else { 1 };
+        let needed = if direct {
+            PIPE_BUF
+        } else if buf.len() <= PIPE_BUF {
+            buf.len()
+        } else {
+            1
+        };
         let result = writable.wait_interruptible(|| {
             let pipe = shared.lock();
             pipe.readers == 0 || pipe.available_write() >= needed
@@ -473,6 +524,7 @@ pub struct PipeEndInode {
     pub(super) shared: Arc<SpinLock<PipeBuffer>>,
     pub(super) can_read: bool,
     pub(super) can_write: bool,
+    pub(super) direct: AtomicBool,
     pub(super) nonblock: AtomicBool,
     pub(super) ino: u64,
 }
@@ -501,7 +553,7 @@ impl PipeEndInode {
         if size > PIPE_MAX_SIZE && size > pipe.capacity && !privileged {
             return Err(VfsError::NotPermitted);
         }
-        if size < pipe.queue.len() + pipe.reserved {
+        if size < pipe.used() {
             return Err(VfsError::Busy);
         }
         pipe.capacity = size;
@@ -589,7 +641,7 @@ impl PipeEndInode {
                 p.queue.extend(&buf[..done]);
             } else {
                 p.reading = false;
-                p.queue.drain(..done);
+                p.consume(done);
             }
             drop(p);
             pipe_ends_changed(&self.shared);
@@ -641,16 +693,46 @@ impl PipeEndInode {
             if n == 0 {
                 continue;
             }
+            // tee/splice preserve packet markers, including partial buffers.
+            let mut n = n;
+            let mut space = dst.available_write();
+            let mut prev = 0;
+            for &(a, b) in &src.packets {
+                if a >= n {
+                    break;
+                }
+                space -= a - prev;
+                if space < PIPE_BUF {
+                    n = a;
+                    break;
+                }
+                space -= PIPE_BUF;
+                prev = b;
+                n = n.min(b + space);
+            }
+            if n == 0 {
+                return Err(VfsError::WouldBlock);
+            }
+            dst.packets
+                .try_reserve(src.packets.len())
+                .map_err(|_| VfsError::NoMemory)?;
             let reserve = n + dst.reserved;
             dst.queue
                 .try_reserve(reserve)
                 .map_err(|_| VfsError::NoMemory)?;
+            let base = dst.queue.len();
+            for &(a, b) in &src.packets {
+                if a >= n {
+                    break;
+                }
+                dst.packets.push_back((base + a, base + b.min(n)));
+            }
             let (a, b) = src.queue.as_slices();
             let split = n.min(a.len());
             dst.queue.extend(&a[..split]);
             dst.queue.extend(&b[..n - split]);
             if consume {
-                src.queue.drain(..n);
+                src.consume(n);
             }
             drop(second);
             drop(first);
@@ -680,7 +762,20 @@ impl Inode for PipeEndInode {
         if !self.can_write {
             return Err(VfsError::BadFileDescriptor);
         }
-        pipe_write(&self.shared, self.nonblock.load(Ordering::Acquire), buf)
+        let direct = self.direct.load(Ordering::Acquire);
+        let nonblock = self.nonblock.load(Ordering::Acquire);
+        let mut written = 0;
+        loop {
+            match pipe_write(&self.shared, nonblock, direct, &buf[written..]) {
+                Ok(n) => written += n,
+                Err(_) if written > 0 => return Ok(written),
+                Err(e) => return Err(e),
+            }
+            // A blocking packet write can span more pages than the ring.
+            if !direct || nonblock || written == buf.len() {
+                return Ok(written);
+            }
+        }
     }
 
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
@@ -694,7 +789,12 @@ impl Inode for PipeEndInode {
             if pipe.readers == 0 {
                 events |= 0x08; // POLLERR
             }
-            if pipe.available_write() != 0 {
+            let required = if self.direct.load(Ordering::Acquire) {
+                PIPE_BUF
+            } else {
+                1
+            };
+            if pipe.available_write() >= required {
                 events |= 0x04; // POLLOUT
             }
         }
@@ -760,6 +860,7 @@ pub fn create_pipe_pair_with_flags(extra_flags: u32) -> (Arc<OpenFile>, Arc<Open
         can_read: true,
         can_write: false,
         nonblock: AtomicBool::new(nonblock),
+        direct: AtomicBool::new(false),
         ino: r_ino,
     });
     let write_inode: Arc<dyn Inode> = Arc::new(PipeEndInode {
@@ -767,6 +868,7 @@ pub fn create_pipe_pair_with_flags(extra_flags: u32) -> (Arc<OpenFile>, Arc<Open
         can_read: false,
         can_write: true,
         nonblock: AtomicBool::new(nonblock),
+        direct: AtomicBool::new(extra_flags & abi::O_DIRECT != 0),
         ino: w_ino,
     });
     let reader = Arc::new(OpenFile::new(
@@ -777,7 +879,7 @@ pub fn create_pipe_pair_with_flags(extra_flags: u32) -> (Arc<OpenFile>, Arc<Open
     let writer = Arc::new(OpenFile::new(
         write_inode,
         alloc::format!("pipe:[{}]", w_ino),
-        abi::O_WRONLY | status_flags,
+        abi::O_WRONLY | status_flags | (extra_flags & abi::O_DIRECT),
     ));
     (reader, writer)
 }
@@ -789,7 +891,6 @@ pub struct OpenFile {
     flags: SpinLock<u32>,
     /// Held across file I/O, which may sleep, to serialize the file position.
     offset: Mutex<u64>,
-    dir_cursor: SpinLock<usize>,
     /// `flock` key held by this description, released when it is destroyed.
     flock_key: SpinLock<Option<(u64, u64)>>,
     /// Whether an inotify watch could see this file's events, cached as
@@ -827,7 +928,6 @@ impl OpenFile {
             abs_path,
             flags: SpinLock::new(flags),
             offset: Mutex::new(0),
-            dir_cursor: SpinLock::new(0),
             flock_key: SpinLock::new(None),
             watched: AtomicU64::new(0),
         }
@@ -872,6 +972,10 @@ impl OpenFile {
     pub fn set_flags(&self, new_flags: u32) -> Result<(), VfsError> {
         let mut f = self.flags.lock();
         let updated = (*f & abi::O_ACCMODE) | (new_flags & !abi::O_ACCMODE);
+        if let Some(pipe) = self.pipe() {
+            pipe.direct
+                .store(updated & abi::O_DIRECT != 0, Ordering::Release);
+        }
         *f = updated;
         self.inode.set_nonblock(updated & abi::O_NONBLOCK != 0)?;
         Ok(())
@@ -1025,25 +1129,30 @@ impl OpenFile {
             return Err(VfsError::InvalidArgument);
         }
         *cur = target as u64;
-        if meta.kind == InodeKind::Directory && target == 0 {
-            *self.dir_cursor.lock() = 0;
-        }
         Ok(*cur)
     }
 
-    pub fn getdents64(&self, out_buf: &mut [u8]) -> Result<usize, VfsError> {
+    pub fn getdents(
+        &self,
+        out_buf: &mut [u8],
+        legacy: bool,
+        copy: impl FnOnce(&[u8]) -> Result<(), VfsError>,
+    ) -> Result<usize, VfsError> {
         let entries: Vec<DirEntry> = super::readdir_with_mounts(&self.abs_path, &self.inode)?;
         // iterate_dir(): fsnotify_access() on every pass over a live directory.
         self.fsnotify(crate::ipc::inotify::IN_ACCESS | crate::ipc::inotify::IN_ISDIR);
-        let mut cursor = self.dir_cursor.lock();
-        if *cursor >= entries.len() {
+        // Directory cookies are shared by getdents, getdents64 and lseek.
+        let mut cursor = self.offset.lock();
+        let index = *cursor as usize;
+        if index >= entries.len() {
             return Ok(0);
         }
-        let (written, consumed) = abi::encode_dirents64(&entries, *cursor, out_buf);
-        if written == 0 && *cursor < entries.len() {
+        let (written, consumed) = abi::encode_dirents(&entries, index, out_buf, legacy);
+        if written == 0 {
             return Err(VfsError::InvalidArgument);
         }
-        *cursor += consumed;
+        copy(&out_buf[..written])?;
+        *cursor += consumed as u64;
         Ok(written)
     }
 }

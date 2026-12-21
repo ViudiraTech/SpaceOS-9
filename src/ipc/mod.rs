@@ -1104,6 +1104,84 @@ fn install_rights(
     Ok((output, truncated))
 }
 
+/// As in Linux do_recvmmsg, the relative timeout is checked after each
+/// successful receive. MSG_WAITFORONE makes subsequent receives nonblocking.
+pub fn recvmmsg(fd: u64, vector: u64, count: u32, mut flags: u64, timeout: u64) -> i64 {
+    const WAITFORONE: u64 = 0x10000;
+    let deadline = if timeout != 0 {
+        let [sec, ns] = match uaccess::read_value::<[i64; 2]>(timeout) {
+            Ok(ts) => ts,
+            Err(e) => return e.to_errno(),
+        };
+        if sec < 0 || !(0..1_000_000_000).contains(&ns) {
+            return -abi::EINVAL;
+        }
+        Some(crate::time::uptime_nanos() as u128 + sec as u128 * 1_000_000_000 + ns as u128)
+    } else {
+        None
+    };
+    let Some(entry) = vfs::current_fd_table().lock().get(fd as usize) else {
+        return -abi::EBADF;
+    };
+    if entry.file.flags() & abi::O_PATH != 0 {
+        return -abi::EBADF;
+    }
+    if !entry
+        .file
+        .inode
+        .metadata()
+        .is_ok_and(|m| m.kind == InodeKind::Socket)
+    {
+        return -abi::ENOTSOCK;
+    }
+    let mut received = 0u32;
+    let mut remaining = 0;
+    while received < count {
+        let Some(addr) = vector
+            .checked_add(received as u64 * 64)
+            .filter(|p| p.checked_add(60).is_some())
+        else {
+            if received == 0 {
+                return -abi::EFAULT;
+            }
+            break;
+        };
+        let n = recvmsg(fd, addr, flags & !WAITFORONE);
+        if n < 0 {
+            if received == 0 {
+                return n;
+            }
+            break;
+        }
+        if let Err(e) = uaccess::write_value(addr + 56, &(n as u32)) {
+            if received == 0 {
+                return e.to_errno();
+            }
+            break;
+        }
+        received += 1;
+        if flags & WAITFORONE != 0 {
+            flags |= MSG_DONTWAIT;
+        }
+        if let Some(end) = deadline {
+            remaining = end.saturating_sub(crate::time::uptime_nanos() as u128);
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    if received > 0 && deadline.is_some() {
+        let ts = [
+            (remaining / 1_000_000_000) as u64,
+            (remaining % 1_000_000_000) as u64,
+        ];
+        if let Err(e) = uaccess::write_value(timeout, &ts) {
+            return e.to_errno();
+        }
+    }
+    received as i64
+}
+
 pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
     if let Some(socket) = netlink::instance(fd) {
         const MSG_TRUNC_OUT: u32 = 0x20;

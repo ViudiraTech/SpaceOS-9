@@ -65,6 +65,7 @@ impl Inode for FifoInode {
             shared: self.shared.clone(),
             can_read,
             can_write,
+            direct: AtomicBool::new(false),
             nonblock: AtomicBool::new(nonblock),
             ino: self.ino,
         })))

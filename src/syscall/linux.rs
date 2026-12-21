@@ -1043,6 +1043,9 @@ fn read_iovec(pointer: u64, count: u64) -> Result<Vec<abi::IoVec>, VfsError> {
 }
 
 pub fn preadv(fd: i32, pointer: u64, count: u64, offset: u64) -> i64 {
+    if (offset as i64) < 0 {
+        return -abi::EINVAL;
+    }
     let result = (|| -> Result<usize, VfsError> {
         let entry = super::get_open_file(fd)?;
         let mut total = 0usize;
@@ -1068,6 +1071,9 @@ pub fn preadv(fd: i32, pointer: u64, count: u64, offset: u64) -> i64 {
 }
 
 pub fn pwritev(fd: i32, pointer: u64, count: u64, offset: u64) -> i64 {
+    if (offset as i64) < 0 {
+        return -abi::EINVAL;
+    }
     let result = (|| -> Result<usize, VfsError> {
         let entry = super::get_open_file(fd)?;
         let mut total = 0usize;

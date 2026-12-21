@@ -147,6 +147,22 @@ pub fn mmap(hint: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     }
 }
 
+pub fn mseal(address: u64, length: u64, flags: u64) -> i64 {
+    if flags != 0 || address & 4095 != 0 {
+        return -abi::EINVAL;
+    }
+    let Some(end) = align_up(length).and_then(|len| address.checked_add(len)) else {
+        return -abi::EINVAL;
+    };
+    if end == address {
+        return 0;
+    }
+    match uaccess::current_space().and_then(|s| s.lock().seal(address, end)) {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
 pub fn munmap(address: u64, length: u64) -> i64 {
     if length == 0 {
         return -abi::EINVAL;
@@ -231,6 +247,11 @@ pub fn madvise(address: u64, length: u64, advice: u32) -> i64 {
     let mut space = space.lock();
     if !space.range_mapped(address, length) {
         return -abi::ENOMEM;
+    }
+    if matches!(advice, 4 | 8 | 9 | 10 | 18 | 24 | 102)
+        && let Err(e) = space.check_discard(address, address.saturating_add(length))
+    {
+        return e.to_errno();
     }
     match advice {
         MADV_DONTNEED | MADV_FREE => match space.discard_private(address, length) {

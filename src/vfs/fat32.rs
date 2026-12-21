@@ -1038,6 +1038,13 @@ impl Inode for Fat32Inode {
         Ok(entries)
     }
 
+    fn sync_file_range(&self, start: u64, end: u64, flags: u32) -> Result<(), VfsError> {
+        if self.kind == InodeKind::Regular {
+            page_cache::sync_file_range(self.vol.cache_dev_id, self.ino, start, end, flags)?;
+        }
+        Ok(())
+    }
+
     fn sync(&self) -> Result<(), VfsError> {
         if self.kind == InodeKind::Regular {
             page_cache::sync_inode_registered(self.vol.cache_dev_id, self.ino)?;

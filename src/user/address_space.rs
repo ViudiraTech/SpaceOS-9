@@ -86,6 +86,8 @@ pub struct UserAddressSpace {
     allocated_tables: Vec<u64>,
     mapped_frames: BTreeMap<u64, Mapping>,
     lazy: BTreeMap<u64, LazyRegion>,
+    // Disjoint half-open intervals survive page faults and VMA splits.
+    sealed: BTreeMap<u64, u64>,
     pub brk_base: u64,
     pub brk: u64,
     pub image: Option<ProcessImage>,
@@ -119,6 +121,7 @@ impl UserAddressSpace {
             allocated_tables: Vec::new(),
             mapped_frames: BTreeMap::new(),
             lazy: BTreeMap::new(),
+            sealed: BTreeMap::new(),
             brk_base: 0x2000_0000,
             brk: 0x2000_0000,
             image: None,
@@ -137,6 +140,7 @@ impl UserAddressSpace {
         child.brk = self.brk;
         child.image = self.image.clone();
         child.lazy = self.lazy.clone();
+        child.sealed = self.sealed.clone();
 
         for (&address, mapping) in &self.mapped_frames {
             let mut copy = mapping.clone();
@@ -405,6 +409,7 @@ impl UserAddressSpace {
         fixed: Option<u64>,
     ) -> Result<u64, VfsError> {
         let old_end = old.checked_add(old_size).ok_or(VfsError::Fault)?;
+        self.check_unsealed(old, old_end)?;
         // The whole old range has to be mapped by something.
         for page in (old..old_end).step_by(4096) {
             if !self.mapped_frames.contains_key(&page) && self.lazy_region(page).is_none() {
@@ -540,6 +545,7 @@ impl UserAddressSpace {
         new_size: u64,
         fixed: Option<u64>,
     ) -> Result<u64, VfsError> {
+        self.check_unsealed(old, old.saturating_add(PAGE_SIZE))?;
         let (file, offset, prot, max_prot) = if let Some((start, region)) = self.lazy_region(old) {
             if !region.shared {
                 return Err(VfsError::InvalidArgument);
@@ -1140,6 +1146,7 @@ impl UserAddressSpace {
         if address & 4095 != 0 || !Self::valid_range(address, length as usize) {
             return Err(VfsError::InvalidArgument);
         }
+        self.check_unsealed(address, address + length)?;
         self.lazy_carve(address, address + length);
         let keys: Vec<u64> = self
             .mapped_frames
@@ -1195,6 +1202,7 @@ impl UserAddressSpace {
             return Err(VfsError::InvalidArgument);
         }
         let end = address + length;
+        self.check_unsealed(address, end)?;
         let mut cursor = address;
         while cursor < end {
             if self.mapped_frames.contains_key(&cursor) {
@@ -1265,7 +1273,9 @@ impl UserAddressSpace {
                 return self.brk;
             }
         } else if new_end < old_end {
-            let _ = self.unmap(new_end, old_end - new_end);
+            if self.unmap(new_end, old_end - new_end).is_err() {
+                return self.brk;
+            }
         }
         self.brk = requested;
         self.brk
@@ -1343,10 +1353,71 @@ impl UserAddressSpace {
         result
     }
 
-    /// Futex identity: address-space root plus virtual address.  Threads that
-    /// share this space share the key.
-    pub fn futex_key(&self, address: u64) -> Option<(u64, u64)> {
+    pub fn futex_key(&self, address: u64, private: bool) -> Option<(u64, u64)> {
+        if !private {
+            let m = self.mapped_frames.get(&(address & !4095))?;
+            // External pages are shared. Never key an owned COW frame by
+            // physical address, even before the first write after fork.
+            if !m.owned {
+                // Page table roots are aligned, so 1 tags shared keys.
+                return Some((1, m.physical + (address & 4095)));
+            }
+        }
         self.contains(address).then_some((self.root_phys, address))
+    }
+
+    pub fn seal(&mut self, mut start: u64, mut end: u64) -> Result<(), VfsError> {
+        if !self.range_mapped(start, end - start) {
+            return Err(VfsError::NoMemory);
+        }
+        if let Some((&a, &b)) = self.sealed.range(..=start).next_back()
+            && b >= start
+        {
+            start = a;
+            end = end.max(b);
+        }
+        while let Some((&a, &b)) = self.sealed.range(start..=end).next() {
+            end = end.max(b);
+            self.sealed.remove(&a);
+        }
+        self.sealed.insert(start, end);
+        Ok(())
+    }
+
+    fn check_unsealed(&self, start: u64, end: u64) -> Result<(), VfsError> {
+        if start < end
+            && self
+                .sealed
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, b)| *b > start)
+        {
+            return Err(VfsError::NotPermitted);
+        }
+        Ok(())
+    }
+
+    pub fn check_discard(&self, start: u64, end: u64) -> Result<(), VfsError> {
+        for (&a, &b) in self.sealed.range(..end) {
+            let mut page = a.max(start);
+            while page < b.min(end) {
+                if let Some((_, region)) = self.lazy_region(page) {
+                    if !region.shared && region.file.is_none() && region.prot & PROT_WRITE == 0 {
+                        return Err(VfsError::NotPermitted);
+                    }
+                    page = region.end;
+                } else {
+                    if let Some(m) = self.mapped_frames.get(&page)
+                        && m.owned
+                        && m.prot & PROT_WRITE == 0
+                    {
+                        return Err(VfsError::NotPermitted);
+                    }
+                    page += PAGE_SIZE;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Reserved or resident bytes, as reported by `/proc/<pid>/statm` size.

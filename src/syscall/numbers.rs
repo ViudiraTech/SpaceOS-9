@@ -1103,3 +1103,16 @@ pub const SYS_TIMER_GETOVERRUN: u64 = 109;
 pub const SYS_TIMER_DELETE: u64 = 226;
 #[cfg(not(target_arch = "x86_64"))]
 pub const SYS_TIMER_DELETE: u64 = 111;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_GETDENTS: u64 = 78;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SYNC_FILE_RANGE: u64 = 277;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_SYNC_FILE_RANGE: u64 = 84;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_RECVMMSG: u64 = 299;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_RECVMMSG: u64 = 243;
+pub const SYS_PIDFD_GETFD: u64 = 438;
+pub const SYS_MSEAL: u64 = 462;

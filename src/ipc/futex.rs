@@ -8,8 +8,8 @@
  *
  */
 
-//! Futex keys are `(address-space root, virtual address)`, which matches
-//! Linux's private futexes and all CLONE_VM threads.  A global queue lock is
+//! Shared mappings use the physical word address. Private mappings use
+//! the address-space root and virtual address. A global queue lock is
 //! held across the value re-check and enqueue, and wake also takes it, so a
 //! wake racing with the wait cannot be lost.  A waiter calls `prepare_wait`
 //! before it is published, so a wake that lands before it parks leaves a
@@ -56,13 +56,17 @@ fn wake_tasks(tasks: Vec<sched::TaskRef>) {
 static WAITERS: SpinLock<Vec<Waiter>> = SpinLock::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-fn key_for(address: u64) -> Result<Key, i64> {
+fn key_for(address: u64, private: bool) -> Result<Key, i64> {
     if address & 3 != 0 {
         return Err(-abi::EINVAL);
     }
+    // Resolve lazy MAP_SHARED pages outside the queue spinlock.
+    if !private {
+        uaccess::check(address, 4, false).map_err(|e| e.to_errno())?;
+    }
     let space = uaccess::current_space().map_err(|error| error.to_errno())?;
     let space = space.lock();
-    let (space_id, address) = space.futex_key(address).ok_or(-abi::EFAULT)?;
+    let (space_id, address) = space.futex_key(address, private).ok_or(-abi::EFAULT)?;
     Ok(Key {
         space: space_id,
         address,
@@ -94,6 +98,7 @@ fn remove(id: u64) {
 }
 
 fn wait(
+    private: bool,
     address: u64,
     expected: u32,
     timeout: u64,
@@ -109,7 +114,7 @@ fn wait(
         // deadlines work.
         return -abi::ENOSYS;
     }
-    let key = match key_for(address) {
+    let key = match key_for(address, private) {
         Ok(key) => key,
         Err(error) => return error,
     };
@@ -215,11 +220,11 @@ pub fn wake_cleared(root_physical: u64, address: u64, count: u32) {
     );
 }
 
-fn wake(address: u64, count: u32, bitset: u32) -> i64 {
+fn wake(private: bool, address: u64, count: u32, bitset: u32) -> i64 {
     if bitset == 0 {
         return -abi::EINVAL;
     }
-    let key = match key_for(address) {
+    let key = match key_for(address, private) {
         Ok(key) => key,
         Err(error) => return error,
     };
@@ -227,6 +232,7 @@ fn wake(address: u64, count: u32, bitset: u32) -> i64 {
 }
 
 fn requeue(
+    private: bool,
     address: u64,
     count: u32,
     requeue_count: u32,
@@ -234,11 +240,11 @@ fn requeue(
     compare: Option<u32>,
     bitset: u32,
 ) -> i64 {
-    let key = match key_for(address) {
+    let key = match key_for(address, private) {
         Ok(key) => key,
         Err(error) => return error,
     };
-    let target = match key_for(target_address) {
+    let target = match key_for(target_address, private) {
         Ok(key) => key,
         Err(error) => return error,
     };
@@ -273,15 +279,22 @@ fn requeue(
 /// on `address`, then, if the old value of `*address2` satisfies the encoded
 /// comparison, wake up to `count2` waiters on `address2`. glibc uses this for
 /// `pthread_cond_signal`/`broadcast` on older condvar implementations.
-fn wake_op(address: u64, count: u32, address2: u64, count2: u32, encoded: u32) -> i64 {
+fn wake_op(
+    private: bool,
+    address: u64,
+    count: u32,
+    address2: u64,
+    count2: u32,
+    encoded: u32,
+) -> i64 {
     let Some(operation) = futex_op::decode(encoded) else {
         return -abi::ENOSYS;
     };
-    let key = match key_for(address) {
+    let key = match key_for(address, private) {
         Ok(key) => key,
         Err(error) => return error,
     };
-    let key2 = match key_for(address2) {
+    let key2 = match key_for(address2, private) {
         Ok(key) => key,
         Err(error) => return error,
     };
@@ -318,14 +331,23 @@ pub fn futex(address: u64, op: u32, value: u32, timeout: u64, address2: u64, val
         return -abi::ENOSYS;
     }
     let realtime = flags & FUTEX_CLOCK_REALTIME != 0;
+    let private = flags & FUTEX_PRIVATE_FLAG != 0;
     match command {
-        FUTEX_WAIT => wait(address, value, timeout, !0, false, realtime),
-        FUTEX_WAIT_BITSET => wait(address, value, timeout, value3, true, realtime),
-        FUTEX_WAKE => wake(address, value, !0),
-        FUTEX_WAKE_BITSET => wake(address, value, value3),
-        FUTEX_REQUEUE => requeue(address, value, timeout as u32, address2, None, !0),
-        FUTEX_CMP_REQUEUE => requeue(address, value, timeout as u32, address2, Some(value3), !0),
-        FUTEX_WAKE_OP => wake_op(address, value, address2, timeout as u32, value3),
+        FUTEX_WAIT => wait(private, address, value, timeout, !0, false, realtime),
+        FUTEX_WAIT_BITSET => wait(private, address, value, timeout, value3, true, realtime),
+        FUTEX_WAKE => wake(private, address, value, !0),
+        FUTEX_WAKE_BITSET => wake(private, address, value, value3),
+        FUTEX_REQUEUE => requeue(private, address, value, timeout as u32, address2, None, !0),
+        FUTEX_CMP_REQUEUE => requeue(
+            private,
+            address,
+            value,
+            timeout as u32,
+            address2,
+            Some(value3),
+            !0,
+        ),
+        FUTEX_WAKE_OP => wake_op(private, address, value, address2, timeout as u32, value3),
         _ => -abi::ENOSYS,
     }
 }

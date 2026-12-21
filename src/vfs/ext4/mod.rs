@@ -2764,6 +2764,12 @@ impl State {
 
     fn write_ordered(&mut self) -> Result<(), VfsError> {
         let blocks: Vec<u64> = self.ordered.iter().copied().collect();
+        self.write_data_blocks(&blocks)
+    }
+
+    /// Issue only the selected ordered data, leaving metadata and unrelated
+    /// blocks for the journal transaction. Retain failed blocks for retry.
+    fn write_data_blocks(&mut self, blocks: &[u64]) -> Result<(), VfsError> {
         let size = self.geometry.block_size;
         let mut index = 0;
         while index < blocks.len() {
@@ -2784,10 +2790,10 @@ impl State {
                 if let Some(entry) = self.cache.entries.get_mut(&block) {
                     entry.data_dirty = false;
                 }
+                self.ordered.remove(&block);
             }
             index = end;
         }
-        self.ordered.clear();
         Ok(())
     }
 
@@ -4050,6 +4056,19 @@ impl Inode for Ext4Inode {
         Ok(result)
     }
 
+    fn sync_file_range(&self, start: u64, end: u64, flags: u32) -> Result<(), VfsError> {
+        if self.kind == InodeKind::Regular {
+            page_cache::sync_file_range(
+                self.fs.device_id(),
+                u64::from(self.ino),
+                start,
+                end,
+                flags,
+            )?;
+        }
+        Ok(())
+    }
+
     fn sync(&self) -> Result<(), VfsError> {
         if self.kind == InodeKind::Regular {
             page_cache::sync_inode_registered(self.fs.device_id(), u64::from(self.ino))?;
@@ -4143,6 +4162,18 @@ impl Ext4Fs {
             }
             done += written;
         }
+        // The page cache must not report completion while the data is
+        // still queued in ext4's second-level ordered block cache.
+        let size = state.geometry.block_size as u64;
+        let mut blocks = Vec::new();
+        for logical in offset / size..(offset + write_len as u64).div_ceil(size) {
+            let (physical, _) = state.map_block(ino, logical as u32)?;
+            let block = physical.ok_or(VfsError::IoError)?;
+            if state.ordered.contains(&block) {
+                blocks.push(block);
+            }
+        }
+        state.write_data_blocks(&blocks)?;
         state.operation_end()
     }
 }

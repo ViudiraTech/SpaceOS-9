@@ -393,12 +393,13 @@ impl From<StatFs> for LinuxStatFs {
     }
 }
 
-/// Encode directory entries into Linux `struct linux_dirent64` records.
+/// Encode LP64 Linux `linux_dirent` or `linux_dirent64` records.
 /// Returns `(bytes_written, entries_consumed)`.
-pub fn encode_dirents64(
+pub fn encode_dirents(
     entries: &[DirEntry],
     start_idx: usize,
     out_buf: &mut [u8],
+    legacy: bool,
 ) -> (usize, usize) {
     let mut written = 0usize;
     let mut consumed = 0usize;
@@ -427,8 +428,10 @@ pub fn encode_dirents64(
         slot[0..8].copy_from_slice(&entry.ino.to_le_bytes());
         slot[8..16].copy_from_slice(&next_off.to_le_bytes());
         slot[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-        slot[18] = d_type;
-        slot[19..19 + name_bytes.len()].copy_from_slice(name_bytes);
+        // LP64 getdents places d_type after the padded name.
+        let name = if legacy { 18 } else { 19 };
+        slot[if legacy { reclen - 1 } else { 18 }] = d_type;
+        slot[name..name + name_bytes.len()].copy_from_slice(name_bytes);
 
         written += reclen;
         consumed += 1;

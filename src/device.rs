@@ -150,7 +150,7 @@ fn init_empty() {
     let sys = Directory::new(0o555, false);
     let devices = Directory::new(0o555, false);
     sys.insert("devices", devices.clone()).unwrap();
-    for name in ["class", "bus", "dev", "kernel", "fs"] {
+    for name in ["block", "class", "bus", "dev", "kernel", "fs"] {
         sys.insert(name, Directory::new(0o555, false)).unwrap();
     }
     // Mount points that Linux filesystems create when they register
@@ -622,6 +622,17 @@ fn register_inner(
             parent.insert_node(&key, Symlink::new(&format!("../..{}", path)))?;
         }
     }
+    // Linux /sys/block contains whole disks. Partitions live below them.
+    if subsystem == "block"
+        && !device
+            .properties
+            .iter()
+            .any(|(k, v)| k == "DEVTYPE" && v == "partition")
+    {
+        m.sys
+            .lookup("block")?
+            .insert_node(name, Symlink::new(&format!("..{}", path)))?;
+    }
     if subsystem == "pci" {
         let busroot = m.sys.lookup("bus")?;
         let bus = match busroot.lookup("pci") {
@@ -688,6 +699,11 @@ pub fn unregister(id: u64) -> Result<(), VfsError> {
         };
         if let Ok(parent) = descend(m.sys.clone(), &["dev", kind]) {
             let _ = parent.remove_node(&format!("{}:{}", device.rdev >> 8, device.rdev & 255));
+        }
+    }
+    if device.subsystem == "block" {
+        if let Ok(block) = m.sys.lookup("block") {
+            let _ = block.remove_node(&device.name);
         }
     }
     if device.subsystem == "pci" {
@@ -1130,6 +1146,37 @@ fn publish_acpi_sysfs() {
 
     let cf = crate::hardware::acpi::power::cpufreq_sysfs();
     let cpu_root = Directory::new(0o555, false);
+    let _ = cpu_root.insert(
+        "online",
+        Attribute::new(0o444, || {
+            use core::fmt::Write;
+
+            // Read the SMP state on open, since sysfs is populated before AP startup.
+            let mut list = String::new();
+            let mut cpu = 0;
+            let count = crate::boot::cpu_count();
+            while cpu < count {
+                if !crate::smp::online(cpu) {
+                    cpu += 1;
+                    continue;
+                }
+                let first = cpu;
+                cpu += 1;
+                while cpu < count && crate::smp::online(cpu) {
+                    cpu += 1;
+                }
+                if !list.is_empty() {
+                    list.push(',');
+                }
+                let _ = write!(list, "{first}");
+                if cpu - first > 1 {
+                    let _ = write!(list, "-{}", cpu - 1);
+                }
+            }
+            list.push('\n');
+            Ok(list.into_bytes())
+        }),
+    );
     let system_dir = Directory::new(0o555, false);
     let cpufreq_dir = Directory::new(0o555, false);
     let _ = cpufreq_dir.insert(
