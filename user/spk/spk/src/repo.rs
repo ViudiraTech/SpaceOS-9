@@ -628,14 +628,13 @@ pub fn load_repo(
     };
     let key_id = verify_index_bytes(paths, &bytes, signature.as_ref(), allow_unsigned)?;
     let index = Index::from_slice(&bytes)?;
-    if let Some(signature) = &signature {
-        if index.key_id != signature.key_id {
+    if let Some(signature) = &signature
+        && index.key_id != signature.key_id {
             return Err(SpkError::Signature(format!(
                 "index key id {} does not match primary signature {}",
                 index.key_id, signature.key_id
             )));
         }
-    }
     if index.arch != target_arch() {
         return Err(SpkError::General(format!(
             "repository '{}' is for architecture {}, expected {}",

@@ -133,6 +133,7 @@ fn resolve_askpass_program(explicit: Option<&Path>) -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_password_askpass(
     explicit_helper: Option<&Path>,
     prompt: &str,
@@ -301,7 +302,7 @@ fn authenticate(
             if options.askpass {
                 read_password_askpass(
                     None,
-                    &lecture::password_prompt(),
+                    lecture::password_prompt(),
                     user,
                     uid,
                     euid,

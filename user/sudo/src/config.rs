@@ -636,11 +636,10 @@ impl Doas {
             {
                 continue;
             }
-            if let Some(wanted) = &rule.target {
-                if wanted != "ALL" && wanted != &target.name {
+            if let Some(wanted) = &rule.target
+                && wanted != "ALL" && wanted != &target.name {
                     continue;
                 }
-            }
             if Self::command_matches(&rule.command, program) {
                 return if rule.deny {
                     Decision::Denied

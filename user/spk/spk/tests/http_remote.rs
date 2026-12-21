@@ -177,8 +177,8 @@ fn handle(
             write_response(&mut stream, 304, &[("ETag", route.etag.as_str())], b"", "");
             return;
         }
-        if let Some(range) = headers.get("range") {
-            if let Some(start) = range
+        if let Some(range) = headers.get("range")
+            && let Some(start) = range
                 .strip_prefix("bytes=")
                 .and_then(|value| value.split_once('-'))
                 .and_then(|(start, _)| start.parse::<usize>().ok())
@@ -203,7 +203,6 @@ fn handle(
                 write_response(&mut stream, 416, &[], b"", "");
                 return;
             }
-        }
         write_response(&mut stream, 200, &[], &route.body, &route.etag);
     } else {
         write_response(&mut stream, 404, &[], b"missing", "");

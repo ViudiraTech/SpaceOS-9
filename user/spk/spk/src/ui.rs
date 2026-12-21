@@ -106,9 +106,9 @@ fn render(
     };
     let tail = format!(" {percent:>3}%");
     let mut head = label.to_string();
-    if bytes {
-        if let Some(total) = total {
-            if total > 0 {
+    if bytes
+        && let Some(total) = total
+            && total > 0 {
                 head = format!(
                     "{label}  {}  {}  {}",
                     human(total),
@@ -116,8 +116,6 @@ fn render(
                     eta(total.saturating_sub(done), rate)
                 );
             }
-        }
-    }
     let budget = cols.saturating_sub(tail.chars().count() + 3);
     let head = truncate(&head, budget.saturating_sub(10));
     let bar_len = budget.saturating_sub(head.chars().count()).clamp(8, 40);

@@ -213,14 +213,13 @@ pub struct StateLock {
 /// lifetime of the guard.
 pub fn lock_exclusive(paths: &Paths) -> Result<StateLock> {
     paths.ensure_state()?;
-    if let Ok(metadata) = fs::symlink_metadata(&paths.lock) {
-        if metadata.file_type().is_symlink() {
+    if let Ok(metadata) = fs::symlink_metadata(&paths.lock)
+        && metadata.file_type().is_symlink() {
             return Err(SpkError::General(format!(
                 "{} must not be a symlink",
                 paths.lock.display()
             )));
         }
-    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)

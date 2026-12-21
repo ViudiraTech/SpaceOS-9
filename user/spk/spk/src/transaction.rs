@@ -987,8 +987,8 @@ fn build_plan(
             let existing_package = owners
                 .get(&file.path)
                 .map(|existing| existing.package.clone());
-            if let Some(existing_package) = existing_package {
-                if existing_package != owner.package {
+            if let Some(existing_package) = existing_package
+                && existing_package != owner.package {
                     let replaces_owner = staged.manifest.replaces.iter().any(|entry| {
                         entry.split(['<', '>', '=']).next() == Some(existing_package.as_str())
                     });
@@ -1018,7 +1018,6 @@ fn build_plan(
                         });
                     }
                 }
-            }
             owners.insert(file.path.clone(), owner);
         }
     }
@@ -1038,14 +1037,13 @@ fn build_plan(
             message: i18n::file_conflict_header(options.lang).to_string(),
             lines: vec![i18n::file_conflict_unowned(options.lang, path, "package")],
         })?;
-        if let Some(on_disk) = on_disk {
-            if on_disk.kind != OnDiskKind::Dir && !fs.is_dir(path).unwrap_or(false) {
+        if let Some(on_disk) = on_disk
+            && on_disk.kind != OnDiskKind::Dir && !fs.is_dir(path).unwrap_or(false) {
                 return Err(SpkError::FileConflict {
                     message: i18n::file_conflict_header(options.lang).to_string(),
                     lines: vec![i18n::file_conflict_unowned(options.lang, path, "package")],
                 });
             }
-        }
     }
 
     let mut writes = Vec::new();
@@ -1083,8 +1081,8 @@ fn build_plan(
                         });
                     }
                 }
-            } else if let Some(record) = old_record {
-                if record.pkg != action.to.name
+            } else if let Some(record) = old_record
+                && record.pkg != action.to.name
                     && !affected.contains(&record.pkg)
                     && !takeovers.contains_key(&file.path)
                 {
@@ -1098,11 +1096,10 @@ fn build_plan(
                         )],
                     });
                 }
-            }
             let is_conffile = staged.conffiles.contains(&file.path);
-            if is_conffile {
-                if let (Some(record), Some(entry)) = (old_record, on_disk.as_ref()) {
-                    if record.conffile && entry.kind == OnDiskKind::File {
+            if is_conffile
+                && let (Some(record), Some(entry)) = (old_record, on_disk.as_ref())
+                    && record.conffile && entry.kind == OnDiskKind::File {
                         let user_modified = entry.sha256 != record.sha256;
                         let upstream_changed = actual_sha256 != record.sha256;
                         if user_modified && upstream_changed {
@@ -1123,8 +1120,6 @@ fn build_plan(
                             continue;
                         }
                     }
-                }
-            }
             let source = staged.dir.join(file.path.trim_start_matches('/'));
             let write = match file.file_type {
                 FileType::File => WriteOp {

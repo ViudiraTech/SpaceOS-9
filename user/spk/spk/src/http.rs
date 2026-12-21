@@ -226,13 +226,11 @@ impl Body {
             return;
         }
         self.finished = true;
-        if self.keep_alive {
-            if let Some(reader) = self.reader.take() {
-                if let Ok(mut pool) = self.pool.lock() {
+        if self.keep_alive
+            && let Some(reader) = self.reader.take()
+                && let Ok(mut pool) = self.pool.lock() {
                     pool.put(self.origin.clone(), reader);
                 }
-            }
-        }
         self.reader = None;
     }
 
@@ -610,11 +608,10 @@ fn write_request(
 /// A response is reusable only when the body is explicitly delimited and the
 /// server did not ask to close the connection.
 fn response_is_reusable(status: u16, headers: &BTreeMap<String, String>) -> bool {
-    if let Some(connection) = headers.get("connection") {
-        if connection.to_ascii_lowercase().contains("close") {
+    if let Some(connection) = headers.get("connection")
+        && connection.to_ascii_lowercase().contains("close") {
             return false;
         }
-    }
     if headers.contains_key("content-length") {
         return true;
     }
@@ -766,13 +763,12 @@ fn copy_body(
     let length = headers
         .get("content-length")
         .and_then(|value| value.parse::<u64>().ok());
-    if let Some(length) = length {
-        if length > max_body {
+    if let Some(length) = length
+        && length > max_body {
             return Err(SpkError::Network(format!(
                 "HTTP body {length} exceeds limit {max_body}"
             )));
         }
-    }
     let mut written = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     if chunked {

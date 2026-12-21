@@ -969,14 +969,13 @@ pub fn hold_with_json(paths: &Paths, targets: &[String], json: bool, lang: Lang)
             return Err(SpkError::General(i18n::not_installed(lang, &spec.name)));
         };
         let version = Version::new(package.epoch, package.version.clone(), package.release);
-        if let Some(wanted) = &spec.version {
-            if wanted != &version {
+        if let Some(wanted) = &spec.version
+            && wanted != &version {
                 return Err(SpkError::General(format!(
                     "{} is installed at {version}, not {wanted}",
                     spec.name
                 )));
             }
-        }
         holds.packages.insert(
             spec.name.clone(),
             HeldPackage {
@@ -1450,11 +1449,10 @@ pub fn fetch_asset(
         }));
     };
 
-    if let Some(parent) = out.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
-    }
     atomic_write(out, &bytes, 0o644)?;
     if report.json {
         println!(

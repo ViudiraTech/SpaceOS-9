@@ -25,11 +25,10 @@ impl Lang {
             return Self::from_value(value);
         }
         for variable in ["SPK_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(value) = std::env::var(variable) {
-                if !value.is_empty() {
+            if let Ok(value) = std::env::var(variable)
+                && !value.is_empty() {
                     return Self::from_value(&value);
                 }
-            }
         }
         if let Ok(text) = std::fs::read_to_string(root.join("etc/locale.conf")) {
             for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {

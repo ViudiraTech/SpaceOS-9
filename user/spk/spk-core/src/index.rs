@@ -233,11 +233,10 @@ impl RepoManifest {
                 )));
             }
         }
-        if let Some(store) = &manifest.store {
-            if !is_sha256_hex(&store.sha256) {
+        if let Some(store) = &manifest.store
+            && !is_sha256_hex(&store.sha256) {
                 return Err(Error::Index("malformed store sha256".into()));
             }
-        }
         Ok(manifest)
     }
 }
@@ -262,7 +261,7 @@ pub fn history_path(name: &str) -> String {
 /// oldest first.
 pub fn history_to_bytes(packages: &[IndexPackage]) -> Result<Vec<u8>> {
     let mut sorted: Vec<&IndexPackage> = packages.iter().collect();
-    sorted.sort_by(|a, b| a.version().cmp(&b.version()));
+    sorted.sort_by_key(|a| a.version());
     let mut out = Vec::with_capacity(sorted.len() * 320);
     for package in sorted {
         out.extend_from_slice(&serde_json::to_vec(package)?);

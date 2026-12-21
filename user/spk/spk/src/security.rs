@@ -104,14 +104,13 @@ impl SecurityState {
 
     pub fn reason(&self, package: &IndexPackage) -> Option<String> {
         let version = package.version();
-        if let Some(minimum) = self.min_version.get(&package.name) {
-            if version_is_older(&version.to_string(), minimum) {
+        if let Some(minimum) = self.min_version.get(&package.name)
+            && version_is_older(&version.to_string(), minimum) {
                 return Some(format!(
                     "{} {} is below the repository minimum {}",
                     package.name, version, minimum
                 ));
             }
-        }
         if self
             .revoked_versions
             .iter()
@@ -126,13 +125,12 @@ impl SecurityState {
     }
 
     pub fn rejects_target(&self, name: &str, version: &Version) -> Option<String> {
-        if let Some(minimum) = self.min_version.get(name) {
-            if version_is_older(&version.to_string(), minimum) {
+        if let Some(minimum) = self.min_version.get(name)
+            && version_is_older(&version.to_string(), minimum) {
                 return Some(format!(
                     "{name} {version} is below the repository minimum {minimum}"
                 ));
             }
-        }
         if self
             .revoked_versions
             .iter()

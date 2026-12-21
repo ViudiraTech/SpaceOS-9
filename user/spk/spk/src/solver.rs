@@ -428,15 +428,14 @@ impl<'a> Solver<'a> {
                     )));
                 }
             };
-            if let Some(held) = self.holds.get(&spec.name) {
-                if !self.override_names.contains(&spec.name) && candidate.version != *held {
+            if let Some(held) = self.holds.get(&spec.name)
+                && !self.override_names.contains(&spec.name) && candidate.version != *held {
                     return Err(self.failure(Failure::Held {
                         name: spec.name.clone(),
                         held: held.to_string(),
                         attempted: candidate.version.to_string(),
                     }));
                 }
-            }
             self.pin(&spec.name, &candidate, kind)?;
         }
         self.seed_assignment()
@@ -461,25 +460,22 @@ impl<'a> Solver<'a> {
                 installed.version.clone(),
                 installed.release,
             );
-            if let Some(held) = self.holds.get(&name) {
-                if !self.override_names.contains(&name) {
-                    if let Some(candidate) = self.newest_repo_candidate(&name) {
-                        if candidate.version > *held {
+            if let Some(held) = self.holds.get(&name)
+                && !self.override_names.contains(&name) {
+                    if let Some(candidate) = self.newest_repo_candidate(&name)
+                        && candidate.version > *held {
                             self.held_back.push(HeldBack {
                                 name: name.clone(),
                                 installed: installed_version,
                                 available: candidate.version,
                             });
                         }
-                    }
                     continue;
                 }
-            }
-            if let Some(candidate) = self.newest_repo_candidate(&name) {
-                if candidate.version > installed_version {
+            if let Some(candidate) = self.newest_repo_candidate(&name)
+                && candidate.version > installed_version {
                     self.pin(&name, &candidate, TargetKind::Upgrade)?;
                 }
-            }
         }
         self.seed_assignment()
     }
@@ -510,15 +506,14 @@ impl<'a> Solver<'a> {
                     spec.name, candidate.version, installed_version
                 )));
             }
-            if let Some(held) = self.holds.get(&spec.name) {
-                if !self.override_names.contains(&spec.name) && candidate.version != *held {
+            if let Some(held) = self.holds.get(&spec.name)
+                && !self.override_names.contains(&spec.name) && candidate.version != *held {
                     return Err(self.failure(Failure::Held {
                         name: spec.name.clone(),
                         held: held.to_string(),
                         attempted: candidate.version.to_string(),
                     }));
                 }
-            }
             self.pin(&spec.name, &candidate, TargetKind::Downgrade)?;
         }
         self.seed_assignment()
@@ -620,15 +615,14 @@ impl<'a> Solver<'a> {
     }
 
     fn try_assign(&mut self, candidate: Candidate) -> Result<()> {
-        if let Some(held) = self.holds.get(&candidate.name) {
-            if !self.override_names.contains(&candidate.name) && candidate.version != *held {
+        if let Some(held) = self.holds.get(&candidate.name)
+            && !self.override_names.contains(&candidate.name) && candidate.version != *held {
                 return Err(self.failure(Failure::Held {
                     name: candidate.name.clone(),
                     held: held.to_string(),
                     attempted: candidate.version.to_string(),
                 }));
             }
-        }
         if let Some(pinned) = self.pinned.get(&candidate.name) {
             if pinned.version != candidate.version {
                 return Err(self.failure(Failure::Pinned(candidate.name.clone())));
@@ -651,8 +645,8 @@ impl<'a> Solver<'a> {
                 }));
             }
             if candidate.replaces(&other) || candidate.conflicts_with(&other) {
-                if let Some(pinned) = self.pinned.get(&other_name) {
-                    if pinned.version == other.version {
+                if let Some(pinned) = self.pinned.get(&other_name)
+                    && pinned.version == other.version {
                         return Err(self.failure(Failure::Conflict {
                             a: candidate.name.clone(),
                             av: candidate.version.to_string(),
@@ -660,7 +654,6 @@ impl<'a> Solver<'a> {
                             bv: other.version.to_string(),
                         }));
                     }
-                }
                 if candidate.replaces(&other) {
                     self.assignment.remove(&other_name);
                     removed.push(other_name);
@@ -931,15 +924,14 @@ impl<'a> Solver<'a> {
                             }
                         }
                     };
-                    if let Some(kind) = kind {
-                        if matches!(candidate.origin, Origin::Repo(_)) {
+                    if let Some(kind) = kind
+                        && matches!(candidate.origin, Origin::Repo(_)) {
                             actions.push(Action {
                                 from: Some(installed.clone()),
                                 to: candidate.clone(),
                                 kind,
                             });
                         }
-                    }
                 }
             }
         }
@@ -1084,11 +1076,10 @@ fn order_actions(actions: &mut Vec<Action>, assignment: &BTreeMap<String, Candid
             ready
         };
         for name in batch {
-            if remaining.remove(&name) {
-                if let Some(action) = actions.iter().find(|a| a.to.name == name) {
+            if remaining.remove(&name)
+                && let Some(action) = actions.iter().find(|a| a.to.name == name) {
                     ordered.push(action.clone());
                 }
-            }
         }
     }
     *actions = ordered;

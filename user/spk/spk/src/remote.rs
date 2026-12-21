@@ -275,6 +275,7 @@ fn prefetch_metadata(base: &str, index_headers: &[(&str, String)]) -> Prefetched
 /// Cache the signed repository manifest and, when it lists one, the store
 /// document inside the snapshot directory. `None` means the repository
 /// predates schema 2.
+#[allow(clippy::too_many_arguments)]
 fn apply_store_metadata(
     paths: &Paths,
     base: &str,
@@ -441,11 +442,10 @@ fn sync_mirror(
     options: RemoteOptions,
 ) -> Result<CachedSnapshot> {
     let mut headers = vec![("Cache-Control", "no-cache".to_string())];
-    if let Some(old) = old {
-        if !old.meta.etag.is_empty() {
+    if let Some(old) = old
+        && !old.meta.etag.is_empty() {
             headers.push(("If-None-Match", old.meta.etag.clone()));
         }
-    }
     let Prefetched {
         index,
         signature,
@@ -614,8 +614,8 @@ pub fn sync_repo(
     let root = paths.repo_cache.join(&id);
     let old = load_current(paths, &root, options)?;
     let security = SecurityState::load(&root.join("security.json"))?;
-    if !options.offline && !options.refresh {
-        if let Some(old) = &old {
+    if !options.offline && !options.refresh
+        && let Some(old) = &old {
             let ttl = options.sync_ttl.unwrap_or_else(sync_ttl);
             if ttl > 0 && now().saturating_sub(old.meta.fetched_at) < ttl {
                 return Ok(RemoteSync {
@@ -629,7 +629,6 @@ pub fn sync_repo(
                 });
             }
         }
-    }
     if options.offline {
         return match old {
             Some(old) => Ok(RemoteSync {
@@ -802,13 +801,12 @@ pub fn load_manifest(
         // A manifest cached next to a *different* index is worse than no
         // manifest: it pins history digests that no longer apply. Anything
         // unreadable or unverifiable is dropped and fetched again.
-        if let Ok(manifest) = cached {
-            if manifest.catalog.sha256 == spk_core::fsutil::sha256_bytes(&index_bytes)
+        if let Ok(manifest) = cached
+            && manifest.catalog.sha256 == spk_core::fsutil::sha256_bytes(&index_bytes)
                 && manifest.catalog.size == index_bytes.len() as u64
             {
                 return Ok(Some(manifest));
             }
-        }
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&sig_path);
     }
@@ -1080,13 +1078,12 @@ pub fn cached_package_shas(paths: &Paths) -> Result<BTreeSet<String>> {
             continue;
         }
         let index_path = root.join("snapshots").join(&pointer).join("index.json");
-        if let Ok(bytes) = fs::read(&index_path) {
-            if let Ok(index) = Index::from_slice(&bytes) {
+        if let Ok(bytes) = fs::read(&index_path)
+            && let Ok(index) = Index::from_slice(&bytes) {
                 for package in index.packages {
                     shas.insert(package.sha256);
                 }
             }
-        }
     }
     Ok(shas)
 }

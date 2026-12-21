@@ -158,8 +158,8 @@ impl PackageStoreMeta {
                 }
             }
         }
-        if let Some(category) = &self.category {
-            if !matches!(
+        if let Some(category) = &self.category
+            && !matches!(
                 category.as_str(),
                 "themes" | "system" | "utilities" | "development" | "multimedia"
             ) {
@@ -167,14 +167,12 @@ impl PackageStoreMeta {
                     "{package}: unknown store category '{category}'"
                 )));
             }
-        }
-        if let Some(description) = &self.description {
-            if description.trim().is_empty() || description.chars().count() > 2000 {
+        if let Some(description) = &self.description
+            && (description.trim().is_empty() || description.chars().count() > 2000) {
                 return Err(Error::Manifest(format!(
                     "{package}: store description must be 1..=2000 characters"
                 )));
             }
-        }
         if self.highlights.len() > 6
             || self
                 .highlights
@@ -190,13 +188,12 @@ impl PackageStoreMeta {
                 "{package}: store accent must be one or two #rrggbb colours"
             )));
         }
-        if let Some(banner) = &self.banner {
-            if !valid_repo_rel_asset(banner) {
+        if let Some(banner) = &self.banner
+            && !valid_repo_rel_asset(banner) {
                 return Err(Error::Manifest(format!(
                     "{package}: store banner must be a repository-relative path"
                 )));
             }
-        }
         if self.screenshots.len() > 6
             || self
                 .screenshots

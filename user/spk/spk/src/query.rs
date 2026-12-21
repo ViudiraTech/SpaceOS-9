@@ -345,14 +345,13 @@ pub fn info_with_repos(
     if let Some(ref inst) = entry.installed_version {
         row(i18n::version_label(lang), inst);
     }
-    if let Some(ref avail) = entry.available_version {
-        if entry.installed_version.as_deref() != Some(avail.as_str()) {
+    if let Some(ref avail) = entry.available_version
+        && entry.installed_version.as_deref() != Some(avail.as_str()) {
             row(
                 if lang.is_zh() { "可用版本" } else { "Available" },
                 avail,
             );
         }
-    }
     row(i18n::arch_label(lang), &entry.arch);
     if let Some(ref repo) = entry.repo {
         row(if lang.is_zh() { "仓库" } else { "Repository" }, repo);
