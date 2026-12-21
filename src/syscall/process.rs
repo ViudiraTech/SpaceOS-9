@@ -65,6 +65,20 @@ fn exec_credentials(
     (creds, secure)
 }
 
+/// Linux `get_file_caps`: no file capabilities on a nosuid mount or without a
+/// `security.capability` xattr; a malformed xattr fails the exec.
+fn exec_file_caps(path: &str, nosuid: bool) -> Result<Option<sched::cap::FileCaps>, VfsError> {
+    if nosuid {
+        return Ok(None);
+    }
+    let (inode, _) = vfs::lookup_abs(path, true)?;
+    match inode.getxattr(sched::cap::XATTR_NAME_CAPS) {
+        Ok(bytes) => sched::cap::FileCaps::from_xattr(&bytes).map(Some),
+        Err(VfsError::NoData | VfsError::NotSupported) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     let prepared = (|| -> Result<_, VfsError> {
         let path = uaccess::string(path, 4096)?;
@@ -84,12 +98,28 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
         if original_mount.flags & MS_NOEXEC != 0 || exec_mount.flags & MS_NOEXEC != 0 {
             return Err(VfsError::PermissionDenied);
         }
+        let nosuid = exec_mount.flags & MS_NOSUID != 0;
         let (new_creds, secure) = exec_credentials(
             task.credentials(),
             &resolved.meta,
             task.no_new_privs(),
-            exec_mount.flags & MS_NOSUID != 0,
+            nosuid,
         );
+        // cap_bprm_creds_from_file: a set-user-ID-root image (or a root real
+        // UID) gains the bounding set, file capabilities apply otherwise.
+        let file_caps = exec_file_caps(&resolved.exec_path, nosuid)?;
+        let old_caps = task.caps();
+        let mut new_caps = old_caps;
+        sched::cap::apply_exec(
+            &mut new_caps,
+            new_creds.euid,
+            new_creds.uid,
+            file_caps,
+            task.no_new_privs(),
+        );
+        // AT_SECURE also when a non-root caller gains capabilities.
+        let secure =
+            secure || (new_creds.uid != 0 && new_caps.permitted & !old_caps.permitted != 0);
         let mut space = UserAddressSpace::new().map_err(|_| VfsError::NoMemory)?;
         let loaded = elf::load_elf(&mut space, &resolved.data).map_err(|_| VfsError::ExecFormat)?;
         let args: Vec<_> = resolved.argv.iter().map(|s| s.as_str()).collect();
@@ -103,10 +133,11 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
             loaded.tls_tp,
             path,
             new_creds,
+            new_caps,
             secure,
         ))
     })();
-    let (space, pc, sp, tls_tp, path, new_creds, secure) = match prepared {
+    let (space, pc, sp, tls_tp, path, new_creds, new_caps, secure) = match prepared {
         Ok(p) => p,
         Err(e) => return e.to_errno(),
     };
@@ -123,6 +154,9 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     super::posix_timers::cleanup_process(task.stats().tgid);
     if new_creds != task.credentials() {
         task.set_credentials(new_creds);
+    }
+    if new_caps != task.caps() {
+        task.set_caps(new_caps);
     }
     if secure {
         task.lock().dumpable = false;
