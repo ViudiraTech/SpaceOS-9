@@ -9,7 +9,7 @@
  */
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     arch,
@@ -18,7 +18,8 @@ use crate::{
 };
 
 const ENTRIES_PER_TABLE: usize = 512;
-static READY: AtomicBool = AtomicBool::new(false);
+/// Root of the kernel's page tables, zero before `init`.
+static ROOT: AtomicU64 = AtomicU64::new(0);
 static VMM: SpinLock<State> = SpinLock::new(State::empty());
 
 struct State {
@@ -118,13 +119,16 @@ pub fn init() {
     #[cfg(target_arch = "aarch64")]
     arch::setup_device_memory();
     #[cfg(target_arch = "x86_64")]
-    arch::setup_memory_protection();
+    {
+        arch::globalize_kernel_half(root);
+        arch::setup_memory_protection();
+    }
     arch::set_page_root(root);
-    READY.store(true, Ordering::Release);
+    ROOT.store(root, Ordering::Release);
 }
 
 pub fn root() -> Option<u64> {
-    READY.load(Ordering::Acquire).then(|| VMM.lock().root)
+    Some(ROOT.load(Ordering::Acquire)).filter(|&root| root != 0)
 }
 
 pub fn reserve(pages: usize) -> Result<Region, MapError> {

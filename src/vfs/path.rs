@@ -51,6 +51,18 @@ pub fn normalize_path(base_dir: &str, input: &str) -> String {
     out
 }
 
+/// Whether `normalize_path` would return this absolute path as it is.
+pub fn is_normalized(path: &str) -> bool {
+    if path == "/" {
+        return true;
+    }
+    path.strip_prefix('/').is_some_and(|names| {
+        names
+            .split('/')
+            .all(|name| !matches!(name, "" | "." | ".."))
+    })
+}
+
 /// Split a normalized absolute path into `(parent_dir, file_name)`.
 /// Returns `None` if `abs_path == "/"`.
 pub fn split_parent_name(abs_path: &str) -> Option<(String, String)> {

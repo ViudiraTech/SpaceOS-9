@@ -21,7 +21,14 @@ SECTIONS {
     . = 0;
     .text : { *(.text .text.*) } :text
     . = ALIGN(4096);
-    .rodata : { *(.rodata .rodata.*) } :rodata
+    .rodata : {
+        *(.rodata .rodata.*)
+        /* Packed 12-byte PC-relative ExTableEntry records (extable.rs). */
+        . = ALIGN(4);
+        __start___ex_table = .;
+        KEEP(*(__ex_table))
+        __stop___ex_table = .;
+    } :rodata
     . = ALIGN(4096);
     .limine_requests : {
         KEEP(*(.limine_requests_start))

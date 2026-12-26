@@ -336,6 +336,20 @@ pub fn lookup_error(route: Option<Route>) -> Result<Route, i32> {
     }
 }
 
+pub(crate) fn install_local_v4(
+    ifindex: u32,
+    address: Ipv4Addr,
+    protocol: u8,
+) -> Result<(), VfsError> {
+    let mut local = Route::new(IpAddr::V4(address), 32);
+    local.table = RT_TABLE_LOCAL;
+    local.ifindex = ifindex;
+    local.scope = RT_SCOPE_HOST;
+    local.kind = RTN_LOCAL;
+    local.protocol = protocol;
+    add(local)
+}
+
 /// Convenience used by address configuration: install the local, connected and
 /// broadcast routes Linux derives from an interface address.
 pub fn install_address_routes(
@@ -347,14 +361,7 @@ pub fn install_address_routes(
     protocol: u8,
 ) -> Result<(), VfsError> {
     let _ = label;
-    let mut local = Route::new(IpAddr::V4(address), 32);
-    local.table = RT_TABLE_LOCAL;
-    local.ifindex = ifindex;
-    local.scope = RT_SCOPE_HOST;
-    local.kind = RTN_LOCAL;
-    local.protocol = protocol;
-    add(local)?;
-
+    install_local_v4(ifindex, address, protocol)?;
     if let Some(peer) = peer {
         let mut host = Route::new(IpAddr::V4(peer), 32);
         host.ifindex = ifindex;
@@ -386,15 +393,20 @@ pub fn install_address_routes(
     Ok(())
 }
 
-/// Remove the routes `install_address_routes` created for one address.
-pub fn remove_address_routes(ifindex: u32, address: Ipv4Addr, prefixlen: u8) {
+pub(crate) fn remove_local_v4(ifindex: u32, address: Ipv4Addr) {
     delete(&DeleteFilter {
+        ifindex: Some(ifindex),
         table: Some(RT_TABLE_LOCAL),
         family: Some(2),
         destination: Some(IpAddr::V4(address)),
         prefixlen: Some(32),
         ..DeleteFilter::default()
     });
+}
+
+/// Remove the routes `install_address_routes` created for one address.
+pub fn remove_address_routes(ifindex: u32, address: Ipv4Addr, prefixlen: u8) {
+    remove_local_v4(ifindex, address);
     let network = mask_v4(address, prefixlen);
     delete(&DeleteFilter {
         table: Some(RT_TABLE_MAIN),

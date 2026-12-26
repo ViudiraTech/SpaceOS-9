@@ -139,10 +139,96 @@ pub fn flush_table(_virtual_address: u64) {
     }
 }
 
-/// The broadcast invalidation already reaches every CPU; no per-space
-/// tracking is needed.
-pub fn tlb_shootdown_root(_root: u64, virtual_address: u64, pages: usize) {
-    tlb_shootdown(virtual_address, pages);
+/// Identity of a user address space towards the TLBs. No ASIDs are used, so
+/// that is just the root for TTBR0_EL1.
+pub struct MmContext {
+    root: u64,
+}
+
+impl MmContext {
+    pub fn new(root: u64) -> Self {
+        Self { root }
+    }
+
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
+    /// Make this the current CPU's address space.
+    pub fn activate(&self) {
+        // SAFETY: the root maps only user addresses; TCR_EL1 gets the same
+        // geometry and attributes for TTBR0 as the boot loader set for TTBR1.
+        unsafe {
+            let mut tcr: u64;
+            asm!("mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack));
+            let t1sz = (tcr >> 16) & 0x3f;
+            tcr &= !(0x3f | (1 << 7) | (0b11 << 8) | (0b11 << 10) | (0b11 << 12) | (0b11 << 14));
+            tcr |= t1sz | (0b01 << 8) | (0b01 << 10) | (0b11 << 12);
+            asm!(
+                "dsb ishst",
+                "msr tcr_el1, {tcr}",
+                "msr ttbr0_el1, {root}",
+                "isb",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                tcr = in(reg) tcr,
+                root = in(reg) self.root,
+                options(nostack)
+            );
+        }
+    }
+
+    /// Make every CPU see page-table changes that removed something from the
+    /// given range, or from anywhere if `pages` is zero.
+    pub fn flush(&self, address: u64, pages: usize) {
+        tlb_shootdown(address, pages);
+    }
+
+    /// Make every CPU let go of the page tables, which are about to be freed.
+    /// `enter_lazy` never keeps them, so only cached walks are left.
+    pub fn retire(&self) {
+        let loaded: u64;
+        // SAFETY: TTBR0_EL1 is readable at EL1.
+        unsafe { asm!("mrs {}, ttbr0_el1", out(reg) loaded, options(nomem, nostack)) };
+        if loaded & ADDRESS_MASK == self.root {
+            leave();
+        }
+        tlb_shootdown(0, 0);
+    }
+}
+
+/// Stop using the user half, for a kernel thread.
+pub fn enter_lazy() {
+    leave();
+}
+
+/// Stop using the user half, because the current task gives it up.
+pub fn leave() {
+    // SAFETY: a zero root translates nothing.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "msr ttbr0_el1, {zero}",
+            "isb",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            zero = in(reg) 0u64,
+            options(nostack)
+        );
+    }
+}
+
+/// Make a user leaf just written where nothing was mapped usable; see
+/// `publish_new_mapping`.
+pub fn publish_user_page(virtual_address: u64) {
+    publish_new_mapping(virtual_address, 1);
+}
+
+/// Before retrying an access that the page tables allow by now.
+pub fn flush_spurious_fault(virtual_address: u64) {
+    flush_page(virtual_address);
 }
 
 /// Make descriptors just written where nothing was mapped usable on every

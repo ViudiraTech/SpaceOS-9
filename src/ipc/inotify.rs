@@ -576,7 +576,7 @@ pub fn instance(fd: u64) -> Result<Arc<Inotify>, VfsError> {
         return Err(VfsError::BadFileDescriptor);
     }
     let inode = vfs::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)
         .ok_or(VfsError::BadFileDescriptor)?
         .file

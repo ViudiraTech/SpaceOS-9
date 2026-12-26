@@ -202,7 +202,57 @@ static void ranges(void) {
     CHECK(unlink(name) == 0);
 }
 
-int main(void) {
+static void proc_stat(void) {
+  static const char *keys[] = {"intr", "ctxt", "btime", "processes",
+                               "procs_running", "procs_blocked", "softirq"};
+  struct timespec uptime;
+  CHECK(clock_gettime(CLOCK_BOOTTIME, &uptime) == 0);
+  long long boot = time(NULL) - uptime.tv_sec;
+  FILE *f = fopen("/proc/stat", "r");
+  CHECK(f != NULL);
+  char *line = NULL;
+  size_t size = 0, next = 0;
+  while (getline(&line, &size, f) >= 0) {
+    if (!strncmp(line, "cpu", 3))
+      continue;
+    CHECK(next < sizeof keys / sizeof *keys);
+    char *p = strtok(line, " \t\n");
+    CHECK(p && !strcmp(p, keys[next]));
+    unsigned fields = 0;
+    unsigned long long total = 0, sum = 0;
+    while ((p = strtok(NULL, " \t\n"))) {
+      char *end;
+      errno = 0;
+      unsigned long long n = strtoull(p, &end, 10);
+      CHECK(!errno && *p != '-' && !*end);
+      if (!fields++)
+        total = n;
+      else
+        sum += n;
+    }
+    if (!strcmp(keys[next], "intr"))
+      CHECK(fields > 1 && total >= sum);
+    else if (!strcmp(keys[next], "softirq"))
+      CHECK(fields == 11 && total == sum);
+    else
+      CHECK(fields == 1);
+    if (!strcmp(keys[next], "btime"))
+      CHECK(total > 0 && llabs((long long)total - boot) <= 1);
+    next++;
+  }
+  CHECK(!ferror(f) && next == sizeof keys / sizeof *keys);
+  free(line);
+  fclose(f);
+}
+
+int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--proc-stat")) {
+    proc_stat();
+    puts("PROC_STAT_OK");
+    return 0;
+  }
+  if (getpid() != 1 || access("/proc/stat", R_OK) == 0)
+    proc_stat();
   int fd = memfd_create("test", 0);
   char c;
   CHECK(fd >= 0 && ftruncate(fd, 4096) == 0);

@@ -241,11 +241,19 @@ fn init_empty() {
             ),
         )
         .unwrap();
+    // The hwmon class exists even on machines without registered sensors.
+    let mut classes = BTreeMap::new();
+    let hwmon = Directory::new(0o555, false);
+    sys.lookup("class")
+        .unwrap()
+        .insert_node("hwmon", hwmon.clone())
+        .unwrap();
+    classes.insert(String::from("hwmon"), hwmon);
     *manager = Some(Manager {
         dev,
         sys,
         devices,
-        classes: BTreeMap::new(),
+        classes,
         records: Vec::new(),
         events: VecDeque::new(),
         sequence: 0,
@@ -431,6 +439,9 @@ fn register_inner(
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = match parent_device {
         Some(parent) => format!("{}/{}", parent.path, name),
+        None if subsystem == "sound" && name.starts_with("card") => {
+            format!("/devices/sound/{name}")
+        }
         None => format!("/devices/{}", name),
     };
     // Relative route from this device's sysfs directory back to /sys.
@@ -525,7 +536,10 @@ fn register_inner(
     }
     let mut manager = MANAGER.lock();
     let m = manager.as_mut().unwrap();
-    if m.records.iter().any(|d| d.name == name) {
+    if m.records
+        .iter()
+        .any(|d| d.path == path || (d.subsystem == subsystem && d.name == name))
+    {
         return Err(VfsError::AlreadyExists);
     }
     let mut created_dev_dirs: Vec<(Arc<dyn Inode>, String)> = Vec::new();
@@ -583,7 +597,16 @@ fn register_inner(
         parent.directory.insert(name, directory.clone())?;
         directory.insert("device", Symlink::new(".."))?;
     } else {
-        m.devices.insert(name, directory.clone())?;
+        if path.starts_with("/devices/sound/") {
+            if matches!(m.devices.lookup("sound"), Err(VfsError::NotFound)) {
+                m.devices.insert("sound", Directory::new(0o555, false))?;
+            }
+            m.devices
+                .lookup("sound")?
+                .insert_node(name, directory.clone())?;
+        } else {
+            m.devices.insert(name, directory.clone())?;
+        }
     }
     let class = m.classes.get(subsystem).unwrap().clone();
     class.insert(name, Symlink::new(&format!("../..{}", path)))?;
@@ -684,7 +707,11 @@ pub fn unregister(id: u64) -> Result<(), VfsError> {
     {
         let _ = parent.directory.remove(&device.name);
     } else {
-        let _ = m.devices.remove(&device.name);
+        if let Some(name) = device.path.strip_prefix("/devices/sound/") {
+            let _ = m.devices.lookup("sound")?.remove_node(name);
+        } else {
+            let _ = m.devices.remove(&device.name);
+        }
     }
     if device.node.is_some()
         && !m

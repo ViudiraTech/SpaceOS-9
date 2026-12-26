@@ -10,7 +10,7 @@
 
 //! RAM-backed block device (`ram0`) supporting sector-level reads and writes.
 
-use super::{BlockDevice, BlockDeviceInfo, BlockDeviceKind, BlockError, SECTOR_SIZE};
+use super::{BlockDevice, BlockDeviceInfo, BlockDeviceKind, BlockError, Geometry, SECTOR_SIZE};
 use crate::sync::SpinLock;
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 
@@ -41,6 +41,10 @@ impl RamDisk {
 impl BlockDevice for RamDisk {
     fn info(&self) -> BlockDeviceInfo {
         self.info.clone()
+    }
+
+    fn geometry(&self) -> Geometry {
+        self.info.geometry()
     }
 
     fn read_blocks(&self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), BlockError> {

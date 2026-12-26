@@ -273,6 +273,10 @@ impl BlockDevice for AhciDisk {
         self.info.clone()
     }
 
+    fn geometry(&self) -> super::Geometry {
+        self.info.geometry()
+    }
+
     fn read_blocks(&self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), BlockError> {
         let needed = count
             .checked_mul(SECTOR_SIZE)

@@ -127,6 +127,9 @@ fn run_due() {
         }
         due
     };
+    if !due.is_empty() {
+        crate::irq::account_softirq(crate::irq::TIMER_SOFTIRQ);
+    }
     for mut entry in due {
         if let Some(callback) = entry.callback.take() {
             callback();

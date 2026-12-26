@@ -121,37 +121,7 @@ pub fn put32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-const fn crc32c_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut index = 0;
-    while index < 256 {
-        let mut crc = index as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0x82F6_3B78
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        table[index] = crc;
-        index += 1;
-    }
-    table
-}
-
-static CRC32C: [u32; 256] = crc32c_table();
-
-/// Raw CRC32C state update, matching the kernel's `crc32c(seed, data, len)`:
-/// no pre- or post-inversion is applied, so calls chain.
-pub fn crc32c(seed: u32, data: &[u8]) -> u32 {
-    let mut crc = seed;
-    for &byte in data {
-        crc = CRC32C[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    crc
-}
+pub use crate::crc32c::crc32c;
 
 /// Read-only view of the fields of the primary superblock used at runtime.
 #[derive(Clone, Debug)]

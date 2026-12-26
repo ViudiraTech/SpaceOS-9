@@ -26,7 +26,8 @@ pub(super) fn resolve(
     empty_path: bool,
     follow: bool,
 ) -> Result<(Arc<dyn vfs::Inode>, String), VfsError> {
-    let path = uaccess::string(pointer, 4096)?;
+    let mut name = uaccess::UserPath::new();
+    let path = name.read(pointer)?;
     if path.is_empty() {
         if !empty_path {
             return Err(VfsError::NotFound);
@@ -38,7 +39,7 @@ pub(super) fn resolve(
         let entry = super::get_open_file(dirfd)?;
         return Ok((entry.file.inode.clone(), entry.file.abs_path.clone()));
     }
-    let full = vfs::resolve_at_path(&vfs::current_fd_table().lock(), dirfd, &path)?;
+    let full = vfs::resolve_at_path(dirfd, path)?;
     vfs::lookup_abs(&full, follow)
 }
 

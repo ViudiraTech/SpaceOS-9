@@ -8,352 +8,381 @@
  *
  */
 
-//! Per-mount dentry and inode caches.
+//! Dentry and inode caches.
 //!
 //! The cache follows the Linux VFS model at the level this kernel needs:
 //! positive and negative dentries keyed by `(superblock, parent inode, name)`,
-//! inode identity keyed by `(superblock, inode number)`, least-recently-used
-//! shrinking, and explicit invalidation when namespaces change.  Filesystem
-//! I/O never runs while the cache lock is held; evicted inodes are dropped
-//! after the lock is released.
+//! inode identity keyed by `(superblock, inode number)`, and explicit
+//! invalidation when namespaces change. Because a dentry names its parent and
+//! not a path, renaming a directory leaves everything below it valid.
+//!
+//! Both caches are hash tables whose buckets have their own reader-writer
+//! locks, so lookups of different names do not meet, and a hit neither
+//! allocates nor writes anything but a flag. That flag gives an entry a second
+//! chance when the clock hand comes by to shrink the cache. Filesystem I/O
+//! never runs while a bucket is locked; evicted inodes are dropped after it is
+//! released.
+//!
+//! A lookup that misses asks the filesystem and then fills the cache, and the
+//! answer may be out of date by then. `Snapshot` detects that: every
+//! invalidation starts a new epoch, and only answers of the current one are
+//! cached.
 
 use alloc::{
-    collections::BTreeMap,
-    string::String,
+    boxed::Box,
     sync::{Arc, Weak},
     vec::Vec,
 };
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use super::Inode;
-use crate::sync::SpinLock;
+use super::{Inode, InodeKind};
+use crate::sync::RwLock;
 
 /// Bound the caches independently of the physical page allocator.  Linux
 /// scales these with available memory and a shrinker; a fixed ceiling keeps
 /// this kernel's footprint predictable while remaining reclaimable.
 const MAX_DENTRIES: usize = 8192;
 const MAX_INODES: usize = 8192;
+const BUCKETS: usize = 256;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct DentryKey {
-    pub mount: u64,
-    pub parent: u64,
-    pub name: String,
+#[derive(Clone, Copy)]
+pub struct DentryKey<'a> {
+    mount: u64,
+    parent: u64,
+    name: &'a str,
 }
 
-impl DentryKey {
-    pub fn new(mount: u64, parent: u64, name: &str) -> Self {
+impl<'a> DentryKey<'a> {
+    pub fn new(mount: u64, parent: u64, name: &'a str) -> Self {
         Self {
             mount,
             parent,
-            name: String::from(name),
+            name,
         }
+    }
+
+    fn hash(&self) -> u64 {
+        let mut hash = mix(mix(seed(), self.mount), self.parent);
+        let mut chunks = self.name.as_bytes().chunks_exact(8);
+        for chunk in &mut chunks {
+            hash = mix(hash, u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        let mut rest = [0; 8];
+        rest[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+        mix(
+            hash,
+            u64::from_le_bytes(rest) ^ (self.name.len() as u64) << 56,
+        )
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct InodeKey {
-    mount: u64,
-    ino: u64,
+fn mix(hash: u64, value: u64) -> u64 {
+    // Folded multiplication: every input bit reaches the whole result.
+    let product = u128::from(hash ^ value) * 0x9E37_79B9_7F4A_7C15;
+    (product as u64) ^ (product >> 64) as u64
+}
+
+/// Differs between boots, so that names cannot be chosen to share a bucket.
+fn seed() -> u64 {
+    static SEED: AtomicU64 = AtomicU64::new(0);
+    let seed = SEED.load(Ordering::Relaxed);
+    if seed != 0 {
+        return seed;
+    }
+    let mut bytes = [0; 8];
+    crate::random::get_random_bytes(&mut bytes);
+    let fresh = u64::from_ne_bytes(bytes) | 1;
+    match SEED.compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => fresh,
+        Err(current) => current,
+    }
+}
+
+/// What a path walk needs to know about a component.
+#[derive(Clone)]
+pub struct Entry {
+    pub inode: Arc<dyn Inode>,
+    pub ino: u64,
+    pub kind: InodeKind,
 }
 
 pub enum Lookup {
-    Positive(Arc<dyn Inode>),
+    Positive(Entry),
     Negative,
-    Miss,
+    /// Not known. The snapshot goes with the answer of the filesystem.
+    Miss(Snapshot),
+}
+
+/// The state of the namespaces before a filesystem was asked.
+#[derive(Clone, Copy)]
+pub struct Snapshot(u64);
+
+/// Counts invalidations.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Cached answers up to now may be wrong. Call after changing the filesystem
+/// and before touching the buckets.
+fn new_epoch() {
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+impl Snapshot {
+    /// Must be called with the bucket locked: an invalidation that starts later
+    /// then finds what is put there.
+    fn is_current(self) -> bool {
+        EPOCH.load(Ordering::SeqCst) == self.0
+    }
 }
 
 struct Dentry {
-    inode: Option<Arc<dyn Inode>>,
-    path: String,
-    tick: u64,
+    hash: u64,
+    mount: u64,
+    parent: u64,
+    name: Box<str>,
+    entry: Option<Entry>,
+    referenced: AtomicBool,
 }
 
-struct InodeEntry {
+impl Dentry {
+    fn matches(&self, hash: u64, key: &DentryKey<'_>) -> bool {
+        self.hash == hash
+            && self.parent == key.parent
+            && self.mount == key.mount
+            && *self.name == *key.name
+    }
+}
+
+struct CachedInode {
+    mount: u64,
+    ino: u64,
     inode: Weak<dyn Inode>,
-    tick: u64,
+    referenced: AtomicBool,
 }
 
-struct Cache {
-    dentries: BTreeMap<DentryKey, Dentry>,
-    dentry_lru: BTreeMap<u64, DentryKey>,
-    inodes: BTreeMap<InodeKey, InodeEntry>,
-    inode_lru: BTreeMap<u64, InodeKey>,
-    tick: u64,
-    hits: u64,
-    misses: u64,
-    negative_hits: u64,
+/// A hash table of `T` that evicts by the clock algorithm.
+struct Table<T: 'static> {
+    buckets: [RwLock<Vec<T>>; BUCKETS],
+    count: AtomicUsize,
+    hand: AtomicUsize,
 }
 
-impl Cache {
-    fn new() -> Self {
+impl<T> Table<T> {
+    const fn new() -> Self {
         Self {
-            dentries: BTreeMap::new(),
-            dentry_lru: BTreeMap::new(),
-            inodes: BTreeMap::new(),
-            inode_lru: BTreeMap::new(),
-            tick: 0,
-            hits: 0,
-            misses: 0,
-            negative_hits: 0,
+            buckets: [const { RwLock::new(Vec::new()) }; BUCKETS],
+            count: AtomicUsize::new(0),
+            hand: AtomicUsize::new(0),
         }
     }
 
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
+    fn bucket(&self, hash: u64) -> &RwLock<Vec<T>> {
+        &self.buckets[(hash >> 32) as usize % BUCKETS]
     }
 
-    fn touch_dentry(&mut self, key: &DentryKey) {
-        let tick = self.next_tick();
-        if let Some(entry) = self.dentries.get_mut(key) {
-            self.dentry_lru.remove(&entry.tick);
-            entry.tick = tick;
-            self.dentry_lru.insert(tick, key.clone());
+    /// Remove what `matches` from one bucket.
+    fn remove(&self, bucket: &RwLock<Vec<T>>, matches: impl Fn(&T) -> bool) {
+        if !bucket.read().iter().any(&matches) {
+            return;
         }
-    }
-
-    fn insert_dentry(
-        &mut self,
-        key: DentryKey,
-        inode: Option<Arc<dyn Inode>>,
-        path: String,
-    ) -> Option<Dentry> {
-        let old = self.dentries.remove(&key);
-        if let Some(old) = &old {
-            self.dentry_lru.remove(&old.tick);
-        }
-        let tick = self.next_tick();
-        self.dentry_lru.insert(tick, key.clone());
-        self.dentries.insert(key, Dentry { inode, path, tick });
-        old
-    }
-
-    fn evict_dentries(&mut self) -> Vec<Dentry> {
-        let mut evicted = Vec::new();
-        while self.dentries.len() > MAX_DENTRIES {
-            let Some(oldest) = self.dentry_lru.keys().next().copied() else {
-                break;
-            };
-            let Some(key) = self.dentry_lru.remove(&oldest) else {
-                break;
-            };
-            if let Some(entry) = self.dentries.remove(&key) {
-                evicted.push(entry);
-            }
-        }
-        evicted
-    }
-
-    fn insert_inode(&mut self, mount: u64, ino: u64, inode: &Arc<dyn Inode>) {
-        let key = InodeKey { mount, ino };
-        let tick = self.next_tick();
-        if let Some(old) = self.inodes.remove(&key) {
-            self.inode_lru.remove(&old.tick);
-        }
-        self.inode_lru.insert(tick, key);
-        self.inodes.insert(
-            key,
-            InodeEntry {
-                inode: Arc::downgrade(inode),
-                tick,
-            },
-        );
-        if self.inodes.len() > MAX_INODES {
-            let Some(oldest) = self.inode_lru.keys().next().copied() else {
-                return;
-            };
-            if let Some(key) = self.inode_lru.remove(&oldest) {
-                self.inodes.remove(&key);
-            }
-        }
-    }
-
-    fn touch_inode(&mut self, key: InodeKey) -> Option<Arc<dyn Inode>> {
-        let upgraded = {
-            let entry = self.inodes.get(&key)?;
-            entry.inode.upgrade()
-        };
-        if upgraded.is_none() {
-            if let Some(entry) = self.inodes.remove(&key) {
-                self.inode_lru.remove(&entry.tick);
-            }
-            return None;
-        }
-        let tick = self.next_tick();
-        if let Some(entry) = self.inodes.get_mut(&key) {
-            self.inode_lru.remove(&entry.tick);
-            entry.tick = tick;
-            self.inode_lru.insert(tick, key);
-        }
-        upgraded
-    }
-
-    fn remove_path_prefix(&mut self, mount: u64, path: &str) -> Vec<Dentry> {
-        let prefix = if path == "/" {
-            String::from("/")
-        } else {
-            let mut prefix = String::from(path);
-            prefix.push('/');
-            prefix
-        };
-        let keys: Vec<DentryKey> = self
-            .dentries
-            .iter()
-            .filter(|(key, entry)| {
-                key.mount == mount && (entry.path == path || entry.path.starts_with(&prefix))
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
         let mut removed = Vec::new();
-        for key in keys {
-            if let Some(entry) = self.dentries.remove(&key) {
-                self.dentry_lru.remove(&entry.tick);
-                removed.push(entry);
+        let mut entries = bucket.write();
+        let mut index = 0;
+        while index < entries.len() {
+            if matches(&entries[index]) {
+                removed.push(entries.swap_remove(index));
+            } else {
+                index += 1;
             }
         }
-        removed
+        drop(entries);
+        self.count.fetch_sub(removed.len(), Ordering::Relaxed);
     }
 
-    fn remove_inode(&mut self, mount: u64, ino: u64) {
-        let key = InodeKey { mount, ino };
-        if let Some(entry) = self.inodes.remove(&key) {
-            self.inode_lru.remove(&entry.tick);
+    fn remove_everywhere(&self, matches: impl Fn(&T) -> bool) {
+        for bucket in &self.buckets {
+            self.remove(bucket, &matches);
+        }
+    }
+
+    /// Evict until at most `limit` entries are left, sparing those used since
+    /// the hand last came by.
+    fn shrink(&self, limit: usize, referenced: impl Fn(&T) -> &AtomicBool) {
+        // In the second round nothing is referenced any more.
+        for _ in 0..2 * BUCKETS {
+            let excess = self.count.load(Ordering::Relaxed).saturating_sub(limit);
+            if excess == 0 {
+                return;
+            }
+            let index = self.hand.fetch_add(1, Ordering::Relaxed) % BUCKETS;
+            let mut evicted = Vec::new();
+            let mut entries = self.buckets[index].write();
+            let mut index = 0;
+            while index < entries.len() && evicted.len() < excess {
+                if referenced(&entries[index]).swap(false, Ordering::Relaxed) {
+                    index += 1;
+                } else {
+                    evicted.push(entries.swap_remove(index));
+                }
+            }
+            drop(entries);
+            self.count.fetch_sub(evicted.len(), Ordering::Relaxed);
         }
     }
 }
 
-static CACHE: SpinLock<Option<Cache>> = SpinLock::new(None);
+static DENTRIES: Table<Dentry> = Table::new();
+static INODES: Table<CachedInode> = Table::new();
 
-fn with_cache<R>(function: impl FnOnce(&mut Cache) -> R) -> R {
-    let mut guard = CACHE.lock();
-    if guard.is_none() {
-        *guard = Some(Cache::new());
+/// Set the flag, but do not write to a shared cache line for nothing.
+fn touch(referenced: &AtomicBool) {
+    if !referenced.load(Ordering::Relaxed) {
+        referenced.store(true, Ordering::Relaxed);
     }
-    function(guard.as_mut().expect("dentry cache initialized"))
 }
 
-pub fn lookup(key: &DentryKey) -> Lookup {
-    with_cache(|cache| {
-        if let Some(inode) = cache
-            .dentries
-            .get(key)
-            .and_then(|entry| entry.inode.clone())
-        {
-            cache.hits = cache.hits.saturating_add(1);
-            cache.touch_dentry(key);
-            return Lookup::Positive(inode);
+pub fn lookup(key: &DentryKey<'_>) -> Lookup {
+    let hash = key.hash();
+    let entries = DENTRIES.bucket(hash).read();
+    match entries.iter().find(|dentry| dentry.matches(hash, key)) {
+        Some(dentry) => {
+            touch(&dentry.referenced);
+            match &dentry.entry {
+                Some(entry) => Lookup::Positive(entry.clone()),
+                None => Lookup::Negative,
+            }
         }
-        if cache.dentries.contains_key(key) {
-            cache.negative_hits = cache.negative_hits.saturating_add(1);
-            cache.hits = cache.hits.saturating_add(1);
-            cache.touch_dentry(key);
-            return Lookup::Negative;
-        }
-        cache.misses = cache.misses.saturating_add(1);
-        Lookup::Miss
-    })
+        None => Lookup::Miss(Snapshot(EPOCH.load(Ordering::SeqCst))),
+    }
 }
 
-pub fn insert_positive(key: DentryKey, inode: Arc<dyn Inode>, path: &str) {
-    let mut evicted = Vec::new();
-    with_cache(|cache| {
-        if let Some(old) = cache.insert_dentry(key, Some(inode), String::from(path)) {
-            evicted.push(old);
+fn insert(key: &DentryKey<'_>, entry: Option<Entry>, snapshot: Snapshot) {
+    let hash = key.hash();
+    let dentry = Dentry {
+        hash,
+        mount: key.mount,
+        parent: key.parent,
+        name: key.name.into(),
+        entry,
+        referenced: AtomicBool::new(true),
+    };
+    let mut entries = DENTRIES.bucket(hash).write();
+    if !snapshot.is_current() {
+        // Declared before the guard, `dentry` is dropped after it.
+        return;
+    }
+    let replaced = match entries.iter_mut().find(|other| other.matches(hash, key)) {
+        Some(other) => Some(core::mem::replace(other, dentry)),
+        None => {
+            entries.push(dentry);
+            None
         }
-        evicted.extend(cache.evict_dentries());
-    });
-    drop(evicted);
+    };
+    drop(entries);
+    if replaced.is_none() {
+        DENTRIES.count.fetch_add(1, Ordering::Relaxed);
+        DENTRIES.shrink(MAX_DENTRIES, |dentry| &dentry.referenced);
+    }
 }
 
-pub fn insert_negative(key: DentryKey, path: &str) {
-    let mut evicted = Vec::new();
-    with_cache(|cache| {
-        if let Some(old) = cache.insert_dentry(key, None, String::from(path)) {
-            evicted.push(old);
-        }
-        evicted.extend(cache.evict_dentries());
-    });
-    drop(evicted);
+/// Cache what the filesystem found after a `Miss`.
+pub fn insert_positive(key: &DentryKey<'_>, entry: Entry, snapshot: Snapshot) {
+    insert(key, Some(entry), snapshot);
 }
 
-pub fn invalidate(key: &DentryKey) {
-    let removed = with_cache(|cache| {
-        let entry = cache.dentries.remove(key);
-        if let Some(entry) = &entry {
-            cache.dentry_lru.remove(&entry.tick);
-        }
-        entry
-    });
-    drop(removed);
+/// Cache that the filesystem found nothing after a `Miss`.
+pub fn insert_negative(key: &DentryKey<'_>, snapshot: Snapshot) {
+    insert(key, None, snapshot);
 }
 
-pub fn invalidate_path_prefix(mount: u64, path: &str) {
-    let removed = with_cache(|cache| cache.remove_path_prefix(mount, path));
-    drop(removed);
+/// A new directory entry exists.
+pub fn publish(key: &DentryKey<'_>, entry: Entry) {
+    // Whoever looked before that must not cache its absence.
+    new_epoch();
+    // The number may have belonged to a deleted file; never let the previous
+    // object win the identity lookup for the new one.
+    icache_forget(key.mount, entry.ino);
+    icache_insert(key.mount, entry.ino, &entry.inode);
+    insert(key, Some(entry), Snapshot(EPOCH.load(Ordering::SeqCst)));
+}
+
+/// The name may refer to something else now.
+pub fn invalidate(key: &DentryKey<'_>) {
+    new_epoch();
+    let hash = key.hash();
+    DENTRIES.remove(DENTRIES.bucket(hash), |dentry| dentry.matches(hash, key));
 }
 
 /// Drop every dentry whose parent is directory `parent` of superblock
 /// `mount`: the directory is gone and its inode number may be reused.
 pub fn invalidate_children(mount: u64, parent: u64) {
-    let removed = with_cache(|cache| {
-        let keys: Vec<DentryKey> = cache
-            .dentries
-            .keys()
-            .filter(|key| key.mount == mount && key.parent == parent)
-            .cloned()
-            .collect();
-        let mut removed = Vec::new();
-        for key in keys {
-            if let Some(entry) = cache.dentries.remove(&key) {
-                cache.dentry_lru.remove(&entry.tick);
-                removed.push(entry);
-            }
-        }
-        removed
-    });
-    drop(removed);
+    new_epoch();
+    DENTRIES.remove_everywhere(|dentry| dentry.parent == parent && dentry.mount == mount);
 }
 
 /// Drop every dentry and inode cached for superblock `mount`.
 pub fn invalidate_mount(mount: u64) {
-    let mut removed = with_cache(|cache| {
-        let keys: Vec<DentryKey> = cache
-            .dentries
-            .keys()
-            .filter(|key| key.mount == mount)
-            .cloned()
-            .collect();
-        let mut removed = Vec::new();
-        for key in keys {
-            if let Some(entry) = cache.dentries.remove(&key) {
-                cache.dentry_lru.remove(&entry.tick);
-                removed.push(entry);
-            }
+    new_epoch();
+    DENTRIES.remove_everywhere(|dentry| dentry.mount == mount);
+    INODES.remove_everywhere(|cached| cached.mount == mount);
+}
+
+fn inode_bucket(mount: u64, ino: u64) -> &'static RwLock<Vec<CachedInode>> {
+    INODES.bucket(mix(mount, ino))
+}
+
+/// The inode object for a number, making the one the filesystem just returned
+/// the common one if there is none yet.
+pub fn icache_intern(mount: u64, ino: u64, fresh: Arc<dyn Inode>) -> Arc<dyn Inode> {
+    let known = {
+        let entries = inode_bucket(mount, ino).read();
+        entries
+            .iter()
+            .find(|cached| cached.ino == ino && cached.mount == mount)
+            .and_then(|cached| {
+                touch(&cached.referenced);
+                cached.inode.upgrade()
+            })
+    };
+    match known {
+        Some(inode) => inode,
+        None => icache_insert(mount, ino, &fresh).unwrap_or(fresh),
+    }
+}
+
+/// Returns the object of another task that came first, if it is still in use.
+fn icache_insert(mount: u64, ino: u64, inode: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
+    let mut entries = inode_bucket(mount, ino).write();
+    if let Some(cached) = entries
+        .iter_mut()
+        .find(|cached| cached.ino == ino && cached.mount == mount)
+    {
+        if let Some(first) = cached.inode.upgrade() {
+            return Some(first);
         }
-        let inode_keys: Vec<InodeKey> = cache
-            .inodes
-            .keys()
-            .filter(|key| key.mount == mount)
-            .copied()
-            .collect();
-        for key in inode_keys {
-            cache.remove_inode(key.mount, key.ino);
-        }
-        removed
+        cached.inode = Arc::downgrade(inode);
+        return None;
+    }
+    entries.push(CachedInode {
+        mount,
+        ino,
+        inode: Arc::downgrade(inode),
+        referenced: AtomicBool::new(true),
     });
-    removed.clear();
+    drop(entries);
+    INODES.count.fetch_add(1, Ordering::Relaxed);
+    INODES.shrink(MAX_INODES, |cached| &cached.referenced);
+    None
 }
 
-pub fn icache_lookup(mount: u64, ino: u64) -> Option<Arc<dyn Inode>> {
-    with_cache(|cache| cache.touch_inode(InodeKey { mount, ino }))
-}
-
-pub fn icache_insert(mount: u64, ino: u64, inode: &Arc<dyn Inode>) {
-    with_cache(|cache| cache.insert_inode(mount, ino, inode));
+fn icache_forget(mount: u64, ino: u64) {
+    INODES.remove(inode_bucket(mount, ino), |cached| {
+        cached.ino == ino && cached.mount == mount
+    });
 }
 
 pub fn icache_remove(mount: u64, ino: u64) {
-    with_cache(|cache| cache.remove_inode(mount, ino));
+    new_epoch();
+    icache_forget(mount, ino);
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -362,42 +391,49 @@ pub struct CacheStats {
     pub negative: usize,
     pub unused: usize,
     pub inodes: usize,
-    pub live_inodes: usize,
-    pub hits: u64,
-    pub negative_hits: u64,
-    pub misses: u64,
 }
 
 pub fn stats() -> CacheStats {
-    with_cache(|cache| {
-        let mut stats = CacheStats {
-            dentries: cache.dentries.len(),
-            inodes: cache.inodes.len(),
-            hits: cache.hits,
-            negative_hits: cache.negative_hits,
-            misses: cache.misses,
-            ..CacheStats::default()
-        };
-        for entry in cache.dentries.values() {
-            match &entry.inode {
+    let mut stats = CacheStats {
+        inodes: INODES.count.load(Ordering::Relaxed),
+        ..CacheStats::default()
+    };
+    for bucket in &DENTRIES.buckets {
+        for dentry in bucket.read().iter() {
+            stats.dentries += 1;
+            match &dentry.entry {
                 None => stats.negative += 1,
-                Some(inode) if Arc::strong_count(inode) == 1 => stats.unused += 1,
+                Some(entry) if Arc::strong_count(&entry.inode) == 1 => stats.unused += 1,
                 Some(_) => {}
             }
         }
-        stats.live_inodes = cache
-            .inodes
-            .values()
-            .filter(|entry| entry.inode.strong_count() != 0)
-            .count();
-        stats
-    })
+    }
+    stats
 }
 
 #[cfg(feature = "boot-self-test")]
 pub fn self_test() {
     use crate::{kinfo, vfs};
     use alloc::string::String;
+
+    // An answer from before an invalidation must not be cached.
+    let key = DentryKey::new(u64::MAX, 1, "stale");
+    let Lookup::Miss(snapshot) = lookup(&key) else {
+        panic!("unknown name found");
+    };
+    invalidate(&key);
+    insert_negative(&key, snapshot);
+    assert!(
+        matches!(lookup(&key), Lookup::Miss(_)),
+        "stale answer cached"
+    );
+    let Lookup::Miss(snapshot) = lookup(&key) else {
+        unreachable!()
+    };
+    insert_negative(&key, snapshot);
+    assert!(matches!(lookup(&key), Lookup::Negative));
+    invalidate_mount(u64::MAX);
+    assert!(matches!(lookup(&key), Lookup::Miss(_)));
 
     let _ = vfs::mkdir_abs("/tmp", 0o755);
 

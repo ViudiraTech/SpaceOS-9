@@ -254,6 +254,14 @@ pub fn snapshot() -> Vec<ModuleInfo> {
         .collect()
 }
 
+pub(crate) fn owner_name(address: u64) -> Option<String> {
+    MODULES
+        .lock()
+        .iter()
+        .find(|m| address.wrapping_sub(m.va) < m.pages as u64 * 4096)
+        .map(|m| m.name.clone())
+}
+
 pub fn info(name: &str) -> Option<ModuleInfo> {
     snapshot().into_iter().find(|module| module.name == name)
 }

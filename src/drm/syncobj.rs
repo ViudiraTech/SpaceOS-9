@@ -237,7 +237,7 @@ pub fn install_fd(inode: Arc<dyn Inode>, flags: u32) -> Result<u32, VfsError> {
         String::from("anon_inode:[drm]"),
         flags & 3,
     ));
-    let fd = vfs::current_fd_table().lock().alloc_fd(
+    let fd = vfs::fd::install(
         0,
         FdEntry {
             file,
@@ -248,12 +248,12 @@ pub fn install_fd(inode: Arc<dyn Inode>, flags: u32) -> Result<u32, VfsError> {
 }
 
 pub fn close_fd(fd: u32) {
-    let _ = vfs::current_fd_table().lock().close(fd as usize);
+    let _ = vfs::fd::close(fd as usize);
 }
 
 pub fn fd_inode(fd: u32) -> Result<Arc<dyn Inode>, VfsError> {
     Ok(vfs::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)
         .ok_or(VfsError::BadFileDescriptor)?
         .file

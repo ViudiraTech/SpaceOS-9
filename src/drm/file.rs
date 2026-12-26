@@ -128,6 +128,7 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
     if config.render {
         nodes.push((format!("renderD{}", node_minor(device, true)), true));
     }
+    let mut primary = None;
     for (node_name, render) in nodes {
         let node: Arc<dyn Inode> = Arc::new(Node {
             device: Arc::downgrade(device),
@@ -146,6 +147,9 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
             attributes,
         )?;
         record(&mut ids, entry.id);
+        if !render {
+            primary = Some(entry.clone());
+        }
         if let Some(parent) = &config.parent {
             // Linux: /sys/class/drm/cardN/device -> the bus device.
             entry
@@ -197,7 +201,8 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
                 Attribute::new(0o444, move || Ok(edid.clone())) as Arc<dyn Inode>,
             ));
         }
-        let connector = register(
+        let connector = crate::device::register_child(
+            primary.as_ref().ok_or(VfsError::NoDevice)?,
             &format!("{}-{}-{}", name, kind, pipe + 1),
             "drm",
             None,
@@ -205,9 +210,6 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
             attributes,
         )?;
         record(&mut ids, connector.id);
-        let _ = connector
-            .directory
-            .insert("device", Symlink::new(&format!("../{}", name)));
     }
     Ok(())
 }

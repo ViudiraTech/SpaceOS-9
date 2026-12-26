@@ -951,7 +951,7 @@ fn test_hooks() {
         let fd = super::prog_fd_install(prog).unwrap() as i32;
         rx.setsockopt(SOL_SOCKET, SO_ATTACH_BPF, &fd.to_ne_bytes())
             .unwrap();
-        vfs::current_fd_table().lock().close(fd as usize).unwrap();
+        vfs::fd::close(fd as usize).unwrap();
         assert_eq!(send().unwrap(), 3);
         dev::process_pending();
         if limit == 0 {

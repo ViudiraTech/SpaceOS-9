@@ -15,7 +15,7 @@ pub fn stack_top() -> u64 {
 }
 
 fn push(
-    space: &UserAddressSpace,
+    space: &mut UserAddressSpace,
     sp: &mut u64,
     base: u64,
     bytes: &[u8],
@@ -30,7 +30,7 @@ fn push(
     Ok(*sp)
 }
 fn strings(
-    space: &UserAddressSpace,
+    space: &mut UserAddressSpace,
     sp: &mut u64,
     base: u64,
     items: &[&str],
@@ -76,8 +76,8 @@ pub fn setup(
     secure: bool,
 ) -> Result<u64, &'static str> {
     let top = stack_top();
-    // Populate just the initial argument area. Reserve the rest as anonymous
-    // demand-zero pages so a large frame can fault in below the initial SP.
+    // The whole stack is demand-zero memory; writing the arguments below
+    // populates the pages they need.
     let limit = crate::syscall::current_stack_limit().min(1 << 34) & !4095;
     let stack_base = top.checked_sub(limit).ok_or("invalid stack limit")?;
     let base = top - limit.min(USER_STACK_PAGES as u64 * 4096);
@@ -85,13 +85,10 @@ pub fn setup(
     if limit == 0 || space.find_free(guard, limit + 4096) != Ok(guard) {
         return Err("invalid stack limit or ELF overlaps stack guard");
     }
-    space.map_zeroed(base, top - base, 3)?;
+    space
+        .map_lazy(stack_base, limit, 3, 7, None, 0, false)
+        .map_err(|_| "cannot reserve user stack")?;
     let result = (|| {
-        if base > stack_base {
-            space
-                .map_lazy(stack_base, base - stack_base, 3, 7, None, 0, false)
-                .map_err(|_| "cannot reserve user stack")?;
-        }
         let mut sp = top;
         let mut executable = name.as_bytes().to_vec();
         executable.push(0);
@@ -126,6 +123,9 @@ pub fn setup(
         if crate::random::fill(&mut random).is_ok() {
             let p = push(space, &mut sp, base, &random)?;
             aux.push((25, p));
+        }
+        if let Some(vdso) = super::vdso::map_into(space) {
+            aux.push((33, vdso)); // AT_SYSINFO_EHDR
         }
         aux.push((0, 0));
         let mut values = vec![args.len() as u64];

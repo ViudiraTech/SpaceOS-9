@@ -129,6 +129,12 @@ pub(crate) fn run() {
         assert!(!flags.contains(Feature::RiscvF));
         assert!(!flags.contains(Feature::RiscvD));
     }
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(
+        arch::fpu::is_enabled(),
+        configured.format != Format::Unavailable
+    );
+    #[cfg(not(target_arch = "x86_64"))]
     assert!(!arch::fpu::is_enabled());
     if configured.format == Format::Unavailable {
         assert!(matches!(State::new(), Err(Error::Unsupported)));
@@ -169,6 +175,9 @@ pub(crate) fn run() {
             assert_registers(configured, &first, &saved);
         })
         .unwrap();
+        #[cfg(target_arch = "x86_64")]
+        assert!(arch::fpu::is_enabled());
+        #[cfg(not(target_arch = "x86_64"))]
         assert!(!arch::fpu::is_enabled());
         save_current(&mut saved).unwrap();
         assert_registers(configured, &second, &saved);

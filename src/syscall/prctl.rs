@@ -68,10 +68,10 @@ pub fn prctl(option: u64, argument: u64, _third: u64, _fourth: u64, _fifth: u64)
             0
         }
         PR_GET_PDEATHSIG => write_u32(argument, task.pdeathsig()),
-        PR_GET_DUMPABLE => write_u32(argument, u32::from(task.dumpable())),
+        PR_GET_DUMPABLE => i64::from(task.dumpable()),
         PR_SET_DUMPABLE => match argument {
             0 | 1 => {
-                task.set_dumpable(argument == 1);
+                task.set_dumpable(argument as u32);
                 0
             }
             _ => -abi::EINVAL,

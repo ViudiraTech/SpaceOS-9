@@ -1275,7 +1275,7 @@ fn link(substream: &Arc<Substream>, fd: i32) -> Result<(), VfsError> {
         return Err(VfsError::InvalidArgument);
     }
     let entry = crate::vfs::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)
         .ok_or(VfsError::BadFileDescriptor)?;
     let target = entry
@@ -2325,7 +2325,7 @@ fn link_self_test() -> bool {
         String::from("sound-link"),
         crate::vfs::abi::O_RDWR,
     ));
-    let fd = match crate::vfs::current_fd_table().lock().alloc_fd(
+    let fd = match crate::vfs::fd::install(
         0,
         crate::vfs::FdEntry {
             file,
@@ -2346,7 +2346,7 @@ fn link_self_test() -> bool {
     let _ = trigger(&playback, uapi::SNDRV_PCM_TRIGGER_STOP);
     let _ = prepare(&playback);
     let _ = prepare(&capture);
-    let _ = crate::vfs::current_fd_table().lock().close(fd);
+    let _ = crate::vfs::fd::close(fd);
     linked && groups_empty
 }
 

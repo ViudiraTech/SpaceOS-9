@@ -1129,7 +1129,7 @@ pub fn instance(fd: u64) -> Option<Arc<NetlinkSocket>> {
         return None;
     }
     let inode = vfs::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)?
         .file
         .inode

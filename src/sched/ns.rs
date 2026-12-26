@@ -25,7 +25,7 @@ use super::{TaskRef, current};
 use crate::{
     spk::{self, UTS_DEFAULT_NODENAME, UTS_DOMAINNAME, UTS_FIELD_LEN, UtsName},
     sync::SpinLock,
-    vfs::{self, Inode, InodeKind, MountNamespace, Stat, VfsError, abi, tree},
+    vfs::{self, Inode, InodeKind, Stat, VfsError, abi, tree},
 };
 
 // Linux CLONE_NEW* namespace flags (include/uapi/linux/sched.h).
@@ -982,7 +982,7 @@ pub fn current_ns_proxy() -> Arc<NsProxy> {
 /// Namespace target carried by a `/proc/<pid>/ns/*` inode and open handle.
 #[derive(Clone)]
 pub enum NsTarget {
-    Mnt(Arc<SpinLock<MountNamespace>>),
+    Mnt(crate::vfs::SharedMountNamespace),
     Uts(Arc<UtsNamespace>),
     Ipc(Arc<IpcNamespace>),
     Net(Arc<NetNamespace>),
@@ -1069,7 +1069,7 @@ impl NsFileInode {
 
     pub fn inum(&self) -> u64 {
         match &self.target {
-            NsTarget::Mnt(mnt) => mnt_ns_inum(mnt.lock().id),
+            NsTarget::Mnt(mnt) => mnt_ns_inum(mnt.read().id),
             NsTarget::Uts(uts) => uts.inum,
             NsTarget::Ipc(ipc) => ipc.inum,
             NsTarget::Net(net) => net.inum,
@@ -1202,7 +1202,7 @@ pub fn setgroups_inode(user_ns: Arc<UserNamespace>) -> Arc<dyn Inode> {
 /// optional `mnt_ns` out-slot). Pure core logic shared by `setns(2)` and tests.
 pub fn setns_on_proxy(
     proxy: &mut NsProxy,
-    mnt_ns: Option<&mut Arc<SpinLock<MountNamespace>>>,
+    mnt_ns: Option<&mut crate::vfs::SharedMountNamespace>,
     ns_inode: &NsFileInode,
     nstype: u64,
 ) -> Result<(), VfsError> {
@@ -1253,7 +1253,7 @@ pub fn setns(fd: i32, nstype: i32) -> i64 {
 
     let inode = {
         let table = vfs::current_fd_table();
-        let guard = table.lock();
+        let guard = table.read();
         match guard.get(fd as usize) {
             Some(entry) => entry.file.inode.clone(),
             None => return -abi::EBADF,
@@ -1544,14 +1544,11 @@ pub fn self_test() {
             )),
             cloexec: true,
         };
-        let fd = vfs::current_fd_table()
-            .lock()
-            .alloc_fd(3, entry)
-            .expect("alloc ns fd");
+        let fd = vfs::fd::install(3, entry).expect("alloc ns fd");
         assert_eq!(setns(fd as i32, CLONE_NEWNET as i32), -abi::EINVAL);
         assert_eq!(setns(fd as i32, CLONE_NEWUTS as i32), 0);
         assert_eq!(task.ns_proxy().uts.id, child_uts.id);
         task.set_ns_proxy(saved_proxy);
-        let _ = vfs::current_fd_table().lock().close(fd);
+        let _ = vfs::fd::close(fd);
     }
 }

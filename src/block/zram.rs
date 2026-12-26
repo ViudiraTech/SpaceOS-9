@@ -1118,13 +1118,9 @@ pub fn sys_swapon(path_ptr: u64, swapflags: i32) -> i64 {
         Ok(s) => s,
         Err(err) => return err.to_errno(),
     };
-    let abs_path = {
-        let tbl = vfs::current_fd_table();
-        let guard = tbl.lock();
-        match vfs::resolve_at_path(&guard, abi::AT_FDCWD, &path_str) {
-            Ok(p) => p,
-            Err(err) => return err.to_errno(),
-        }
+    let abs_path = match vfs::resolve_at_path(abi::AT_FDCWD, &path_str) {
+        Ok(p) => p,
+        Err(err) => return err.to_errno(),
     };
 
     let (inode, resolved) = match vfs::lookup_abs(&abs_path, true) {
@@ -1213,13 +1209,9 @@ pub fn sys_swapoff(path_ptr: u64) -> i64 {
         Ok(s) => s,
         Err(err) => return err.to_errno(),
     };
-    let abs_path = {
-        let tbl = vfs::current_fd_table();
-        let guard = tbl.lock();
-        match vfs::resolve_at_path(&guard, abi::AT_FDCWD, &path_str) {
-            Ok(p) => p,
-            Err(err) => return err.to_errno(),
-        }
+    let abs_path = match vfs::resolve_at_path(abi::AT_FDCWD, &path_str) {
+        Ok(p) => p,
+        Err(err) => return err.to_errno(),
     };
 
     let (_, resolved) = match vfs::lookup_abs(&abs_path, true) {
@@ -1509,7 +1501,7 @@ pub fn self_test() {
     // Run 2 iterations: iteration 0 warms slab size classes, iteration 1 asserts exact
     // PMM free frame invariance (zero leaked frames).
     for iter in 0..2 {
-        let free_pmm_before = pmm::stats().free;
+        let free_pmm_before = crate::mm::settled_free_frames();
         let src_phys = pmm::alloc(1).expect("zram: PMM alloc src failed");
         let dst_phys = pmm::alloc(1).expect("zram: PMM alloc dst failed");
 
@@ -1615,7 +1607,7 @@ pub fn self_test() {
 
         if iter == 1 {
             assert_eq!(
-                pmm::stats().free,
+                crate::mm::settled_free_frames(),
                 free_pmm_before,
                 "zram: PMM frame leak detected in swap self-test"
             );

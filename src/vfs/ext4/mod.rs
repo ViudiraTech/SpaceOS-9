@@ -22,10 +22,22 @@
 //! attributes (`xattr`) are stored both in-inode (ibody) and in external xattr
 //! blocks (`i_file_acl`), with full `crc32c` checksums and journaling.
 //!
-//! Locking: one `Mutex` serializes all filesystem state. Journal commit runs
-//! under it, in `data=ordered` mode. A filesystem operation may not fail after
-//! it has started mutating metadata unless the mutation is self-consistent,
-//! because the running transaction always commits as a whole.
+//! Locking: one `Mutex` serializes all metadata. Journal commit runs under it,
+//! in `data=ordered` mode. A filesystem operation may not fail after it has
+//! started mutating metadata unless the mutation is self-consistent, because the
+//! running transaction always commits as a whole.
+//!
+//! Regular file data lives in the page cache only and moves between its frames
+//! and the disk without the metadata lock. Writing to a file reserves space for
+//! it; blocks are chosen when the pages are written out (delayed allocation).
+//! Two rules keep a crash or a race from exposing old disk contents:
+//! - a commit waits for data on its way to blocks that were allocated in the
+//!   running transaction (`DataWrites`)
+//! - blocks are freed after the page cache let go of the pages, which waits for
+//!   I/O on them
+//!
+//! Lock order: `Ext4Inode::io`, page cache I/O, `Ext4Fs::state`. Nothing may
+//! wait for a cached page while it holds the state.
 
 mod format;
 mod journal;
@@ -33,25 +45,34 @@ mod journal;
 use self::format::*;
 use self::journal::{Journal, JournalMap};
 use crate::{
-    block::{BlockDevice, SECTOR_SIZE},
+    block::{self, BlockDevice, Run, SECTOR_SIZE},
+    hashmap::HashMap,
     kinfo, kwarn,
-    mm::page_cache,
+    mm::page_cache::{self, CachedPage, Mapping, PAGE_SIZE, PageBacking},
+    sched::WaitQueueHead,
     sync::{Mutex, MutexGuard, SpinLock},
+    user::uaccess::IoBuffer,
     vfs::{DirEntry, FileSystem, Inode, InodeKind, Stat, StatFs, VfsError},
 };
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     string::String,
     sync::{Arc, Weak},
     vec,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 static NEXT_EXT4_DEV_ID: AtomicU64 = AtomicU64::new(0xE400_0000_0000_0000);
 
 const EXT4_SUPER_MAGIC: u64 = 0xEF53;
 const READAHEAD_BLOCKS: u64 = 32;
+/// Blocks kept back from delayed allocation, for the extent tree blocks it may
+/// need: Linux's `ext4_calculate_resv_clusters`, 2 % but at most this many.
+const MAX_RESERVED_BLOCKS: u64 = 4096;
+/// Longest extents, written and unwritten.
+const MAX_WRITTEN: u32 = 32768;
+const MAX_UNWRITTEN: u32 = 32767;
 const MAX_NAME: usize = 255;
 /// Metadata blocks one operation may dirty before the transaction must commit.
 const MAX_WRITE_CHUNK_BLOCKS: u64 = 2048;
@@ -65,9 +86,80 @@ struct Extent {
     unwritten: bool,
 }
 
+impl Extent {
+    /// Take in `next` if it continues this extent.
+    fn join(&mut self, next: &Self) -> bool {
+        let limit = if self.unwritten {
+            MAX_UNWRITTEN
+        } else {
+            MAX_WRITTEN
+        };
+        let joins = self.logical + self.length == next.logical
+            && self.physical + u64::from(self.length) == next.physical
+            && self.unwritten == next.unwritten
+            && self.length + next.length <= limit;
+        if joins {
+            self.length += next.length;
+        }
+        joins
+    }
+
+    /// The part from logical block `from` up to `to`, if there is any.
+    fn part(&self, from: u32, to: u32) -> Option<Self> {
+        let start = self.logical.max(from);
+        let end = (self.logical + self.length).min(to);
+        (start < end).then(|| Self {
+            logical: start,
+            physical: self.physical + u64::from(start - self.logical),
+            length: end - start,
+            unwritten: self.unwritten,
+        })
+    }
+}
+
+/// First bit in `from..limit` that is set, or clear if `clear`; else `limit`.
+fn next_bit(bitmap: &[u8], mut from: usize, limit: usize, clear: bool) -> usize {
+    while from < limit {
+        let word = from / 64;
+        let mut bits = u64::from_le_bytes(bitmap[word * 8..][..8].try_into().unwrap());
+        if clear {
+            bits = !bits;
+        }
+        bits &= u64::MAX << (from % 64);
+        if bits != 0 {
+            return (word * 64 + bits.trailing_zeros() as usize).min(limit);
+        }
+        from = (word + 1) * 64;
+    }
+    limit
+}
+
+/// The first run of `want` clear bits among `count`, searched from `begin` on
+/// and then from the start, or else the longest run: first bit and length.
+fn free_run(bitmap: &[u8], count: usize, begin: usize, want: u32) -> Option<(usize, u32)> {
+    let mut best: Option<(usize, u32)> = None;
+    for (low, high) in [(begin, count), (0, begin)] {
+        let mut bit = next_bit(bitmap, low, high, true);
+        while bit < high {
+            let end = next_bit(bitmap, bit, count.min(bit + want as usize), false);
+            let run = (end - bit) as u32;
+            if run == want {
+                return Some((bit, run));
+            }
+            if best.is_none_or(|(_, longest)| run > longest) {
+                best = Some((bit, run));
+            }
+            bit = next_bit(bitmap, end, high, true);
+        }
+    }
+    best
+}
+
 struct CacheEntry {
+    block: u64,
     data: alloc::boxed::Box<[u8]>,
-    tick: u64,
+    /// Used since the clock hand last passed.
+    referenced: bool,
     /// Modified by the running transaction: must not reach its final location.
     running: bool,
     /// Committed to the log: must reach its final location before a checkpoint.
@@ -76,19 +168,132 @@ struct CacheEntry {
     data_dirty: bool,
 }
 
+/// Metadata blocks, and the contents of long symbolic links. A clock chooses
+/// what to drop.
 struct BlockCache {
-    entries: BTreeMap<u64, CacheEntry>,
-    lru: BTreeMap<u64, u64>,
-    tick: u64,
+    index: HashMap<u64, u32>,
+    slots: Vec<Option<CacheEntry>>,
+    vacant: Vec<u32>,
+    hand: usize,
     limit: usize,
+    /// After finding every block pinned: do not look again before this size.
+    retry_at: usize,
     hits: u64,
     misses: u64,
 }
 
 struct MemInode {
+    /// The on-disk record, up to date except for the checksum. Its size leaves
+    /// out appended data that has no blocks yet, so that a crash does not turn
+    /// it into zeros.
     raw: Vec<u8>,
+    /// The size everyone sees, where it differs from that in `raw`.
+    size: Option<u64>,
     extents: Option<Vec<Extent>>,
     tree_blocks: Vec<u64>,
+    /// Ranges with reserved space but no blocks yet: start and length.
+    delayed: BTreeMap<u32, u32>,
+}
+
+impl MemInode {
+    fn new(raw: Vec<u8>, extents: Option<Vec<Extent>>) -> Self {
+        Self {
+            raw,
+            size: None,
+            extents,
+            tree_blocks: Vec::new(),
+            delayed: BTreeMap::new(),
+        }
+    }
+
+    fn delayed_blocks(&self) -> u64 {
+        self.delayed.values().map(|&length| u64::from(length)).sum()
+    }
+
+    /// The delayed range that contains `logical`, or else the start of the next
+    /// one: `Ok(end)` or `Err(start)`.
+    fn delayed_at(&self, logical: u32) -> Result<u32, u32> {
+        if let Some((&start, &length)) = self.delayed.range(..=logical).next_back()
+            && start + length > logical
+        {
+            return Ok(start + length);
+        }
+        Err(self
+            .delayed
+            .range(logical..)
+            .next()
+            .map_or(u32::MAX, |(&start, _)| start))
+    }
+
+    /// Add a range that does not overlap others, joining its neighbours.
+    fn delay(&mut self, mut start: u32, mut length: u32) {
+        if let Some((&before, &size)) = self.delayed.range(..start).next_back()
+            && before + size == start
+        {
+            start = before;
+            length += size;
+        }
+        if let Some(size) = self.delayed.remove(&(start + length)) {
+            length += size;
+        }
+        self.delayed.insert(start, length);
+    }
+
+    /// Remove what is delayed in `from..to`; returns the number of blocks.
+    fn undelay(&mut self, from: u32, to: u32) -> u64 {
+        let mut removed = 0;
+        while let Some((&start, &length)) = self.delayed.range(..to).next_back() {
+            let end = start + length;
+            if end <= from {
+                break;
+            }
+            self.delayed.remove(&start);
+            if start < from {
+                self.delayed.insert(start, from - start);
+            }
+            if end > to {
+                self.delayed.insert(to, end - to);
+            }
+            removed += u64::from(end.min(to) - start.max(from));
+            if start <= from {
+                break;
+            }
+        }
+        removed
+    }
+}
+
+/// Data writes under way, which run without the state lock.
+struct DataWrites {
+    /// Those to blocks that the running transaction allocated.
+    ordered: AtomicU32,
+    idle: WaitQueueHead,
+    /// Data writes completed so far.
+    completed: AtomicU64,
+}
+
+/// A data write that the next commit has to wait for.
+struct OrderedWrite(Arc<DataWrites>);
+
+impl DataWrites {
+    fn begin(self: &Arc<Self>) -> OrderedWrite {
+        self.ordered.fetch_add(1, Ordering::AcqRel);
+        OrderedWrite(self.clone())
+    }
+
+    /// New ones cannot begin while the caller holds the state lock.
+    fn wait(&self) {
+        self.idle
+            .wait_until(|| self.ordered.load(Ordering::Acquire) == 0);
+    }
+}
+
+impl Drop for OrderedWrite {
+    fn drop(&mut self) {
+        if self.0.ordered.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.wake_all();
+        }
+    }
 }
 
 struct State {
@@ -113,7 +318,16 @@ struct State {
     dirty_inode_bitmaps: BTreeSet<u32>,
     dirty_groups: BTreeSet<u32>,
     super_dirty: bool,
-    inodes: BTreeMap<u32, MemInode>,
+    inodes: HashMap<u32, MemInode>,
+    /// Inodes whose record has to be stored before the commit.
+    dirty_inodes: BTreeSet<u32>,
+    /// Unlinked inodes on the orphan list that wait for their last user.
+    orphans: BTreeSet<u32>,
+    /// Blocks promised to delayed ranges.
+    reserved: u64,
+    writes: Arc<DataWrites>,
+    /// `DataWrites::completed` when the device was last flushed.
+    flushed: u64,
     free_blocks: u64,
     free_inodes: u32,
     last_group: u32,
@@ -125,6 +339,8 @@ pub struct Ext4Fs {
     st_dev: u64,
     dev_id: u64,
     read_only: bool,
+    device: Arc<dyn BlockDevice>,
+    writes: Arc<DataWrites>,
     state: Mutex<State>,
     geometry: Geometry,
     handles: SpinLock<BTreeMap<u32, Weak<Ext4Inode>>>,
@@ -141,74 +357,41 @@ impl Drop for Ext4Fs {
     }
 }
 
-struct Ext4PageWriteback {
+/// Contents of a regular file, for the page cache.
+struct FilePages {
     fs: Weak<Ext4Fs>,
     ino: u32,
 }
 
-impl page_cache::PageWriteback for Ext4PageWriteback {
-    fn write_page(&self, index: u64, data: &[u8; page_cache::PAGE_SIZE]) -> Result<(), VfsError> {
+impl PageBacking for FilePages {
+    fn read_pages(&self, index: u64, frames: &[u64]) -> Result<(), VfsError> {
+        let fs = self.fs.upgrade().ok_or(VfsError::IoError)?;
+        fs.read_pages(self.ino, index, frames)
+    }
+
+    fn write_pages(&self, index: u64, frames: &[u64]) -> Result<(), VfsError> {
+        // Unmounting wrote everything; what is dirty now is being discarded.
         let Some(fs) = self.fs.upgrade() else {
             return Ok(());
         };
-        fs.write_page_raw(self.ino, index, data)
+        fs.write_pages(self.ino, index, frames)
     }
 }
 
-// Hold both the inode and a cache pin for the lifetime of a shared PTE.
-// Cloning a mapping on fork clones the Arc, so the last unmap releases it.
-struct SharedPage {
-    inode: Arc<Ext4Inode>,
-    page: page_cache::CachedPage,
-}
-impl Drop for SharedPage {
-    fn drop(&mut self) {
-        page_cache::unpin_page(self.page.key());
-    }
-}
-impl Inode for SharedPage {
-    fn metadata(&self) -> Result<Stat, VfsError> {
-        self.inode.metadata()
-    }
-}
-
-impl Ext4Inode {
-    /// Called before reacquiring the address space lock; disk I/O can sleep.
-    pub(crate) fn shared_read_page(
-        self: &Arc<Self>,
-        offset: u64,
-    ) -> Result<(u64, Arc<dyn Inode>), VfsError> {
-        if offset >= self.metadata()?.size {
-            return Err(VfsError::Fault);
-        }
-        let index = offset / page_cache::PAGE_SIZE as u64;
-        let key = page_cache::PageKey::new(self.fs.device_id(), self.ino.into(), index);
-        loop {
-            let page = page_cache::get_or_load_retained(key, |buf| {
-                self.fs.read_page_raw(self.ino, index, buf)
-            })?;
-            if !page_cache::pin_page(key) {
-                continue;
-            }
-            if page_cache::lookup(key) == Some(page.phys()) {
-                return Ok((
-                    page.phys(),
-                    Arc::new(SharedPage {
-                        inode: self.clone(),
-                        page,
-                    }),
-                ));
-            }
-            page_cache::unpin_page(key);
-        }
-    }
-}
+/// `Ext4Inode::size` before anyone asked.
+const SIZE_UNKNOWN: u64 = u64::MAX;
 
 pub struct Ext4Inode {
     fs: Arc<Ext4Fs>,
     ino: u32,
     kind: InodeKind,
-    wb_registered: AtomicBool,
+    /// Pages of a regular file, once used.
+    mapping: SpinLock<Option<Arc<Mapping>>>,
+    /// Size of a regular file, so that reading need not lock the state. Changes
+    /// with the state locked.
+    size: AtomicU64,
+    /// Serializes writes and truncation, like Linux's `i_rwsem`.
+    io: Mutex<()>,
 }
 
 fn now_seconds() -> u64 {
@@ -253,37 +436,97 @@ fn mode_type(kind: InodeKind) -> u16 {
 }
 
 impl BlockCache {
-    fn touch(&mut self, block: u64) {
-        if let Some(entry) = self.entries.get_mut(&block) {
-            self.lru.remove(&entry.tick);
-            self.tick += 1;
-            entry.tick = self.tick;
-            self.lru.insert(self.tick, block);
+    fn new(limit: usize) -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            vacant: Vec::new(),
+            hand: 0,
+            limit,
+            retry_at: 0,
+            hits: 0,
+            misses: 0,
         }
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn contains(&self, block: u64) -> bool {
+        self.index.contains(&block)
+    }
+
+    fn get(&self, block: u64) -> Option<&CacheEntry> {
+        self.slots[*self.index.get(&block)? as usize].as_ref()
+    }
+
+    fn get_mut(&mut self, block: u64) -> Option<&mut CacheEntry> {
+        self.slots[*self.index.get(&block)? as usize].as_mut()
+    }
+
+    /// Entry of a block that the caller just loaded or pinned.
+    fn entry(&mut self, block: u64) -> &mut CacheEntry {
+        self.get_mut(block).expect("cached block")
+    }
+
+    fn data(&self, block: u64) -> &[u8] {
+        &self.get(block).expect("cached block").data
+    }
+
+    /// Whether the block is cached, counting as a use of it.
+    fn hit(&mut self, block: u64) -> bool {
+        let Some(entry) = self.get_mut(block) else {
+            self.misses += 1;
+            return false;
+        };
+        entry.referenced = true;
+        self.hits += 1;
+        true
     }
 
     fn insert_clean(&mut self, block: u64, data: alloc::boxed::Box<[u8]>) {
-        self.tick += 1;
-        let tick = self.tick;
-        if let Some(old) = self.entries.insert(
+        let entry = CacheEntry {
             block,
-            CacheEntry {
-                data,
-                tick,
-                running: false,
-                checkpoint: false,
-                data_dirty: false,
-            },
-        ) {
-            self.lru.remove(&old.tick);
+            data,
+            referenced: false,
+            running: false,
+            checkpoint: false,
+            data_dirty: false,
+        };
+        if let Some(&slot) = self.index.get(&block) {
+            self.slots[slot as usize] = Some(entry);
+            return;
         }
-        self.lru.insert(tick, block);
+        let slot = self.vacant.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            self.slots.len() as u32 - 1
+        });
+        self.slots[slot as usize] = Some(entry);
+        self.index.insert(block, slot);
     }
 
     fn remove(&mut self, block: u64) {
-        if let Some(entry) = self.entries.remove(&block) {
-            self.lru.remove(&entry.tick);
+        if let Some(slot) = self.index.remove(&block) {
+            self.slots[slot as usize] = None;
+            self.vacant.push(slot);
         }
+    }
+
+    /// Next block to drop. Those that the journal still needs do not qualify,
+    /// so there may be none.
+    fn victim(&mut self) -> Option<u64> {
+        // The first round clears the reference marks.
+        for _ in 0..2 * self.slots.len() {
+            self.hand = (self.hand + 1) % self.slots.len();
+            let Some(entry) = &mut self.slots[self.hand] else {
+                continue;
+            };
+            if !entry.running && !entry.checkpoint && !core::mem::take(&mut entry.referenced) {
+                return Some(entry.block);
+            }
+        }
+        None
     }
 }
 
@@ -314,29 +557,21 @@ impl State {
         Ok(())
     }
 
-    /// Drop clean blocks until the cache is back under its limit, writing dirty
-    /// file data out where necessary. Metadata pinned by the journal stays.
+    /// Drop blocks until the cache is back under its limit, writing dirty file
+    /// data out where necessary. Metadata pinned by the journal stays.
     fn evict(&mut self) -> Result<(), VfsError> {
-        while self.cache.entries.len() > self.cache.limit {
-            let mut victim = None;
-            let mut scanned = 0;
-            for (&tick, &block) in self.cache.lru.iter() {
-                scanned += 1;
-                let entry = &self.cache.entries[&block];
-                if !entry.running && !entry.checkpoint {
-                    victim = Some((tick, block, entry.data_dirty));
-                    break;
-                }
-                if scanned > 4096 {
-                    break;
-                }
-            }
-            let Some((_, block, dirty)) = victim else {
+        while self.cache.len() > self.cache.limit.max(self.cache.retry_at) {
+            let Some(block) = self.cache.victim() else {
+                self.cache.retry_at = self.cache.len() + 64;
                 return Ok(());
             };
-            if dirty {
-                let data = self.cache.entries[&block].data.clone();
-                self.device_write(block, 1, &data)?;
+            self.cache.retry_at = 0;
+            let entry = self.cache.entry(block);
+            if entry.data_dirty {
+                let data = core::mem::take(&mut entry.data);
+                let result = self.device_write(block, 1, &data);
+                self.cache.entry(block).data = data;
+                result?;
                 self.ordered.remove(&block);
             }
             self.cache.remove(block);
@@ -345,51 +580,39 @@ impl State {
     }
 
     fn load(&mut self, block: u64) -> Result<(), VfsError> {
-        self.check_block(block)?;
-        if self.cache.entries.contains_key(&block) {
-            self.cache.hits += 1;
-            self.cache.touch(block);
-            return Ok(());
-        }
-        self.cache.misses += 1;
-        self.evict()?;
-        let mut data = vec![0u8; self.geometry.block_size].into_boxed_slice();
-        self.device_read(block, 1, &mut data)?;
-        self.cache.insert_clean(block, data);
-        Ok(())
+        self.load_run(block, 1)
     }
 
-    /// Load a run of file blocks in one device request where possible.
+    /// Load a run of blocks in one device request where possible.
     fn load_run(&mut self, block: u64, count: u64) -> Result<(), VfsError> {
         self.check_block(block)?;
-        if self.cache.entries.contains_key(&block) {
-            self.cache.hits += 1;
-            self.cache.touch(block);
+        if self.cache.hit(block) {
             return Ok(());
         }
-        self.cache.misses += 1;
         self.evict()?;
         let mut run = 1;
         while run < count
             && block + run < self.geometry.blocks_count
-            && !self.cache.entries.contains_key(&(block + run))
+            && !self.cache.contains(block + run)
         {
             run += 1;
         }
         let size = self.geometry.block_size;
         let mut buffer = vec![0u8; size * run as usize];
         self.device_read(block, run as usize, &mut buffer)?;
-        for index in 0..run as usize {
-            let slice = &buffer[index * size..(index + 1) * size];
-            self.cache
-                .insert_clean(block + index as u64, slice.to_vec().into_boxed_slice());
+        if run == 1 {
+            self.cache.insert_clean(block, buffer.into_boxed_slice());
+            return Ok(());
+        }
+        for (block, data) in (block..).zip(buffer.chunks_exact(size)) {
+            self.cache.insert_clean(block, data.into());
         }
         Ok(())
     }
 
     fn read_block(&mut self, block: u64) -> Result<&[u8], VfsError> {
         self.load(block)?;
-        Ok(&self.cache.entries[&block].data)
+        Ok(self.cache.data(block))
     }
 
     /// Writable view of a metadata block that joins the running transaction.
@@ -399,7 +622,7 @@ impl State {
         }
         self.load(block)?;
         self.pin(block);
-        Ok(&mut self.cache.entries.get_mut(&block).unwrap().data)
+        Ok(&mut self.cache.entry(block).data)
     }
 
     /// Like `modify` for a newly allocated block whose old contents are garbage.
@@ -412,18 +635,22 @@ impl State {
         let data = vec![0u8; self.geometry.block_size].into_boxed_slice();
         self.cache.insert_clean(block, data);
         self.pin(block);
-        Ok(&mut self.cache.entries.get_mut(&block).unwrap().data)
+        Ok(&mut self.cache.entry(block).data)
     }
 
     fn pin(&mut self, block: u64) {
-        let entry = self.cache.entries.get_mut(&block).unwrap();
-        entry.running = true;
+        self.cache.entry(block).running = true;
         // Journaling a block supersedes any previous revocation of it.
         self.revokes.remove(&block);
-        if self.tx_blocks.is_empty() {
+        self.start_transaction();
+        self.tx_blocks.insert(block);
+    }
+
+    /// Note when the running transaction got its first change.
+    fn start_transaction(&mut self) {
+        if self.tx_blocks.is_empty() && self.dirty_inodes.is_empty() {
             self.tx_started_micros = crate::time::uptime_micros();
         }
-        self.tx_blocks.insert(block);
     }
 
     // ------------------------------------------------------------------ groups
@@ -618,7 +845,12 @@ impl State {
     }
 
     /// Allocate up to `want` contiguous blocks close to `goal`.
+    ///
+    /// Prefers a run of the full length: first in the goal's group, from the
+    /// goal on, then in the following ones. After a few groups the longest run
+    /// seen has to do, as with Linux's `mb_max_to_scan`.
     fn alloc_blocks(&mut self, goal: u64, want: u32) -> Result<(u64, u32), VfsError> {
+        const MAX_GROUPS: u32 = 16;
         if self.free_blocks == 0 {
             return Err(VfsError::NoSpace);
         }
@@ -628,66 +860,54 @@ impl State {
             .min(geometry.blocks_count - 1);
         let start_group =
             ((goal - geometry.first_data_block) / u64::from(geometry.blocks_per_group)) as u32;
+        // Group, first bit and length.
+        let mut best: Option<(u32, usize, u32)> = None;
         for attempt in 0..geometry.group_count {
+            if best.is_some_and(|(_, _, run)| run == want || attempt >= MAX_GROUPS) {
+                break;
+            }
             let group = (start_group + attempt) % geometry.group_count;
             let record = self.desc(group)?;
-            if self.free_blocks_of(&record) == 0 {
+            if self.free_blocks_of(&record) <= best.map_or(0, |(_, _, run)| run) {
                 continue;
             }
-            let (location, bitmap) = self.block_bitmap(group)?;
+            let (_, mut bitmap) = self.block_bitmap(group)?;
             let first = geometry.group_first_block(group);
             let count = geometry.group_block_count(group) as usize;
+            for &block in self.pending_free.range(first..first + count as u64) {
+                let bit = (block - first) as usize;
+                bitmap[bit / 8] |= 1 << (bit % 8);
+            }
             let begin = if attempt == 0 {
                 (goal - first) as usize
             } else {
                 0
             };
-            for pass in 0..2 {
-                let (low, high) = if pass == 0 {
-                    (begin, count)
-                } else {
-                    (0, begin)
-                };
-                let mut bit = low;
-                while bit < high {
-                    if bitmap[bit / 8] == 0xFF && bit % 8 == 0 {
-                        bit += 8;
-                        continue;
-                    }
-                    let block = first + bit as u64;
-                    if bitmap[bit / 8] & (1 << (bit % 8)) != 0 || self.pending_free.contains(&block)
-                    {
-                        bit += 1;
-                        continue;
-                    }
-                    let mut run = 1u32;
-                    while run < want
-                        && bit + (run as usize) < count
-                        && bitmap[(bit + run as usize) / 8] & (1 << ((bit + run as usize) % 8)) == 0
-                        && !self.pending_free.contains(&(block + u64::from(run)))
-                    {
-                        run += 1;
-                    }
-                    let map = self.modify(location)?;
-                    for index in bit..bit + run as usize {
-                        map[index / 8] |= 1 << (index % 8);
-                    }
-                    self.dirty_block_bitmaps.insert(group);
-                    let mut record = self.desc(group)?;
-                    let free = self.free_blocks_of(&record) - run;
-                    self.set_free_blocks(&mut record, free);
-                    self.desc_store(group, &record)?;
-                    self.free_blocks -= u64::from(run);
-                    self.super_dirty = true;
-                    for index in 0..u64::from(run) {
-                        self.cache.remove(block + index);
-                        self.ordered.remove(&(block + index));
-                    }
-                    return Ok((block, run));
-                }
+            if let Some((bit, run)) = free_run(&bitmap, count, begin, want)
+                && best.is_none_or(|(_, _, longest)| run > longest)
+            {
+                best = Some((group, bit, run));
             }
         }
-        Err(VfsError::NoSpace)
+        let (group, bit, run) = best.ok_or(VfsError::NoSpace)?;
+        let (location, _) = self.block_bitmap(group)?;
+        let map = self.modify(location)?;
+        for index in bit..bit + run as usize {
+            map[index / 8] |= 1 << (index % 8);
+        }
+        self.dirty_block_bitmaps.insert(group);
+        let mut record = self.desc(group)?;
+        let free = self.free_blocks_of(&record) - run;
+        self.set_free_blocks(&mut record, free);
+        self.desc_store(group, &record)?;
+        self.free_blocks -= u64::from(run);
+        self.super_dirty = true;
+        let block = geometry.group_first_block(group) + bit as u64;
+        for block in block..block + u64::from(run) {
+            self.cache.remove(block);
+            self.ordered.remove(&block);
+        }
+        Ok((block, run))
     }
 
     /// Return blocks to the allocator inside the running transaction.
@@ -848,28 +1068,56 @@ impl State {
     }
 
     fn inode_mut(&mut self, ino: u32) -> Result<&mut MemInode, VfsError> {
-        if !self.inodes.contains_key(&ino) {
+        if !self.inodes.contains(&ino) {
             let (block, offset) = self.inode_location(ino)?;
+            self.load_inode_table(ino, block)?;
             let size = self.geometry.inode_size;
             let raw = self.read_block(block)?[offset..offset + size].to_vec();
-            self.inodes.insert(
-                ino,
-                MemInode {
-                    raw,
-                    extents: None,
-                    tree_blocks: Vec::new(),
-                },
-            );
+            self.inodes.insert(ino, MemInode::new(raw, None));
         }
-        Ok(self.inodes.get_mut(&ino).unwrap())
+        Ok(self.inodes.get_mut(&ino).expect("just inserted"))
+    }
+
+    /// Bring in the neighbourhood of an inode table block along with it, like
+    /// Linux with `inode_readahead_blks`: inodes of one directory lie together.
+    fn load_inode_table(&mut self, ino: u32, block: u64) -> Result<(), VfsError> {
+        if self.cache.contains(block) {
+            return Ok(());
+        }
+        let geometry = &self.geometry;
+        let index = (ino - 1) % geometry.inodes_per_group;
+        let per_block = (geometry.block_size / geometry.inode_size) as u32;
+        let position = u64::from(index / per_block);
+        let blocks = u64::from(geometry.inodes_per_group.div_ceil(per_block));
+        let start = position - position % READAHEAD_BLOCKS;
+        let end = (start + READAHEAD_BLOCKS).min(blocks);
+        let table = block - position;
+        let start = if self.cache.contains(table + start) {
+            position
+        } else {
+            start
+        };
+        self.load_run(table + start, end - start)
     }
 
     fn inode_raw(&mut self, ino: u32) -> Result<&[u8], VfsError> {
         Ok(&self.inode_mut(ino)?.raw)
     }
 
-    /// Persist an inode's raw record into the running transaction.
+    /// The inode's record in `inodes` changed: it joins the running transaction.
+    /// However often that happens, it is stored once, at the commit.
+    fn inode_changed(&mut self, ino: u32) -> Result<(), VfsError> {
+        if self.read_only || self.aborted {
+            return Err(VfsError::ReadOnlyFs);
+        }
+        self.start_transaction();
+        self.dirty_inodes.insert(ino);
+        Ok(())
+    }
+
+    /// Put an inode's record into its inode table block.
     fn inode_store(&mut self, ino: u32) -> Result<(), VfsError> {
+        self.dirty_inodes.remove(&ino);
         let geometry = self.geometry.clone();
         let (block, offset) = self.inode_location(ino)?;
         let memory = self.inodes.get_mut(&ino).ok_or(VfsError::IoError)?;
@@ -878,6 +1126,12 @@ impl State {
         let table = self.modify(block)?;
         table[offset..offset + record.len()].copy_from_slice(&record);
         Ok(())
+    }
+
+    /// The size of a file as everyone sees it.
+    fn file_size(&mut self, ino: u32) -> Result<u64, VfsError> {
+        let memory = self.inode_mut(ino)?;
+        Ok(memory.size.unwrap_or_else(|| Self::inode_size(&memory.raw)))
     }
 
     fn inode_size(raw: &[u8]) -> u64 {
@@ -890,21 +1144,21 @@ impl State {
     }
 
     /// `i_blocks` in filesystem-independent 512-byte units.
-    fn inode_sectors(&self, raw: &[u8]) -> u64 {
+    fn inode_sectors(raw: &[u8], block_size: usize) -> u64 {
         let value = (u64::from(le16(raw, 0x74)) << 32) | u64::from(le32(raw, 0x1C));
         if le32(raw, 0x20) & FL_HUGE_FILE != 0 {
-            value * (self.geometry.block_size as u64 / 512)
+            value * (block_size as u64 / 512)
         } else {
             value
         }
     }
 
     fn adjust_blocks(&mut self, ino: u32, delta_blocks: i64) -> Result<(), VfsError> {
-        let per = (self.geometry.block_size / 512) as i64;
-        let raw_view = self.inode_raw(ino)?.to_vec();
-        let current = self.inode_sectors(&raw_view) as i64;
-        let next = (current + delta_blocks * per).max(0) as u64;
+        let block_size = self.geometry.block_size;
+        let per = (block_size / 512) as i64;
         let raw = &mut self.inode_mut(ino)?.raw;
+        let current = Self::inode_sectors(raw, block_size) as i64;
+        let next = (current + delta_blocks * per).max(0) as u64;
         let flags = le32(raw, 0x20) & !FL_HUGE_FILE;
         put32(raw, 0x20, flags);
         put32(raw, 0x1C, next as u32);
@@ -946,35 +1200,38 @@ impl State {
     }
 
     fn stat(&mut self, ino: u32, dev: u64) -> Result<Stat, VfsError> {
-        let raw = self.inode_raw(ino)?.to_vec();
-        let mode = le16(&raw, 0);
+        let block_size = self.geometry.block_size;
+        let memory = self.inode_mut(ino)?;
+        let raw = &memory.raw;
+        let mode = le16(raw, 0);
         let kind = kind_from_mode(mode)?;
         let mut rdev = 0;
         if matches!(kind, InodeKind::CharDevice | InodeKind::BlockDevice) {
-            let old = le32(&raw, INODE_BLOCK_OFFSET);
-            let new = le32(&raw, INODE_BLOCK_OFFSET + 4);
+            let old = le32(raw, INODE_BLOCK_OFFSET);
+            let new = le32(raw, INODE_BLOCK_OFFSET + 4);
             let encoded = if old != 0 { old } else { new };
             let major = u64::from((encoded >> 8) & 0xFFF);
             let minor = u64::from((encoded & 0xFF) | ((encoded >> 12) & 0xFFF00));
             rdev = crate::vfs::abi::makedev(major, minor);
         }
-        let uid = u32::from(le16(&raw, 0x02)) | (u32::from(le16(&raw, 0x78)) << 16);
-        let gid = u32::from(le16(&raw, 0x18)) | (u32::from(le16(&raw, 0x7A)) << 16);
-        let (mtime, mtime_nsec) = Self::decode_time(&raw, 0x10, 0x88);
-        let (atime, atime_nsec) = Self::decode_time(&raw, 0x08, 0x8C);
-        let (ctime, ctime_nsec) = Self::decode_time(&raw, 0x0C, 0x84);
+        let uid = u32::from(le16(raw, 0x02)) | (u32::from(le16(raw, 0x78)) << 16);
+        let gid = u32::from(le16(raw, 0x18)) | (u32::from(le16(raw, 0x7A)) << 16);
+        let (mtime, mtime_nsec) = Self::decode_time(raw, 0x10, 0x88);
+        let (atime, atime_nsec) = Self::decode_time(raw, 0x08, 0x8C);
+        let (ctime, ctime_nsec) = Self::decode_time(raw, 0x0C, 0x84);
         Ok(Stat {
             dev,
             ino: u64::from(ino),
             kind,
             mode: u32::from(mode & 0o7777),
-            nlink: u32::from(le16(&raw, 0x1A)),
+            nlink: u32::from(le16(raw, 0x1A)),
             uid,
             gid,
             rdev,
-            size: Self::inode_size(&raw),
-            blksize: self.geometry.block_size as u64,
-            blocks: self.inode_sectors(&raw),
+            size: memory.size.unwrap_or_else(|| Self::inode_size(raw)),
+            blksize: block_size as u64,
+            blocks: Self::inode_sectors(raw, block_size)
+                + memory.delayed_blocks() * (block_size as u64 / 512),
             mtime,
             mtime_nsec,
             atime,
@@ -1133,11 +1390,19 @@ impl State {
         Ok(())
     }
 
+    /// The extents that `load_extents` left in memory.
+    fn extents(&self, ino: u32) -> Result<&[Extent], VfsError> {
+        self.inodes
+            .get(&ino)
+            .and_then(|memory| memory.extents.as_deref())
+            .ok_or(VfsError::IoError)
+    }
+
     /// Map a logical block: `(physical start, blocks left in the extent)`.
     /// Holes and unwritten extents return `None` with the hole's known length.
     fn map_block(&mut self, ino: u32, logical: u32) -> Result<(Option<u64>, u32), VfsError> {
         self.load_extents(ino)?;
-        let extents = self.inodes[&ino].extents.as_ref().unwrap();
+        let extents = self.extents(ino)?;
         let index = extents.partition_point(|extent| extent.logical <= logical);
         if index > 0 {
             let extent = &extents[index - 1];
@@ -1160,9 +1425,9 @@ impl State {
 
     /// Serialize the in-memory extent list back into the inode and tree blocks.
     ///
-    /// The tree is rebuilt whole and reuses its existing blocks, which keeps
-    /// the code path for splits, merges and collapses single. Contiguous
-    /// allocation keeps the extent count, and so the cost, small in practice.
+    /// The tree is rebuilt whole and reuses its existing blocks in order, which
+    /// keeps the code path for splits, merges and collapses single. Only nodes
+    /// that differ from before are written.
     fn store_extents(&mut self, ino: u32) -> Result<(), VfsError> {
         let geometry = self.geometry.clone();
         let size = geometry.block_size;
@@ -1172,7 +1437,7 @@ impl State {
         let memory = self.inodes.get(&ino).ok_or(VfsError::IoError)?;
         let extents = memory.extents.clone().ok_or(VfsError::IoError)?;
         let generation = le32(&memory.raw, 0x64);
-        let mut old_blocks = memory.tree_blocks.clone();
+        let mut old_blocks: VecDeque<u64> = memory.tree_blocks.iter().copied().collect();
         let seed = inode_seed(&geometry, ino, generation);
 
         // Levels from the leaves upward: each entry is (first logical, block).
@@ -1214,7 +1479,7 @@ impl State {
                     put_extent(&mut node, index, extent);
                 }
                 extent_checksum_set(&geometry, seed, &mut node);
-                self.modify_fresh(block)?.copy_from_slice(&node);
+                self.store_node(block, &node)?;
                 level.push((chunk[0].logical, block));
             }
             let mut depth = 1u16;
@@ -1231,7 +1496,7 @@ impl State {
                         put16(&mut node, offset + 8, (child >> 32) as u16);
                     }
                     extent_checksum_set(&geometry, seed, &mut node);
-                    self.modify_fresh(block)?.copy_from_slice(&node);
+                    self.store_node(block, &node)?;
                     upper.push((chunk[0].0, block));
                 }
                 level = upper;
@@ -1255,13 +1520,24 @@ impl State {
         Ok(())
     }
 
+    fn store_node(&mut self, block: u64, node: &[u8]) -> Result<(), VfsError> {
+        if self
+            .cache
+            .get(block)
+            .is_none_or(|entry| *entry.data != *node)
+        {
+            self.modify_fresh(block)?.copy_from_slice(node);
+        }
+        Ok(())
+    }
+
     fn tree_block(
         &mut self,
         ino: u32,
-        old: &mut Vec<u64>,
+        old: &mut VecDeque<u64>,
         new: &mut Vec<u64>,
     ) -> Result<u64, VfsError> {
-        let block = if let Some(block) = old.pop() {
+        let block = if let Some(block) = old.pop_front() {
             block
         } else {
             let goal = self.inode_goal(ino);
@@ -1288,14 +1564,7 @@ impl State {
         let mut position = index.saturating_sub(1);
         while position + 1 < list.len() {
             let next = list[position + 1];
-            let current = list[position];
-            let total = current.length + next.length;
-            if current.logical + current.length == next.logical
-                && current.physical + u64::from(current.length) == next.physical
-                && current.unwritten == next.unwritten
-                && total <= 32768
-            {
-                list[position].length = total;
+            if list[position].join(&next) {
                 list.remove(position + 1);
             } else if position >= index {
                 break;
@@ -1306,9 +1575,47 @@ impl State {
         Ok(())
     }
 
-    /// Release every mapped block at or past logical block `from`.
+    /// Mark the blocks `from..to`, as far as they are allocated, as holding data.
+    fn mark_written(&mut self, ino: u32, from: u32, to: u32) -> Result<(), VfsError> {
+        let memory = self.inodes.get_mut(&ino).ok_or(VfsError::IoError)?;
+        let list = memory.extents.as_mut().ok_or(VfsError::IoError)?;
+        // The neighbours may join.
+        let low = list
+            .partition_point(|extent| extent.logical + extent.length <= from)
+            .saturating_sub(1);
+        let high = (list.partition_point(|extent| extent.logical < to) + 1).min(list.len());
+        let mut fresh: Vec<Extent> = Vec::with_capacity(high - low + 2);
+        for extent in &list[low..high] {
+            let parts = if extent.unwritten {
+                let written = extent.part(from, to).map(|part| Extent {
+                    unwritten: false,
+                    ..part
+                });
+                [extent.part(0, from), written, extent.part(to, u32::MAX)]
+            } else {
+                [Some(*extent), None, None]
+            };
+            for part in parts.into_iter().flatten() {
+                if !fresh.last_mut().is_some_and(|last| last.join(&part)) {
+                    fresh.push(part);
+                }
+            }
+        }
+        list.splice(low..high, fresh);
+        Ok(())
+    }
+
+    /// Take back the space reserved for blocks in `from..to`.
+    fn undelay(&mut self, ino: u32, from: u32, to: u32) {
+        if let Some(memory) = self.inodes.get_mut(&ino) {
+            self.reserved -= memory.undelay(from, to);
+        }
+    }
+
+    /// Release every block at or past logical block `from`, reserved or mapped.
     fn extent_truncate(&mut self, ino: u32, from: u32) -> Result<(), VfsError> {
         self.load_extents(ino)?;
+        self.undelay(ino, from, u32::MAX);
         // Directory data blocks are journaled metadata. Freeing one without a
         // revoke lets a stale directory block be replayed over its next user.
         let metadata = le16(self.inode_raw(ino)?, 0) & S_IFMT == S_IFDIR;
@@ -1339,7 +1646,178 @@ impl State {
         self.store_extents(ino)
     }
 
-    // ----------------------------------------------------------------- file I/O
+    // --------------------------------------------------------- regular file data
+
+    /// Blocks that delayed allocation may still promise.
+    fn available_blocks(&self) -> u64 {
+        let kept_back = (self.geometry.blocks_count / 50).min(MAX_RESERVED_BLOCKS);
+        self.free_blocks.saturating_sub(self.reserved + kept_back)
+    }
+
+    /// Get ready for writing `length` bytes at `offset` to the page cache:
+    /// reserve space where the file has none. Returns how many bytes may be
+    /// written, which is less when the disk gets full.
+    fn prepare_write(&mut self, ino: u32, offset: u64, length: usize) -> Result<usize, VfsError> {
+        if self.read_only || self.aborted {
+            return Err(VfsError::ReadOnlyFs);
+        }
+        self.load_extents(ino)?;
+        if le32(self.inode_raw(ino)?, 0x20) & FL_EXTENTS == 0 {
+            return Err(VfsError::NotSupported);
+        }
+        let block_size = self.geometry.block_size as u64;
+        let max_size = u64::from(u32::MAX) * block_size;
+        if offset >= max_size {
+            return Err(VfsError::HookErrno(crate::vfs::abi::EFBIG as u16));
+        }
+        let length = length.min((max_size - offset) as usize);
+        let end = offset + length as u64;
+        // Pages are written out whole, but only up to the end of the file.
+        const PAGE: u64 = PAGE_SIZE as u64;
+        let limit = end
+            .next_multiple_of(PAGE)
+            .min(end.max(self.file_size(ino)?))
+            .div_ceil(block_size) as u32;
+        let mut logical = (offset / PAGE * PAGE / block_size) as u32;
+        let mut committed = false;
+        while logical < limit {
+            let (physical, left) = self.map_block(ino, logical)?;
+            let mut count = left.min(limit - logical);
+            if physical.is_some() || self.extent_at(ino, logical).is_some() {
+                logical += count;
+                continue;
+            }
+            match self.inode_mut(ino)?.delayed_at(logical) {
+                Ok(end) => {
+                    logical = end.min(limit);
+                    continue;
+                }
+                Err(start) => count = count.min(start - logical),
+            }
+            let available = self.available_blocks();
+            if u64::from(count) > available {
+                if !committed && !self.pending_free.is_empty() {
+                    // Freed blocks become usable with the commit.
+                    committed = true;
+                    self.commit()?;
+                    continue;
+                }
+                count = available as u32;
+                if count == 0 {
+                    break;
+                }
+            }
+            self.inode_mut(ino)?.delay(logical, count);
+            self.reserved += u64::from(count);
+            logical += count;
+        }
+        let granted = (u64::from(logical) * block_size)
+            .saturating_sub(offset)
+            .min(length as u64) as usize;
+        if granted == 0 {
+            return Err(VfsError::NoSpace);
+        }
+        let now = now_seconds();
+        Self::set_times(&mut self.inode_mut(ino)?.raw, false, true, true, now);
+        self.inode_changed(ino)?;
+        Ok(granted)
+    }
+
+    /// Give the blocks `first..end` of a file places on the disk, for data that
+    /// is about to be written there. Returns whether some of them had none, or
+    /// none with data: a commit must then wait for the data.
+    fn allocate_range(&mut self, ino: u32, first: u32, end: u32) -> Result<bool, VfsError> {
+        self.load_extents(ino)?;
+        let mut changed = false;
+        let mut result = Ok(());
+        let mut logical = first;
+        while logical < end {
+            let (physical, left) = self.map_block(ino, logical)?;
+            let count = left.min(end - logical);
+            if physical.is_some() {
+                logical += count;
+                continue;
+            }
+            changed = true;
+            if self.extent_at(ino, logical).is_some() {
+                logical += count;
+                continue;
+            }
+            let goal = self.write_goal(ino, logical);
+            let (block, got) = match self.alloc_blocks(goal, count.min(MAX_UNWRITTEN)) {
+                Ok(run) => run,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            // Should the allocation fail half-way, this reads as zeros.
+            let extent = Extent {
+                logical,
+                physical: block,
+                length: got,
+                unwritten: true,
+            };
+            self.extent_insert(ino, extent)?;
+            self.adjust_blocks(ino, i64::from(got))?;
+            self.undelay(ino, logical, logical + got);
+            logical += got;
+        }
+        if changed {
+            if result.is_ok() {
+                self.mark_written(ino, first, end)?;
+            }
+            self.store_extents(ino)?;
+            self.inode_changed(ino)?;
+        }
+        result.map(|()| changed)
+    }
+
+    /// Where the blocks `first..end` are on the device.
+    fn map_range(&mut self, ino: u32, first: u32, end: u32) -> Result<Vec<Run>, VfsError> {
+        let block_size = self.geometry.block_size;
+        let sectors = self.sectors_per_block() as u64;
+        let mut runs: Vec<Run> = Vec::new();
+        let mut logical = first;
+        while logical < end {
+            let (physical, left) = self.map_block(ino, logical)?;
+            if let Some(block) = physical {
+                self.check_block(block)?;
+            }
+            let count = left.min(end - logical);
+            let lba = physical.map(|block| block * sectors);
+            let bytes = count as usize * block_size;
+            match (runs.last_mut(), lba) {
+                (Some((Some(start), length)), Some(lba))
+                    if *start + (*length / SECTOR_SIZE) as u64 == lba =>
+                {
+                    *length += bytes;
+                }
+                (Some((None, length)), None) => *length += bytes,
+                _ => runs.push((lba, bytes)),
+            }
+            logical += count;
+        }
+        Ok(runs)
+    }
+
+    /// Data up to `end` has blocks now: the size on disk may cover it.
+    fn raise_disk_size(&mut self, ino: u32, end: u64) -> Result<(), VfsError> {
+        let memory = self.inode_mut(ino)?;
+        let on_disk = Self::inode_size(&memory.raw);
+        let size = memory.size.unwrap_or(on_disk);
+        let end = end.min(size);
+        if end > on_disk {
+            Self::set_inode_size(&mut memory.raw, end);
+            if end == size {
+                memory.size = None;
+            }
+            self.inode_changed(ino)?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------- data in the block cache
 
     fn read_file(&mut self, ino: u32, offset: u64, buffer: &mut [u8]) -> Result<usize, VfsError> {
         let size = Self::inode_size(self.inode_raw(ino)?);
@@ -1358,7 +1836,7 @@ impl State {
             let (physical, left) = self.map_block(ino, logical)?;
             if let Some(physical) = physical {
                 self.load_run(physical, u64::from(left).min(READAHEAD_BLOCKS))?;
-                let data = &self.cache.entries[&physical].data;
+                let data = self.cache.data(physical);
                 buffer[done..done + chunk].copy_from_slice(&data[within..within + chunk]);
             } else {
                 buffer[done..done + chunk].fill(0);
@@ -1403,10 +1881,18 @@ impl State {
                 continue;
             }
             if self.extent_at(ino, logical).is_some() {
-                self.split_unwritten(ino, logical)?;
+                self.mark_written(ino, logical, logical + 1)?;
+                allocated_any = true;
+                let (block, _) = self.map_block(ino, logical)?;
+                let block = block.ok_or(VfsError::IoError)?;
+                self.evict()?;
+                self.cache
+                    .insert_clean(block, vec![0u8; block_size].into_boxed_slice());
+                self.cache.entry(block).data_dirty = true;
+                self.ordered.insert(block);
                 continue;
             }
-            let want_run = left.min(remaining).min(32768).max(1);
+            let want_run = left.min(remaining).min(MAX_WRITTEN).max(1);
             let goal = self.write_goal(ino, logical);
             let (block, got) = match self.alloc_blocks(goal, want_run) {
                 Ok(value) => value,
@@ -1432,11 +1918,7 @@ impl State {
                 let fresh = vec![0u8; block_size].into_boxed_slice();
                 self.evict()?;
                 self.cache.insert_clean(block + index, fresh);
-                self.cache
-                    .entries
-                    .get_mut(&(block + index))
-                    .unwrap()
-                    .data_dirty = true;
+                self.cache.entry(block + index).data_dirty = true;
                 self.ordered.insert(block + index);
             }
             allocated_any = true;
@@ -1456,15 +1938,14 @@ impl State {
             let chunk = (block_size - within).min(total - done);
             let (physical, _) = self.map_block(ino, logical)?;
             let physical = physical.ok_or(VfsError::IoError)?;
-            if chunk == block_size && !self.cache.entries.contains_key(&physical) {
+            if chunk == block_size && !self.cache.contains(physical) {
                 self.evict()?;
                 self.cache
                     .insert_clean(physical, vec![0u8; block_size].into_boxed_slice());
             } else {
                 self.load(physical)?;
             }
-            self.cache.touch(physical);
-            let entry = self.cache.entries.get_mut(&physical).unwrap();
+            let entry = self.cache.entry(physical);
             entry.data[within..within + chunk].copy_from_slice(&buffer[done..done + chunk]);
             entry.data_dirty = true;
             self.ordered.insert(physical);
@@ -1475,7 +1956,7 @@ impl State {
         let memory = self.inodes.get_mut(&ino).ok_or(VfsError::IoError)?;
         Self::set_inode_size(&mut memory.raw, new_size);
         Self::set_times(&mut memory.raw, false, true, true, now);
-        self.inode_store(ino)?;
+        self.inode_changed(ino)?;
         Ok(done)
     }
 
@@ -1485,62 +1966,6 @@ impl State {
         (index > 0)
             .then(|| extents[index - 1])
             .filter(|extent| logical - extent.logical < extent.length)
-    }
-
-    /// Convert one block of a preallocated extent to written, zeroing it.
-    fn split_unwritten(&mut self, ino: u32, logical: u32) -> Result<(), VfsError> {
-        let extent = self.extent_at(ino, logical).ok_or(VfsError::IoError)?;
-        let delta = logical - extent.logical;
-        let list = self
-            .inodes
-            .get_mut(&ino)
-            .ok_or(VfsError::IoError)?
-            .extents
-            .as_mut()
-            .ok_or(VfsError::IoError)?;
-        let index = list
-            .iter()
-            .position(|e| *e == extent)
-            .ok_or(VfsError::IoError)?;
-        list.remove(index);
-        let mut insert_at = index;
-        if delta > 0 {
-            list.insert(
-                insert_at,
-                Extent {
-                    length: delta,
-                    ..extent
-                },
-            );
-            insert_at += 1;
-        }
-        let physical = extent.physical + u64::from(delta);
-        list.insert(
-            insert_at,
-            Extent {
-                logical,
-                physical,
-                length: 1,
-                unwritten: false,
-            },
-        );
-        insert_at += 1;
-        if delta + 1 < extent.length {
-            list.insert(
-                insert_at,
-                Extent {
-                    logical: logical + 1,
-                    physical: physical + 1,
-                    length: extent.length - delta - 1,
-                    unwritten: true,
-                },
-            );
-        }
-        let size = self.geometry.block_size;
-        self.evict()?;
-        self.cache
-            .insert_clean(physical, vec![0u8; size].into_boxed_slice());
-        self.store_extents(ino)
     }
 
     fn write_goal(&self, ino: u32, logical: u32) -> u64 {
@@ -1556,35 +1981,22 @@ impl State {
         self.inode_goal(ino)
     }
 
-    fn truncate_file(&mut self, ino: u32, size: u64) -> Result<(), VfsError> {
+    /// Set the size of a file, and free what lies past it if `shrink`. The page
+    /// cache must have let go of that before.
+    fn truncate_file(&mut self, ino: u32, size: u64, shrink: bool) -> Result<(), VfsError> {
         if self.read_only || self.aborted {
             return Err(VfsError::ReadOnlyFs);
         }
-        let block_size = self.geometry.block_size as u64;
-        let old = Self::inode_size(self.inode_raw(ino)?);
-        let flags = le32(self.inode_raw(ino)?, 0x20);
-        if size < old {
-            if flags & FL_EXTENTS == 0 {
-                return Err(VfsError::NotSupported);
-            }
-            let within = (size % block_size) as usize;
-            if within != 0 {
-                let (physical, _) = self.map_block(ino, (size / block_size) as u32)?;
-                if let Some(physical) = physical {
-                    self.load(physical)?;
-                    let entry = self.cache.entries.get_mut(&physical).unwrap();
-                    entry.data[within..].fill(0);
-                    entry.data_dirty = true;
-                    self.ordered.insert(physical);
-                }
-            }
-            self.extent_truncate(ino, size.div_ceil(block_size) as u32)?;
+        if shrink {
+            let from = size.div_ceil(self.geometry.block_size as u64);
+            self.extent_truncate(ino, u32::try_from(from).unwrap_or(u32::MAX))?;
         }
         let now = now_seconds();
         let memory = self.inode_mut(ino)?;
+        memory.size = None;
         Self::set_inode_size(&mut memory.raw, size);
         Self::set_times(&mut memory.raw, false, true, true, now);
-        self.inode_store(ino)
+        self.inode_changed(ino)
     }
 
     // -------------------------------------------------------------- directories
@@ -1875,7 +2287,7 @@ impl State {
         if num_blocks == 0 {
             let flags = le32(self.inode_raw(dir)?, 0x20) & !FL_INDEX;
             put32(&mut self.inode_mut(dir)?.raw, 0x20, flags);
-            return self.inode_store(dir);
+            return self.inode_changed(dir);
         }
 
         let (phys0, _) = self.map_block(dir, 0)?;
@@ -1989,7 +2401,7 @@ impl State {
         // Clear FL_INDEX and persist inode with updated checksum.
         let flags = le32(self.inode_raw(dir)?, 0x20) & !FL_INDEX;
         put32(&mut self.inode_mut(dir)?.raw, 0x20, flags);
-        self.inode_store(dir)
+        self.inode_changed(dir)
     }
 
     fn dir_add(&mut self, dir: u32, name: &str, target: u32, ftype: u8) -> Result<(), VfsError> {
@@ -2186,7 +2598,7 @@ impl State {
     fn touch_dir(&mut self, ino: u32) -> Result<(), VfsError> {
         let now = now_seconds();
         Self::set_times(&mut self.inode_mut(ino)?.raw, false, true, true, now);
-        self.inode_store(ino)
+        self.inode_changed(ino)
     }
 
     /// Allocate and initialize a new inode record, still without links.
@@ -2226,14 +2638,8 @@ impl State {
             put32(&mut raw, 0x90, now as u32);
             put32(&mut raw, 0x94, (now >> 32) as u32 & 3);
         }
-        self.inodes.insert(
-            ino,
-            MemInode {
-                raw,
-                extents: Some(Vec::new()),
-                tree_blocks: Vec::new(),
-            },
-        );
+        self.inodes
+            .insert(ino, MemInode::new(raw, Some(Vec::new())));
         Ok(ino)
     }
 
@@ -2242,14 +2648,16 @@ impl State {
         let (block, offset) = self.super_location();
         let head = le32(self.read_block(block)?, offset + 0xE8);
         put32(&mut self.inode_mut(ino)?.raw, 0x14, head);
-        self.inode_store(ino)?;
+        self.inode_changed(ino)?;
         let raw = self.modify(block)?;
         put32(raw, offset + 0xE8, ino);
         self.super_dirty = true;
+        self.orphans.insert(ino);
         Ok(())
     }
 
     fn orphan_remove(&mut self, ino: u32) -> Result<(), VfsError> {
+        self.orphans.remove(&ino);
         let (block, offset) = self.super_location();
         let next = le32(self.inode_raw(ino)?, 0x14);
         let head = le32(self.read_block(block)?, offset + 0xE8);
@@ -2265,7 +2673,7 @@ impl State {
             let following = le32(self.inode_raw(cursor)?, 0x14);
             if following == ino {
                 put32(&mut self.inode_mut(cursor)?.raw, 0x14, next);
-                return self.inode_store(cursor);
+                return self.inode_changed(cursor);
             }
             cursor = following;
             guard += 1;
@@ -2273,7 +2681,8 @@ impl State {
         Err(VfsError::IoError)
     }
 
-    /// Free an unlinked inode: data, extent tree, record and bitmap bit.
+    /// Free an unlinked inode: data, extent tree, record and bitmap bit. The page
+    /// cache must have let go of its data before.
     fn destroy_inode(&mut self, ino: u32) -> Result<(), VfsError> {
         let raw = self.inode_raw(ino)?.to_vec();
         let mode = le16(&raw, 0);
@@ -2300,8 +2709,6 @@ impl State {
         self.inode_store(ino)?;
         self.free_inode_bit(ino, directory)?;
         self.inodes.remove(&ino);
-        page_cache::unregister_writeback(self.dev_id, u64::from(ino));
-        page_cache::invalidate_inode(self.dev_id, u64::from(ino));
         Ok(())
     }
 
@@ -2624,7 +3031,7 @@ impl State {
         }
         Self::set_inode_file_acl(&mut memory.raw, new_acl);
         Self::set_times(&mut memory.raw, false, false, true, now);
-        self.inode_store(ino)
+        self.inode_changed(ino)
     }
 
     fn xattr_set(
@@ -2700,7 +3107,7 @@ impl State {
             } else {
                 self.orphan_remove(cursor)?;
                 put32(&mut self.inode_mut(cursor)?.raw, 0x14, 0);
-                self.inode_store(cursor)?;
+                self.inode_changed(cursor)?;
             }
             cursor = next;
             count += 1;
@@ -2712,6 +3119,9 @@ impl State {
 
     /// Compute every deferred checksum so the running transaction is final.
     fn finalize_metadata(&mut self) -> Result<(), VfsError> {
+        while let Some(&ino) = self.dirty_inodes.first() {
+            self.inode_store(ino)?;
+        }
         let geometry = self.geometry.clone();
         for group in core::mem::take(&mut self.dirty_block_bitmaps) {
             let mut record = self.desc(group)?;
@@ -2767,32 +3177,29 @@ impl State {
         self.write_data_blocks(&blocks)
     }
 
-    /// Issue only the selected ordered data, leaving metadata and unrelated
-    /// blocks for the journal transaction. Retain failed blocks for retry.
-    fn write_data_blocks(&mut self, blocks: &[u64]) -> Result<(), VfsError> {
-        let size = self.geometry.block_size;
-        let mut index = 0;
-        while index < blocks.len() {
-            let mut end = index + 1;
-            while end < blocks.len() && blocks[end] == blocks[end - 1] + 1 && end - index < 256 {
-                end += 1;
-            }
-            let mut buffer = Vec::with_capacity((end - index) * size);
-            for &block in &blocks[index..end] {
-                if let Some(entry) = self.cache.entries.get(&block) {
+    /// Write cached blocks to where they belong, neighbours in one request.
+    fn write_home(&self, blocks: &[u64]) -> Result<(), VfsError> {
+        const MAX_RUN: usize = 256;
+        for run in blocks.chunk_by(|block, next| block + 1 == *next) {
+            for run in run.chunks(MAX_RUN) {
+                let mut buffer = Vec::with_capacity(run.len() * self.geometry.block_size);
+                for &block in run {
+                    let entry = self.cache.get(block).ok_or(VfsError::IoError)?;
                     buffer.extend_from_slice(&entry.data);
-                } else {
-                    return Err(VfsError::IoError);
                 }
+                self.device_write(run[0], run.len(), &buffer)?;
             }
-            self.device_write(blocks[index], end - index, &buffer)?;
-            for &block in &blocks[index..end] {
-                if let Some(entry) = self.cache.entries.get_mut(&block) {
-                    entry.data_dirty = false;
-                }
-                self.ordered.remove(&block);
-            }
-            index = end;
+        }
+        Ok(())
+    }
+
+    /// Write out the ordered data in `blocks`. If that fails, all of it remains
+    /// to be written.
+    fn write_data_blocks(&mut self, blocks: &[u64]) -> Result<(), VfsError> {
+        self.write_home(blocks)?;
+        for &block in blocks {
+            self.cache.entry(block).data_dirty = false;
+            self.ordered.remove(&block);
         }
         Ok(())
     }
@@ -2802,12 +3209,22 @@ impl State {
         if self.read_only || self.aborted {
             return Ok(());
         }
-        self.finalize_metadata()?;
+        if let Err(error) = self.finalize_metadata() {
+            kwarn!(
+                "ext4: cannot complete a transaction ({:?}); remounting read-only",
+                error
+            );
+            self.aborted = true;
+            return Err(error);
+        }
         self.write_ordered()?;
+        self.writes.wait();
         if self.tx_blocks.is_empty() && self.revokes.is_empty() {
             self.pending_free.clear();
             return Ok(());
         }
+        // Flushing the device for the commit covers data written before.
+        let written = self.writes.completed.load(Ordering::Acquire);
         let result = self.commit_log();
         if let Err(error) = result {
             kwarn!(
@@ -2817,7 +3234,10 @@ impl State {
             self.aborted = true;
             return Err(error);
         }
+        self.flushed = written;
         self.commits += 1;
+        // Blocks that were pinned can be dropped from the cache again.
+        self.cache.retry_at = 0;
         Ok(())
     }
 
@@ -2842,7 +3262,7 @@ impl State {
             }
             let mut pairs: Vec<(u64, &[u8])> = Vec::with_capacity(blocks.len());
             for &block in &blocks {
-                pairs.push((block, &self.cache.entries[&block].data));
+                pairs.push((block, self.cache.data(block)));
             }
             self.journal
                 .as_mut()
@@ -2850,16 +3270,11 @@ impl State {
                 .commit(&pairs, &revokes, now_seconds())?;
         } else {
             // No journal on this volume: write metadata straight through.
-            let size = self.geometry.block_size;
-            for &block in &blocks {
-                let data = self.cache.entries[&block].data.clone();
-                debug_assert_eq!(data.len(), size);
-                self.device_write(block, 1, &data)?;
-            }
+            self.write_home(&blocks)?;
             self.device.flush().map_err(|_| VfsError::IoError)?;
         }
         for &block in &blocks {
-            if let Some(entry) = self.cache.entries.get_mut(&block) {
+            if let Some(entry) = self.cache.get_mut(block) {
                 entry.running = false;
                 entry.checkpoint = self.journal.is_some();
             }
@@ -2888,31 +3303,22 @@ impl State {
         let blocks: Vec<u64> = core::mem::take(&mut self.checkpoint_blocks)
             .into_iter()
             .collect();
-        for &block in &blocks {
-            let running = self.cache.entries.get(&block).is_some_and(|e| e.running);
-            if let Some(entry) = self.cache.entries.get_mut(&block) {
-                entry.checkpoint = false;
-            }
-            if running {
-                // The block holds uncommitted changes: its last committed
-                // contents remain in the log until after the next commit.
-                self.checkpoint_blocks.insert(block);
-                continue;
-            }
-            if let Some(entry) = self.cache.entries.get(&block) {
-                let data = entry.data.clone();
-                self.device_write(block, 1, &data)?;
-            }
+        // A block with uncommitted changes has to wait: its last committed
+        // contents remain in the log until after the next commit.
+        let (kept, ready): (Vec<u64>, Vec<u64>) = blocks
+            .into_iter()
+            .filter(|&block| self.cache.contains(block))
+            .partition(|&block| self.cache.get(block).is_some_and(|entry| entry.running));
+        self.checkpoint_blocks.extend(kept);
+        if let Err(error) = self.write_home(&ready) {
+            self.checkpoint_blocks.extend(ready);
+            return Err(error);
+        }
+        for block in ready {
+            self.cache.entry(block).checkpoint = false;
         }
         if !self.checkpoint_blocks.is_empty() {
-            // Blocks in the running transaction force a commit first, so the
-            // log can only be emptied by the caller's next commit + checkpoint.
-            let pending: Vec<u64> = self.checkpoint_blocks.iter().copied().collect();
-            for block in pending {
-                if let Some(entry) = self.cache.entries.get_mut(&block) {
-                    entry.checkpoint = true;
-                }
-            }
+            // The log can only be emptied after the next commit.
             return self.device.flush().map_err(|_| VfsError::IoError);
         }
         self.device.flush().map_err(|_| VfsError::IoError)?;
@@ -2948,7 +3354,7 @@ impl State {
         self.device_write(block, 1, &disk)?;
         self.device.flush().map_err(|_| VfsError::IoError)?;
         self.load(block)?;
-        let entry = self.cache.entries.get_mut(&block).unwrap();
+        let entry = self.cache.entry(block);
         apply(&mut entry.data[offset..offset + 1024]);
         Ok(())
     }
@@ -2972,7 +3378,7 @@ impl State {
             .as_ref()
             .map(|journal| (journal.capacity() / 4) as usize)
             .unwrap_or(1024);
-        if self.tx_blocks.len() + self.ordered.len() / 8 >= limit
+        if self.tx_blocks.len() + self.dirty_inodes.len() + self.ordered.len() / 8 >= limit
             || self.ordered.len() >= self.cache.limit / 2
         {
             self.commit()?;
@@ -2980,37 +3386,55 @@ impl State {
         Ok(())
     }
 
-    fn operation_begin(&mut self, reap: Vec<u32>) -> Result<(), VfsError> {
-        // Only safe between operations: every cached inode is stored by now.
-        if self.inodes.len() >= 65536 {
-            self.inodes.clear();
+    /// Only safe between operations.
+    fn trim_inodes(&mut self) {
+        const MAX_INODES: usize = 65536;
+        if self.inodes.len() >= MAX_INODES {
+            // Everything else can be read again.
+            let dirty = &self.dirty_inodes;
+            self.inodes.retain(|ino, memory| {
+                dirty.contains(ino) || memory.size.is_some() || !memory.delayed.is_empty()
+            });
         }
-        if self.read_only || self.aborted {
-            return Ok(());
-        }
-        for ino in reap {
-            if self.inode_raw(ino).is_ok() && self.links(ino).unwrap_or(1) == 0 {
-                self.destroy_inode(ino)?;
-            }
-        }
-        Ok(())
     }
 }
 
 impl Ext4Fs {
+    /// Lock the state for an operation that changes metadata.
     fn begin(&self) -> Result<MutexGuard<'_, State>, VfsError> {
-        let mut reap = core::mem::take(&mut *self.reap.lock());
-        if !reap.is_empty() {
-            // A new handle may have appeared after the old one queued this ino.
-            let handles = self.handles.lock();
-            reap.retain(|ino| !handles.get(ino).is_some_and(|weak| weak.strong_count() > 0));
-            drop(handles);
-            reap.sort_unstable();
-            reap.dedup();
-        }
+        self.reap()?;
         let mut state = self.state.lock();
-        state.operation_begin(reap)?;
+        state.trim_inodes();
         Ok(state)
+    }
+
+    /// Delete the unlinked inodes whose last user is gone.
+    fn reap(&self) -> Result<(), VfsError> {
+        let mut candidates = core::mem::take(&mut *self.reap.lock());
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        {
+            // A new handle may have appeared after the old one queued its
+            // inode. It will queue it again.
+            let handles = self.handles.lock();
+            candidates.retain(|ino| !handles.get(ino).is_some_and(|weak| weak.strong_count() > 0));
+        }
+        for ino in candidates {
+            {
+                let mut state = self.state.lock();
+                // Most were not unlinked at all. Taking it off the set makes
+                // sure that nobody else deletes it as well.
+                if state.read_only || state.aborted || !state.orphans.remove(&ino) {
+                    continue;
+                }
+            }
+            page_cache::destroy(self.dev_id, u64::from(ino));
+            let mut state = self.state.lock();
+            state.destroy_inode(ino)?;
+            state.operation_end()?;
+        }
+        Ok(())
     }
 
     fn handle(self: &Arc<Self>, ino: u32, kind: InodeKind) -> Arc<Ext4Inode> {
@@ -3022,7 +3446,9 @@ impl Ext4Fs {
             fs: self.clone(),
             ino,
             kind,
-            wb_registered: AtomicBool::new(false),
+            mapping: SpinLock::new(None),
+            size: AtomicU64::new(SIZE_UNKNOWN),
+            io: Mutex::new(()),
         });
         handles.insert(ino, Arc::downgrade(&handle));
         handle
@@ -3093,20 +3519,18 @@ impl Ext4Fs {
             .into_iter()
             .find(|(_, d)| Arc::ptr_eq(d, &device))
             .map_or(dev_id, |(id, _)| crate::vfs::abi::makedev(8, id as u64));
+        let writes = Arc::new(DataWrites {
+            ordered: AtomicU32::new(0),
+            idle: WaitQueueHead::new(),
+            completed: AtomicU64::new(0),
+        });
         let mut state = State {
             dev_id,
-            device,
+            device: device.clone(),
             geometry: geometry.clone(),
             read_only,
             aborted: false,
-            cache: BlockCache {
-                entries: BTreeMap::new(),
-                lru: BTreeMap::new(),
-                tick: 0,
-                limit,
-                hits: 0,
-                misses: 0,
-            },
+            cache: BlockCache::new(limit),
             journal,
             tx_blocks: BTreeSet::new(),
             checkpoint_blocks: BTreeSet::new(),
@@ -3117,7 +3541,12 @@ impl Ext4Fs {
             dirty_inode_bitmaps: BTreeSet::new(),
             dirty_groups: BTreeSet::new(),
             super_dirty: false,
-            inodes: BTreeMap::new(),
+            inodes: HashMap::new(),
+            dirty_inodes: BTreeSet::new(),
+            orphans: BTreeSet::new(),
+            reserved: 0,
+            writes: writes.clone(),
+            flushed: 0,
             free_blocks: 0,
             free_inodes: 0,
             last_group: 0,
@@ -3151,6 +3580,8 @@ impl Ext4Fs {
             st_dev,
             dev_id,
             read_only,
+            device,
+            writes,
             state: Mutex::new(state),
             geometry,
             handles: SpinLock::new(BTreeMap::new()),
@@ -3173,12 +3604,14 @@ impl Ext4Fs {
                 loop {
                     crate::sched::sleep_micros(COMMIT_INTERVAL_MICROS);
                     if !filesystem.read_only {
-                        let _ = page_cache::sync_device(filesystem.dev_id);
+                        page_cache::flush_device(filesystem.dev_id);
                     }
                     if let Ok(mut state) = filesystem.begin() {
                         let age =
                             crate::time::uptime_micros().saturating_sub(state.tx_started_micros);
-                        let idle = state.tx_blocks.is_empty() && state.ordered.is_empty();
+                        let idle = state.tx_blocks.is_empty()
+                            && state.dirty_inodes.is_empty()
+                            && state.ordered.is_empty();
                         if !idle && age >= COMMIT_INTERVAL_MICROS {
                             let _ = state.commit();
                         }
@@ -3377,23 +3810,149 @@ impl Drop for Ext4Inode {
             handles.remove(&self.ino);
         }
         drop(handles);
+        if let Some(mapping) = self.mapping.lock().take() {
+            mapping.close();
+        }
         // Liveness is decided under the state lock in task context.
         self.fs.reap.lock().push(self.ino);
     }
 }
 
 impl Ext4Inode {
-    fn ensure_writeback(&self) {
-        if !self.wb_registered.swap(true, Ordering::AcqRel) {
-            page_cache::register_writeback(
-                self.fs.device_id(),
-                u64::from(self.ino),
-                Arc::new(Ext4PageWriteback {
+    /// The cached pages of this regular file.
+    fn mapping(&self) -> Arc<Mapping> {
+        let mut mapping = self.mapping.lock();
+        mapping
+            .get_or_insert_with(|| {
+                Mapping::open(self.fs.dev_id, u64::from(self.ino), || FilePages {
                     fs: Arc::downgrade(&self.fs),
                     ino: self.ino,
-                }),
-            );
+                })
+            })
+            .clone()
+    }
+
+    /// Size of this regular file.
+    pub(crate) fn size(&self) -> Result<u64, VfsError> {
+        match self.size.load(Ordering::Acquire) {
+            SIZE_UNKNOWN => {
+                let mut state = self.fs.state.lock();
+                let size = state.file_size(self.ino)?;
+                self.size.store(size, Ordering::Release);
+                Ok(size)
+            }
+            size => Ok(size),
         }
+    }
+
+    /// Cached page of the file at `offset`, for mapping it. Disk I/O can sleep,
+    /// so call this without the address space lock.
+    pub(crate) fn cached_page(&self, offset: u64) -> Result<CachedPage, VfsError> {
+        let size = self.size()?;
+        if offset >= size {
+            return Err(VfsError::Fault);
+        }
+        self.mapping()
+            .fault(offset / PAGE_SIZE as u64, Mapping::pages_of(size))
+    }
+
+    fn read(&self, offset: u64, to: &IoBuffer<'_>, length: usize) -> Result<usize, VfsError> {
+        self.size()?;
+        // Known now, and it stays so.
+        self.mapping()
+            .read(offset, to, length, || self.size.load(Ordering::Acquire))
+    }
+
+    fn write(&self, offset: u64, from: &IoBuffer<'_>, length: usize) -> Result<usize, VfsError> {
+        if self.fs.read_only {
+            return Err(VfsError::ReadOnlyFs);
+        }
+        if length == 0 {
+            return Ok(0);
+        }
+        let _io = self.io.lock();
+        let size = self.size()?;
+        let granted = {
+            let mut state = self.fs.begin()?;
+            let granted = state.prepare_write(self.ino, offset, length)?;
+            state.operation_end()?;
+            granted
+        };
+        let mapping = self.mapping();
+        let result = mapping.write(offset, from, granted, size, |end| {
+            let mut state = self.fs.state.lock();
+            state.inode_mut(self.ino)?.size = Some(end);
+            state.inode_changed(self.ino)?;
+            self.size.store(end, Ordering::Release);
+            Ok(())
+        });
+        let written = result.unwrap_or(0);
+        if written < granted {
+            // Return the space reserved for pages that were not reached. Pages
+            // that were modified before keep theirs.
+            const PAGE: u64 = PAGE_SIZE as u64;
+            let blocks = PAGE / self.fs.geometry.block_size as u64;
+            let first = (offset + written as u64).div_ceil(PAGE);
+            let end = (offset + granted as u64).div_ceil(PAGE);
+            let first = if written == 0 { offset / PAGE } else { first };
+            let mut state = self.fs.state.lock();
+            for page in (first..end).filter(|&page| !mapping.has_dirty(page)) {
+                let block = page * blocks;
+                state.undelay(self.ino, block as u32, (block + blocks) as u32);
+            }
+        }
+        result
+    }
+
+    fn set_size(&self, size: u64) -> Result<(), VfsError> {
+        const PAGE: u64 = PAGE_SIZE as u64;
+        let _io = self.io.lock();
+        let old = self.size()?;
+        if size > u64::from(u32::MAX) * self.fs.geometry.block_size as u64 {
+            return Err(VfsError::HookErrno(crate::vfs::abi::EFBIG as u16));
+        }
+        if size >= old {
+            let mut state = self.fs.begin()?;
+            state.truncate_file(self.ino, size, false)?;
+            self.size.store(size, Ordering::Release);
+            return state.operation_end();
+        }
+        let mapping = self.mapping();
+        let boundary = {
+            let mut state = self.fs.begin()?;
+            if state.read_only || state.aborted {
+                return Err(VfsError::ReadOnlyFs);
+            }
+            if le32(state.inode_raw(self.ino)?, 0x20) & FL_EXTENTS == 0 {
+                return Err(VfsError::NotSupported);
+            }
+            // Only a page with blocks has a tail on the disk to clear.
+            let blocks = PAGE / self.fs.geometry.block_size as u64;
+            let first = (size / PAGE * blocks) as u32;
+            let runs = state.map_range(self.ino, first, first + blocks as u32)?;
+            let delayed = state.inode_mut(self.ino)?.delayed_at(first).is_ok();
+            delayed || runs.iter().any(|(block, _)| block.is_some())
+        };
+        // Held so that the page stays in the cache until it is dirty.
+        let boundary = if boundary {
+            mapping.boundary(size)?
+        } else {
+            None
+        };
+        {
+            // From here on nobody reads or writes past the new end. The disk
+            // keeps the old size until the blocks are freed.
+            let mut state = self.fs.state.lock();
+            state.inode_mut(self.ino)?.size = Some(size);
+            self.size.store(size, Ordering::Release);
+        }
+        mapping.truncate(size);
+        if boundary.is_some() {
+            mapping.mark_dirty(size / PAGE, 1);
+        }
+        let mut state = self.fs.begin()?;
+        state.truncate_file(self.ino, size, true)?;
+        state.operation_end()
     }
 
     fn name_ok(name: &str) -> Result<(), VfsError> {
@@ -3449,7 +4008,7 @@ impl Ext4Inode {
         } else {
             state.set_links(ino, 1)?;
         }
-        state.inode_store(ino)?;
+        state.inode_changed(ino)?;
         if let Err(error) = state.dir_add(self.ino, name, ino, file_type_of(kind)) {
             state.abandon_new_inode(ino, kind, self.ino)?;
             return Err(error);
@@ -3477,7 +4036,7 @@ impl State {
         let directory = kind == InodeKind::Directory;
         if directory {
             self.dir_links_dec(parent)?;
-            self.inode_store(parent)?;
+            self.inode_changed(parent)?;
         }
         let memory = self.inode_mut(ino)?;
         put16(&mut memory.raw, 0x1A, 0);
@@ -3564,7 +4123,7 @@ impl Inode for Ext4Inode {
             (current & S_IFMT) | (mode & 0o7777) as u16,
         );
         State::set_times(&mut memory.raw, false, false, true, now);
-        state.inode_store(self.ino)?;
+        state.inode_changed(self.ino)?;
         state.operation_end()
     }
 
@@ -3581,7 +4140,7 @@ impl Inode for Ext4Inode {
             put16(&mut memory.raw, 0x7A, (gid >> 16) as u16);
         }
         State::set_times(&mut memory.raw, false, false, true, now);
-        state.inode_store(self.ino)?;
+        state.inode_changed(self.ino)?;
         state.operation_end()
     }
 
@@ -3612,141 +4171,58 @@ impl Inode for Ext4Inode {
             }
         }
         State::set_times(raw, false, false, true, now);
-        state.inode_store(self.ino)?;
+        state.inode_changed(self.ino)?;
         state.operation_end()
     }
 
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize, VfsError> {
-        if self.kind == InodeKind::Directory {
-            return Err(VfsError::IsADirectory);
+        match self.kind {
+            InodeKind::Directory => Err(VfsError::IsADirectory),
+            InodeKind::Regular => {
+                let length = buffer.len();
+                self.read(offset, &IoBuffer::output(buffer), length)
+            }
+            _ => self.fs.state.lock().read_file(self.ino, offset, buffer),
         }
-        if self.kind != InodeKind::Regular {
-            let mut state = self.fs.state.lock();
-            return state.read_file(self.ino, offset, buffer);
-        }
-        let file_size = {
-            let mut state = self.fs.state.lock();
-            State::inode_size(state.inode_raw(self.ino)?)
-        };
-        let ino = self.ino;
-        page_cache::read_at(
-            self.fs.device_id(),
-            u64::from(ino),
-            file_size,
-            offset,
-            buffer,
-            &mut |page_idx, out| self.fs.read_page_raw(ino, page_idx, out),
-        )
     }
 
     fn write_at(&self, offset: u64, buffer: &[u8]) -> Result<usize, VfsError> {
-        if self.kind == InodeKind::Directory {
-            return Err(VfsError::IsADirectory);
-        }
-        if self.kind != InodeKind::Regular {
-            let mut done = 0;
-            while done < buffer.len() {
+        match self.kind {
+            InodeKind::Directory => Err(VfsError::IsADirectory),
+            InodeKind::Regular => self.write(offset, &IoBuffer::input(buffer), buffer.len()),
+            _ => {
                 let mut state = self.fs.begin()?;
-                let written =
-                    match state.write_file(self.ino, offset + done as u64, &buffer[done..]) {
-                        Ok(written) => written,
-                        Err(VfsError::NoSpace) if done > 0 => return Ok(done),
-                        Err(error) => return Err(error),
-                    };
+                let written = state.write_file(self.ino, offset, buffer)?;
                 state.operation_end()?;
-                if written == 0 {
-                    break;
-                }
-                done += written;
-            }
-            return Ok(done);
-        }
-        if self.fs.read_only {
-            return Err(VfsError::ReadOnlyFs);
-        }
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        let end = offset
-            .checked_add(buffer.len() as u64)
-            .ok_or(VfsError::NoSpace)?;
-        let old_size = {
-            let mut state = self.fs.state.lock();
-            if state.read_only || state.aborted {
-                return Err(VfsError::ReadOnlyFs);
-            }
-            State::inode_size(state.inode_raw(self.ino)?)
-        };
-        self.ensure_writeback();
-        let extended = end > old_size;
-        if extended {
-            let mut state = self.fs.begin()?;
-            let cur = State::inode_size(state.inode_raw(self.ino)?);
-            if end > cur {
-                let now = now_seconds();
-                let memory = state.inode_mut(self.ino)?;
-                State::set_inode_size(&mut memory.raw, end);
-                State::set_times(&mut memory.raw, false, true, true, now);
-                state.inode_store(self.ino)?;
-                state.operation_end()?;
+                Ok(written)
             }
         }
-        let dev_id = self.fs.device_id();
-        let ino = self.ino;
-        let res = page_cache::write_at(
-            dev_id,
-            u64::from(ino),
-            offset,
-            buffer,
-            &mut |page_idx, out| self.fs.read_page_raw(ino, page_idx, out),
-            &mut |page_idx, data| self.fs.write_page_raw(ino, page_idx, data),
-        );
-        let written = match res {
-            Ok(n) => n,
-            Err(err) => {
-                if extended
-                    && let Ok(mut state) = self.fs.begin()
-                    && state
-                        .inode_raw(ino)
-                        .is_ok_and(|raw| State::inode_size(raw) == end)
-                    && let Ok(memory) = state.inode_mut(ino)
-                {
-                    State::set_inode_size(&mut memory.raw, old_size);
-                    let _ = state.inode_store(ino);
-                    let _ = state.operation_end();
-                }
-                return Err(err);
-            }
-        };
-        if extended && written < buffer.len() {
-            let actual = old_size.max(offset + written as u64);
-            if let Ok(mut state) = self.fs.begin()
-                && state
-                    .inode_raw(ino)
-                    .is_ok_and(|raw| State::inode_size(raw) == end)
-                && let Ok(memory) = state.inode_mut(ino)
-            {
-                State::set_inode_size(&mut memory.raw, actual);
-                let _ = state.inode_store(ino);
-                let _ = state.operation_end();
-            }
-        }
-        Ok(written)
+    }
+
+    fn read_iter(
+        &self,
+        offset: u64,
+        to: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        (self.kind == InodeKind::Regular).then(|| self.read(offset, to, length))
+    }
+
+    fn write_iter(
+        &self,
+        offset: u64,
+        from: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        (self.kind == InodeKind::Regular).then(|| self.write(offset, from, length))
     }
 
     fn truncate(&self, size: u64) -> Result<(), VfsError> {
-        if self.kind == InodeKind::Directory {
-            return Err(VfsError::IsADirectory);
+        match self.kind {
+            InodeKind::Directory => Err(VfsError::IsADirectory),
+            InodeKind::Regular => self.set_size(size),
+            _ => Err(VfsError::InvalidArgument),
         }
-        let mut state = self.fs.begin()?;
-        let old_size = State::inode_size(state.inode_raw(self.ino)?);
-        state.truncate_file(self.ino, size)?;
-        state.operation_end()?;
-        drop(state);
-        if self.kind == InodeKind::Regular && size < old_size {
-            page_cache::truncate_inode(self.fs.device_id(), u64::from(self.ino), size);
-        }
-        Ok(())
     }
 
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>, VfsError> {
@@ -3799,7 +4275,7 @@ impl Inode for Ext4Inode {
             field.fill(0);
             field[..target.len()].copy_from_slice(target.as_bytes());
             State::set_inode_size(&mut memory.raw, target.len() as u64);
-            state.inode_store(ino)?;
+            state.inode_changed(ino)?;
         } else {
             state.write_file(ino, 0, target.as_bytes())?;
         }
@@ -3842,7 +4318,7 @@ impl Inode for Ext4Inode {
         state.set_links(ino, links)?;
         let now = now_seconds();
         State::set_times(&mut state.inode_mut(ino)?.raw, false, false, true, now);
-        state.inode_store(ino)?;
+        state.inode_changed(ino)?;
         if links == 0 {
             state.orphan_add(ino)?;
         }
@@ -3870,7 +4346,7 @@ impl Inode for Ext4Inode {
         }
         state.dir_remove(self.ino, name)?;
         state.set_links(ino, 0)?;
-        state.inode_store(ino)?;
+        state.inode_changed(ino)?;
         state.orphan_add(ino)?;
         state.dir_links_dec(self.ino)?;
         state.touch_dir(self.ino)?;
@@ -3911,7 +4387,7 @@ impl Inode for Ext4Inode {
             true,
             now,
         );
-        state.inode_store(target.ino)?;
+        state.inode_changed(target.ino)?;
         state.touch_dir(self.ino)?;
         state.operation_end()
     }
@@ -4004,7 +4480,7 @@ impl Inode for Ext4Inode {
                 state.links(existing)?.saturating_sub(1)
             };
             state.set_links(existing, remaining)?;
-            state.inode_store(existing)?;
+            state.inode_changed(existing)?;
             if remaining == 0 {
                 state.orphan_add(existing)?;
                 orphaned = Some(existing);
@@ -4012,7 +4488,7 @@ impl Inode for Ext4Inode {
         }
         let now = now_seconds();
         State::set_times(&mut state.inode_mut(ino)?.raw, false, false, true, now);
-        state.inode_store(ino)?;
+        state.inode_changed(ino)?;
         state.touch_dir(self.ino)?;
         if destination.ino != self.ino {
             state.touch_dir(destination.ino)?;
@@ -4058,23 +4534,24 @@ impl Inode for Ext4Inode {
 
     fn sync_file_range(&self, start: u64, end: u64, flags: u32) -> Result<(), VfsError> {
         if self.kind == InodeKind::Regular {
-            page_cache::sync_file_range(
-                self.fs.device_id(),
-                u64::from(self.ino),
-                start,
-                end,
-                flags,
-            )?;
+            self.mapping().sync_range(start, end, flags)?;
         }
         Ok(())
     }
 
     fn sync(&self) -> Result<(), VfsError> {
         if self.kind == InodeKind::Regular {
-            page_cache::sync_inode_registered(self.fs.device_id(), u64::from(self.ino))?;
+            self.mapping().sync()?;
         }
+        let written = self.fs.writes.completed.load(Ordering::Acquire);
         let mut state = self.fs.begin()?;
-        state.commit()
+        state.commit()?;
+        if state.flushed < written {
+            // Someone else committed the metadata before this data was written.
+            self.fs.device.flush().map_err(|_| VfsError::IoError)?;
+            state.flushed = written;
+        }
+        Ok(())
     }
 
     fn getxattr(&self, name: &str) -> Result<Vec<u8>, VfsError> {
@@ -4101,10 +4578,6 @@ impl Inode for Ext4Inode {
 }
 
 impl Ext4Fs {
-    fn device_id(&self) -> u64 {
-        self.dev_id
-    }
-
     /// Queue an unlinked inode for deletion when no handle remains open.
     fn reap_if_unreferenced(&self, ino: u32) {
         let live = self
@@ -4122,59 +4595,77 @@ impl Ext4Fs {
         (state.cache.hits, state.cache.misses, state.commits)
     }
 
-    /// Read one 4 KiB page directly from an ext4 inode for page-cache fill.
-    /// Trailing bytes beyond EOF are zeroed.
-    pub fn read_page_raw(
-        &self,
-        ino: u32,
-        page_idx: u64,
-        out: &mut [u8; 4096],
-    ) -> Result<usize, VfsError> {
-        let offset = page_idx
-            .checked_mul(4096)
-            .ok_or(VfsError::InvalidArgument)?;
-        out.fill(0);
-        let mut state = self.state.lock();
-        state.read_file(ino, offset, out)
+    /// Read pages of a regular file into the frames of the page cache.
+    fn read_pages(&self, ino: u32, index: u64, frames: &[u64]) -> Result<(), VfsError> {
+        const PAGE: u64 = PAGE_SIZE as u64;
+        let start = index * PAGE;
+        let (size, runs) = {
+            let mut state = self.state.lock();
+            let size = state.file_size(ino)?;
+            let end = size.min(start + frames.len() as u64 * PAGE);
+            let block_size = self.geometry.block_size as u64;
+            let runs = if start < end {
+                state.map_range(
+                    ino,
+                    (start / block_size) as u32,
+                    end.div_ceil(block_size) as u32,
+                )?
+            } else {
+                Vec::new()
+            };
+            (size, runs)
+        };
+        block::read_runs(&self.device, &runs, frames).map_err(|_| VfsError::IoError)?;
+        // The last block may go on past the end of the file.
+        let valid = size.saturating_sub(start);
+        let last = (valid / PAGE) as usize;
+        if !valid.is_multiple_of(PAGE) && last < frames.len() {
+            // SAFETY: the cache lends the frames for filling them.
+            let page = unsafe { page_cache::frame_slice(frames[last]) };
+            page[(valid % PAGE) as usize..].fill(0);
+        }
+        Ok(())
     }
 
-    /// Write one 4 KiB page directly to an ext4 inode for page-cache writeback.
-    pub fn write_page_raw(
-        &self,
-        ino: u32,
-        page_idx: u64,
-        data: &[u8; 4096],
-    ) -> Result<(), VfsError> {
-        let offset = page_idx
-            .checked_mul(4096)
-            .ok_or(VfsError::InvalidArgument)?;
-        let mut state = self.begin()?;
-        let file_size = State::inode_size(state.inode_raw(ino)?);
-        if offset >= file_size {
-            return Ok(());
-        }
-        let write_len = (file_size - offset).min(4096) as usize;
-        let mut done = 0usize;
-        while done < write_len {
-            let written = state.write_file(ino, offset + done as u64, &data[done..write_len])?;
-            if written == 0 {
-                return Err(VfsError::NoSpace);
+    /// Write pages of a regular file from the frames of the page cache. This is
+    /// where delayed blocks get their places.
+    fn write_pages(&self, ino: u32, index: u64, frames: &[u64]) -> Result<(), VfsError> {
+        const PAGE: u64 = PAGE_SIZE as u64;
+        let start = index * PAGE;
+        let block_size = self.geometry.block_size as u64;
+        let mut committed = false;
+        let (runs, ordered) = loop {
+            let mut state = self.state.lock();
+            state.operation_end()?;
+            if state.read_only || state.aborted {
+                return Err(VfsError::ReadOnlyFs);
             }
-            done += written;
-        }
-        // The page cache must not report completion while the data is
-        // still queued in ext4's second-level ordered block cache.
-        let size = state.geometry.block_size as u64;
-        let mut blocks = Vec::new();
-        for logical in offset / size..(offset + write_len as u64).div_ceil(size) {
-            let (physical, _) = state.map_block(ino, logical as u32)?;
-            let block = physical.ok_or(VfsError::IoError)?;
-            if state.ordered.contains(&block) {
-                blocks.push(block);
+            let end = state
+                .file_size(ino)?
+                .min(start + frames.len() as u64 * PAGE);
+            if start >= end {
+                return Ok(());
             }
-        }
-        state.write_data_blocks(&blocks)?;
-        state.operation_end()
+            let (first, last) = ((start / block_size) as u32, end.div_ceil(block_size) as u32);
+            let fresh = match state.allocate_range(ino, first, last) {
+                Err(VfsError::NoSpace) if !committed && !state.pending_free.is_empty() => {
+                    // Freed blocks become usable with the commit.
+                    committed = true;
+                    state.commit()?;
+                    continue;
+                }
+                result => result?,
+            };
+            state.raise_disk_size(ino, end)?;
+            let runs = state.map_range(ino, first, last)?;
+            break (runs, fresh.then(|| self.writes.begin()));
+        };
+        // Writers may modify the frames meanwhile; the cache writes them again
+        // in that case.
+        let result = block::write_runs(&self.device, &runs, frames);
+        self.writes.completed.fetch_add(1, Ordering::AcqRel);
+        drop(ordered);
+        result.map_err(|_| VfsError::IoError)
     }
 }
 
@@ -4196,7 +4687,7 @@ impl FileSystem for Ext4Fs {
             magic: EXT4_SUPER_MAGIC,
             block_size: self.geometry.block_size as u64,
             total_blocks: self.geometry.blocks_count,
-            free_blocks: state.free_blocks,
+            free_blocks: state.free_blocks.saturating_sub(state.reserved),
             total_files: u64::from(self.geometry.inodes_count),
             free_files: u64::from(state.free_inodes),
             max_name_len: MAX_NAME as u64,
@@ -4212,7 +4703,7 @@ impl FileSystem for Ext4Fs {
 
 /// Self-test covering `dir_index` (2-level htree lookup + write conversion to
 /// linear directory), in-inode and external-block `xattr` CRUD with persistence
-/// across remount, and `read_page_raw` / `write_page_raw`.
+/// across remount, and file data through the page cache.
 pub fn test_htree_and_xattr() {
     use crate::block::ramdisk::RamDisk;
 
@@ -4618,9 +5109,6 @@ pub fn test_htree_and_xattr() {
     beta2.removexattr("user.big").expect("removexattr user.big");
     assert_eq!(beta2.getxattr("user.big"), Err(VfsError::NoData));
     assert_eq!(beta2.getxattr("user.greeting").unwrap(), b"updated-ext4");
-    let mut page_out2 = [0u8; 4096];
-    assert_eq!(fs2.read_page_raw(14, 0, &mut page_out2).unwrap(), 4096);
-    assert_eq!(page_out2, page_in);
     let mut page_out3 = [0xAAu8; 4096];
     assert_eq!(beta2.read_at(0, &mut page_out3).unwrap(), 4096);
     assert_eq!(page_out3, page_in);

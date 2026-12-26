@@ -25,8 +25,28 @@ use super::{
 };
 use crate::vfs::{OpenFile, VfsError};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+pub(crate) const RP_FILTER: usize = 0;
+pub(crate) const ACCEPT_SOURCE_ROUTE: usize = 1;
+pub(crate) const PROMOTE_SECONDARIES: usize = 2;
+pub(crate) const CONF_NAMES: [&str; 3] =
+    ["rp_filter", "accept_source_route", "promote_secondaries"];
+pub(crate) type Conf = [AtomicU32; 3];
+pub(crate) static ALL: Conf = [AtomicU32::new(0), AtomicU32::new(1), AtomicU32::new(0)];
+static DEFAULT: Conf = [const { AtomicU32::new(0) }; 3];
+pub(crate) fn new_conf() -> Conf {
+    DEFAULT
+        .each_ref()
+        .map(|v| AtomicU32::new(v.load(Ordering::Relaxed)))
+}
+pub(crate) fn with_conf<T>(id: u32, f: impl FnOnce(&Conf) -> T) -> Result<T, VfsError> {
+    Ok(match id {
+        0 => f(&ALL),
+        u32::MAX => f(&DEFAULT),
+        _ => f(&dev::by_index(id).ok_or(VfsError::NotFound)?.ipv4_conf),
+    })
+}
 static FORWARDING: AtomicBool = AtomicBool::new(false);
 
 /// `sysctl net.ipv4.ip_forward`.

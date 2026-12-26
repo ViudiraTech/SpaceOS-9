@@ -11,6 +11,7 @@
 //! VFS Inode and FileSystem traits.
 
 use super::abi;
+use crate::user::uaccess::IoBuffer;
 use alloc::{string::String, sync::Arc, vec::Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,6 +317,28 @@ pub trait Inode: Send + Sync + core::any::Any {
 
     fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<usize, VfsError> {
         Err(VfsError::InvalidArgument)
+    }
+
+    /// Read straight into `to` without an intermediate buffer. `None` if this
+    /// file only implements `read_at`. A fault after some bytes arrived is a
+    /// short read, and what did not arrive stays unread.
+    fn read_iter(
+        &self,
+        _offset: u64,
+        _to: &IoBuffer<'_>,
+        _length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        None
+    }
+
+    /// Write straight from `from`; the counterpart of `read_iter`.
+    fn write_iter(
+        &self,
+        _offset: u64,
+        _from: &IoBuffer<'_>,
+        _length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        None
     }
 
     fn truncate(&self, _size: u64) -> Result<(), VfsError> {

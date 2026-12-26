@@ -11,15 +11,18 @@
 //! User space support, isolated address spaces, ELF loading, and process lifecycle.
 
 pub mod address_space;
+pub(crate) mod coredump;
 pub mod elf;
 mod elf_format;
 pub mod exec;
 pub mod process;
+mod pte;
 #[cfg(feature = "boot-self-test")]
 pub mod self_test;
 pub mod stack;
 pub mod test_binaries;
 pub mod uaccess;
+pub mod vdso;
 
 pub use address_space::UserAddressSpace;
 pub use process::{spawn_init, spawn_user_elf};

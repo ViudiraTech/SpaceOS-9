@@ -6,7 +6,7 @@
  */
 use super::{UserAddressSpace, elf, elf_format};
 pub fn run() {
-    let free = crate::mm::pmm::stats().free;
+    let free = crate::mm::settled_free_frames();
     {
         let mut s = UserAddressSpace::new().unwrap();
         assert!(
@@ -100,14 +100,23 @@ pub fn run() {
         assert!(s2.validate(0x3000_1000, 8, true).is_ok());
         assert!(s2.protect(0x3000_1000, 4096, 1).is_ok());
         assert!(s2.validate(0x3000_1000, 8, true).is_err());
-        // Non-RELRO BSS page 0x3000_2000 remains writable
+        // The BSS page after it stays writable. It reads as zeros and gets
+        // memory only when touched.
+        assert!(s2.validate(0x3000_2000, 8, true).is_err());
+        assert!(matches!(
+            s2.fault(0x3000_2000, true, false),
+            Ok(super::address_space::FaultWork::Done)
+        ));
         assert!(s2.validate(0x3000_2000, 8, true).is_ok());
+        let mut bss = [0xFFu8; 8];
+        s2.read_bytes(0x3000_2000, &mut bss).unwrap();
+        assert_eq!(bss, [0; 8]);
     }
     {
         // CoW fork: both sides start on one physical page, each side's first
         // write gets a private copy, and dropping either side returns the
         // retained frame to the PMM.
-        let free_before = crate::mm::pmm::stats().free;
+        let free_before = crate::mm::settled_free_frames();
         let mut parent = UserAddressSpace::new().unwrap();
         parent.map_zeroed(0x7000_0000, 8192, 3).unwrap();
         parent.write_bytes(0x7000_0000, b"parent-cow").unwrap();
@@ -131,13 +140,13 @@ pub fn run() {
         assert_eq!(&bytes, b"parent-end");
         drop(parent);
         assert_eq!(
-            crate::mm::pmm::stats().free,
+            crate::mm::settled_free_frames(),
             free_before,
             "CoW fork leaked physical frames"
         );
     }
     assert_eq!(
-        crate::mm::pmm::stats().free,
+        crate::mm::settled_free_frames(),
         free,
         "user address space leaks physical frames"
     );
@@ -193,6 +202,8 @@ pub fn syscalls() {
         dispatch(SYS_BRK, base + 8192, 0, 0, 0, 0, 0) as u64,
         base + 8192
     );
+    // Like an anonymous mapping, the heap gets memory when touched.
+    crate::user::uaccess::prefault(base, 8192, true).unwrap();
     assert!(scratch.lock().validate(base, 8192, true).is_ok());
     assert_eq!(dispatch(SYS_BRK, base, 0, 0, 0, 0, 0) as u64, base);
 
@@ -794,7 +805,7 @@ pub fn syscalls() {
     assert_eq!(dispatch(SYS_EXECVE, 0x10000, 0, 0, 0, 0, 0), -8);
     assert_eq!(task.address_space().unwrap().lock().root_physical(), root);
     vfs::unlink_abs("/tmp/invalid-exec", false).unwrap();
-    task.lock().address_space = old.clone();
+    task.lock().replace_address_space(old.clone());
     if let Some(old) = old {
         old.lock().activate();
     } else {
@@ -1208,7 +1219,7 @@ pub fn ipc_advanced() {
         })
         .unwrap();
     let writer = vfs::current_fd_table()
-        .lock()
+        .read()
         .get(blocking[1] as usize)
         .unwrap()
         .file;
@@ -1437,7 +1448,7 @@ pub fn ipc_advanced() {
         assert_eq!(dispatch(SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0), 0);
     }
 
-    task.lock().address_space = old.clone();
+    task.lock().replace_address_space(old.clone());
     if let Some(old) = old {
         old.lock().activate();
     } else {

@@ -44,6 +44,17 @@ static TOKENS: [[AtomicUsize; MAX_SHARED]; MAX_IRQS] =
 static EXCLUSIVE: [AtomicBool; MAX_IRQS] = [const { AtomicBool::new(false) }; MAX_IRQS];
 static REG_LOCK: SpinLock<()> = SpinLock::new(());
 static COUNTS: [AtomicU64; MAX_IRQS] = [const { AtomicU64::new(0) }; MAX_IRQS];
+// Linux softirq vector order. Only count deferred work actually executed.
+pub(crate) const TIMER_SOFTIRQ: usize = 1;
+pub(crate) const NET_RX_SOFTIRQ: usize = 3;
+static SOFTIRQ: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(crate) fn account_softirq(vector: usize) {
+    SOFTIRQ[vector].fetch_add(1, Ordering::Relaxed);
+}
+pub(crate) fn softirq_counts() -> [u64; 10] {
+    SOFTIRQ.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
 static UNHANDLED: AtomicU64 = AtomicU64::new(0);
 
 pub fn register(irq: u32, handler: Handler) -> Result<(), IrqError> {

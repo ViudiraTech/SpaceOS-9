@@ -22,8 +22,18 @@ use alloc::{
 };
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicU64, Ordering},
+    mem::ManuallyDrop,
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering},
 };
+
+pub const PARKED_NONE: u8 = 0;
+pub const PARKED_UNTIMED: u8 = 1;
+pub const PARKED_TIMED: u8 = 2;
+
+pub const TIF_SIGPENDING: u32 = 1 << 0;
+pub const TIF_SECCOMP: u32 = 1 << 1;
+pub const TIF_SIGSUSPEND_RESTORE: u32 = 1 << 2;
+pub const TIF_NEED_RESCHED: u32 = 1 << 3;
 
 use crate::signal::{SignalState, ThreadSignals};
 use crate::vfs::FsContext;
@@ -57,6 +67,11 @@ impl TaskWeak {
     }
     pub fn tid(&self) -> u64 {
         self.tid
+    }
+
+    /// The object that `ipc::wake_object` announces when the task has exited.
+    pub(crate) fn exit_event(&self) -> *const TaskLock {
+        self.inner.as_ptr()
     }
 }
 pub fn find(tid: u64) -> Option<TaskRef> {
@@ -108,19 +123,19 @@ pub(crate) fn take_zombie(pid: u64) -> Option<TaskRef> {
     Some(reaped)
 }
 pub(crate) fn has_children(ppid: u64) -> bool {
-    if ZOMBIES.lock().iter().any(|task| task.stats().ppid == ppid) {
+    if ZOMBIES.lock().iter().any(|task| task.ppid() == ppid) {
         return true;
     }
     all()
         .iter()
-        .any(|task| task.stats().user && task.stats().ppid == ppid)
+        .any(|task| task.is_user() && task.ppid() == ppid)
 }
 /// Deliver PR_SET_PDEATHSIG to direct children when their parent dies.
 pub(crate) fn deliver_pdeathsig(parent: u64) {
     for child in all() {
         let signal = {
             let task = child.lock();
-            if task.user && task.ppid == parent {
+            if task.user && task.ppid.load(Ordering::Relaxed) == parent {
                 task.pdeathsig
             } else {
                 0
@@ -135,7 +150,7 @@ pub(crate) fn deliver_pdeathsig(parent: u64) {
 /// Linux subreaper adoption: the nearest living ancestor marked as a child
 /// subreaper inherits orphaned descendants, otherwise PID 1 does.
 pub(crate) fn nearest_reaper(exiting: u64) -> u64 {
-    let mut parent = find(exiting).map(|task| task.stats().ppid).unwrap_or(0);
+    let mut parent = find(exiting).map(|task| task.ppid()).unwrap_or(0);
     for _ in 0..64 {
         if parent == 0 {
             break;
@@ -145,7 +160,7 @@ pub(crate) fn nearest_reaper(exiting: u64) -> u64 {
                 if task.child_subreaper() {
                     return parent;
                 }
-                parent = task.stats().ppid;
+                parent = task.ppid();
             }
             None => break,
         }
@@ -156,15 +171,15 @@ pub(crate) fn nearest_reaper(exiting: u64) -> u64 {
 /// Re-parent live children and already-exited zombies after their parent dies.
 pub(crate) fn reparent_children(old: u64, new: u64) {
     for task in all() {
-        let mut task = task.lock();
-        if task.ppid == old {
-            task.ppid = new;
+        let task = task.lock();
+        if task.ppid.load(Ordering::Relaxed) == old {
+            task.ppid.store(new, Ordering::Release);
         }
     }
     for task in zombies() {
-        let mut task = task.lock();
-        if task.ppid == old {
-            task.ppid = new;
+        let task = task.lock();
+        if task.ppid.load(Ordering::Relaxed) == old {
+            task.ppid.store(new, Ordering::Release);
         }
     }
 }
@@ -230,11 +245,156 @@ impl TaskRef {
         }
     }
 
+    /// See `TaskWeak::exit_event`.
+    pub(super) fn exit_event(&self) -> *const TaskLock {
+        Arc::as_ptr(&self.0)
+    }
+
     /// Kernel thread id without taking the task lock (it never changes).
+    #[inline]
     pub fn tid(&self) -> u64 {
         // SAFETY: `tid` is written once before the task is shared and is
         // immutable afterwards; no reference to the locked value is formed.
         unsafe { core::ptr::addr_of!((*self.0.as_ptr()).tid).read() }
+    }
+
+    #[inline]
+    pub fn tgid(&self) -> u64 {
+        // SAFETY: `tgid` is immutable after task construction.
+        unsafe { core::ptr::addr_of!((*self.0.as_ptr()).tgid).read() }
+    }
+
+    #[inline]
+    pub fn ltid(&self) -> u64 {
+        // SAFETY: atomic field lives inside the permanent Task allocation.
+        unsafe { (*core::ptr::addr_of!((*self.0.as_ptr()).ltid)).load(Ordering::Acquire) }
+    }
+
+    #[inline]
+    pub fn ppid(&self) -> u64 {
+        // SAFETY: atomic field lives inside the permanent Task allocation.
+        unsafe { (*core::ptr::addr_of!((*self.0.as_ptr()).ppid)).load(Ordering::Acquire) }
+    }
+
+    #[inline]
+    pub fn uid(&self) -> u32 {
+        unsafe {
+            (*core::ptr::addr_of!((*self.0.as_ptr()).uid_euid)).load(Ordering::Acquire) as u32
+        }
+    }
+
+    #[inline]
+    pub fn euid(&self) -> u32 {
+        unsafe {
+            ((*core::ptr::addr_of!((*self.0.as_ptr()).uid_euid)).load(Ordering::Acquire) >> 32)
+                as u32
+        }
+    }
+
+    #[inline]
+    pub fn gid(&self) -> u32 {
+        unsafe {
+            (*core::ptr::addr_of!((*self.0.as_ptr()).gid_egid)).load(Ordering::Acquire) as u32
+        }
+    }
+
+    #[inline]
+    pub fn egid(&self) -> u32 {
+        unsafe {
+            ((*core::ptr::addr_of!((*self.0.as_ptr()).gid_egid)).load(Ordering::Acquire) >> 32)
+                as u32
+        }
+    }
+
+    #[inline]
+    pub fn tif_flags(&self) -> u32 {
+        unsafe { (*core::ptr::addr_of!((*self.0.as_ptr()).tif_flags)).load(Ordering::Acquire) }
+    }
+
+    #[inline]
+    pub fn set_tif(&self, bit: u32) {
+        unsafe {
+            (*core::ptr::addr_of!((*self.0.as_ptr()).tif_flags)).fetch_or(bit, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn clear_tif(&self, bit: u32) {
+        unsafe {
+            (*core::ptr::addr_of!((*self.0.as_ptr()).tif_flags)).fetch_and(!bit, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn set_cur_syscall(&self, nr: u64, a0: u64, a1: u64) {
+        unsafe {
+            let p = self.0.as_ptr();
+            (*core::ptr::addr_of!((*p).cur_syscall_a0)).store(a0, Ordering::Relaxed);
+            (*core::ptr::addr_of!((*p).cur_syscall_a1)).store(a1, Ordering::Relaxed);
+            (*core::ptr::addr_of!((*p).cur_syscall_nr)).store(nr, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn clear_cur_syscall(&self) {
+        unsafe {
+            (*core::ptr::addr_of!((*self.0.as_ptr()).cur_syscall_nr))
+                .store(u64::MAX, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn mm_root_phys(&self) -> u64 {
+        unsafe { (*core::ptr::addr_of!((*self.0.as_ptr()).mm_root_phys)).load(Ordering::Acquire) }
+    }
+
+    #[inline]
+    pub(super) fn is_saving(&self) -> bool {
+        unsafe { (*core::ptr::addr_of!((*self.0.as_ptr()).on_cpu_saving)).load(Ordering::Acquire) }
+    }
+
+    /// Link of the `WakeQueue` holding this task; null when on none.
+    #[inline]
+    pub(super) fn wake_q_next(&self) -> &AtomicPtr<TaskLock> {
+        // SAFETY: atomic field of the live task; never accessed non-atomically.
+        unsafe { &*core::ptr::addr_of!((*self.0.as_ptr()).wake_q_next) }
+    }
+
+    #[inline]
+    pub fn cur_syscall(&self) -> Option<(u64, u64, u64)> {
+        unsafe {
+            let p = self.0.as_ptr();
+            let nr = (*core::ptr::addr_of!((*p).cur_syscall_nr)).load(Ordering::Acquire);
+            (nr != u64::MAX).then(|| {
+                (
+                    nr,
+                    (*core::ptr::addr_of!((*p).cur_syscall_a0)).load(Ordering::Relaxed),
+                    (*core::ptr::addr_of!((*p).cur_syscall_a1)).load(Ordering::Relaxed),
+                )
+            })
+        }
+    }
+
+    /// Borrow a live task pointer without modifying the Arc refcount.
+    ///
+    /// # Safety
+    /// Caller guarantees the task remains alive for the whole duration of `f`.
+    #[inline]
+    pub(super) unsafe fn with_raw<R>(raw: *const SpinLock<Task>, f: impl FnOnce(&Self) -> R) -> R {
+        let task = ManuallyDrop::new(Self(unsafe { Arc::from_raw(raw) }));
+        f(&task)
+    }
+
+    /// Give up this reference as a raw pointer; undone by `from_raw`.
+    pub(super) fn into_raw(self) -> *const TaskLock {
+        Arc::into_raw(self.0)
+    }
+
+    /// # Safety
+    /// `raw` came from `into_raw` and its reference is not used again.
+    pub(super) unsafe fn from_raw(raw: *const TaskLock) -> Self {
+        // SAFETY: forwarded to the caller.
+        Self(unsafe { Arc::from_raw(raw) })
     }
 
     /// Raw identity for the per-CPU current-task slot.
@@ -259,7 +419,7 @@ impl TaskRef {
     }
     pub fn downgrade(&self) -> TaskWeak {
         TaskWeak {
-            tid: self.stats().tid,
+            tid: self.tid(),
             inner: Arc::downgrade(&self.0),
         }
     }
@@ -272,17 +432,26 @@ impl TaskRef {
     pub fn syscall_frame(&self) -> usize {
         self.lock().syscall_frame
     }
-    pub fn files(&self) -> Arc<SpinLock<crate::vfs::FileDescriptorTable>> {
+    pub fn files(&self) -> crate::vfs::SharedFdTable {
         self.lock().fd_table.clone()
     }
-    pub fn set_fd_table(&self, table: Arc<SpinLock<crate::vfs::FileDescriptorTable>>) {
+    pub fn set_fd_table(&self, table: crate::vfs::SharedFdTable) {
         self.lock().fd_table = table;
     }
     pub fn credentials(&self) -> Credentials {
         self.lock().creds
     }
     pub fn set_credentials(&self, creds: Credentials) {
-        self.lock().creds = creds;
+        let mut task = self.lock();
+        task.uid_euid.store(
+            u64::from(creds.uid) | (u64::from(creds.euid) << 32),
+            Ordering::Release,
+        );
+        task.gid_egid.store(
+            u64::from(creds.gid) | (u64::from(creds.egid) << 32),
+            Ordering::Release,
+        );
+        task.creds = creds;
     }
     pub fn groups(&self) -> Vec<u32> {
         self.lock().groups.clone()
@@ -312,10 +481,10 @@ impl TaskRef {
     pub fn set_pdeathsig(&self, signal: u32) {
         self.lock().pdeathsig = signal;
     }
-    pub fn dumpable(&self) -> bool {
+    pub fn dumpable(&self) -> u32 {
         self.lock().dumpable
     }
-    pub fn set_dumpable(&self, dumpable: bool) {
+    pub fn set_dumpable(&self, dumpable: u32) {
         self.lock().dumpable = dumpable;
     }
     pub fn no_new_privs(&self) -> bool {
@@ -378,17 +547,19 @@ impl TaskRef {
     pub fn set_fs(&self, fs: Arc<SpinLock<FsContext>>) {
         self.lock().fs = fs;
     }
-    pub fn mount_namespace(&self) -> Arc<SpinLock<crate::vfs::MountNamespace>> {
+    pub fn mount_namespace(&self) -> crate::vfs::SharedMountNamespace {
         self.lock().mount_ns.clone()
     }
-    pub fn set_mount_namespace(&self, ns: Arc<SpinLock<crate::vfs::MountNamespace>>) {
+    pub fn set_mount_namespace(&self, ns: crate::vfs::SharedMountNamespace) {
         self.lock().mount_ns = ns;
     }
     pub fn seccomp_filters(&self) -> Vec<Arc<crate::seccomp::Filter>> {
         self.lock().seccomp_filters.clone()
     }
     pub fn add_seccomp_filter(&self, filter: Arc<crate::seccomp::Filter>) {
-        self.lock().seccomp_filters.push(filter);
+        let mut task = self.lock();
+        task.seccomp_filters.push(filter);
+        task.tif_flags.fetch_or(TIF_SECCOMP, Ordering::Release);
     }
     pub fn signals(&self) -> Arc<SignalState> {
         self.lock().signals.clone()
@@ -406,20 +577,55 @@ impl TaskRef {
         self.lock().user
     }
 
-    /// Copy the saved extended-register image for a signal frame.
+    /// Copy the current task's extended registers for a signal frame. Between
+    /// switches the live registers are newer than the saved image, so write
+    /// them back first (Linux `copy_fpstate_to_sigframe`).
     pub(crate) fn fpu_image(&self, out: &mut [u8]) -> usize {
+        // Masks interrupts, so this CPU keeps the registers throughout.
         let task = self.lock();
-        // SAFETY: the task is the current task (or an off-CPU retiring task);
-        // its FPU image is only mutated by the owning CPU.
+        // SAFETY: the current task's registers are live on this CPU and only
+        // this CPU touches its image.
         unsafe {
-            match (&*task.fpu_state.get()).as_ref() {
+            match (&mut *task.fpu_state.get()).as_mut() {
                 Some(state) => {
+                    if fpu::save_current_full(state).is_err() {
+                        return 0;
+                    }
                     let bytes = state.bytes();
                     let count = bytes.len().min(out.len());
                     out[..count].copy_from_slice(&bytes[..count]);
                     count
                 }
                 None => 0,
+            }
+        }
+    }
+
+    /// Copy of the current task's extended registers for a clone child (Linux
+    /// `fpu_clone`): MXCSR and the x87 control word survive fork.
+    pub(crate) fn fork_fpu(&self) -> Option<fpu::State> {
+        // Allocate before masking interrupts.
+        let mut child = fpu::State::new().ok()?;
+        let task = self.lock();
+        // SAFETY: as in `fpu_image`.
+        unsafe {
+            let state = (&mut *task.fpu_state.get()).as_mut()?;
+            fpu::save_current(state).ok()?;
+            child.copy_from(state).ok()?;
+        }
+        Some(child)
+    }
+
+    /// Give the current task initial extended registers (signal handler entry).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn reset_fpu(&self) {
+        let task = self.lock();
+        // SAFETY: as in `fpu_image`.
+        unsafe {
+            if let Some(state) = (&mut *task.fpu_state.get()).as_mut()
+                && state.reset().is_ok()
+            {
+                let _ = fpu::restore_current(state);
             }
         }
     }
@@ -456,8 +662,8 @@ impl TaskRef {
         TaskStats {
             tid: task.tid,
             tgid: task.tgid,
-            ltid: task.ltid,
-            ppid: task.ppid,
+            ltid: task.ltid.load(Ordering::Relaxed),
+            ppid: task.ppid.load(Ordering::Relaxed),
             pgid: task.pgid,
             sid: task.sid,
             user: task.user,
@@ -553,8 +759,15 @@ pub(crate) type TaskLock = SpinLock<Task>;
 pub(crate) struct Task {
     pub tid: u64,
     pub tgid: u64,
-    pub ltid: u64,
-    pub ppid: u64,
+    pub ltid: AtomicU64,
+    pub ppid: AtomicU64,
+    pub uid_euid: AtomicU64,
+    pub gid_egid: AtomicU64,
+    pub tif_flags: AtomicU32,
+    pub cur_syscall_nr: AtomicU64,
+    pub cur_syscall_a0: AtomicU64,
+    pub cur_syscall_a1: AtomicU64,
+    pub mm_root_phys: AtomicU64,
     pub pgid: u64,
     pub sid: u64,
     pub user: bool,
@@ -584,15 +797,21 @@ pub(crate) struct Task {
     /// Linux `task_struct.comm`, including the trailing NUL slot.
     pub comm: [u8; 16],
     pub pdeathsig: u32,
-    pub dumpable: bool,
+    pub dumpable: u32,
     pub no_new_privs: bool,
     pub caps: super::cap::CapSet,
     pub ns_proxy: Arc<super::ns::NsProxy>,
     pub cgroup: Arc<crate::vfs::cgroup::CgroupNode>,
     pub child_subreaper: bool,
-    /// Key of this task's entity in the scheduler's park tree while parked
-    /// (`i128::MAX` for an untimed park). Guarded by the park-tree lock.
-    pub park_key: Option<i128>,
+    /// Park state: `PARKED_NONE`, `PARKED_UNTIMED` (entity stored directly on
+    /// `parked_entity`), or `PARKED_TIMED` (entity stored in `cpus[timer_cpu].queue.timers`).
+    pub(crate) parked_state: u8,
+    pub(crate) timer_cpu: usize,
+    pub(crate) timer_deadline: i128,
+    pub(crate) parked_entity: Option<super::Entity>,
+    /// True while the outgoing CPU is still saving this task's context onto its stack.
+    pub(crate) on_cpu_saving: AtomicBool,
+    pub(crate) wake_q_next: AtomicPtr<TaskLock>,
     /// A wakeup that arrived before the task parked; consumed by `park`.
     pub wake_token: bool,
     /// Linux `vfork_done`: completed when this vfork child execs or exits.
@@ -605,9 +824,9 @@ pub(crate) struct Task {
     pub(crate) entry: Option<Entry>,
     pub(crate) stack: Option<KernelStack>,
     pub(crate) address_space: Option<Arc<Mutex<crate::user::UserAddressSpace>>>,
-    pub(crate) fd_table: Arc<SpinLock<crate::vfs::FileDescriptorTable>>,
+    pub(crate) fd_table: crate::vfs::SharedFdTable,
     pub(crate) fs: Arc<SpinLock<FsContext>>,
-    pub(crate) mount_ns: Arc<SpinLock<crate::vfs::MountNamespace>>,
+    pub(crate) mount_ns: crate::vfs::SharedMountNamespace,
     pub(crate) seccomp_filters: Vec<Arc<crate::seccomp::Filter>>,
     pub(crate) signals: Arc<SignalState>,
     pub(crate) thread_signals: Arc<SpinLock<ThreadSignals>>,
@@ -713,7 +932,21 @@ impl Task {
         self.stack.as_ref().map(|s| s.top())
     }
     pub fn set_address_space(&mut self, space: Arc<Mutex<crate::user::UserAddressSpace>>) {
+        let root = space.lock().root_physical();
         self.address_space = Some(space);
+        self.mm_root_phys.store(root, Ordering::Release);
+    }
+    pub fn replace_address_space(
+        &mut self,
+        space: Option<Arc<Mutex<crate::user::UserAddressSpace>>>,
+    ) {
+        let root = space.as_ref().map_or(0, |s| s.lock().root_physical());
+        self.address_space = space;
+        self.mm_root_phys.store(root, Ordering::Release);
+    }
+    pub fn take_address_space(&mut self) -> Option<Arc<Mutex<crate::user::UserAddressSpace>>> {
+        self.mm_root_phys.store(0, Ordering::Release);
+        self.address_space.take()
     }
     pub fn address_space(&self) -> Option<Arc<Mutex<crate::user::UserAddressSpace>>> {
         self.address_space.clone()
@@ -733,7 +966,7 @@ impl Task {
         entry: Option<Entry>,
         cpu: usize,
         affinity: CpuMask,
-        fd_table: Option<Arc<SpinLock<crate::vfs::FileDescriptorTable>>>,
+        fd_table: Option<crate::vfs::SharedFdTable>,
     ) -> Result<TaskRef, &'static str> {
         let idle = entry.is_none();
         let stack = if idle {
@@ -759,8 +992,15 @@ impl Task {
         let result = TaskRef(Arc::new(SpinLock::new(Self {
             tid,
             tgid: tid,
-            ltid: tid,
-            ppid: 0,
+            ltid: AtomicU64::new(tid),
+            ppid: AtomicU64::new(0),
+            uid_euid: AtomicU64::new(0),
+            gid_egid: AtomicU64::new(0),
+            tif_flags: AtomicU32::new(0),
+            cur_syscall_nr: AtomicU64::new(u64::MAX),
+            cur_syscall_a0: AtomicU64::new(0),
+            cur_syscall_a1: AtomicU64::new(0),
+            mm_root_phys: AtomicU64::new(0),
             pgid: 0,
             sid: 0,
             user: false,
@@ -789,13 +1029,18 @@ impl Task {
             groups: Vec::new(),
             comm: [0; 16],
             pdeathsig: 0,
-            dumpable: true,
+            dumpable: 1,
             no_new_privs: false,
             caps: super::cap::CapSet::root(),
             ns_proxy: super::ns::init_ns_proxy(),
             cgroup: crate::vfs::cgroup::root_cgroup(),
             child_subreaper: false,
-            park_key: None,
+            parked_state: PARKED_NONE,
+            timer_cpu: 0,
+            timer_deadline: 0,
+            parked_entity: None,
+            on_cpu_saving: AtomicBool::new(false),
+            wake_q_next: AtomicPtr::new(core::ptr::null_mut()),
             wake_token: false,
             vfork_done: None,
             syscall_frame: 0,
@@ -805,7 +1050,7 @@ impl Task {
             stack,
             address_space: None,
             fd_table: fd_table.unwrap_or_else(|| {
-                Arc::new(SpinLock::new(
+                Arc::new(crate::sync::RwLock::new(
                     crate::vfs::FileDescriptorTable::new_with_stdio(),
                 ))
             }),
@@ -831,7 +1076,7 @@ impl Task {
         spec: UserTaskSpec,
     ) -> Result<TaskRef, &'static str> {
         let stack = Some(KernelStack::new()?);
-        let fpu_state = match fpu::State::new() {
+        let fpu_state = match spec.fpu.map_or_else(fpu::State::new, Ok) {
             Ok(state) => Some(state),
             Err(fpu::Error::Unsupported) => None,
             Err(_) => return Err("task FPU allocation failed"),
@@ -847,11 +1092,26 @@ impl Task {
         let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
         let start_ns = crate::time::uptime_micros().saturating_mul(1000);
         spec.cgroup.register_tgid(spec.tgid);
+        let init_tif = if spec.seccomp_filters.is_empty() {
+            0
+        } else {
+            TIF_SECCOMP
+        };
+        let init_uid_euid = u64::from(spec.creds.uid) | (u64::from(spec.creds.euid) << 32);
+        let init_gid_egid = u64::from(spec.creds.gid) | (u64::from(spec.creds.egid) << 32);
+        let init_root = spec.address_space.lock().root_physical();
         let result = TaskRef(Arc::new(SpinLock::new(Self {
             tid,
             tgid: spec.tgid,
-            ltid: spec.ltid,
-            ppid: spec.ppid,
+            ltid: AtomicU64::new(spec.ltid),
+            ppid: AtomicU64::new(spec.ppid),
+            uid_euid: AtomicU64::new(init_uid_euid),
+            gid_egid: AtomicU64::new(init_gid_egid),
+            tif_flags: AtomicU32::new(init_tif),
+            cur_syscall_nr: AtomicU64::new(u64::MAX),
+            cur_syscall_a0: AtomicU64::new(0),
+            cur_syscall_a1: AtomicU64::new(0),
+            mm_root_phys: AtomicU64::new(init_root),
             pgid: spec.pgid,
             sid: spec.sid,
             user: true,
@@ -880,13 +1140,18 @@ impl Task {
             groups: spec.groups,
             comm: spec.comm,
             pdeathsig: 0,
-            dumpable: true,
+            dumpable: spec.dumpable,
             no_new_privs: spec.no_new_privs,
             caps: spec.caps,
             ns_proxy: spec.ns_proxy,
             cgroup: spec.cgroup,
             child_subreaper: false,
-            park_key: None,
+            parked_state: PARKED_NONE,
+            timer_cpu: 0,
+            timer_deadline: 0,
+            parked_entity: None,
+            on_cpu_saving: AtomicBool::new(false),
+            wake_q_next: AtomicPtr::new(core::ptr::null_mut()),
             wake_token: false,
             vfork_done: spec.vfork_done,
             syscall_frame: 0,
@@ -922,17 +1187,20 @@ pub(crate) struct UserTaskSpec {
     pub groups: Vec<u32>,
     pub comm: [u8; 16],
     pub no_new_privs: bool,
+    pub dumpable: u32,
     pub caps: super::cap::CapSet,
     pub ns_proxy: Arc<super::ns::NsProxy>,
     pub cgroup: Arc<crate::vfs::cgroup::CgroupNode>,
-    pub fd_table: Arc<SpinLock<crate::vfs::FileDescriptorTable>>,
+    pub fd_table: crate::vfs::SharedFdTable,
     pub files_shared: bool,
     pub fs: Arc<SpinLock<FsContext>>,
-    pub mount_ns: Arc<SpinLock<crate::vfs::MountNamespace>>,
+    pub mount_ns: crate::vfs::SharedMountNamespace,
     pub seccomp_filters: Vec<Arc<crate::seccomp::Filter>>,
     pub signals: Arc<SignalState>,
     pub thread_signals: Arc<SpinLock<ThreadSignals>>,
     pub address_space: Arc<Mutex<crate::user::UserAddressSpace>>,
+    /// Extended registers inherited from the parent; `None` starts clean.
+    pub fpu: Option<fpu::State>,
     /// Set for CLONE_VFORK children before they can run.
     pub vfork_done: Option<Arc<super::Completion>>,
 }

@@ -13,31 +13,27 @@
 //! every event costs a context switch per open client per X11 request, which is
 //! what made the desktop slow down with each additional window.
 //!
-//! Objects are hashed into a small bitmask, so a collision causes one harmless
-//! spurious recheck and never a missed wakeup. An inode that does not announce
-//! its changes leaves the default `Inode::poll_sources`, which rechecks every
-//! millisecond for just the tasks actually waiting on that inode.
+//! Waiters are filed under the exact address of each object, in hashed buckets
+//! with their own locks. Announcing a change to an object nobody waits for, by
+//! far the most common case, reads one counter and takes no lock (Linux
+//! `wq_has_sleeper`). An inode that does not announce its changes leaves the
+//! default `Inode::poll_sources`, which rechecks every millisecond for just the
+//! tasks actually waiting on that inode.
 
-use crate::{sched::WaitQueue, sync::SpinLock};
+use crate::{sched::WaitQueueHead, sync::SpinLock};
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 const TICK_MICROS: u64 = 1000;
 /// Upper bound on a sleep, so a state change with no announcement is late rather
 /// than lost forever.
 const SAFETY_MICROS: u64 = 100_000;
-const MASK_WORDS: usize = 2;
-
-fn slot(key: usize) -> (usize, u64) {
-    // Fibonacci hashing: allocation addresses differ mostly in their middle bits.
-    let bit = (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57;
-    ((bit / 64) as usize, 1 << (bit % 64))
-}
+const BUCKET_BITS: u32 = 8;
 
 /// What a waiter depends on: announced objects, a deadline, or periodic checks.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub struct PollSources {
-    mask: [u64; MASK_WORDS],
+    objects: Vec<usize>,
     tick: bool,
     deadline: Option<u64>,
 }
@@ -45,7 +41,7 @@ pub struct PollSources {
 impl PollSources {
     pub const fn new() -> Self {
         Self {
-            mask: [0; MASK_WORDS],
+            objects: Vec::new(),
             tick: false,
             deadline: None,
         }
@@ -53,8 +49,7 @@ impl PollSources {
 
     /// Depend on an object whose changes are announced through `wake_object`.
     pub fn object<T: ?Sized>(&mut self, object: *const T) {
-        let (word, bit) = slot(object as *const () as usize);
-        self.mask[word] |= bit;
+        self.objects.push(object as *const () as usize);
     }
 
     /// Depend on state that nothing announces; recheck every millisecond.
@@ -66,25 +61,102 @@ impl PollSources {
     pub fn expire_at(&mut self, micros: u64) {
         self.deadline = Some(self.deadline.map_or(micros, |current| current.min(micros)));
     }
+
+    fn clear(&mut self) {
+        self.objects.clear();
+        self.tick = false;
+        self.deadline = None;
+    }
 }
 
 struct Waiter {
     woken: AtomicBool,
-    mask: [AtomicU64; MASK_WORDS],
     deadline: AtomicU64,
-    queue: WaitQueue,
+    queue: WaitQueueHead,
 }
 
-impl Waiter {
-    fn wake(&self) {
-        if !self.woken.swap(true, Ordering::AcqRel) {
-            self.queue.wake_all();
+/// Registered waiters, each under the address of an object it depends on.
+#[repr(align(64))]
+struct Bucket {
+    /// `entries.len()`, readable without the lock.
+    count: AtomicU32,
+    entries: SpinLock<Vec<(usize, Arc<Waiter>)>>,
+}
+
+impl Bucket {
+    const fn new() -> Self {
+        Self {
+            count: AtomicU32::new(0),
+            entries: SpinLock::new(Vec::new()),
+        }
+    }
+
+    fn insert(&self, key: usize, waiter: &Arc<Waiter>) {
+        let mut entries = self.entries.lock();
+        entries.push((key, waiter.clone()));
+        self.count.store(entries.len() as u32, Ordering::SeqCst);
+    }
+
+    fn remove(&self, key: usize, waiter: &Arc<Waiter>) {
+        let mut entries = self.entries.lock();
+        if let Some(index) = entries
+            .iter()
+            .position(|(entry, other)| *entry == key && Arc::ptr_eq(other, waiter))
+        {
+            entries.swap_remove(index);
+            self.count.store(entries.len() as u32, Ordering::Release);
+        }
+    }
+
+    /// Wake the waiters filed under `key`, or all of them.
+    ///
+    /// The lock is not held while waking, so it nests inside any other.
+    fn wake(&self, key: Option<usize>) {
+        const BATCH: usize = 8;
+        // Pairs with the one in `PollWait::arm`: either the waiter sees the
+        // change that was made before this call, or this sees the waiter.
+        fence(Ordering::SeqCst);
+        if self.count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        loop {
+            let mut batch = [const { None::<Arc<Waiter>> }; BATCH];
+            let mut found = 0;
+            {
+                let entries = self.entries.lock();
+                for (entry, waiter) in entries.iter() {
+                    if key.is_none_or(|key| key == *entry)
+                        && !waiter.woken.swap(true, Ordering::SeqCst)
+                    {
+                        batch[found] = Some(waiter.clone());
+                        found += 1;
+                        if found == BATCH {
+                            break;
+                        }
+                    }
+                }
+            }
+            for waiter in batch.into_iter().flatten() {
+                waiter.queue.wake_all();
+            }
+            // Those woken are marked now, so another pass finds the rest.
+            if found < BATCH {
+                return;
+            }
         }
     }
 }
 
-static WAITERS: SpinLock<Vec<Arc<Waiter>>> = SpinLock::new(Vec::new());
+static BUCKETS: [Bucket; 1 << BUCKET_BITS] = [const { Bucket::new() }; 1 << BUCKET_BITS];
+/// Every registered waiter once, for events that concern all of them.
+static EVERYONE: Bucket = Bucket::new();
 static KICK: AtomicBool = AtomicBool::new(false);
+
+fn bucket(key: usize) -> &'static Bucket {
+    // Fibonacci hashing: allocation addresses differ mostly in their middle bits.
+    let hash = (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BUCKET_BITS);
+    &BUCKETS[hash as usize]
+}
 
 /// One blocking operation. The fast path allocates and registers nothing:
 ///
@@ -98,13 +170,23 @@ static KICK: AtomicBool = AtomicBool::new(false);
 /// ```
 ///
 /// A state change published after `arm` always ends the following `sleep`.
+/// A `PollWait` kept for the next operation on the same objects also keeps its
+/// registrations, which makes that operation cheaper.
 pub struct PollWait {
     waiter: Option<Arc<Waiter>>,
+    /// Objects the waiter is filed under.
+    registered: Vec<usize>,
+    /// Buffer for `arm_with`.
+    sources: PollSources,
 }
 
 impl PollWait {
     pub const fn new() -> Self {
-        Self { waiter: None }
+        Self {
+            waiter: None,
+            registered: Vec::new(),
+            sources: PollSources::new(),
+        }
     }
 
     /// Whether `arm` has any effect, so callers can skip gathering sources.
@@ -124,22 +206,48 @@ impl PollWait {
         if let Some(requested) = sources.deadline {
             deadline = deadline.min(requested);
         }
-        let _waiters = WAITERS.lock();
-        waiter.woken.store(false, Ordering::Release);
-        for (word, value) in waiter.mask.iter().zip(sources.mask) {
-            word.store(value, Ordering::Release);
-        }
         // `sleep` parks with this deadline; no tick scan is involved.
         waiter.deadline.store(deadline, Ordering::Release);
+
+        // Mostly nothing has changed since the last time, or one object was
+        // added or removed: leave what is common at both ends alone.
+        let (old, new) = (&self.registered[..], &sources.objects[..]);
+        let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let tail = old[head..]
+            .iter()
+            .rev()
+            .zip(new[head..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if head + tail != old.len() || old.len() != new.len() {
+            for &key in &new[head..new.len() - tail] {
+                bucket(key).insert(key, waiter);
+            }
+            for &key in &old[head..old.len() - tail] {
+                bucket(key).remove(key, waiter);
+            }
+            self.registered.clear();
+            self.registered.extend_from_slice(&sources.objects);
+        }
+        // Reading the old value makes visible what its writer announced.
+        waiter.woken.swap(false, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+    }
+
+    /// `arm` with sources gathered into a buffer that is reused.
+    pub fn arm_with(&mut self, gather: impl FnOnce(&mut PollSources)) {
+        if self.registered() {
+            let mut sources = core::mem::take(&mut self.sources);
+            sources.clear();
+            gather(&mut sources);
+            self.arm(&sources);
+            self.sources = sources;
+        }
     }
 
     /// `arm` for the common case of waiting on one object.
     pub fn arm_object<T: ?Sized>(&mut self, object: *const T) {
-        if self.registered() {
-            let mut sources = PollSources::new();
-            sources.object(object);
-            self.arm(&sources);
-        }
+        self.arm_with(|sources| sources.object(object));
     }
 
     /// Sleep until an armed source announces a change, the armed deadline
@@ -157,11 +265,10 @@ impl PollWait {
             None => {
                 let waiter = Arc::new(Waiter {
                     woken: AtomicBool::new(false),
-                    mask: [const { AtomicU64::new(0) }; MASK_WORDS],
                     deadline: AtomicU64::new(u64::MAX),
-                    queue: WaitQueue::new(),
+                    queue: WaitQueueHead::new(),
                 });
-                WAITERS.lock().push(waiter.clone());
+                EVERYONE.insert(0, &waiter);
                 self.waiter = Some(waiter);
             }
         }
@@ -171,7 +278,10 @@ impl PollWait {
 impl Drop for PollWait {
     fn drop(&mut self) {
         if let Some(waiter) = self.waiter.take() {
-            WAITERS.lock().retain(|entry| !Arc::ptr_eq(entry, &waiter));
+            for &key in &self.registered {
+                bucket(key).remove(key, &waiter);
+            }
+            EVERYONE.remove(0, &waiter);
         }
     }
 }
@@ -179,19 +289,13 @@ impl Drop for PollWait {
 /// Announce that `object` may have changed readiness. Callable from IRQ context,
 /// but not while holding a scheduler lock; use `poll_kick` where that is unknown.
 pub fn wake_object<T: ?Sized>(object: *const T) {
-    let (word, bit) = slot(object as *const () as usize);
-    for waiter in WAITERS.lock().iter() {
-        if waiter.mask[word].load(Ordering::Acquire) & bit != 0 {
-            waiter.wake();
-        }
-    }
+    let key = object as *const () as usize;
+    bucket(key).wake(Some(key));
 }
 
 /// Wake every waiter, for rare events whose affected objects are not known here.
 pub fn wake_pollers() {
-    for waiter in WAITERS.lock().iter() {
-        waiter.wake();
-    }
+    EVERYONE.wake(None);
 }
 
 /// Request `wake_pollers` from the next timer tick. Safe in any context, which
@@ -206,9 +310,7 @@ pub fn timer_tick(_now: u64) {
     if !(KICK.load(Ordering::Acquire) && KICK.swap(false, Ordering::AcqRel)) {
         return;
     }
-    for waiter in WAITERS.lock().iter() {
-        waiter.wake();
-    }
+    wake_pollers();
 }
 
 /// Back off for blocking paths whose state changes rarely and are not announced.

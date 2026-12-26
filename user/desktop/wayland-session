@@ -1,0 +1,64 @@
+#!/bin/sh
+#
+#       user/desktop/wayland-session
+#       Start GNOME or Plasma (Wayland) on seat0 through logind
+#
+#       2026/12/21 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
+#
+# Usage (root): wayland-session gnome|plasma [USER] [VT]
+#               wayland-session stop gnome|plasma
+#
+# DDM only drives Xorg, and GNOME 51 and Plasma 6.8 no longer have X11
+# sessions. Do what GDM and SDDM do for a Wayland session: open a PAM
+# "login" session (pam_systemd registers it with logind on seat0 with the
+# VT, type wayland and class user), then exec the session from
+# /usr/share/wayland-sessions. mutter and kwin_wayland then take the DRM
+# and evdev devices from logind (TakeDevice), so DDM's Xorg must not hold
+# DRM master.
+
+set -eu
+
+if [ "${1:-}" = stop ]; then
+    exec systemctl stop "wayland-${2:?session}.service"
+fi
+
+session=${1:?usage: wayland-session gnome|plasma [USER] [VT]}
+user=${2:-test}
+vt=${3:-2}
+
+case $session in
+gnome)
+    command=/usr/bin/gnome-session
+    desktop=GNOME
+    ;;
+plasma)
+    command="/usr/lib/plasma-dbus-run-session-if-needed /usr/bin/startplasma-wayland"
+    desktop=KDE
+    ;;
+*)
+    echo "wayland-session: unknown session $session" >&2
+    exit 2
+    ;;
+esac
+
+id "$user" >/dev/null 2>&1 || {
+    echo "wayland-session: no user $user" >&2
+    exit 1
+}
+uid=$(id -u "$user")
+
+systemctl stop ddm.service 2>/dev/null || true
+systemctl stop "wayland-$session.service" 2>/dev/null || true
+
+exec systemd-run --unit="wayland-$session" --collect \
+    -p PAMName=login -p User="$user" \
+    -p TTYPath="/dev/tty$vt" -p TTYReset=yes -p TTYVHangup=yes \
+    -p StandardInput=tty -p StandardOutput=journal -p StandardError=journal \
+    -p UtmpIdentifier="tty$vt" -p UtmpMode=user \
+    -p WorkingDirectory=~ \
+    -E XDG_SESSION_TYPE=wayland -E XDG_SESSION_CLASS=user \
+    -E XDG_SEAT=seat0 -E XDG_VTNR="$vt" \
+    -E XDG_SESSION_DESKTOP="$session" -E XDG_CURRENT_DESKTOP="$desktop" \
+    -E XDG_RUNTIME_DIR="/run/user/$uid" \
+    $command

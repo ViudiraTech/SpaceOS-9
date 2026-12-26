@@ -40,3 +40,24 @@ Replay the journal on a copy of the disk image. The printed file should
 contain three 4096-byte pages filled with `0`, `A` and `B`, respectively.
 The first page was dirtied with `X` outside the requested range. A later
 background flush can legitimately write that page too.
+
+### Desktop and procfs regressions
+
+Run the procfs case alone on Linux and on the booted guest. It checks the
+Linux field order, IRQ totals, softirq vector layout and the boot timestamp
+against CLOCK_BOOTTIME. The full StrictABI test also runs it when procfs is
+mounted.
+
+```sh
+./strict-abi --proc-stat
+cc -O2 -Wall -Wextra -Werror user/test/desktop_abi.c -o desktop-abi
+./desktop-abi
+user/test/real-apps/htop.sh
+```
+
+Pass the interface and expected driver as positional arguments to check a
+specific NIC, for example `./desktop-abi eth0 e1000e` on the desktop VM.
+This test also checks loopback, TCP keepalive settings and 1,800 concurrent
+fork/wait iterations across six workers. Run it with several CPUs enabled.
+The separate htop smoke test requires htop, xterm terminfo, grep, mktemp
+and timeout. It checks the first screen and a clean exit via the quit key.

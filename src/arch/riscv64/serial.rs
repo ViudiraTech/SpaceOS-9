@@ -44,9 +44,7 @@ pub fn serial_try_read() -> Option<u8> {
 }
 
 fn handle_serial_irq(_source: u32) {
-    while let Some(byte) = serial_try_read() {
-        crate::tty::receive(crate::tty::TtyDevice::Serial0, byte);
-    }
+    crate::tty::poll_serial();
 }
 
 pub fn serial_enable_irq() {

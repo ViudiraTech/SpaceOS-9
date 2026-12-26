@@ -357,6 +357,10 @@ impl BlockDevice for IdeDisk {
         self.info.clone()
     }
 
+    fn geometry(&self) -> super::Geometry {
+        self.info.geometry()
+    }
+
     #[cfg(target_arch = "x86_64")]
     fn read_blocks(&self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), BlockError> {
         let needed = count

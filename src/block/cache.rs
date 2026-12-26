@@ -1,20 +1,34 @@
 /*
  *
  *       src/block/cache.rs
- *       LRU sector buffer cache for block storage devices
+ *       Write-through sector cache for block devices
  *
  *       2026/10/23 By JiTianYu391
  *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 
-//! Bounded LRU sector cache with write-through and flush support.
+//! Small cache for the metadata sectors that FAT and raw device access touch
+//! over and over. File data belongs in the page cache instead.
+//!
+//! Writes go to the device first, so the cache never holds anything the device
+//! does not, and dropping an entry loses nothing. Sectors are found through a
+//! hash index and replaced by a clock. The cache is split in shards by sector
+//! number; I/O happens without their locks. A write that overlaps a read from
+//! the device could leave the older data in the cache; a per-shard count of
+//! writes detects that, and the data read is then not cached.
 
 use super::{BlockDevice, BlockError, SECTOR_SIZE};
-use crate::sync::SpinLock;
-use alloc::sync::Arc;
+use crate::{
+    hashmap::{HashMap, Key, mix},
+    sync::SpinLock,
+};
+use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 
-const CACHE_SLOTS: usize = 256;
+const SHARDS: usize = 16;
+/// 512 KiB in all.
+const SHARD_SECTORS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CacheStats {
@@ -25,39 +39,46 @@ pub struct CacheStats {
     pub evictions: u64,
 }
 
-struct CacheEntry {
-    valid: bool,
-    dirty: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Sector {
     dev_id: usize,
     lba: u64,
-    last_used: u64,
-    data: [u8; SECTOR_SIZE],
 }
 
-impl CacheEntry {
-    const fn empty() -> Self {
-        Self {
-            valid: false,
-            dirty: false,
-            dev_id: 0,
-            lba: 0,
-            last_used: 0,
-            data: [0u8; SECTOR_SIZE],
-        }
+impl Key for Sector {
+    fn hash(&self) -> u64 {
+        mix((self.dev_id as u64).rotate_left(48) ^ self.lba)
     }
 }
 
-struct BlockCache {
-    entries: [CacheEntry; CACHE_SLOTS],
-    clock: u64,
+impl Sector {
+    fn shard(&self) -> &'static SpinLock<Shard> {
+        &CACHE[(self.hash() >> 32) as usize % SHARDS]
+    }
+}
+
+struct Slot {
+    sector: Sector,
+    referenced: bool,
+    data: [u8; SECTOR_SIZE],
+}
+
+struct Shard {
+    index: HashMap<Sector, u32>,
+    slots: Vec<Slot>,
+    hand: usize,
+    /// Writes that began or ended, for `read_sector`.
+    writes: u64,
     stats: CacheStats,
 }
 
-impl BlockCache {
+impl Shard {
     const fn new() -> Self {
         Self {
-            entries: [const { CacheEntry::empty() }; CACHE_SLOTS],
-            clock: 0,
+            index: HashMap::new(),
+            slots: Vec::new(),
+            hand: 0,
+            writes: 0,
             stats: CacheStats {
                 hits: 0,
                 misses: 0,
@@ -68,137 +89,183 @@ impl BlockCache {
         }
     }
 
-    fn find_slot(&mut self, dev_id: usize, lba: u64) -> Option<usize> {
-        for (i, entry) in self.entries.iter_mut().enumerate() {
-            if entry.valid && entry.dev_id == dev_id && entry.lba == lba {
-                self.clock = self.clock.wrapping_add(1);
-                entry.last_used = self.clock;
-                self.stats.hits = self.stats.hits.saturating_add(1);
-                return Some(i);
-            }
-        }
-        self.stats.misses = self.stats.misses.saturating_add(1);
-        None
+    fn find(&mut self, sector: Sector) -> Option<&mut Slot> {
+        let slot = *self.index.get(&sector)?;
+        Some(&mut self.slots[slot as usize])
     }
 
-    fn select_victim(&mut self) -> usize {
-        for (i, entry) in self.entries.iter().enumerate() {
-            if !entry.valid {
-                return i;
-            }
+    fn store(&mut self, sector: Sector, data: &[u8; SECTOR_SIZE]) {
+        if let Some(slot) = self.find(sector) {
+            slot.data = *data;
+            return;
         }
-        let mut min_idx = 0;
-        let mut min_time = u64::MAX;
-        for (i, entry) in self.entries.iter().enumerate() {
-            if entry.last_used < min_time {
-                min_time = entry.last_used;
-                min_idx = i;
+        let slot = Slot {
+            sector,
+            referenced: false,
+            data: *data,
+        };
+        let position = if self.slots.len() < SHARD_SECTORS {
+            self.slots.push(slot);
+            self.slots.len() - 1
+        } else {
+            // Ends at the latest when the hand comes round again.
+            while core::mem::take(&mut self.slots[self.hand].referenced) {
+                self.hand = (self.hand + 1) % SHARD_SECTORS;
             }
+            let victim = self.hand;
+            self.hand = (self.hand + 1) % SHARD_SECTORS;
+            self.index.remove(&self.slots[victim].sector);
+            self.slots[victim] = slot;
+            self.stats.evictions += 1;
+            victim
+        };
+        self.index.insert(sector, position as u32);
+    }
+
+    fn remove(&mut self, sector: Sector) {
+        let Some(position) = self.index.remove(&sector) else {
+            return;
+        };
+        self.slots.swap_remove(position as usize);
+        if let Some(moved) = self.slots.get(position as usize) {
+            self.index.insert(moved.sector, position);
         }
-        self.stats.evictions = self.stats.evictions.saturating_add(1);
-        min_idx
+        if self.hand >= self.slots.len() {
+            self.hand = 0;
+        }
     }
 }
 
-static CACHE: SpinLock<BlockCache> = SpinLock::new(BlockCache::new());
+static CACHE: [SpinLock<Shard>; SHARDS] = [const { SpinLock::new(Shard::new()) }; SHARDS];
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
 
-/// Read a single 512-byte sector through the global LRU sector cache.
+/// Read a sector of a device with 512-byte blocks.
 pub fn read_sector(
     dev_id: usize,
     dev: &Arc<dyn BlockDevice>,
     lba: u64,
     out: &mut [u8; SECTOR_SIZE],
 ) -> Result<(), BlockError> {
-    if dev.info().block_size != SECTOR_SIZE {
-        return dev.read_blocks(lba, 1, out);
-    }
-    {
-        let mut cache = CACHE.lock();
-        if let Some(slot) = cache.find_slot(dev_id, lba) {
-            out.copy_from_slice(&cache.entries[slot].data);
+    let sector = Sector { dev_id, lba };
+    let writes = {
+        let mut shard = sector.shard().lock();
+        if let Some(slot) = shard.find(sector) {
+            slot.referenced = true;
+            out.copy_from_slice(&slot.data);
+            shard.stats.hits += 1;
             return Ok(());
         }
+        shard.stats.misses += 1;
+        shard.writes
+    };
+    dev.read_blocks(lba, 1, out)?;
+    let mut shard = sector.shard().lock();
+    if shard.writes == writes {
+        shard.store(sector, out);
     }
-
-    // Cache miss: read from underlying hardware block device outside the cache lock
-    let mut sector = [0u8; SECTOR_SIZE];
-    dev.read_blocks(lba, 1, &mut sector)?;
-
-    {
-        let mut cache = CACHE.lock();
-        let slot = cache.select_victim();
-        cache.clock = cache.clock.wrapping_add(1);
-        let clock = cache.clock;
-        cache.entries[slot] = CacheEntry {
-            valid: true,
-            dirty: false,
-            dev_id,
-            lba,
-            last_used: clock,
-            data: sector,
-        };
-    }
-    out.copy_from_slice(&sector);
     Ok(())
 }
 
-/// Write a single 512-byte sector through the global LRU sector cache (write-through).
+/// Read one block of any size; only sectors are cached.
+pub fn read_block(
+    dev_id: usize,
+    dev: &Arc<dyn BlockDevice>,
+    lba: u64,
+    out: &mut [u8],
+) -> Result<(), BlockError> {
+    match <&mut [u8; SECTOR_SIZE]>::try_from(&mut *out) {
+        Ok(sector) => read_sector(dev_id, dev, lba, sector),
+        Err(_) => dev.read_blocks(lba, 1, out),
+    }
+}
+
+/// Write a sector to a device with 512-byte blocks, and cache it.
 pub fn write_sector(
     dev_id: usize,
     dev: &Arc<dyn BlockDevice>,
     lba: u64,
     data: &[u8; SECTOR_SIZE],
 ) -> Result<(), BlockError> {
-    if dev.info().block_size != SECTOR_SIZE {
-        return dev.write_blocks(lba, 1, data);
+    let sector = Sector { dev_id, lba };
+    let begun = begin_write(sector);
+    let result = dev.write_blocks(lba, 1, data);
+    let mut shard = sector.shard().lock();
+    // With an overlapping write, which data the device kept is unknown.
+    if result.is_ok() && shard.writes == begun {
+        shard.store(sector, data);
     }
-
-    // Write through to the underlying device immediately for crash consistency
-    dev.write_blocks(lba, 1, data)?;
-
-    let mut cache = CACHE.lock();
-    cache.stats.writes = cache.stats.writes.saturating_add(1);
-    if let Some(slot) = cache.find_slot(dev_id, lba) {
-        // Undo the hit increment from find_slot since this is a write update
-        cache.stats.hits = cache.stats.hits.saturating_sub(1);
-        cache.entries[slot].data.copy_from_slice(data);
-        cache.entries[slot].dirty = false;
-    } else {
-        // Undo the miss increment from find_slot
-        cache.stats.misses = cache.stats.misses.saturating_sub(1);
-        let slot = cache.select_victim();
-        cache.clock = cache.clock.wrapping_add(1);
-        let clock = cache.clock;
-        cache.entries[slot] = CacheEntry {
-            valid: true,
-            dirty: false,
-            dev_id,
-            lba,
-            last_used: clock,
-            data: *data,
-        };
-    }
-    Ok(())
+    shard.writes += 1;
+    shard.stats.writes += 1;
+    result
 }
 
-/// Invalidate cached sectors for a specific device.
+/// From here on, what is on the device is uncertain: forget the sector, and
+/// keep readers from caching it. Returns the shard's new count of writes.
+fn begin_write(sector: Sector) -> u64 {
+    let mut shard = sector.shard().lock();
+    shard.writes += 1;
+    shard.remove(sector);
+    shard.writes
+}
+
+/// Write blocks of file data or other bulk past the cache, dropping what it has
+/// of them.
+pub fn write_blocks(
+    dev_id: usize,
+    dev: &Arc<dyn BlockDevice>,
+    lba: u64,
+    count: usize,
+    data: &[u8],
+) -> Result<(), BlockError> {
+    bypass(dev_id, lba, count, || dev.write_blocks(lba, count, data))
+}
+
+/// Run `write`, which writes `count` sectors from `lba` on without the cache.
+pub fn bypass<T>(dev_id: usize, lba: u64, count: usize, write: impl FnOnce() -> T) -> T {
+    let sectors = lba..lba + count as u64;
+    for lba in sectors.clone() {
+        begin_write(Sector { dev_id, lba });
+    }
+    let result = write();
+    for lba in sectors {
+        // A read that started during the write must not be cached.
+        begin_write(Sector { dev_id, lba });
+    }
+    result
+}
+
+/// Forget the sectors of a device.
 pub fn invalidate_device(dev_id: usize) {
-    let mut cache = CACHE.lock();
-    for entry in cache.entries.iter_mut() {
-        if entry.valid && entry.dev_id == dev_id {
-            entry.valid = false;
-            entry.dirty = false;
+    for shard in &CACHE {
+        let mut shard = shard.lock();
+        shard.writes += 1;
+        let gone: Vec<_> = shard
+            .slots
+            .iter()
+            .map(|slot| slot.sector)
+            .filter(|sector| sector.dev_id == dev_id)
+            .collect();
+        for sector in gone {
+            shard.remove(sector);
         }
     }
 }
 
-/// Record a flush operation and return current cache statistics.
 pub fn record_flush() {
-    let mut cache = CACHE.lock();
-    cache.stats.flushes = cache.stats.flushes.saturating_add(1);
+    FLUSHES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Return current block cache statistics.
 pub fn stats() -> CacheStats {
-    CACHE.lock().stats
+    let mut total = CacheStats {
+        flushes: FLUSHES.load(Ordering::Relaxed),
+        ..CacheStats::default()
+    };
+    for shard in &CACHE {
+        let stats = shard.lock().stats;
+        total.hits += stats.hits;
+        total.misses += stats.misses;
+        total.writes += stats.writes;
+        total.evictions += stats.evictions;
+    }
+    total
 }

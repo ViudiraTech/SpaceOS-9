@@ -222,10 +222,7 @@ pub fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
         Ok(file) => file,
         Err(error) => return error.to_errno(),
     };
-    match vfs::current_fd_table()
-        .lock()
-        .alloc_fd(0, crate::vfs::FdEntry { file, cloexec })
-    {
+    match vfs::fd::install(0, crate::vfs::FdEntry { file, cloexec }) {
         Ok(fd) => fd as i64,
         Err(error) => error.to_errno(),
     }
@@ -238,7 +235,7 @@ pub fn inode_of<T: Inode>(fd: u64) -> Option<Arc<T>> {
         return None;
     }
     let inode = vfs::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)?
         .file
         .inode

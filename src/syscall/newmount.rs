@@ -16,7 +16,7 @@
 use super::fsops;
 use crate::{
     sched::cap,
-    sync::SpinLock,
+    sync::{Mutex, SpinLock},
     user::uaccess,
     vfs::{
         self, DetachedMount, FileSystem, Inode, InodeKind, Stat, VfsError, abi,
@@ -88,9 +88,7 @@ fn install(
     cloexec: bool,
 ) -> Result<i64, VfsError> {
     let file = Arc::new(OpenFile::new(inode, path, flags));
-    let fd = vfs::current_fd_table()
-        .lock()
-        .alloc_fd(0, FdEntry { file, cloexec })?;
+    let fd = vfs::fd::install(0, FdEntry { file, cloexec })?;
     Ok(fd as i64)
 }
 
@@ -166,7 +164,9 @@ struct Context {
 /// An `fsopen()`/`fspick()` filesystem context.
 pub struct FsContextFile {
     ino: u64,
-    ctx: SpinLock<Context>,
+    /// Linux `fs_context::uapi_mutex`: held across user copies and mounts,
+    /// both of which sleep.
+    ctx: Mutex<Context>,
 }
 
 impl Inode for FsContextFile {
@@ -234,7 +234,7 @@ pub fn fsopen(fstype: u64, flags: u32) -> i64 {
         }
         let ctx = Arc::new(FsContextFile {
             ino: vfs::tree::ino(),
-            ctx: SpinLock::new(Context {
+            ctx: Mutex::new(Context {
                 fstype,
                 source: None,
                 options: Vec::new(),
@@ -274,7 +274,7 @@ pub fn fspick(dirfd: i32, path: u64, flags: u32) -> i64 {
         }
         let ctx = Arc::new(FsContextFile {
             ino: vfs::tree::ino(),
-            ctx: SpinLock::new(Context {
+            ctx: Mutex::new(Context {
                 fstype: String::from(mount.fs_type),
                 source: Some(mount.device.clone()),
                 options: Vec::new(),

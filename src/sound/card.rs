@@ -337,7 +337,7 @@ impl Card {
     }
 
     fn rollback(&self) {
-        for id in self.nodes.lock().drain(..) {
+        for id in self.nodes.lock().drain(..).rev() {
             let _ = device::unregister(id);
         }
         for minor in self.minors.lock().drain(..) {
@@ -349,13 +349,21 @@ impl Card {
 
     fn register_inner(self: &Arc<Self>) -> Result<(), VfsError> {
         CARDS.lock().push(self.clone());
-        // Control first, matching Linux card registration order.
+        let parent = device::register(
+            &format!("card{}", self.number),
+            SUBSYSTEM,
+            None,
+            None,
+            vec![("id", Attribute::text(format!("{}\n", self.id)))],
+        )?;
+        self.nodes.lock().push(parent.id);
         let control_minor = MINORS.lock().alloc().ok_or(VfsError::NoSpace)?;
         self.minors.lock().push(control_minor);
         let control_session: Arc<dyn Inode> = Arc::new(control::ControlSession::new(self.clone()));
         let backend = minor_device(control_minor, control_session);
         let name = format!("controlC{}", self.number);
-        match device::register(
+        match device::register_child(
+            &parent,
             &name,
             SUBSYSTEM,
             Some(&format!("snd/{name}")),
@@ -385,7 +393,8 @@ impl Card {
                         pcm::PcmDeviceNode::new(substreams)
                     };
                 let backend = minor_device(minor, node);
-                match device::register(
+                match device::register_child(
+                    &parent,
                     &name,
                     SUBSYSTEM,
                     Some(&format!("snd/{name}")),
@@ -406,7 +415,8 @@ impl Card {
             let name = format!("hwC{}D{}", self.number, hwdep.device);
             let node: Arc<dyn Inode> = hwdep::HwdepDeviceNode::new(hwdep);
             let backend = minor_device(minor, node);
-            match device::register(
+            match device::register_child(
+                &parent,
                 &name,
                 SUBSYSTEM,
                 Some(&format!("snd/{name}")),
@@ -426,7 +436,8 @@ impl Card {
             let name = midi.node_name();
             let node: Arc<dyn Inode> = rawmidi::RawMidiDeviceNode::new(midi);
             let backend = minor_device(minor, node);
-            match device::register(
+            match device::register_child(
+                &parent,
                 &name,
                 SUBSYSTEM,
                 Some(&format!("snd/{name}")),
@@ -448,7 +459,7 @@ impl Card {
         if !self.registered.swap(false, Ordering::AcqRel) {
             return;
         }
-        for id in self.nodes.lock().drain(..) {
+        for id in self.nodes.lock().drain(..).rev() {
             let _ = device::unregister(id);
         }
         for minor in self.minors.lock().drain(..) {
@@ -465,7 +476,7 @@ impl Drop for Card {
         // A card released without an explicit unregister must not leak its
         // number or character-device minors.
         if self.registered.swap(false, Ordering::AcqRel) {
-            for id in self.nodes.lock().drain(..) {
+            for id in self.nodes.lock().drain(..).rev() {
                 let _ = device::unregister(id);
             }
             for minor in self.minors.lock().drain(..) {

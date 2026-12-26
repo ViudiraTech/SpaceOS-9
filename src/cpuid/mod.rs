@@ -81,6 +81,8 @@ pub enum Feature {
     Smep,
     Pcid,
     Invpcid,
+    Fsgsbase,
+    Pge,
     La57,
     AdvSimd,
     Sve,

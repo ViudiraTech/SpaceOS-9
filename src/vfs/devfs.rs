@@ -17,7 +17,10 @@ use super::{
     fd::ConsoleInode,
     inode::{DirEntry, FileSystem, Inode, InodeKind, Stat, StatFs, VfsError},
 };
-use crate::block::{self, BlockDevice};
+use crate::{
+    block::{self, BlockDevice},
+    user::uaccess::IoBuffer,
+};
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -397,6 +400,36 @@ impl Inode for SpecialCharInode {
                 crate::random::get_random_bytes(buf);
                 Ok(buf.len())
             }
+        }
+    }
+
+    fn read_iter(
+        &self,
+        _offset: u64,
+        to: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        match self.kind {
+            SpecialCharKind::Null => Some(Ok(0)),
+            SpecialCharKind::Zero | SpecialCharKind::Full => Some(match to.clear(0, length) {
+                0 if length != 0 => Err(VfsError::Fault),
+                count => Ok(count),
+            }),
+            SpecialCharKind::Urandom => None,
+        }
+    }
+
+    /// Like Linux `write_null`, this never looks at the data.
+    fn write_iter(
+        &self,
+        _offset: u64,
+        _from: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        match self.kind {
+            SpecialCharKind::Null | SpecialCharKind::Zero => Some(Ok(length)),
+            SpecialCharKind::Full => Some(Err(VfsError::NoSpace)),
+            SpecialCharKind::Urandom => None,
         }
     }
 

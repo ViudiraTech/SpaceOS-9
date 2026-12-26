@@ -21,9 +21,13 @@
 //! Signals reach interruptible waiters directly: signal delivery calls
 //! `wake_task` on the target thread.
 
-use super::{TaskRef, park, prepare_wait, wake_task};
+use super::{TaskRef, park, prepare_wait, task::TaskLock, wake_task, wake_task_sync};
 use crate::sync::SpinLock;
 use alloc::{collections::VecDeque, sync::Arc};
+use core::{
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicU32, Ordering, fence},
+};
 
 /// Why a wait returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +48,7 @@ struct Waiter {
 /// Linux `wait_queue_head`. Const-constructible so global events can use a
 /// `static` queue; per-object queues usually use the shared `WaitQueue`.
 pub struct WaitQueueHead {
+    waiters_count: AtomicU32,
     waiters: SpinLock<VecDeque<Waiter>>,
 }
 
@@ -69,6 +74,7 @@ impl core::ops::Deref for WaitQueue {
 impl WaitQueueHead {
     pub const fn new() -> Self {
         Self {
+            waiters_count: AtomicU32::new(0),
             waiters: SpinLock::new(VecDeque::new()),
         }
     }
@@ -118,10 +124,26 @@ impl WaitQueueHead {
 
     /// Wake the longest waiter. Returns whether there was one.
     pub fn wake_one(&self) -> bool {
-        let waiter = self.waiters.lock().pop_front();
+        self.wake_one_with(wake_task)
+    }
+
+    fn wake_one_with(&self, wake: fn(&TaskRef) -> bool) -> bool {
+        fence(Ordering::SeqCst);
+        if self.waiters_count.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let waiter = {
+            let mut waiters = self.waiters.lock();
+            let popped = waiters.pop_front();
+            if popped.is_some() {
+                self.waiters_count
+                    .store(waiters.len() as u32, Ordering::Release);
+            }
+            popped
+        };
         match waiter {
             Some(waiter) => {
-                wake_task(&waiter.task);
+                wake(&waiter.task);
                 true
             }
             None => false,
@@ -131,16 +153,36 @@ impl WaitQueueHead {
     /// Wake every current waiter. Tasks that re-queue during this call are
     /// not woken again by it.
     pub fn wake_all(&self) -> usize {
-        let batch = core::mem::take(&mut *self.waiters.lock());
+        self.wake_all_with(wake_task)
+    }
+
+    /// Linux `wake_up_interruptible_sync`: like `wake_all`, hinting that the
+    /// caller is about to sleep so a waiter may take over its CPU. For data
+    /// handed to a reader (pipes, sockets), not for general events.
+    pub fn wake_all_sync(&self) -> usize {
+        self.wake_all_with(wake_task_sync)
+    }
+
+    fn wake_all_with(&self, wake: fn(&TaskRef) -> bool) -> usize {
+        fence(Ordering::SeqCst);
+        if self.waiters_count.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let batch = {
+            let mut waiters = self.waiters.lock();
+            let taken = core::mem::take(&mut *waiters);
+            self.waiters_count.store(0, Ordering::Release);
+            taken
+        };
         let count = batch.len();
         for waiter in batch {
-            wake_task(&waiter.task);
+            wake(&waiter.task);
         }
         count
     }
 
     pub fn len(&self) -> usize {
-        self.waiters.lock().len()
+        self.waiters_count.load(Ordering::Acquire) as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -154,6 +196,8 @@ impl WaitQueueHead {
                 tid,
                 task: task.clone(),
             });
+            self.waiters_count
+                .store(waiters.len() as u32, Ordering::SeqCst);
         }
     }
 
@@ -163,6 +207,8 @@ impl WaitQueueHead {
         match waiters.iter().position(|waiter| waiter.tid == tid) {
             Some(index) => {
                 waiters.remove(index);
+                self.waiters_count
+                    .store(waiters.len() as u32, Ordering::Release);
                 true
             }
             None => false,
@@ -176,6 +222,82 @@ impl WaitQueueHead {
             self.wake_one();
         }
         result
+    }
+}
+
+/// Linux `wake_q`: tasks collected under a lock and woken after it is dropped.
+///
+/// The list is threaded through `Task::wake_q_next`, so queueing any number of
+/// tasks neither allocates nor fails. A task already on some queue is skipped:
+/// its owner has yet to wake it and will do so after this point.
+pub struct WakeQueue {
+    head: *const TaskLock,
+    tail: *const TaskLock,
+}
+
+/// Non-null end marker, so `wake_q_next == null` means "on no queue".
+const WAKE_Q_TAIL: *mut TaskLock = core::ptr::without_provenance_mut(1);
+
+impl WakeQueue {
+    pub const fn new() -> Self {
+        Self {
+            head: null(),
+            tail: null(),
+        }
+    }
+
+    /// Queue `task`. Its wakeup condition must already be visible.
+    pub fn add(&mut self, task: TaskRef) {
+        // Pairs with the clearing store in `wake`: when the exchange fails,
+        // the other queue's wakeup observes the caller's condition.
+        fence(Ordering::SeqCst);
+        if task
+            .wake_q_next()
+            .compare_exchange(
+                null_mut(),
+                WAKE_Q_TAIL,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let raw = task.into_raw();
+        if self.tail.is_null() {
+            self.head = raw;
+        } else {
+            // SAFETY: the queue owns a reference to every task it links.
+            unsafe {
+                TaskRef::with_raw(self.tail, |tail| {
+                    tail.wake_q_next().store(raw.cast_mut(), Ordering::Relaxed);
+                })
+            };
+        }
+        self.tail = raw;
+    }
+
+    /// Wake every queued task. Call without holding any spinlock.
+    pub fn wake(&mut self) {
+        let mut raw = core::mem::replace(&mut self.head, null());
+        self.tail = null();
+        while !raw.is_null() {
+            // SAFETY: `add` transferred this reference to the queue.
+            let task = unsafe { TaskRef::from_raw(raw) };
+            let next = task.wake_q_next().swap(null_mut(), Ordering::SeqCst);
+            wake_task(&task);
+            raw = if next == WAKE_Q_TAIL {
+                null()
+            } else {
+                next.cast_const()
+            };
+        }
+    }
+}
+
+impl Drop for WakeQueue {
+    fn drop(&mut self) {
+        self.wake();
     }
 }
 

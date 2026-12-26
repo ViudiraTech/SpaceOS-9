@@ -14,7 +14,7 @@ use super::{
     abi::RAMFS_MAGIC,
     inode::{DirEntry, FileSystem, Inode, InodeKind, Stat, StatFs, VfsError},
 };
-use crate::sync::SpinLock;
+use crate::{sync::SpinLock, user::uaccess::IoBuffer};
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -190,6 +190,30 @@ impl Inode for RamInode {
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
         self.shmem()?.write_at(offset, buf)
+    }
+
+    fn read_iter(
+        &self,
+        offset: u64,
+        to: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        match self.shmem() {
+            Ok(file) => file.read_iter(offset, to, length),
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    fn write_iter(
+        &self,
+        offset: u64,
+        from: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        match self.shmem() {
+            Ok(file) => file.write_iter(offset, from, length),
+            Err(error) => Some(Err(error)),
+        }
     }
 
     fn truncate(&self, size: u64) -> Result<(), VfsError> {

@@ -53,6 +53,13 @@ fn with_creds(cap: u32, mut update: impl FnMut(&mut Credentials, bool) -> Result
         );
         task.set_caps(caps);
     }
+    if creds.euid != old.euid
+        || creds.egid != old.egid
+        || creds.fsuid != old.fsuid
+        || creds.fsgid != old.fsgid
+    {
+        task.set_dumpable(crate::vfs::procfs::SUID_DUMPABLE.get());
+    }
     task.set_credentials(creds);
     0
 }
@@ -65,20 +72,24 @@ pub fn fs_ids() -> (u32, u32) {
     })
 }
 
+#[inline]
 pub fn getuid() -> i64 {
-    current().map_or(0, |task| task.credentials().uid as i64)
+    sched::with_current(|task| task.uid() as i64).unwrap_or(0)
 }
 
+#[inline]
 pub fn geteuid() -> i64 {
-    current().map_or(0, |task| task.credentials().euid as i64)
+    sched::with_current(|task| task.euid() as i64).unwrap_or(0)
 }
 
+#[inline]
 pub fn getgid() -> i64 {
-    current().map_or(0, |task| task.credentials().gid as i64)
+    sched::with_current(|task| task.gid() as i64).unwrap_or(0)
 }
 
+#[inline]
 pub fn getegid() -> i64 {
-    current().map_or(0, |task| task.credentials().egid as i64)
+    sched::with_current(|task| task.egid() as i64).unwrap_or(0)
 }
 
 fn valid_id(id: u32) -> Result<(), i64> {

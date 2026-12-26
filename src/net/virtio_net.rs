@@ -568,6 +568,10 @@ struct VirtioNetOps {
 }
 
 impl NetDeviceOps for VirtioNetOps {
+    fn driver_name(&self) -> Option<alloc::string::String> {
+        Some("virtio_net".into())
+    }
+
     fn open(&self, dev: &NetDevice) -> Result<(), VfsError> {
         self.device.update_carrier(dev);
         self.device.tx.lock().reclaim();

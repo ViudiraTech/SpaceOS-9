@@ -10,7 +10,7 @@
 
 use super::super::{
     fib::{self, RTPROT_KERNEL},
-    ip::Ipv4Addr,
+    ip::{Ipv4Addr, mask_v4},
 };
 use crate::{
     net::dev::{self, ARPHRD_LOOPBACK},
@@ -73,6 +73,9 @@ fn bump() {
 /// `inet_insert_ifa`: install the address and the local/connected/broadcast
 /// routes it implies.
 pub fn add(mut address: IfAddr) -> Result<(), VfsError> {
+    if address.prefixlen > 32 {
+        return Err(VfsError::InvalidArgument);
+    }
     let device = dev::by_index(address.ifindex).ok_or(VfsError::NoDevice)?;
     if address.label.is_empty() {
         address.label = device.name();
@@ -91,23 +94,46 @@ pub fn add(mut address: IfAddr) -> Result<(), VfsError> {
         {
             return Err(VfsError::AlreadyExists);
         }
+        address.flags &= !IFA_F_SECONDARY;
+        if list.iter().any(|other| same_subnet(&address, other)) {
+            address.flags |= IFA_F_SECONDARY;
+        }
         list.push(address.clone());
     }
-    fib::install_address_routes(
-        address.ifindex,
-        address.address,
-        address.prefixlen,
-        (address.local != address.address).then_some(address.local),
-        Some(&address.label),
-        RTPROT_KERNEL,
-    )?;
+    if address.flags & IFA_F_SECONDARY != 0 {
+        fib::install_local_v4(address.ifindex, address.address, RTPROT_KERNEL)?;
+    } else {
+        fib::install_address_routes(
+            address.ifindex,
+            address.address,
+            address.prefixlen,
+            (address.local != address.address).then_some(address.local),
+            Some(&address.label),
+            RTPROT_KERNEL,
+        )?;
+    }
     bump();
     notify(AddrEvent::Add, &address);
     Ok(())
 }
 
+fn same_subnet(a: &IfAddr, b: &IfAddr) -> bool {
+    a.ifindex == b.ifindex
+        && a.prefixlen == b.prefixlen
+        && a.local == a.address
+        && b.local == b.address
+        && mask_v4(a.address, a.prefixlen) == mask_v4(b.address, b.prefixlen)
+}
+
 /// `inet_del_ifa`.
 pub fn delete(ifindex: u32, address: Ipv4Addr, prefixlen: Option<u8>) -> Result<(), VfsError> {
+    let promote = super::ALL[super::PROMOTE_SECONDARIES].load(Ordering::Relaxed) != 0
+        || super::with_conf(ifindex, |c| {
+            c[super::PROMOTE_SECONDARIES].load(Ordering::Relaxed) != 0
+        })
+        .unwrap_or(false);
+    let mut deleted = Vec::new();
+    let mut promoted = None;
     let removed = {
         let mut list = ADDRS.lock();
         let position = list.iter().position(|entry| {
@@ -115,12 +141,45 @@ pub fn delete(ifindex: u32, address: Ipv4Addr, prefixlen: Option<u8>) -> Result<
                 && entry.address == address
                 && prefixlen.is_none_or(|prefixlen| entry.prefixlen == prefixlen)
         });
-        match position {
-            Some(position) => list.remove(position),
-            None => return Err(VfsError::NotFound),
+        let removed = list.remove(position.ok_or(VfsError::NotFound)?);
+        if removed.flags & IFA_F_SECONDARY == 0 {
+            if promote {
+                if let Some(next) = list.iter_mut().find(|a| same_subnet(a, &removed)) {
+                    next.flags &= !IFA_F_SECONDARY;
+                    promoted = Some(next.clone());
+                }
+            } else {
+                list.retain(|a| {
+                    if !same_subnet(a, &removed) {
+                        return true;
+                    }
+                    deleted.push(a.clone());
+                    false
+                });
+            }
         }
+        removed
     };
-    fib::remove_address_routes(removed.ifindex, removed.address, removed.prefixlen);
+    for a in deleted {
+        fib::remove_local_v4(ifindex, a.address);
+        notify(AddrEvent::Delete, &a);
+    }
+    if removed.flags & IFA_F_SECONDARY != 0 {
+        fib::remove_local_v4(ifindex, address);
+    } else {
+        fib::remove_address_routes(removed.ifindex, removed.address, removed.prefixlen);
+    }
+    if let Some(next) = promoted {
+        fib::install_address_routes(
+            ifindex,
+            next.address,
+            next.prefixlen,
+            None,
+            Some(&next.label),
+            RTPROT_KERNEL,
+        )?;
+        notify(AddrEvent::Add, &next);
+    }
     bump();
     notify(AddrEvent::Delete, &removed);
     Ok(())

@@ -18,12 +18,12 @@ global_asm!(
     .global spacekernel_x86_64_syscall_entry
 spacekernel_x86_64_syscall_entry:
     swapgs
-    mov gs:[16], rsp
-    mov rsp, gs:[8]
+    mov gs:[{user_rsp}], rsp
+    mov rsp, gs:[{kernel_rsp}]
     /* Separate IRET state from RCX/R11: rt_sigreturn must restore both
        registers when an asynchronous signal interrupted ordinary code. */
     push 0x1b
-    push qword ptr gs:[16]
+    push qword ptr gs:[{user_rsp}]
     push r11
     push 0x23
     push rcx
@@ -42,10 +42,8 @@ spacekernel_x86_64_syscall_entry:
     push r13
     push r14
     push r15
-    mov gs:[24], rsp
     mov rdi, rsp
     call spacekernel_syscall_c
-    mov qword ptr gs:[24], 0
     test eax, eax
     jnz .Lsyscall_iret
     pop r15
@@ -85,7 +83,9 @@ spacekernel_x86_64_syscall_entry:
     pop rax
     swapgs
     iretq
-"#
+"#,
+    user_rsp = const core::mem::offset_of!(super::scheduler::CpuLocal, user_rsp),
+    kernel_rsp = const core::mem::offset_of!(super::scheduler::CpuLocal, kernel_rsp),
 );
 
 unsafe extern "C" {
@@ -227,6 +227,7 @@ impl UserContext {
     }
 }
 
+#[allow(dead_code)]
 fn read_msr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
     // SAFETY: reading a model-specific register is side-effect free here.
@@ -236,6 +237,7 @@ fn read_msr(msr: u32) -> u64 {
     ((high as u64) << 32) | low as u64
 }
 
+#[allow(dead_code)]
 fn write_msr(msr: u32, value: u64) {
     // SAFETY: callers write the architectural FS/GS base MSRs before returning
     // to user mode.
@@ -250,29 +252,16 @@ fn write_msr(msr: u32, value: u64) {
     }
 }
 
-fn syscall_frame() -> *mut u64 {
-    let pointer: u64;
-    // SAFETY: the syscall entry publishes the saved-frame pointer at GS:24.
-    unsafe {
-        core::arch::asm!(
-            "mov {}, gs:[24]",
-            out(reg) pointer,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    pointer as *mut u64
-}
-
 /// Capture the current user context while a syscall is executing.
 pub fn capture_user_context() -> Option<UserContext> {
-    let frame = syscall_frame();
+    let frame = crate::sched::current()?.syscall_frame() as *const crate::arch::TrapFrame;
     if frame.is_null() {
         return None;
     }
-    // SAFETY: the syscall entry publishes its live full-register frame at
-    // GS:24 before calling into Rust.
+    // SAFETY: the current task owns this frame on its kernel stack until
+    // dispatch returns, including across preemption and CPU migration.
     unsafe {
-        let frame = &*(frame as *const crate::arch::SyscallFrame);
+        let frame = &*frame;
         Some(UserContext {
             rip: frame.rip,
             rflags: frame.flags,
@@ -289,8 +278,8 @@ pub fn capture_user_context() -> Option<UserContext> {
             r10: frame.gpr.r10,
             r8: frame.gpr.r8,
             r9: frame.gpr.r9,
-            fs_base: read_msr(0xc000_0100),
-            gs_base: read_msr(0xc000_0102),
+            fs_base: super::context::read_fs_base(),
+            gs_base: super::context::read_user_gs_base(),
         })
     }
 }
@@ -304,8 +293,9 @@ pub unsafe fn enter_user_context(context: &UserContext) -> ! {
     // A timer interrupt between SWAPGS and SYSRETQ would run kernel code with
     // the user GS base, so the whole handoff is atomic with respect to IRQs.
     crate::arch::disable_interrupts();
-    write_msr(0xc000_0100, context.fs_base);
-    write_msr(0xc000_0102, context.gs_base);
+    super::context::write_fs_base(context.fs_base);
+    super::context::write_user_gs_base(context.gs_base);
+    crate::arch::set_in_kernel(0);
     // SAFETY: this code runs on the child task immediately before sysretq.
     unsafe {
         let _ = crate::fpu::enable_user();

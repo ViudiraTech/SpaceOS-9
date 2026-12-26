@@ -11,11 +11,11 @@
 //! Named TTY I/O and line discipline dispatch.
 
 use super::{CONSOLE, write_serial};
-use crate::arch;
 use crate::tty::{
     fbcon::VT_COUNT,
     line::{InputEvent, ReadError, Termios},
 };
+use crate::{arch, sync::SpinLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TtyDevice {
@@ -164,8 +164,15 @@ pub fn set_termios(device: TtyDevice, termios: Termios) -> Result<(), ReadError>
     }
 }
 
+/// Take in what the serial port received. Called by its interrupt handler and by
+/// readers, in case the interrupt does not work.
 pub fn poll_serial() {
-    for _ in 0..64 {
+    /// Taking a byte from the port and feeding it to the line is one step.
+    /// Otherwise two CPUs, or a reader and the interrupt handler, could deliver
+    /// bytes in the wrong order.
+    static PORT: SpinLock<()> = SpinLock::new(());
+    loop {
+        let _port = PORT.lock();
         let Some(byte) = arch::serial_try_read() else {
             break;
         };

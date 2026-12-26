@@ -19,6 +19,8 @@ pub fn run_early() {
     crate::net::self_test::run();
     crate::time::self_test();
     run();
+    crate::hashmap::self_test();
+    crate::crc32c::self_test();
     crate::mm::page_cache::self_test();
     crate::block::zram::self_test();
     crate::hardware::acpi::power::self_test();
@@ -64,6 +66,7 @@ pub fn spawn_late() {
                 return;
             }
             crate::sched::sched_test::run();
+            crate::mm::self_test::run_late();
             crate::user::run_self_test().expect("user self-test failed");
             #[cfg(target_arch = "x86_64")]
             crate::user::fork_wait_self_test().expect("fork/wait4 self-test failed");
@@ -127,12 +130,13 @@ pub fn spawn_late() {
 pub fn run() {
     use crate::{mm, printk, tty};
 
-    let before = mm::pmm::stats().free;
+    mm::self_test::run_early();
+    let before = mm::settled_free_frames();
     let frame = mm::pmm::alloc(2).expect("PMM allocation failed");
     // SAFETY: these pages were just allocated and are writable through HHDM.
     unsafe { core::ptr::write_bytes(mm::pmm::phys_to_virt(frame) as *mut u8, 0xa5, 8192) }
     mm::pmm::free(frame, 2).expect("PMM free failed");
-    assert_eq!(mm::pmm::stats().free, before);
+    assert_eq!(mm::settled_free_frames(), before);
 
     // CoW prerequisite: alloc starts at one reference, retain/release balance,
     // and a shared frame cannot be freed as if it were exclusive.
@@ -143,10 +147,10 @@ pub fn run() {
     mm::pmm::release(shared, 2).expect("PMM release failed");
     assert_eq!(mm::pmm::refcount(shared).expect("refcount"), 1);
     mm::pmm::free(shared, 2).expect("PMM free after release failed");
-    assert_eq!(mm::pmm::stats().free, before);
+    assert_eq!(mm::settled_free_frames(), before);
     let dropped = mm::pmm::alloc(1).expect("release allocation failed");
     mm::pmm::release(dropped, 1).expect("PMM release to zero failed");
-    assert_eq!(mm::pmm::stats().free, before);
+    assert_eq!(mm::settled_free_frames(), before);
     assert!(mm::pmm::refcount(dropped).is_err());
 
     let region = mm::vmm::reserve(1).expect("VMM reservation failed");
@@ -375,6 +379,12 @@ fn test_timer_interrupt() {
         received,
         "timer did not reach the architecture interrupt handler"
     );
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(
+        arch::fpu::is_enabled(),
+        crate::fpu::config().is_some_and(|c| c.format != crate::fpu::Format::Unavailable)
+    );
+    #[cfg(not(target_arch = "x86_64"))]
     assert!(!arch::fpu::is_enabled());
     verbose_log(format_args!("hardware timer IRQ self-test passed"));
 }

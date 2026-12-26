@@ -447,7 +447,7 @@ fn create_utimer(resolution: u64) -> Result<(u32, i32), VfsError> {
         alloc::string::String::from("anon_inode:[alsatimer]"),
         abi::O_RDWR | abi::O_NONBLOCK,
     ));
-    let fd = crate::vfs::current_fd_table().lock().alloc_fd(
+    let fd = crate::vfs::fd::install(
         0,
         crate::vfs::FdEntry {
             file,
@@ -787,7 +787,7 @@ fn utimer_self_test() -> bool {
     timer.trigger();
     let queued = client.queue.lock().len();
     client.params.lock().running = false;
-    let _ = crate::vfs::current_fd_table().lock().close(fd as usize);
+    let _ = crate::vfs::fd::close(fd as usize);
     queued >= 1
 }
 

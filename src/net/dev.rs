@@ -138,6 +138,10 @@ pub enum TxResult {
 
 /// `struct net_device_ops`. Only `start_xmit` is mandatory.
 pub trait NetDeviceOps: Send + Sync {
+    fn driver_name(&self) -> Option<String> {
+        None
+    }
+
     /// Bring the hardware up. Task context, `RTNL` held.
     fn open(&self, _dev: &NetDevice) -> Result<(), VfsError> {
         Ok(())
@@ -221,6 +225,7 @@ impl NetDeviceConfig {
 }
 
 pub struct NetDevice {
+    pub(crate) ipv4_conf: super::ipv4::Conf,
     ifindex: AtomicU32,
     name: SpinLock<String>,
     pub dev_type: u16,
@@ -261,6 +266,7 @@ impl NetDevice {
             return Err(VfsError::InvalidArgument);
         }
         Ok(Arc::new_cyclic(|me| Self {
+            ipv4_conf: super::ipv4::new_conf(),
             ifindex: AtomicU32::new(0),
             name: SpinLock::new(config.name),
             dev_type: config.dev_type,
@@ -291,6 +297,10 @@ impl NetDevice {
 
     pub fn ifindex(&self) -> u32 {
         self.ifindex.load(Ordering::Acquire)
+    }
+
+    pub fn driver_name(&self) -> Option<String> {
+        self.ops.driver_name()
     }
 
     pub fn name(&self) -> String {
@@ -1119,6 +1129,9 @@ fn net_rx_action() -> bool {
     if budget == 0 {
         // More may remain; stay runnable.
         PENDING.store(true, Ordering::Release);
+    }
+    if did {
+        crate::irq::account_softirq(crate::irq::NET_RX_SOFTIRQ);
     }
     did
 }

@@ -85,6 +85,47 @@ pub struct RecoveryReport {
     pub revoked: u32,
 }
 
+/// Collects consecutive log blocks into large writes.
+struct LogWriter<'a> {
+    journal: &'a Journal,
+    /// Filesystem block that the buffer starts at.
+    start: u64,
+    buffer: Vec<u8>,
+}
+
+impl<'a> LogWriter<'a> {
+    const MAX_BYTES: usize = 1024 * 1024;
+
+    fn new(journal: &'a Journal) -> Self {
+        Self {
+            journal,
+            start: 0,
+            buffer: Vec::new(),
+        }
+    }
+
+    fn put(&mut self, position: u32, contents: &[u8]) -> Result<(), VfsError> {
+        let block = self.journal.fs_block(position)?;
+        let next = self.start + (self.buffer.len() / self.journal.block_size) as u64;
+        if block != next || self.buffer.len() >= Self::MAX_BYTES {
+            self.flush()?;
+        }
+        if self.buffer.is_empty() {
+            self.start = block;
+        }
+        self.buffer.extend_from_slice(contents);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), VfsError> {
+        if !self.buffer.is_empty() {
+            self.journal.write_fs(self.start, &self.buffer)?;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+}
+
 impl Journal {
     fn fs_block(&self, logical: u32) -> Result<u64, VfsError> {
         for &(start, physical, length) in &self.map {
@@ -111,10 +152,11 @@ impl Journal {
             })
     }
 
+    /// Write whole blocks from `block` on.
     fn write_fs(&self, block: u64, buffer: &[u8]) -> Result<(), VfsError> {
         let sectors = self.block_size / SECTOR_SIZE;
         self.device
-            .write_blocks(block * sectors as u64, sectors, buffer)
+            .write_blocks(block * sectors as u64, buffer.len() / SECTOR_SIZE, buffer)
             .map_err(|error| {
                 crate::kwarn!("ext4: journal write of block {} failed: {:?}", block, error);
                 VfsError::IoError
@@ -511,6 +553,7 @@ impl Journal {
         let has_csum = self.has_csum();
         let tail = if has_csum { 4 } else { 0 };
         let high_bits = self.incompat & INCOMPAT_64BIT != 0;
+        let mut log = LogWriter::new(self);
 
         for chunk in revokes.chunks((self.block_size - 16 - tail) / 8) {
             let mut raw = vec![0u8; self.block_size];
@@ -535,7 +578,7 @@ impl Journal {
                 let crc = crc32c(self.csum_seed, &raw);
                 put_be32(&mut raw, field, crc);
             }
-            self.write_log(position, &raw)?;
+            log.put(position, &raw)?;
             position = self.next(position);
         }
 
@@ -545,8 +588,6 @@ impl Journal {
             put_be32(&mut descriptor, 0, MAGIC);
             put_be32(&mut descriptor, 4, BT_DESCRIPTOR);
             put_be32(&mut descriptor, 8, sequence);
-            let descriptor_position = position;
-            position = self.next(position);
             let mut offset = 12;
             for (index, (target, contents)) in chunk.iter().enumerate() {
                 let escaped = be32(contents, 0) == MAGIC;
@@ -581,15 +622,6 @@ impl Journal {
                     }
                 }
                 offset += tag_bytes;
-
-                if escaped {
-                    let mut copy = contents.to_vec();
-                    copy[..4].fill(0);
-                    self.write_log(position, &copy)?;
-                } else {
-                    self.write_log(position, contents)?;
-                }
-                position = self.next(position);
             }
             if has_csum {
                 let field = self.block_size - 4;
@@ -597,8 +629,20 @@ impl Journal {
                 let crc = crc32c(self.csum_seed, &descriptor);
                 put_be32(&mut descriptor, field, crc);
             }
-            self.write_log(descriptor_position, &descriptor)?;
+            log.put(position, &descriptor)?;
+            position = self.next(position);
+            for (_, contents) in chunk {
+                if be32(contents, 0) == MAGIC {
+                    let mut copy = contents.to_vec();
+                    copy[..4].fill(0);
+                    log.put(position, &copy)?;
+                } else {
+                    log.put(position, contents)?;
+                }
+                position = self.next(position);
+            }
         }
+        log.flush()?;
 
         if first_commit {
             // Recovery must find this transaction before its commit block lands.

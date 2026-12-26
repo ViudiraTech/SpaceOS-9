@@ -433,7 +433,7 @@ impl UnixSocket {
     /// Must be called without this socket's state lock held.
     fn notify(&self) {
         self.events.fetch_add(1, Ordering::AcqRel);
-        self.wait.wake_all();
+        self.wait.wake_all_sync();
         crate::ipc::wake_object(self as *const Self);
     }
 
@@ -1079,20 +1079,17 @@ impl UnixSocket {
         {
             return false;
         }
-        match state.kind {
-            SocketKind::Dgram | SocketKind::Seqpacket => true,
-            SocketKind::Stream => {
-                let Some(peer) = state.peer.as_ref().and_then(Weak::upgrade) else {
-                    return false;
-                };
-                let Some(peer_state) = peer.state.try_lock() else {
-                    return true;
-                };
-                !peer_state.read_shutdown
-                    && !peer_state.peer_gone
-                    && peer_state.stream.data.len() < STREAM_CAPACITY
-            }
+        if state.kind != SocketKind::Stream {
+            return true;
         }
+        let peer = state.peer.as_ref().and_then(Weak::upgrade);
+        // If the peer is closed meanwhile, this is its last reference, and
+        // dropping it locks our state.
+        drop(state);
+        peer.is_some_and(|peer| {
+            let state = peer.state.lock();
+            !state.read_shutdown && !state.peer_gone && state.stream.data.len() < STREAM_CAPACITY
+        })
     }
 
     fn readable_bytes(&self) -> usize {

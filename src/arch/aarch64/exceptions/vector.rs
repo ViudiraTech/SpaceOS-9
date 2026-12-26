@@ -33,11 +33,18 @@ extern "C" fn spacekernel_aarch64_irq(frame: *mut TrapFrame) {
     crate::arch::gic::handle_irq();
     crate::sched::irq_exit();
     if user {
-        crate::signal::deliver_on_interrupt(frame);
-        // SAFETY: returning to EL0; the task's FPU state is already restored on switch.
-        unsafe {
-            let _ = crate::fpu::enable_user();
-        }
+        return_to_user(frame);
+    }
+}
+
+/// Return to EL0: run pending work, then hand the CPU back.
+fn return_to_user(frame: &mut TrapFrame) {
+    arch::disable_interrupts();
+    crate::signal::exit_to_user(frame);
+    // SAFETY: this CPU owns the task, whose FPU state was restored on switch,
+    // and interrupts are masked until ERET.
+    unsafe {
+        let _ = crate::fpu::enable_user();
     }
 }
 
@@ -60,59 +67,48 @@ extern "C" fn spacekernel_aarch64_el0_exception(frame: *mut TrapFrame) {
         );
     }
     crate::fpu::disable_current();
+    // Resolving a fault and writing a signal frame may both sleep.
+    arch::enable_interrupts();
     let ec = (esr >> 26) & 0x3f;
     let dfsc = esr & 0x3f;
 
     // EL0 Instruction Abort (0x20) or Data Abort (0x24).
-    if ec == 0x20 || ec == 0x24 {
-        let is_alignment = dfsc == 0x21;
-        let is_ext_abort = matches!(dfsc, 0x10 | 0x11 | 0x14..=0x17);
-        if is_alignment || is_ext_abort {
-            arch::enable_interrupts();
-            let sig = crate::signal::SIGBUS;
-            arch::disable_interrupts();
-            crate::signal::deliver_sync_fault(frame, sig, far);
-            // SAFETY: returning to EL0 signal handler with IRQs masked.
-            unsafe {
-                let _ = crate::fpu::enable_user();
+    let (sig, code, addr) = if ec == 0x20 || ec == 0x24 {
+        if dfsc == 0x21 {
+            (crate::signal::SIGBUS, 1, far) // BUS_ADRALN
+        } else if matches!(dfsc, 0x10 | 0x11 | 0x14..=0x17) {
+            (crate::signal::SIGBUS, 3, far) // BUS_OBJERR
+        } else {
+            let write = ec == 0x24 && ((esr >> 6) & 1) != 0;
+            let exec = ec == 0x20;
+            let handled = crate::sched::current()
+                .and_then(|task| task.address_space())
+                .is_some_and(|space| {
+                    crate::user::uaccess::resolve_fault(&space, far, write, exec).unwrap_or(false)
+                });
+            if handled {
+                return_to_user(frame);
+                return;
             }
-            return;
+            (crate::signal::SIGSEGV, crate::signal::segv_code(far), far)
         }
-        let write = ec == 0x24 && ((esr >> 6) & 1) != 0;
-        let exec = ec == 0x20;
-        arch::enable_interrupts();
-        let handled = crate::sched::current()
-            .and_then(|task| task.address_space())
-            .is_some_and(|space| {
-                crate::user::uaccess::resolve_fault(&space, far, write, exec).unwrap_or(false)
-            });
-        arch::disable_interrupts();
-        if handled {
-            // SAFETY: page resolved; returning to EL0 with IRQs masked.
-            unsafe {
-                let _ = crate::fpu::enable_user();
-            }
-            return;
+    } else {
+        match ec {
+            0x22 => (crate::signal::SIGBUS, 1, far),      // PC alignment
+            0x26 => (crate::signal::SIGBUS, 1, frame.sp), // SP alignment
+            0x2c => (crate::signal::SIGFPE, 1, frame.elr), // Trapped FP exception
+            0x32 => (crate::signal::SIGTRAP, 2, frame.elr), // Software step
+            0x3c => (crate::signal::SIGTRAP, 1, frame.elr), // BRK
+            _ => (crate::signal::SIGILL, 1, frame.elr),   // Undefined instruction
         }
-        crate::signal::deliver_sync_fault(frame, crate::signal::SIGSEGV, far);
-        // SAFETY: returning to EL0 signal handler with IRQs masked.
-        unsafe {
-            let _ = crate::fpu::enable_user();
-        }
-        return;
-    }
-
-    let (sig, addr) = match ec {
-        0x22 | 0x26 => (crate::signal::SIGBUS, far), // PC / SP alignment fault
-        0x2c => (crate::signal::SIGFPE, frame.elr),  // Trapped FP exception
-        0x32 | 0x3c => (crate::signal::SIGTRAP, frame.elr), // Software step / BRK
-        _ => (crate::signal::SIGILL, frame.elr),     // Unknown / illegal instruction
     };
-    crate::signal::deliver_sync_fault(frame, sig, addr);
-    // SAFETY: returning to EL0 signal handler with IRQs masked.
-    unsafe {
-        let _ = crate::fpu::enable_user();
-    }
+    let fault = crate::signal::Fault {
+        number: sig,
+        si_code: code,
+        address: addr,
+    };
+    crate::signal::deliver_sync_fault(frame, fault, "EL0 exception");
+    return_to_user(frame);
 }
 
 unsafe extern "C" {

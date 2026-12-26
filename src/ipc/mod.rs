@@ -154,7 +154,7 @@ pub fn eventfd2(initval: u32, flags: u32) -> i64 {
         String::from("anon_inode:[eventfd]"),
         abi::O_RDWR | if nonblock { O_NONBLOCK } else { 0 },
     ));
-    let fd = match vfs::current_fd_table().lock().alloc_fd(
+    let fd = match vfs::fd::install(
         0,
         FdEntry {
             file,
@@ -210,7 +210,7 @@ fn socket_inode(fd: u64) -> Result<Arc<unix::UnixSocket>, VfsError> {
         return Err(VfsError::BadFileDescriptor);
     }
     let inode = vfs::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)
         .ok_or(VfsError::BadFileDescriptor)?
         .file
@@ -260,10 +260,7 @@ fn write_sockaddr(
 }
 
 fn alloc_file(file: Arc<OpenFile>, cloexec: bool) -> Result<i32, VfsError> {
-    vfs::current_fd_table()
-        .lock()
-        .alloc_fd(0, FdEntry { file, cloexec })
-        .map(|fd| fd as i32)
+    vfs::fd::install(0, FdEntry { file, cloexec }).map(|fd| fd as i32)
 }
 
 fn socket_file(
@@ -309,39 +306,33 @@ pub fn socketpair(domain: u64, kind: u64, protocol: u64, address: u64) -> i64 {
     let flags = abi::O_RDWR | if nonblock { O_NONBLOCK } else { 0 };
     let left = unix::open_file(left, flags);
     let right = unix::open_file(right, flags);
-    let table_arc = vfs::current_fd_table();
-    let (left_fd, right_fd) = {
-        let mut table = table_arc.lock();
-        let left_fd = match table.alloc_fd(
-            0,
-            FdEntry {
-                file: left,
-                cloexec,
-            },
-        ) {
-            Ok(fd) => fd,
-            Err(error) => return error.to_errno(),
-        };
-        let right_fd = match table.alloc_fd(
-            0,
-            FdEntry {
-                file: right,
-                cloexec,
-            },
-        ) {
-            Ok(fd) => fd,
-            Err(error) => {
-                let _ = table.close(left_fd);
-                return error.to_errno();
-            }
-        };
-        (left_fd, right_fd)
+    let left_fd = match vfs::fd::install(
+        0,
+        FdEntry {
+            file: left,
+            cloexec,
+        },
+    ) {
+        Ok(fd) => fd,
+        Err(error) => return error.to_errno(),
+    };
+    let right_fd = match vfs::fd::install(
+        0,
+        FdEntry {
+            file: right,
+            cloexec,
+        },
+    ) {
+        Ok(fd) => fd,
+        Err(error) => {
+            let _ = vfs::fd::close(left_fd);
+            return error.to_errno();
+        }
     };
     let pair = [left_fd as i32, right_fd as i32];
     if let Err(error) = uaccess::write_value(address, &pair) {
-        let mut table = table_arc.lock();
-        let _ = table.close(left_fd);
-        let _ = table.close(right_fd);
+        let _ = vfs::fd::close(left_fd);
+        let _ = vfs::fd::close(right_fd);
         return error.to_errno();
     }
     0
@@ -467,16 +458,16 @@ pub fn accept4(fd: u64, address: u64, length: u64, flags: u64) -> i64 {
             let room = match uaccess::read_value::<u32>(length) {
                 Ok(room) => room as usize,
                 Err(error) => {
-                    let _ = vfs::current_fd_table().lock().close(accepted as usize);
+                    let _ = vfs::fd::close(accepted as usize);
                     return error.to_errno();
                 }
             };
             if let Err(error) = uaccess::write(address, &peer[..room.min(peer.len())]) {
-                let _ = vfs::current_fd_table().lock().close(accepted as usize);
+                let _ = vfs::fd::close(accepted as usize);
                 return error.to_errno();
             }
             if let Err(error) = uaccess::write_value(length, &(peer.len() as u32)) {
-                let _ = vfs::current_fd_table().lock().close(accepted as usize);
+                let _ = vfs::fd::close(accepted as usize);
                 return error.to_errno();
             }
         }
@@ -496,7 +487,7 @@ pub fn accept4(fd: u64, address: u64, length: u64, flags: u64) -> i64 {
         Err(error) => return error.to_errno(),
     };
     if let Err(error) = write_sockaddr(address, length, &peer_address) {
-        let _ = vfs::current_fd_table().lock().close(accepted as usize);
+        let _ = vfs::fd::close(accepted as usize);
         return error.to_errno();
     }
     accepted as i64
@@ -611,7 +602,7 @@ fn parse_control(control: &[u8]) -> Result<SendControl, VfsError> {
                         return Err(VfsError::InvalidArgument);
                     }
                     let table = vfs::current_fd_table();
-                    let table = table.lock();
+                    let table = table.read();
                     for index in 0..count {
                         let fd = u32_at(control, offset + CMSG_HEADER + index * 4)? as i32;
                         if fd < 0 {
@@ -1067,10 +1058,8 @@ fn install_rights(
     let take = received.descriptors.len().min(max_fds);
     let mut installed = Vec::new();
     if take != 0 {
-        let table = vfs::current_fd_table();
-        let mut table = table.lock();
         for descriptor in received.descriptors.drain(..take) {
-            match table.alloc_fd(
+            match vfs::fd::install(
                 0,
                 FdEntry {
                     file: descriptor,
@@ -1086,7 +1075,6 @@ fn install_rights(
                 }
             }
         }
-        drop(table);
     }
     // Descriptors that did not fit are closed when the vector drops.
     if !received.descriptors.is_empty() {
@@ -1120,7 +1108,7 @@ pub fn recvmmsg(fd: u64, vector: u64, count: u32, mut flags: u64, timeout: u64) 
     } else {
         None
     };
-    let Some(entry) = vfs::current_fd_table().lock().get(fd as usize) else {
+    let Some(entry) = vfs::current_fd_table().read().get(fd as usize) else {
         return -abi::EBADF;
     };
     if entry.file.flags() & abi::O_PATH != 0 {
@@ -1793,7 +1781,7 @@ pub fn inotify_add_watch(fd: u64, path: u64, mask: u32) -> i64 {
         Err(error) => return error.to_errno(),
     };
     let result = uaccess::string(path, 4096).and_then(|text| {
-        let full = vfs::resolve_at_path(&vfs::current_fd_table().lock(), abi::AT_FDCWD, &text)?;
+        let full = vfs::resolve_at_path(abi::AT_FDCWD, &text)?;
         instance.add_watch(&full, mask)
     });
     match result {

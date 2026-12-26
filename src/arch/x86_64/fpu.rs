@@ -20,6 +20,9 @@ use core::arch::asm;
 const TS: u64 = 1 << 3;
 const OSXSAVE: u64 = 1 << 18;
 
+static XSAVEOPT_ENABLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 #[inline(never)]
 pub fn init(cpu: &CpuInfo) -> Result<Config, Error> {
     if ![Feature::Fpu, Feature::Fxsave, Feature::Sse, Feature::Sse2]
@@ -93,6 +96,10 @@ pub fn init(cpu: &CpuInfo) -> Result<Config, Error> {
         config.format = Format::Xsave;
         config.size = size;
         config.xcr0 = mask;
+        XSAVEOPT_ENABLED.store(
+            cpu.features.contains(Feature::Xsaveopt),
+            core::sync::atomic::Ordering::Release,
+        );
     }
     #[repr(align(64))]
     struct Probe([u8; 512]);
@@ -105,7 +112,8 @@ pub fn init(cpu: &CpuInfo) -> Result<Config, Error> {
     if config.mxcsr_mask == 0 {
         config.mxcsr_mask = 0xffbf;
     }
-    disable();
+    // Eager FPU (Linux 6.x): keep CR0.TS=0 permanently on x86_64 soft-float
+    // kernel builds so syscall/IRQ/PF entry/exit avoid serializing CR0 writes.
     Ok(config)
 }
 
@@ -166,6 +174,24 @@ pub unsafe fn restore_gate(gate: u64) {
     } else {
         unsafe {
             let _ = enable();
+        }
+    }
+}
+
+// Kept out of line, like every function here that touches FP state, so that
+// tools/check_no_simd.py can tell them from compiler-generated FP code.
+#[inline(never)]
+pub unsafe fn save_opt(config: Config, pointer: *mut u8) {
+    // SAFETY: caller owns live registers and this task's dedicated save area.
+    unsafe {
+        if config.format == Format::Xsave {
+            if XSAVEOPT_ENABLED.load(core::sync::atomic::Ordering::Relaxed) {
+                asm!("xsaveopt64 [{}]", in(reg) pointer, in("eax") config.xcr0 as u32, in("edx") (config.xcr0 >> 32) as u32, options(nostack));
+            } else {
+                asm!("xsave64 [{}]", in(reg) pointer, in("eax") config.xcr0 as u32, in("edx") (config.xcr0 >> 32) as u32, options(nostack));
+            }
+        } else {
+            asm!("fxsave64 [{}]", in(reg) pointer, options(nostack));
         }
     }
 }

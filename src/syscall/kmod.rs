@@ -37,7 +37,7 @@ fn read_image(fd: i32) -> Result<Vec<u8>, i64> {
     }
     let entry = {
         let table = vfs::current_fd_table();
-        let guard = table.lock();
+        let guard = table.read();
         guard.get(fd as usize)
     }
     .ok_or(-abi::EBADF)?;

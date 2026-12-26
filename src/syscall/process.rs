@@ -155,19 +155,28 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     if new_creds != task.credentials() {
         task.set_credentials(new_creds);
     }
+    // Also promotes ambient capabilities, including for services which dropped
+    // uid before exec with KEEP_CAPS.
     if new_caps != task.caps() {
         task.set_caps(new_caps);
     }
-    if secure {
-        task.lock().dumpable = false;
-    }
+    task.set_dumpable(
+        if secure || new_creds.euid != new_creds.uid || new_creds.egid != new_creds.gid {
+            vfs::procfs::SUID_DUMPABLE.get()
+        } else {
+            1
+        },
+    );
     if task.files_shared() {
-        let replacement = Arc::new(SpinLock::new(task.files().lock().clone()));
+        let replacement = Arc::new(crate::sync::RwLock::new(task.files().read().clone()));
         let mut locked = task.lock();
-        locked.fd_table = replacement;
+        let shared = core::mem::replace(&mut locked.fd_table, replacement);
         locked.files_shared = false;
+        drop(locked);
+        drop(shared);
     }
-    task.files().lock().close_on_exec();
+    let closed = task.files().write().close_on_exec();
+    drop(closed);
     arch::disable_interrupts();
     {
         let mut t = task.lock();
@@ -199,6 +208,7 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
         // gate and the return to user mode.
         arch::disable_interrupts();
         let _ = crate::fpu::enable_user();
+        arch::set_in_kernel(0);
         arch::enter_user_mode(pc, sp)
     }
 }
@@ -215,37 +225,37 @@ pub fn poll(pointer: u64, count: u64, timeout_ms: i64) -> i64 {
         } else {
             crate::time::uptime_micros().saturating_add((timeout_ms as u64).saturating_mul(1000))
         };
+        // Like Linux, hold the files while waiting for them.
+        let files: Vec<Option<Arc<vfs::OpenFile>>> = {
+            let table = vfs::current_fd_table();
+            let table = table.read();
+            bytes
+                .chunks_exact(8)
+                .map(|item| {
+                    let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
+                    let entry = usize::try_from(fd).ok().and_then(|fd| table.get(fd));
+                    entry.map(|entry| entry.file)
+                })
+                .collect()
+        };
         let mut wait = crate::ipc::pollwait::PollWait::new();
         loop {
-            if wait.registered() {
-                let mut sources = crate::ipc::pollwait::PollSources::new();
+            wait.arm_with(|sources| {
                 if deadline != u64::MAX {
                     sources.expire_at(deadline);
                 }
-                let table = vfs::current_fd_table();
-                let table = table.lock();
-                for item in bytes.chunks_exact(8) {
-                    let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
-                    if fd >= 0
-                        && let Some(entry) = table.get(fd as usize)
-                    {
-                        entry.file.inode.poll_sources(&mut sources);
-                    }
+                for file in files.iter().flatten() {
+                    file.inode.poll_sources(sources);
                 }
-                drop(table);
-                wait.arm(&sources);
-            }
+            });
             let mut ready = 0;
-            for item in bytes.chunks_exact_mut(8) {
+            for (item, file) in bytes.chunks_exact_mut(8).zip(&files) {
                 let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
                 let requested = u16::from_le_bytes(item[4..6].try_into().unwrap()) as u32;
-                let available = if fd < 0 {
-                    0
-                } else {
-                    match vfs::current_fd_table().lock().get(fd as usize) {
-                        Some(e) => e.file.inode.poll(),
-                        None => 0x20,
-                    }
+                let available = match file {
+                    Some(file) => file.inode.poll(),
+                    None if fd < 0 => 0,
+                    None => 0x20,
                 };
                 let events = available & (requested | 8 | 16 | 0x20);
                 item[6..8].copy_from_slice(&(events as u16).to_le_bytes());
@@ -334,22 +344,19 @@ pub fn getrandom(pointer: u64, count: usize, flags: u32) -> i64 {
 }
 
 /// Return the parent task id of the current process.
+#[inline]
 pub fn getppid() -> i64 {
-    crate::sched::current()
-        .map(|task| task.stats().ppid as i64)
-        .unwrap_or(0)
+    crate::sched::with_current(|task| task.ppid() as i64).unwrap_or(0)
 }
 
+#[inline]
 pub fn getpid() -> i64 {
-    crate::sched::current()
-        .map(|task| task.stats().tgid as i64)
-        .unwrap_or(0)
+    crate::sched::with_current(|task| task.tgid() as i64).unwrap_or(0)
 }
 
+#[inline]
 pub fn gettid() -> i64 {
-    crate::sched::current()
-        .map(|task| task.stats().ltid as i64)
-        .unwrap_or(0)
+    crate::sched::with_current(|task| task.ltid() as i64).unwrap_or(0)
 }
 
 const WNOHANG: u32 = 1;
@@ -592,7 +599,7 @@ pub fn unshare(flags: u64) -> i64 {
     if flags & CLONE_FILES != 0 {
         // File descriptor table sharing is not represented as a flag on the
         // task; a private copy is the safe unshare behaviour.
-        let table = Arc::new(SpinLock::new(task.files().lock().clone()));
+        let table = Arc::new(crate::sync::RwLock::new(task.files().read().clone()));
         task.set_fd_table(table);
     }
     0
@@ -664,7 +671,7 @@ fn clone_inner(
     let files = if files_shared {
         parent.files()
     } else {
-        Arc::new(SpinLock::new(parent.files().lock().clone()))
+        Arc::new(crate::sync::RwLock::new(parent.files().read().clone()))
     };
     let fs = if flags & CLONE_FS != 0 {
         parent.fs()
@@ -748,6 +755,7 @@ fn clone_inner(
         }
     };
     let spec = crate::sched::UserTaskSpec {
+        fpu: parent.fork_fpu(),
         vfork_done: vfork_done.clone(),
         tgid,
         ltid,
@@ -760,6 +768,7 @@ fn clone_inner(
         groups: parent.groups(),
         comm: parent.comm(),
         no_new_privs: parent.no_new_privs(),
+        dumpable: parent.dumpable(),
         caps: parent.caps(),
         ns_proxy: child_ns_proxy,
         cgroup: child_cg.clone(),
@@ -809,7 +818,7 @@ fn clone_inner(
                     alloc::string::String::from("anon_inode:[pidfd]"),
                     abi::O_RDWR,
                 ));
-                let fd = parent.files().lock().alloc_fd(
+                let fd = crate::vfs::fd::install(
                     0,
                     crate::vfs::fd::FdEntry {
                         file,
@@ -819,7 +828,7 @@ fn clone_inner(
                 match fd {
                     Ok(fd) => {
                         if let Err(error) = uaccess::write_value(pidfd_ptr, &(fd as i32)) {
-                            let _ = parent.files().lock().close(fd);
+                            let _ = crate::vfs::fd::close(fd);
                             return error.to_errno();
                         }
                     }
@@ -957,7 +966,7 @@ fn pidfd_from_fd(fd: i32) -> Result<Arc<crate::vfs::fd::PidFdInode>, i64> {
         return Err(-abi::EBADF);
     }
     let entry = crate::vfs::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)
         .ok_or(-abi::EBADF)?;
     let any: Arc<dyn core::any::Any + Send + Sync> = entry.file.inode.clone();
@@ -978,8 +987,7 @@ pub fn pidfd_open(pid: i64, flags: u32) -> i64 {
         alloc::string::String::from("anon_inode:[pidfd]"),
         abi::O_RDWR | (flags & PIDFD_NONBLOCK),
     ));
-    let tbl = crate::vfs::current_fd_table();
-    let res = tbl.lock().alloc_fd(
+    let res = crate::vfs::fd::install(
         0,
         crate::vfs::fd::FdEntry {
             file,
@@ -1022,7 +1030,7 @@ pub fn pidfd_getfd(pidfd: i32, fd: i32, flags: u32) -> i64 {
         let c = &task.creds;
         if group != task.tgid
             && !caps.has(crate::sched::cap::CAP_SYS_PTRACE)
-            && (!task.dumpable
+            && (task.dumpable != 1
                 || [c.uid, c.euid, c.suid] != [caller.uid; 3]
                 || [c.gid, c.egid, c.sgid] != [caller.gid; 3]
                 || task.caps.permitted & !caps.permitted != 0)
@@ -1031,14 +1039,11 @@ pub fn pidfd_getfd(pidfd: i32, fd: i32, flags: u32) -> i64 {
         }
         task.fd_table.clone()
     };
-    let Some(mut entry) = files.lock().get(fd as usize) else {
+    let Some(mut entry) = files.read().get(fd as usize) else {
         return -abi::EBADF;
     };
     entry.cloexec = true;
-    crate::vfs::current_fd_table()
-        .lock()
-        .alloc_fd(0, entry)
-        .map_or_else(|e| e.to_errno(), |n| n as i64)
+    crate::vfs::fd::install(0, entry).map_or_else(|e| e.to_errno(), |n| n as i64)
 }
 
 pub fn pidfd_send_signal(pidfd: i32, sig: i32, _info: u64, flags: u32) -> i64 {
@@ -1304,7 +1309,7 @@ pub fn clone3(args: u64, size: u64) -> i64 {
         if fd < 0 {
             return -abi::EBADF;
         }
-        let entry = match crate::vfs::current_fd_table().lock().get(fd as usize) {
+        let entry = match crate::vfs::current_fd_table().read().get(fd as usize) {
             Some(e) => e,
             None => return -abi::EBADF,
         };

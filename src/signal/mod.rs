@@ -18,6 +18,7 @@
 //! entered by rewriting that frame, and `rt_sigreturn` restores it.
 
 use crate::{
+    arch::TrapFrame,
     sched,
     sync::SpinLock,
     user::uaccess,
@@ -135,10 +136,10 @@ impl Signal {
         }
     }
 
-    pub fn fault(number: u32, addr: u64) -> Self {
+    pub fn fault(number: u32, code: i32, addr: u64) -> Self {
         Self {
             number,
-            code: 1, // SEGV_MAPERR / BUS_ADRALN / ILL_ILLOPC / FPE_INTDIV / TRAP_BRKPT
+            code,
             timer_seq: 0,
             pid: 0,
             uid: 0,
@@ -159,6 +160,25 @@ impl Signal {
             value,
         }
     }
+}
+
+/// A synchronous hardware fault raised by the current thread.
+#[derive(Clone, Copy, Debug)]
+pub struct Fault {
+    pub number: u32,
+    pub si_code: i32,
+    pub address: u64,
+    /// CR2, trap number and error code for `sigcontext`.
+    #[cfg(target_arch = "x86_64")]
+    pub trap: [u64; 3],
+}
+
+/// `si_code` of a page fault the address space refused: SEGV_ACCERR when the
+/// address is mapped with other permissions, else SEGV_MAPERR.
+pub fn segv_code(address: u64) -> i32 {
+    let mapped =
+        uaccess::current_space().is_ok_and(|space| space.lock().range_mapped(address & !4095, 1));
+    if mapped { 2 } else { 1 }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -336,7 +356,12 @@ pub struct ThreadSignals {
     pub on_altstack: bool,
     pub stopped: bool,
     pub stop_signal: u32,
+    /// Linux `saved_sigmask`: mask to return to after a wait that replaced it.
     pub sigsuspend_restore: Option<u64>,
+    /// CR2, trap number and error code of the last synchronous fault, which
+    /// Linux keeps in `thread_struct` and copies into every `sigcontext`.
+    #[cfg(target_arch = "x86_64")]
+    pub trap: [u64; 3],
 }
 
 impl ThreadSignals {
@@ -351,6 +376,8 @@ impl ThreadSignals {
             stopped: false,
             stop_signal: 0,
             sigsuspend_restore: None,
+            #[cfg(target_arch = "x86_64")]
+            trap: [0; 3],
         }
     }
 
@@ -424,11 +451,14 @@ pub fn send_to_thread(task: &sched::TaskRef, signal: Signal) {
     let thread = task.thread_signals();
     let mut state = thread.lock();
     enqueue(&mut state.pending, signal);
+    task.set_tif(sched::task::TIF_SIGPENDING);
     drop(state);
-    // Linux signal_wake_up: end an interruptible wait of the target now.
-    sched::wake_task(task);
+    // Linux signal_wake_up: end an interruptible wait of the target now, or
+    // make a CPU running it in user mode enter the kernel and see the flag.
+    if !sched::wake_task(task) {
+        sched::kick_task(task);
+    }
     task.signals().signal_queued();
-    sched::set_need_resched();
 }
 
 pub fn send_to_process(pid: u64, signal: Signal) -> bool {
@@ -507,6 +537,9 @@ pub fn send_to_process(pid: u64, signal: Signal) -> bool {
     let shared = members[0].signals();
     let mut queue = shared.shared_pending();
     enqueue(&mut queue, signal);
+    for member in &members {
+        member.set_tif(sched::task::TIF_SIGPENDING);
+    }
     drop(queue);
     shared.signal_queued();
     true
@@ -852,7 +885,6 @@ fn write_siginfo(bytes: &mut [u8], signal: &Signal) {
 #[cfg(target_arch = "x86_64")]
 mod x86_64 {
     use super::*;
-    use crate::arch::{InterruptFrame, SyscallFrame};
 
     pub const FRAME_PRETCODE: usize = 0;
     pub const FRAME_UCONTEXT: usize = 8;
@@ -923,7 +955,7 @@ mod x86_64 {
     }
 
     impl UserRegs {
-        pub fn from_syscall(frame: &SyscallFrame) -> Self {
+        pub fn from_trap(frame: &TrapFrame) -> Self {
             Self {
                 r15: frame.gpr.r15,
                 r14: frame.gpr.r14,
@@ -946,7 +978,7 @@ mod x86_64 {
             }
         }
 
-        pub fn to_syscall(self, frame: &mut SyscallFrame) {
+        pub fn to_trap(self, frame: &mut TrapFrame) {
             frame.gpr.r15 = self.r15;
             frame.gpr.r14 = self.r14;
             frame.gpr.r13 = self.r13;
@@ -965,50 +997,6 @@ mod x86_64 {
             frame.rsp = self.rsp;
             frame.rip = self.rip;
             frame.flags = self.flags;
-        }
-
-        pub fn from_interrupt(frame: &InterruptFrame) -> Self {
-            Self {
-                r15: frame.gpr.r15,
-                r14: frame.gpr.r14,
-                r13: frame.gpr.r13,
-                r12: frame.gpr.r12,
-                rbp: frame.gpr.rbp,
-                rbx: frame.gpr.rbx,
-                r11: frame.gpr.r11,
-                rcx: frame.gpr.rcx,
-                r9: frame.gpr.r9,
-                r8: frame.gpr.r8,
-                r10: frame.gpr.r10,
-                rdx: frame.gpr.rdx,
-                rsi: frame.gpr.rsi,
-                rdi: frame.gpr.rdi,
-                rax: frame.gpr.rax,
-                rsp: frame.rsp,
-                rip: frame.rip,
-                flags: frame.flags,
-            }
-        }
-
-        pub fn to_interrupt(self, frame: &mut InterruptFrame) {
-            frame.gpr.r15 = self.r15;
-            frame.gpr.r14 = self.r14;
-            frame.gpr.r13 = self.r13;
-            frame.gpr.r12 = self.r12;
-            frame.gpr.rbp = self.rbp;
-            frame.gpr.rbx = self.rbx;
-            frame.gpr.r11 = self.r11;
-            frame.gpr.rcx = self.rcx;
-            frame.gpr.r9 = self.r9;
-            frame.gpr.r8 = self.r8;
-            frame.gpr.r10 = self.r10;
-            frame.gpr.rdx = self.rdx;
-            frame.gpr.rsi = self.rsi;
-            frame.gpr.rdi = self.rdi;
-            frame.gpr.rax = self.rax;
-            frame.rip = self.rip;
-            frame.flags = self.flags;
-            frame.rsp = self.rsp;
         }
     }
 
@@ -1085,10 +1073,11 @@ mod x86_64 {
         frame[context + SC_GS..context + SC_GS + 2].copy_from_slice(&0u16.to_le_bytes());
         frame[context + SC_FS..context + SC_FS + 2].copy_from_slice(&0u16.to_le_bytes());
         frame[context + SC_SS..context + SC_SS + 2].copy_from_slice(&0x2bu16.to_le_bytes());
-        put_u64(&mut frame, context + SC_ERR, 0);
-        put_u64(&mut frame, context + SC_TRAPNO, 0);
+        let [cr2, trapno, error] = thread.lock().trap;
+        put_u64(&mut frame, context + SC_ERR, error);
+        put_u64(&mut frame, context + SC_TRAPNO, trapno);
         put_u64(&mut frame, context + SC_OLDMASK, blocked);
-        put_u64(&mut frame, context + SC_CR2, 0);
+        put_u64(&mut frame, context + SC_CR2, cr2);
         let fpstate_address = if fpu_len != 0 {
             frame[FRAME_FPSTATE..FRAME_FPSTATE + fpu_len].copy_from_slice(&fpu[..fpu_len]);
             frame_address + FRAME_FPSTATE as u64
@@ -1103,12 +1092,17 @@ mod x86_64 {
 
         regs.rip = action.handler;
         regs.rsp = frame_address;
-        regs.flags = (regs.flags & !0x400) | 0x200;
+        // Linux clears DF for the ABI, RF, and TF so a debugger does not step
+        // into the handler.
+        regs.flags &= !(1 << 10 | 1 << 16 | 1 << 8);
         regs.rdi = signal.number as u64;
         regs.rsi = frame_address + FRAME_SIGINFO as u64;
         regs.rdx = frame_address + FRAME_UCONTEXT as u64;
         regs.rax = 0;
 
+        // The handler starts with a clean FPU (Linux fpu__clear_user_states);
+        // an unmasked x87 exception would otherwise fire again inside it.
+        task.reset_fpu();
         let mut state = thread.lock();
         state.on_altstack = use_altstack;
         Ok(())
@@ -1140,7 +1134,11 @@ mod x86_64 {
         regs.rcx = get_u64(&frame, context + SC_RCX);
         regs.rsp = get_u64(&frame, context + SC_RSP);
         regs.rip = get_u64(&frame, context + SC_RIP);
-        regs.flags = get_u64(&frame, context + SC_EFLAGS) | 0x200;
+        // Linux FIX_EFLAGS: AC, RF, OF, DF, TF and the arithmetic flags. Taking
+        // the rest from user memory would hand out IOPL.
+        const FIX_EFLAGS: u64 = 0x50dd5;
+        regs.flags =
+            (regs.flags & !FIX_EFLAGS) | (get_u64(&frame, context + SC_EFLAGS) & FIX_EFLAGS);
         let fpstate = get_u64(&frame, context + SC_FPSTATE);
         if fpstate != 0 {
             let mut image = [0u8; 4096];
@@ -1150,19 +1148,14 @@ mod x86_64 {
             }
         }
         let thread = task.thread_signals();
-        let (stack_sp, stack_size, stack_flags) = {
+        {
             let mut state = thread.lock();
             state.blocked = old_blocked;
             state.on_altstack = state.altstack_flags & SS_DISABLE == 0
                 && state.altstack_sp != 0
                 && regs.rsp >= state.altstack_sp
                 && regs.rsp < state.altstack_sp.saturating_add(state.altstack_size);
-            if let Some(mask) = state.sigsuspend_restore.take() {
-                state.blocked = mask & !(SIGKILL_MASK | SIGSTOP_MASK);
-            }
-            (state.altstack_sp, state.altstack_size, state.altstack_flags)
-        };
-        let _ = (stack_sp, stack_size, stack_flags);
+        }
         Ok(())
     }
 }
@@ -1177,7 +1170,6 @@ pub use x86_64::{UserRegs, restore_frame, setup_frame};
 #[cfg(target_arch = "aarch64")]
 mod aarch64 {
     use super::*;
-    use crate::arch::TrapFrame;
 
     const FRAME_SIGINFO: usize = 0;
     const FRAME_UCONTEXT: usize = 128;
@@ -1386,9 +1378,6 @@ mod aarch64 {
             && state.altstack_sp != 0
             && regs.sp >= state.altstack_sp
             && regs.sp < state.altstack_sp.saturating_add(state.altstack_size);
-        if let Some(mask) = state.sigsuspend_restore.take() {
-            state.blocked = mask & !(SIGKILL_MASK | SIGSTOP_MASK);
-        }
         Ok(())
     }
 }
@@ -1403,7 +1392,6 @@ pub use aarch64::{UserRegs, restore_frame, setup_frame};
 #[cfg(target_arch = "riscv64")]
 mod riscv64 {
     use super::*;
-    use crate::arch::TrapFrame;
 
     const FRAME_SIGINFO: usize = 0;
     const FRAME_UCONTEXT: usize = 128;
@@ -1578,9 +1566,6 @@ mod riscv64 {
             && state.altstack_sp != 0
             && regs.frame.sp >= state.altstack_sp
             && regs.frame.sp < state.altstack_sp.saturating_add(state.altstack_size);
-        if let Some(mask) = state.sigsuspend_restore.take() {
-            state.blocked = mask & !(SIGKILL_MASK | SIGSTOP_MASK);
-        }
         Ok(())
     }
 }
@@ -1635,9 +1620,15 @@ fn terminate_group(task: &sched::TaskRef, signal: u32, core: bool) -> ! {
     }
     // Linux do_group_exit: the first fatal event names the group's status;
     // a thread reached by the resulting SIGKILL exits with that status too.
-    let status = task
-        .signals()
-        .start_group_exit(signal as i32 | if core { 0x80 } else { 0 });
+    let (status, first) = {
+        let signals = task.signals();
+        let mut exit = signals.group_exit.lock();
+        let first = exit.is_none();
+        (
+            *exit.get_or_insert(signal as i32 | if core { 0x80 } else { 0 }),
+            first,
+        )
+    };
     if stats.tgid != 0 {
         crate::tty::vt::release_owner(stats.tgid);
         for member in sched::tasks_in_group(stats.tgid) {
@@ -1645,6 +1636,10 @@ fn terminate_group(task: &sched::TaskRef, signal: u32, core: bool) -> ! {
                 send_to_thread(&member, Signal::kernel(SIGKILL));
             }
         }
+    }
+    if first && core && stats.user {
+        crate::arch::enable_interrupts();
+        crate::user::coredump::dump(task, signal);
     }
     crate::sched::exit(status)
 }
@@ -1705,9 +1700,16 @@ fn deliver(task: &sched::TaskRef, mut regs: UserRegs) -> Option<UserRegs> {
             },
             handler => {
                 let action = SigAction { handler, ..action };
-                let thread = task.thread_signals();
-                let blocked = thread.lock().blocked;
-                if setup_frame(task, &mut regs, signal, action, blocked).is_err() {
+                // Linux sigmask_to_save(): the frame carries the mask from
+                // before a sigsuspend-style wait, so returning restores it.
+                let saved = {
+                    let thread = task.thread_signals();
+                    let mut state = thread.lock();
+                    task.clear_tif(sched::task::TIF_SIGSUSPEND_RESTORE);
+                    let blocked = state.blocked;
+                    state.sigsuspend_restore.take().unwrap_or(blocked)
+                };
+                if setup_frame(task, &mut regs, signal, action, saved).is_err() {
                     terminate_group(task, SIGSEGV, true);
                 }
                 update_blocked(task, signal.number, action);
@@ -1721,109 +1723,157 @@ fn deliver(task: &sched::TaskRef, mut regs: UserRegs) -> Option<UserRegs> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-pub fn deliver_on_syscall_return(frame: &mut crate::arch::SyscallFrame) {
-    let Some(task) = sched::current() else {
-        return;
+fn maybe_clear_sigpending(task: &sched::TaskRef) {
+    let thread = task.thread_signals();
+    let state = thread.lock();
+    let shared = task.signals();
+    let shared_q = shared.shared_pending();
+    if state.pending.is_empty() && shared_q.is_empty() {
+        task.clear_tif(sched::task::TIF_SIGPENDING);
+    }
+}
+
+/// Whether a pending signal is not blocked, including ones whose delivery
+/// only discards them.
+fn unblocked_pending(task: &sched::TaskRef) -> bool {
+    let thread = task.thread_signals();
+    let blocked = {
+        let state = thread.lock();
+        if state.pending_mask() & !state.blocked != 0 {
+            return true;
+        }
+        state.blocked
     };
-    if let Some(regs) = deliver(&task, UserRegs::from_syscall(frame)) {
-        regs.to_syscall(frame);
-    } else {
-        // A temporary wait mask outlives the syscall only while a handler that
-        // it admitted is running; rt_sigreturn restores it in that case.
-        let thread = task.thread_signals();
-        let mut state = thread.lock();
-        if let Some(mask) = state.sigsuspend_restore.take() {
-            state.blocked = mask & !(SIGKILL_MASK | SIGSTOP_MASK);
+    task.signals().shared_pending_mask() & !blocked != 0
+}
+
+/// Linux `restore_saved_sigmask`: a wait ended without running a handler.
+fn restore_wait_mask(task: &sched::TaskRef) {
+    let thread = task.thread_signals();
+    let mut state = thread.lock();
+    task.clear_tif(sched::task::TIF_SIGSUSPEND_RESTORE);
+    if let Some(mask) = state.sigsuspend_restore.take() {
+        state.blocked = mask & !(SIGKILL_MASK | SIGSTOP_MASK);
+    }
+}
+
+/// Linux `exit_to_user_mode_loop`: finish pending work before `frame` returns
+/// to user mode. Enter and leave with interrupts masked.
+///
+/// The work itself runs with interrupts enabled: writing a signal frame may
+/// fault in a stack page or break copy-on-write, and a stopped task sleeps.
+/// The flags are then read again with interrupts masked, so nothing raised in
+/// the meantime waits for the next kernel entry.
+#[inline]
+pub fn exit_to_user(frame: &mut TrapFrame) {
+    use sched::task::{TIF_SIGPENDING, TIF_SIGSUSPEND_RESTORE};
+    loop {
+        let flags = sched::with_current(|task| task.tif_flags()).unwrap_or(0);
+        let resched = sched::resched_pending();
+        // SYSRETQ and IRETQ fault in ring 0 on a non-canonical RIP, which a
+        // handler address or a forged sigreturn frame can supply.
+        #[cfg(target_arch = "x86_64")]
+        let bad_ip = frame.rip >= crate::user::UserAddressSpace::user_limit();
+        #[cfg(not(target_arch = "x86_64"))]
+        let bad_ip = false;
+        if flags & (TIF_SIGPENDING | TIF_SIGSUSPEND_RESTORE) == 0 && !resched && !bad_ip {
+            return;
+        }
+        if !exit_work(frame, flags, resched, bad_ip) {
+            return;
         }
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-pub fn deliver_on_interrupt(frame: &mut crate::arch::InterruptFrame) {
+/// One pass of `exit_to_user`. False when nothing was left to do.
+#[cold]
+fn exit_work(frame: &mut TrapFrame, flags: u32, resched: bool, bad_ip: bool) -> bool {
+    use sched::task::{TIF_SIGPENDING, TIF_SIGSUSPEND_RESTORE};
     let Some(task) = sched::current() else {
-        return;
+        return false;
     };
-    if let Some(regs) = deliver(&task, UserRegs::from_interrupt(frame)) {
-        regs.to_interrupt(frame);
+    let signal = flags & TIF_SIGPENDING != 0 && unblocked_pending(&task);
+    let restore = flags & TIF_SIGSUSPEND_RESTORE != 0;
+    if !signal && !restore && !resched && !bad_ip {
+        // Only blocked signals are pending, or none at all any more.
+        maybe_clear_sigpending(&task);
+        return false;
     }
+    crate::arch::enable_interrupts();
+    if resched {
+        sched::preempt();
+    }
+    #[cfg(target_arch = "x86_64")]
+    if bad_ip {
+        let fault = Fault {
+            number: SIGSEGV,
+            si_code: SI_KERNEL,
+            address: 0,
+            trap: [0, 13, 0],
+        };
+        deliver_sync_fault(frame, fault, "bad return address");
+    }
+    let mut delivered = false;
+    if signal && let Some(regs) = deliver(&task, UserRegs::from_trap(frame)) {
+        regs.to_trap(frame);
+        delivered = true;
+    }
+    if restore && !delivered {
+        restore_wait_mask(&task);
+    }
+    crate::arch::disable_interrupts();
+    true
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-pub fn deliver_on_syscall_return(frame: &mut crate::arch::TrapFrame) {
+/// Deliver a synchronous hardware fault, following Linux `force_sig_fault`:
+/// run the handler if one is installed and unblocked, else end the group.
+/// Call with interrupts enabled.
+pub fn deliver_sync_fault(frame: &mut TrapFrame, fault: Fault, name: &str) {
+    let number = fault.number;
     let Some(task) = sched::current() else {
-        return;
+        crate::syscall::set_last_user_exit_code(128 + number as i32);
+        crate::sched::exit(number as i32 | 0x80);
     };
-    if let Some(regs) = deliver(&task, UserRegs::from_trap(frame)) {
-        regs.to_trap(frame);
-    } else {
+    let action = task.signals().action(number);
+    let blocked = {
         let thread = task.thread_signals();
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut state = thread.lock();
-        if let Some(mask) = state.sigsuspend_restore.take() {
-            state.blocked = mask & !(SIGKILL_MASK | SIGSTOP_MASK);
+        #[cfg(target_arch = "x86_64")]
+        {
+            state.trap = fault.trap;
         }
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub fn deliver_on_interrupt(frame: &mut crate::arch::TrapFrame) {
-    let Some(task) = sched::current() else {
-        return;
+        state.blocked
     };
-    if let Some(regs) = deliver(&task, UserRegs::from_trap(frame)) {
-        regs.to_trap(frame);
-    }
-}
-
-/// Deliver a synchronous hardware fault (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP),
-/// following Linux `force_sig_fault`: if the process installed an unblocked
-/// handler, invoke it with `si_addr = fault_addr`; otherwise terminate the group.
-#[cfg(not(target_arch = "x86_64"))]
-pub fn deliver_sync_fault(frame: &mut crate::arch::TrapFrame, sig: u32, fault_addr: u64) {
-    let Some(task) = sched::current() else {
-        crate::syscall::set_last_user_exit_code(128 + sig as i32);
-        crate::sched::exit(sig as i32 | 0x80);
-    };
-    let action = task.signals().action(sig);
-    let blocked = task.thread_signals().lock().blocked;
-    let is_blocked = blocked & signal_bit(sig) != 0;
-    if action.handler > SIG_IGN && !is_blocked {
+    if action.handler > SIG_IGN && blocked & signal_bit(number) == 0 {
         let mut regs = UserRegs::from_trap(frame);
-        let signal = Signal::fault(sig, fault_addr);
+        let signal = Signal::fault(number, fault.si_code, fault.address);
         if setup_frame(&task, &mut regs, signal, action, blocked).is_ok() {
-            update_blocked(&task, sig, action);
+            update_blocked(&task, number, action);
             if action.flags & SA_RESETHAND != 0 {
-                task.signals().set_action(sig, SigAction::default());
+                task.signals().set_action(number, SigAction::default());
             }
             regs.to_trap(frame);
             return;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    let (ip, sp) = (frame.rip, frame.rsp);
     #[cfg(target_arch = "aarch64")]
     let (ip, sp) = (frame.elr, frame.sp);
     #[cfg(target_arch = "riscv64")]
     let (ip, sp) = (frame.sepc, frame.sp);
-    crate::user::uaccess::report_fatal_fault(fault_addr, ip, sp);
-    crate::syscall::set_last_user_exit_code(128 + sig as i32);
-    terminate_group(&task, sig, true);
+    crate::kwarn!(
+        "user fault: {name} signal={number} address={:#x} ip={ip:#x}",
+        fault.address
+    );
+    crate::user::uaccess::report_fatal_fault(fault.address, ip, sp);
+    crate::syscall::set_last_user_exit_code(128 + number as i32);
+    terminate_group(&task, number, true);
 }
 
-/// Restore the frame saved by `setup_frame`; called with IRQs disabled.
-#[cfg(target_arch = "x86_64")]
-pub fn rt_sigreturn(frame: &mut crate::arch::SyscallFrame) {
-    let Some(task) = sched::current() else {
-        return;
-    };
-    let mut regs = UserRegs::from_syscall(frame);
-    if restore_frame(&task, &mut regs).is_err() {
-        terminate_group(&task, SIGSEGV, true);
-    }
-    regs.to_syscall(frame);
-}
-
-/// Restore the frame saved by `setup_frame`; called with IRQs disabled.
-#[cfg(not(target_arch = "x86_64"))]
-pub fn rt_sigreturn(frame: &mut crate::arch::TrapFrame) {
+/// Restore the frame saved by `setup_frame`. Call with interrupts enabled.
+pub fn rt_sigreturn(frame: &mut TrapFrame) {
     let Some(task) = sched::current() else {
         return;
     };
@@ -1930,6 +1980,15 @@ pub fn rt_sigaction(signo: u64, act: u64, oldact: u64, sigsetsize: u64) -> i64 {
                     .pending
                     .retain(|pending| pending.number != signo as u32);
             }
+        } else {
+            let stats = task.stats();
+            if !signals.shared_pending().is_empty() {
+                for member in sched::tasks_in_group(stats.tgid) {
+                    member.set_tif(sched::task::TIF_SIGPENDING);
+                }
+            } else if !task.thread_signals().lock().pending.is_empty() {
+                task.set_tif(sched::task::TIF_SIGPENDING);
+            }
         }
     }
     0
@@ -1959,6 +2018,11 @@ pub fn rt_sigprocmask(how: u64, set: u64, oldset: u64, sigsetsize: u64) -> i64 {
             SIG_UNBLOCK => old & !new_mask,
             _ => new_mask,
         } & !(SIGKILL_MASK | SIGSTOP_MASK);
+        if how != SIG_BLOCK
+            && (!state.pending.is_empty() || !task.signals().shared_pending().is_empty())
+        {
+            task.set_tif(sched::task::TIF_SIGPENDING);
+        }
     }
     drop(state);
     if oldset != 0 {
@@ -2084,6 +2148,7 @@ pub fn install_wait_mask(mask: u64) {
     let old = state.blocked;
     state.blocked = mask & !(SIGKILL_MASK | SIGSTOP_MASK);
     state.sigsuspend_restore = Some(old);
+    task.set_tif(sched::task::TIF_SIGSUSPEND_RESTORE);
 }
 
 pub fn pending_for_current() -> bool {
@@ -2164,7 +2229,9 @@ pub fn prepare_exec(task: &sched::TaskRef) -> Result<(), VfsError> {
             // Kernel waits for the old leader to become inactive, discards
             // its zombie record and takes over its PID.
             let _ = sched::take_zombie(stats.tgid);
-            task.lock().ltid = stats.tgid;
+            task.lock()
+                .ltid
+                .store(stats.tgid, core::sync::atomic::Ordering::Release);
         }
     }
     {

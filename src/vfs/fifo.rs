@@ -15,22 +15,20 @@
 
 use super::{
     abi,
-    fd::{PipeBuffer, PipeEndInode},
     inode::{Inode, InodeKind, Stat, VfsError},
+    pipe::{Pipe, PipeEndInode},
 };
-use crate::sync::SpinLock;
 use alloc::sync::Arc;
-use core::sync::atomic::AtomicBool;
 
 pub struct FifoInode {
-    shared: Arc<SpinLock<PipeBuffer>>,
+    pipe: Arc<Pipe>,
     ino: u64,
 }
 
 impl FifoInode {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            shared: Arc::new(SpinLock::new(PipeBuffer::new(0, 0))),
+            pipe: Pipe::new(0, 0),
             ino: super::tree::ino(),
         })
     }
@@ -49,25 +47,7 @@ impl Inode for FifoInode {
             _ => (true, true),
         };
         let nonblock = flags & abi::O_NONBLOCK != 0;
-        {
-            let mut pipe = self.shared.lock();
-            if can_write && !can_read && nonblock && pipe.readers == 0 {
-                return Err(VfsError::NoSuchDeviceOrAddress);
-            }
-            if can_read {
-                pipe.readers = pipe.readers.saturating_add(1);
-            }
-            if can_write {
-                pipe.writers = pipe.writers.saturating_add(1);
-            }
-        }
-        Ok(Some(Arc::new(PipeEndInode {
-            shared: self.shared.clone(),
-            can_read,
-            can_write,
-            direct: AtomicBool::new(false),
-            nonblock: AtomicBool::new(nonblock),
-            ino: self.ino,
-        })))
+        PipeEndInode::open(&self.pipe, can_read, can_write, nonblock, self.ino)
+            .map(|end| Some(Arc::new(end) as Arc<dyn Inode>))
     }
 }

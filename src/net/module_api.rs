@@ -104,6 +104,12 @@ impl CAdapter {
 }
 
 impl NetDeviceOps for CAdapter {
+    #[cfg(feature = "modules")]
+    fn driver_name(&self) -> Option<alloc::string::String> {
+        let callback = self.get().ok()?.ops.start_xmit?;
+        crate::module::owner_name(callback as usize as u64)
+    }
+
     fn open(&self, _dev: &NetDevice) -> Result<(), VfsError> {
         let device = self.get()?;
         self.call(device.ops.open)

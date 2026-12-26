@@ -10,11 +10,11 @@ use super::{
 };
 use alloc::vec::Vec;
 #[cfg(target_arch = "x86_64")]
-const MACHINE: u16 = 62;
+pub(super) const MACHINE: u16 = 62;
 #[cfg(target_arch = "aarch64")]
-const MACHINE: u16 = 183;
+pub(super) const MACHINE: u16 = 183;
 #[cfg(target_arch = "riscv64")]
-const MACHINE: u16 = 243;
+pub(super) const MACHINE: u16 = 243;
 
 pub struct LoadedElf {
     pub entry: u64,
@@ -32,8 +32,8 @@ fn map_plan(
     plan: &Plan,
     allocated: &mut Vec<u64>,
 ) -> Result<u64, &'static str> {
-    // Map runs of contiguous pages with equal protection in one call instead
-    // of one `map_zeroed` (and overlap check) per 4 KiB page.
+    // Reserve runs of contiguous pages with equal protection. Pages appear as
+    // file contents are copied in; the rest of .bss waits for its first use.
     let mut run: Option<(u64, u64, u32)> = None;
     for (&address, &prot) in &plan.pages {
         match &mut run {
@@ -43,7 +43,7 @@ fn map_plan(
             }
             _ => {
                 if let Some((start, end, run_prot)) = run.take() {
-                    space.map_zeroed(start, end - start, run_prot)?;
+                    reserve(space, start, end - start, run_prot)?;
                 }
                 run = Some((address, address + 4096, prot));
             }
@@ -51,7 +51,7 @@ fn map_plan(
         allocated.push(address);
     }
     if let Some((start, end, run_prot)) = run {
-        space.map_zeroed(start, end - start, run_prot)?;
+        reserve(space, start, end - start, run_prot)?;
     }
     for s in &plan.segments {
         if s.kind == PT_LOAD && s.filesz != 0 {
@@ -77,6 +77,22 @@ fn map_plan(
         .initialize(address, &data[plan.phoff..plan.phoff + size as usize])
         .map_err(|_| "PHDR initialization failed")?;
     Ok(address)
+}
+/// Map untouched zero pages into a free range.
+fn reserve(
+    space: &mut UserAddressSpace,
+    address: u64,
+    length: u64,
+    prot: u32,
+) -> Result<(), &'static str> {
+    if !UserAddressSpace::valid_range(address, length as usize)
+        || space.range_in_use(address, address + length)
+    {
+        return Err("invalid or overlapping user mapping");
+    }
+    space
+        .map_lazy(address, length, prot, 7, None, 0, false)
+        .map_err(|_| "too many user mappings")
 }
 fn bias(base: u64) -> u64 {
     let mut bytes = [0; 8];

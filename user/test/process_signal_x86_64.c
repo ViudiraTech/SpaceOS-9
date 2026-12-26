@@ -245,6 +245,17 @@ int main(void) {
             fail("E:futex_timeout\n");
         }
     }
+    /* glibc pthread_join uses a shared realtime wait even without a deadline. */
+    {
+        int op = FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME;
+        if (sys_futex((u64)&futex_never, op, 1, 0, 0, ~0U) != -11) {
+            fail("E:futex_realtime_mismatch\n");
+        }
+        i64 expired[2] = {0, 0};
+        if (sys_futex((u64)&futex_never, op, 0, (u64)expired, 0, ~0U) != -ETIMEDOUT) {
+            fail("E:futex_realtime_timeout\n");
+        }
+    }
     /* Wait until the child publishes its futex gate, then wake it. */
     for (long i = 0; i < 200000 && thread_waiting == 0; i++) {
         sys_sched_yield();

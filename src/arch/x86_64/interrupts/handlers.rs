@@ -1,211 +1,259 @@
 /*
  *
  *       src/arch/x86_64/interrupts/handlers.rs
- *       Fault reporting is lock independent and does not allocate
+ *       Interrupt and exception entry, fault recovery and fault reporting
  *
  *       2026/9/30 By JiTianYu391
  *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 
-//! Fault reporting is lock independent and does not allocate.
-use crate::{arch, printk};
+//! Entries follow Linux `idtentry`: a naked stub saves the complete register
+//! file as a `TrapFrame` and calls an ordinary SysV handler, so every return to
+//! user mode can deliver signals. Reporting a kernel fault is lock independent
+//! and does not allocate.
+use crate::{
+    arch::{self, TrapFrame},
+    printk, signal,
+};
 use x86_64::{
     registers::control::Cr2,
     structures::idt::{InterruptStackFrame, PageFaultErrorCode},
 };
 
-fn user_entry(frame: &InterruptStackFrame) -> bool {
-    let user = frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3;
-    if user {
-        unsafe {
-            core::arch::asm!("swapgs", "lfence", options(nostack));
-        }
-    }
-    user
-}
-fn user_return(user: bool) {
-    if user {
-        unsafe {
-            core::arch::asm!("swapgs", options(nostack));
-        }
-    }
-}
-fn fatal_user(name: &str, frame: &InterruptStackFrame, code: Option<u64>, signal: u32) -> ! {
-    // Interrupt entry from user mode leaves the kernel GS base parked.
-    unsafe {
-        core::arch::asm!("swapgs", "lfence", options(nostack));
-    }
-    crate::fpu::disable_current();
-    arch::enable_interrupts();
-    crate::kwarn!(
-        "user fault: {} code={:?} ip={:?}",
-        name,
-        code,
-        frame.instruction_pointer
-    );
-    crate::syscall::set_last_user_exit_code(128 + signal as i32);
-    crate::signal::force_fatal(signal, true)
+/// Body of an entry stub. `$argument` pushes the handler's second argument
+/// unless the CPU already pushed an error code; that slot then becomes the
+/// frame's RAX slot.
+///
+/// Hardware aligns RSP before pushing, but the handlers may be entered from
+/// any kernel stack depth, so realign for the SysV call. RBP keeps the frame.
+macro_rules! trap_entry {
+    ($argument:literal, $handler:path $(, $extra:ident = $value:expr)?) => {
+        core::arch::naked_asm!(
+            "cld",
+            $argument,
+            "push rdi", "push rsi", "push rdx", "push r10", "push r8", "push r9",
+            "push rcx", "push r11", "push rbx", "push rbp",
+            "push r12", "push r13", "push r14", "push r15",
+            "mov rsi, [rsp + 112]",
+            "mov [rsp + 112], rax",
+            "mov rbp, rsp",
+            "test byte ptr [rsp + 128], 3",
+            "jz 2f",
+            "swapgs",
+            "2:",
+            // Neither path may run ahead with the wrong GS base (CVE-2019-1125).
+            "lfence",
+            "and rsp, -16",
+            "mov rdi, rbp",
+            "call {handler}",
+            "mov rsp, rbp",
+            "test byte ptr [rsp + 128], 3",
+            "jz 3f",
+            "swapgs",
+            "3:",
+            "pop r15", "pop r14", "pop r13", "pop r12",
+            "pop rbp", "pop rbx", "pop r11", "pop rcx",
+            "pop r9", "pop r8", "pop r10", "pop rdx", "pop rsi", "pop rdi", "pop rax",
+            "iretq",
+            handler = sym $handler,
+            $($extra = const $value,)?
+        )
+    };
 }
 
-fn fatal(name: &str, frame: &InterruptStackFrame, code: Option<u64>) -> ! {
-    if frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3 {
-        fatal_user(name, frame, code, crate::signal::SIGSEGV);
-    }
+/// An exception that pushes no error code; the handler receives zero.
+macro_rules! exception {
+    ($name:ident, $handler:path) => {
+        #[unsafe(naked)]
+        pub(super) extern "x86-interrupt" fn $name(_: InterruptStackFrame) {
+            trap_entry!("push 0", $handler)
+        }
+    };
+}
+
+/// An exception for which the CPU pushes an error code.
+macro_rules! exception_with_code {
+    ($name:ident, $code:ty, $handler:path $(, $ret:ty)?) => {
+        #[unsafe(naked)]
+        pub(super) extern "x86-interrupt" fn $name(_: InterruptStackFrame, _: $code) $(-> $ret)? {
+            trap_entry!("", $handler)
+        }
+    };
+}
+
+/// Return to user mode: run pending work, then hand the CPU back.
+fn return_to_user(frame: &mut TrapFrame) {
     arch::disable_interrupts();
-    printk::emergency(format_args!("{name} code={code:?} frame={frame:#?}"));
+    signal::exit_to_user(frame);
+    // SAFETY: this CPU owns the task and interrupts are masked until IRETQ.
+    unsafe {
+        let _ = crate::fpu::enable_user();
+    }
+    arch::set_in_kernel(0);
+}
+
+/// Linux `do_error_trap`: a user fault becomes a signal the process may
+/// handle; a kernel fault without a fixup is fatal.
+fn error_trap(frame: &mut TrapFrame, code: u64, vector: u64, name: &str, number: u32) {
+    arch::clac_if_smap();
+    if !frame.from_user() {
+        if super::super::extable::fixup_fault(frame) {
+            return;
+        }
+        fatal(name, frame, code);
+    }
+    arch::set_in_kernel(1);
+    arch::enable_interrupts();
+    // Linux sends these without a specific cause as SI_KERNEL (`force_sig`).
+    let (si_code, address) = match vector {
+        0 => (1, frame.rip), // FPE_INTDIV
+        1 => (2, frame.rip), // TRAP_TRACE
+        6 => (2, frame.rip), // ILL_ILLOPN
+        17 => (1, 0),        // BUS_ADRALN
+        _ => (signal::SI_KERNEL, 0),
+    };
+    let fault = signal::Fault {
+        number,
+        si_code,
+        address,
+        trap: [0, vector, code],
+    };
+    signal::deliver_sync_fault(frame, fault, name);
+    return_to_user(frame);
+}
+
+fn fatal(name: &str, frame: &TrapFrame, code: u64) -> ! {
+    arch::disable_interrupts();
+    printk::emergency(format_args!("{name} code={code:#x} frame={frame:#x?}"));
     loop {
         arch::halt();
     }
 }
 
-macro_rules! fatal_no_code {
-    ($name:ident, $label:literal, $signal:expr) => {
-        pub(super) extern "x86-interrupt" fn $name(frame: InterruptStackFrame) {
-            if frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3 {
-                fatal_user($label, &frame, None, $signal);
-            }
-            fatal($label, &frame, None)
-        }
-    };
-}
-
-// Hardware aligns RSP to 16 bytes, then pushes five IRET words and an
-// error code. LLVM's x86-interrupt prologue for this six-word frame can
-// leave RSP 8 mod 16 at a call. Like Linux idtentry_body, pass the frame
-// and code separately to a normal SysV handler. Preserve all caller-saved
-// GPRs plus one padding word; the callee preserves the other registers.
-macro_rules! error_entry {
-    ($name:ident, $code:ty, $handler:path $(, $ret:ty)?) => {
-        #[unsafe(naked)]
-        pub(super) extern "x86-interrupt" fn $name(_: InterruptStackFrame, _: $code) $(-> $ret)? {
-            core::arch::naked_asm!(
-                "cld",
-                "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
-                "push r8", "push r9", "push r10", "push r11",
-                "sub rsp, 8",
-                "lea rdi, [rsp + 88]", "mov rsi, [rsp + 80]",
-                "call {handler}",
-                "add rsp, 8",
-                "pop r11", "pop r10", "pop r9", "pop r8",
-                "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
-                "add rsp, 8", "iretq",
-                handler = sym $handler,
-            );
-        }
-    };
-}
-
-macro_rules! fatal_with_code {
-    ($name:ident, $label:literal, $signal:expr) => {
+macro_rules! error_handler {
+    ($name:ident, $vector:literal, $label:literal, $signal:ident) => {
         mod $name {
             use super::*;
-            pub(super) extern "C" fn handle(frame: &InterruptStackFrame, code: u64) -> ! {
-                if frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3 {
-                    fatal_user($label, frame, Some(code), $signal);
-                }
-                fatal($label, frame, Some(code))
+            pub(super) extern "C" fn handle(frame: &mut TrapFrame, code: u64) {
+                error_trap(frame, code, $vector, $label, signal::$signal);
             }
         }
-        error_entry!($name, u64, $name::handle);
     };
 }
 
-fatal_no_code!(divide_error, "#DE divide error", crate::signal::SIGFPE);
-fatal_no_code!(bound_range, "#BR bound range", crate::signal::SIGSEGV);
-fatal_no_code!(invalid_opcode, "#UD invalid opcode", crate::signal::SIGILL);
-fatal_no_code!(
-    device_not_available,
-    "#NM device unavailable",
-    crate::signal::SIGILL
-);
-fatal_no_code!(
-    x87_floating_point,
-    "#MF floating point",
-    crate::signal::SIGFPE
-);
-fatal_no_code!(
-    simd_floating_point,
-    "#XM SIMD floating point",
-    crate::signal::SIGFPE
-);
-fatal_no_code!(virtualization, "#HV virtualization", crate::signal::SIGSEGV);
-fatal_no_code!(
-    unhandled_interrupt,
-    "unhandled interrupt",
-    crate::signal::SIGSEGV
-);
+macro_rules! error {
+    ($name:ident, $vector:literal, $label:literal, $signal:ident) => {
+        error_handler!($name, $vector, $label, $signal);
+        exception!($name, $name::handle);
+    };
+    ($name:ident, $vector:literal, $label:literal, $signal:ident, code) => {
+        error_handler!($name, $vector, $label, $signal);
+        exception_with_code!($name, u64, $name::handle);
+    };
+}
 
-pub(super) extern "x86-interrupt" fn external<const VECTOR: u8>(frame: InterruptStackFrame) {
-    let user = user_entry(&frame);
+error!(divide_error, 0, "#DE divide error", SIGFPE);
+error!(debug_trap, 1, "#DB debug trap", SIGTRAP);
+error!(breakpoint, 3, "#BP breakpoint", SIGTRAP);
+error!(overflow, 4, "#OF overflow", SIGSEGV);
+error!(bound_range, 5, "#BR bound range", SIGSEGV);
+error!(invalid_opcode, 6, "#UD invalid opcode", SIGILL);
+error!(device_not_available, 7, "#NM device unavailable", SIGILL);
+error!(invalid_tss, 10, "#TS invalid TSS", SIGSEGV, code);
+error!(segment_not_present, 11, "#NP segment absent", SIGBUS, code);
+error!(stack_segment_fault, 12, "#SS stack segment", SIGBUS, code);
+error!(
+    general_protection,
+    13, "#GP general protection", SIGSEGV, code
+);
+error!(x87_floating_point, 16, "#MF floating point", SIGFPE);
+error!(alignment_check, 17, "#AC alignment", SIGBUS, code);
+error!(simd_floating_point, 19, "#XM SIMD floating point", SIGFPE);
+error!(virtualization, 20, "#VE virtualization", SIGSEGV);
+error!(cp_protection, 21, "#CP control protection", SIGSEGV, code);
+
+#[unsafe(naked)]
+pub(super) extern "x86-interrupt" fn external<const VECTOR: u8>(_: InterruptStackFrame) {
+    trap_entry!("push {vector}", do_external, vector = VECTOR as u32)
+}
+
+extern "C" fn do_external(frame: &mut TrapFrame, vector: u64) {
+    arch::clac_if_smap();
+    let user = frame.from_user();
+    // The handler charges the interrupted context, so a tick sees which mode
+    // the CPU was in; scheduling after it is kernel time.
+    let previous = arch::set_in_kernel(u8::from(!user));
     crate::fpu::disable_current();
-    crate::arch::apic::dispatch(VECTOR);
+    arch::apic::dispatch(vector as u8);
+    arch::set_in_kernel(1);
     crate::sched::irq_exit();
     if user {
-        unsafe {
-            let _ = crate::fpu::enable_user();
+        return_to_user(frame);
+    } else {
+        arch::set_in_kernel(previous);
+    }
+}
+
+exception_with_code!(page_fault, PageFaultErrorCode, do_page_fault);
+
+extern "C" fn do_page_fault(frame: &mut TrapFrame, code: u64) {
+    arch::clac_if_smap();
+    let address = Cr2::read_raw();
+    let access = PageFaultErrorCode::from_bits_retain(code);
+    if !frame.from_user() {
+        // Direct user accesses recover through the exception table.
+        if super::super::extable::fixup_page_fault(frame, address, access) {
+            return;
+        }
+        arch::disable_interrupts();
+        printk::emergency(format_args!(
+            "#PF address={address:#x} code={access:?} frame={frame:#x?}"
+        ));
+        loop {
+            arch::halt();
         }
     }
-    user_return(user);
-}
-fatal_with_code!(invalid_tss, "#TS invalid TSS", crate::signal::SIGSEGV);
-fatal_with_code!(
-    segment_not_present,
-    "#NP segment absent",
-    crate::signal::SIGSEGV
-);
-fatal_with_code!(
-    stack_segment_fault,
-    "#SS stack segment",
-    crate::signal::SIGSEGV
-);
-fatal_with_code!(
-    general_protection,
-    "#GP general protection",
-    crate::signal::SIGSEGV
-);
-fatal_with_code!(alignment_check, "#AC alignment", crate::signal::SIGBUS);
-fatal_with_code!(
-    cp_protection,
-    "#CP control protection",
-    crate::signal::SIGSEGV
-);
-
-pub(super) extern "x86-interrupt" fn debug_trap(frame: InterruptStackFrame) {
-    if frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3 {
-        fatal_user("#DB debug trap", &frame, None, crate::signal::SIGTRAP);
+    arch::set_in_kernel(1);
+    // File-backed pages may sleep on filesystem locks.
+    arch::enable_interrupts();
+    let handled = crate::sched::current()
+        .and_then(|task| task.address_space())
+        .is_some_and(|space| {
+            crate::user::uaccess::resolve_fault(
+                &space,
+                address,
+                access.contains(PageFaultErrorCode::CAUSED_BY_WRITE),
+                access.contains(PageFaultErrorCode::INSTRUCTION_FETCH),
+            )
+            .unwrap_or(false)
+        });
+    if !handled {
+        let fault = signal::Fault {
+            number: signal::SIGSEGV,
+            si_code: signal::segv_code(address),
+            address,
+            trap: [address, 14, code],
+        };
+        signal::deliver_sync_fault(frame, fault, "#PF page fault");
     }
-    printk::emergency(format_args!("#DB debug trap frame={frame:#?}"));
-}
-
-pub(super) extern "x86-interrupt" fn breakpoint(frame: InterruptStackFrame) {
-    if frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3 {
-        fatal_user("#BP breakpoint", &frame, None, crate::signal::SIGTRAP);
-    }
-    printk::emergency(format_args!("#BP breakpoint frame={frame:#?}"));
-}
-
-pub(super) extern "x86-interrupt" fn overflow(frame: InterruptStackFrame) {
-    if frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3 {
-        fatal_user("#OF overflow", &frame, None, crate::signal::SIGSEGV);
-    }
-    printk::emergency(format_args!("#OF overflow frame={frame:#?}"));
+    return_to_user(frame);
 }
 
 pub(super) extern "x86-interrupt" fn nmi(frame: InterruptStackFrame) {
     printk::emergency(format_args!("NMI frame={frame:#?}"));
 }
 
-error_entry!(double_fault, u64, do_double_fault, !);
-extern "C" fn do_double_fault(frame: &InterruptStackFrame, code: u64) -> ! {
+exception_with_code!(double_fault, u64, do_double_fault, !);
+extern "C" fn do_double_fault(frame: &mut TrapFrame, code: u64) -> ! {
     // A kernel stack overflow faults on its guard page, and pushing the #PF
     // frame onto the same stack faults again: report CR2 so the overflowing
     // stack can be identified (CR2 just below a stack's base).
-    let cr2 = Cr2::read().map(|address| address.as_u64()).unwrap_or(0);
+    let cr2 = Cr2::read_raw();
     arch::disable_interrupts();
     printk::emergency(format_args!(
-        "#DF double fault (cr2={cr2:#x}, rsp={:#x}; cr2 just below a kernel stack means it overflowed) code={code:#x} frame={frame:#?}",
-        frame.stack_pointer.as_u64()
+        "#DF double fault (cr2={cr2:#x}, rsp={:#x}; cr2 just below a kernel stack means it overflowed) code={code:#x} frame={frame:#x?}",
+        frame.rsp
     ));
     loop {
         arch::halt();
@@ -213,59 +261,8 @@ extern "C" fn do_double_fault(frame: &InterruptStackFrame, code: u64) -> ! {
 }
 
 pub(super) extern "x86-interrupt" fn machine_check(frame: InterruptStackFrame) -> ! {
-    fatal("#MC machine check", &frame, None)
-}
-
-error_entry!(page_fault, PageFaultErrorCode, do_page_fault);
-extern "C" fn do_page_fault(frame: &InterruptStackFrame, code: PageFaultErrorCode) {
-    if frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3 {
-        // Interrupt entry from user mode does not perform SWAPGS.
-        unsafe { core::arch::asm!("swapgs", "lfence", options(nostack)) };
-        let address = Cr2::read().map(|address| address.as_u64()).unwrap_or(0);
-        // File-backed pages may sleep on filesystem locks, so this path follows
-        // the same FPU ownership and interrupt rules as a syscall.
-        crate::fpu::disable_current();
-        arch::enable_interrupts();
-        let handled = crate::sched::current()
-            .and_then(|task| task.address_space())
-            .is_some_and(|space| {
-                crate::user::uaccess::resolve_fault(
-                    &space,
-                    address,
-                    code.contains(PageFaultErrorCode::CAUSED_BY_WRITE),
-                    code.contains(PageFaultErrorCode::INSTRUCTION_FETCH),
-                )
-                .unwrap_or(false)
-            });
-        arch::disable_interrupts();
-        if handled {
-            // SAFETY: this task is current and returns to user mode below.
-            unsafe {
-                let _ = crate::fpu::enable_user();
-                core::arch::asm!("swapgs", options(nostack));
-            }
-            return;
-        }
-        crate::fpu::disable_current();
-        crate::kwarn!(
-            "user fault: #PF address={:#x} code={:?} ip={:?}",
-            address,
-            code,
-            frame.instruction_pointer
-        );
-        crate::user::uaccess::report_fatal_fault(
-            address,
-            frame.instruction_pointer.as_u64(),
-            frame.stack_pointer.as_u64(),
-        );
-        crate::syscall::set_last_user_exit_code(128 + crate::signal::SIGSEGV as i32);
-        crate::signal::force_fatal(crate::signal::SIGSEGV, true);
-    }
     arch::disable_interrupts();
-    printk::emergency(format_args!(
-        "#PF address={:?} code={code:?} frame={frame:#?}",
-        Cr2::read()
-    ));
+    printk::emergency(format_args!("#MC machine check frame={frame:#?}"));
     loop {
         arch::halt();
     }

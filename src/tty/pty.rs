@@ -688,8 +688,7 @@ impl Inode for PtyMaster {
                     format!("/dev/pts/{}", self.core.index),
                     (arg as u32 & !0o1000000) | 0,
                 ));
-                let table = crate::vfs::current_fd_table();
-                let fd = table.lock().alloc_fd(
+                let fd = crate::vfs::fd::install(
                     0,
                     crate::vfs::FdEntry {
                         file,

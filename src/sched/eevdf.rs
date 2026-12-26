@@ -93,6 +93,14 @@ impl<V> RunQueue<V> {
             node.key.0 = node.deadline;
         }
     }
+    /// Linux `check_preempt_wakeup_fair`: whether the entity just queued under
+    /// `key` is what EEVDF would now pick over the running `current`.
+    pub fn preempts(&self, key: (i128, u64), current: &Node<V>) -> bool {
+        let virtual_time = self.virtual_time(Some(current));
+        self.ready.eligible(virtual_time).is_some_and(|best| {
+            best.key == key && (current.vruntime > virtual_time || best.deadline < current.deadline)
+        })
+    }
     pub fn pick_next(&mut self) -> Option<Box<Node<V>>> {
         let virtual_time = self.virtual_time(None);
         // A weighted average always has at least one eligible member.

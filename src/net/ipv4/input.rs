@@ -83,6 +83,49 @@ pub fn receive(dev: &Arc<NetDevice>, mut skb: SkBuff) {
     }
 }
 
+fn source_allowed(dev: &NetDevice, header: &Ipv4Header, bytes: &[u8]) -> bool {
+    use super::header::{IPOPT_END, IPOPT_LSRR, IPOPT_NOOP, IPOPT_SSRR};
+    let all = &super::ALL;
+    let local = &dev.ipv4_conf;
+    let mut opts = &bytes[20..header.header_len()];
+    while let Some(&kind) = opts.first() {
+        match kind {
+            IPOPT_END => break,
+            IPOPT_NOOP => {
+                opts = &opts[1..];
+                continue;
+            }
+            IPOPT_LSRR | IPOPT_SSRR
+                if all[super::ACCEPT_SOURCE_ROUTE].load(Ordering::Relaxed) == 0
+                    || local[super::ACCEPT_SOURCE_ROUTE].load(Ordering::Relaxed) == 0 =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        let Some(&len) = opts.get(1) else {
+            return false;
+        };
+        if len < 2 || len as usize > opts.len() {
+            return false;
+        }
+        opts = &opts[len as usize..];
+    }
+    let mode = all[super::RP_FILTER]
+        .load(Ordering::Relaxed)
+        .max(local[super::RP_FILTER].load(Ordering::Relaxed));
+    if mode == 0
+        || dev.dev_type == crate::net::dev::ARPHRD_LOOPBACK
+        || header.source.is_unspecified()
+        || super::addr::first_on(dev.ifindex()).is_none()
+    {
+        return true;
+    }
+    fib::lookup(IpAddr::V4(header.source)).is_some_and(|route| {
+        route.kind == fib::RTN_UNICAST && (mode == 2 || route.ifindex == dev.ifindex())
+    })
+}
+
 /// `ip_local_deliver` / `ip_forward`: classify a complete datagram.
 pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
     skb.protocol = super::super::ether::ETH_P_IP;
@@ -112,7 +155,7 @@ pub fn deliver(dev: &Arc<NetDevice>, mut skb: SkBuff) {
         return;
     };
     let meta = IpMeta::from_header(&header);
-    if meta.total_len > skb.len() {
+    if meta.total_len > skb.len() || !source_allowed(dev, &header, skb.data()) {
         IN_DISCARDED.fetch_add(1, Ordering::Relaxed);
         return;
     }

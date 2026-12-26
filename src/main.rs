@@ -22,12 +22,14 @@ pub mod block;
 mod boot;
 pub mod bpf;
 pub mod cpuid;
+mod crc32c;
 pub mod device;
 pub mod drm;
 pub mod fpu;
 #[cfg(feature = "modules")]
 pub mod hal;
 mod hardware;
+mod hashmap;
 pub mod input;
 pub mod ipc;
 pub mod irq;
@@ -75,7 +77,11 @@ pub extern "C" fn kmain() -> ! {
         arch::serial_init(uart);
     }
     let prepared_cpus = arch::init_exceptions();
+    #[cfg(target_arch = "x86_64")]
+    arch::extable::init();
     arch::install_cpu_index(boot::bsp_cpu_index());
+    mm::pmm::enable_cpu_caches();
+    mm::slab::enable_magazines();
     fpu::init().expect("extended CPU state initialization failed");
     time::init();
     random::init();

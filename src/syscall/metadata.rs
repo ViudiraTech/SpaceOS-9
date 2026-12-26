@@ -9,8 +9,9 @@ use crate::{
     vfs::{self, InodeKind, VfsError},
 };
 fn path_at(dirfd: i32, pointer: u64) -> Result<alloc::string::String, VfsError> {
-    let path = uaccess::string(pointer, 4096)?;
-    vfs::resolve_at_path(&vfs::current_fd_table().lock(), dirfd, &path)
+    let mut name = uaccess::UserPath::new();
+    let path = name.read(pointer)?;
+    vfs::resolve_at_path(dirfd, path)
 }
 fn result(value: Result<(), VfsError>) -> i64 {
     match value {
@@ -22,7 +23,7 @@ pub fn mknodat(dirfd: i32, pointer: u64, mode: u32, rdev: u64) -> i64 {
     result((|| {
         let path = path_at(dirfd, pointer)?;
         let (parent, name) = vfs::split_parent_name(&path).ok_or(VfsError::InvalidArgument)?;
-        let (parent, _) = vfs::lookup_abs(&parent, true)?;
+        let (parent, parent_path) = vfs::lookup_abs(&parent, true)?;
         if parent.lookup(&name).is_ok() {
             return Err(VfsError::AlreadyExists);
         }
@@ -60,6 +61,7 @@ pub fn mknodat(dirfd: i32, pointer: u64, mode: u32, rdev: u64) -> i64 {
             let cred = task.credentials();
             let _ = created.chown(cred.fsuid, cred.fsgid);
         }
+        vfs::entry_created(&parent_path, &parent, &name, &created)?;
         // vfs_mknod(): fsnotify_create().
         crate::ipc::inotify::created(&path, false);
         Ok(())

@@ -94,10 +94,70 @@ pub fn flush_table(_virtual_address: u64) {
     unsafe { asm!("sfence.vma x0, x0", options(nostack)) }
 }
 
-/// The broadcast invalidation already reaches every CPU; no per-space
-/// tracking is needed.
-pub fn tlb_shootdown_root(_root: u64, virtual_address: u64, pages: usize) {
-    tlb_shootdown(virtual_address, pages);
+/// Identity of a user address space towards the TLBs. No ASIDs are used, so
+/// that is just the root for satp.
+pub struct MmContext {
+    root: u64,
+}
+
+impl MmContext {
+    pub fn new(root: u64) -> Self {
+        Self { root }
+    }
+
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
+    /// Make this the current hart's address space.
+    pub fn activate(&self) {
+        // Loading satp invalidates everything, so do it only for a change.
+        if page_root() != self.root {
+            set_page_root(self.root);
+        }
+    }
+
+    /// Make every hart see page-table changes that removed something from the
+    /// given range, or from anywhere if `pages` is zero.
+    pub fn flush(&self, address: u64, pages: usize) {
+        tlb_shootdown(address, pages);
+    }
+
+    /// Make every hart let go of the page tables, which are about to be freed.
+    /// `enter_lazy` never keeps them, so only cached walks are left.
+    pub fn retire(&self) {
+        if page_root() == self.root {
+            leave();
+        }
+        tlb_shootdown(0, 0);
+    }
+}
+
+/// Return to the kernel's own page tables, for a kernel thread.
+pub fn enter_lazy() {
+    leave();
+}
+
+/// Return to the kernel's own page tables, because the current task gives up
+/// its address space.
+pub fn leave() {
+    if let Some(root) = crate::mm::vmm::root()
+        && page_root() != root
+    {
+        set_page_root(root);
+    }
+}
+
+/// Make a user leaf just written where nothing was mapped usable. Another hart
+/// that cached the invalid entry takes a fault, which `flush_spurious_fault`
+/// resolves, so only this one needs a fence (Linux `update_mmu_cache`).
+pub fn publish_user_page(virtual_address: u64) {
+    flush_page(virtual_address);
+}
+
+/// Before retrying an access that the page tables allow by now.
+pub fn flush_spurious_fault(virtual_address: u64) {
+    flush_page(virtual_address);
 }
 
 /// RISC-V lets a hart cache invalid PTEs (without Svvptc), so a mapping

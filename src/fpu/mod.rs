@@ -28,7 +28,13 @@ use crate::{
     sync::SpinLock,
 };
 use alloc::alloc::{alloc_zeroed, dealloc};
-use core::{alloc::Layout, marker::PhantomData, ptr::NonNull};
+use core::{
+    alloc::Layout,
+    cell::UnsafeCell,
+    marker::PhantomData,
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -109,8 +115,27 @@ pub enum Error {
     AlreadyInitialized,
 }
 
-static CONFIG: SpinLock<Option<Config>> = SpinLock::new(None);
-static INITIAL: SpinLock<Option<State>> = SpinLock::new(None);
+struct OnceConfig {
+    ready: AtomicBool,
+    value: UnsafeCell<Config>,
+}
+unsafe impl Sync for OnceConfig {}
+
+struct OnceState {
+    ready: AtomicBool,
+    value: UnsafeCell<Option<State>>,
+}
+unsafe impl Sync for OnceState {}
+
+static CONFIG: OnceConfig = OnceConfig {
+    ready: AtomicBool::new(false),
+    value: UnsafeCell::new(Config::unavailable()),
+};
+static INITIAL: OnceState = OnceState {
+    ready: AtomicBool::new(false),
+    value: UnsafeCell::new(None),
+};
+static INIT_LOCK: SpinLock<()> = SpinLock::new(());
 
 /// Opaque, aligned task-owned state. Raw input can enter only through the
 /// validating import API; callers cannot create an unchecked restore image.
@@ -150,8 +175,11 @@ impl State {
 
     /// Reset for exec or reuse. No previous task's register contents survive.
     pub fn reset(&mut self) -> Result<(), Error> {
-        let template = INITIAL.lock();
-        let initial = template.as_ref().ok_or(Error::NotReady)?;
+        if !INITIAL.ready.load(Ordering::Acquire) {
+            return Err(Error::NotReady);
+        }
+        // SAFETY: INITIAL is immutable after `init()` publishes `ready`.
+        let initial = unsafe { (*INITIAL.value.get()).as_ref().ok_or(Error::NotReady)? };
         if self.config != initial.config {
             return Err(Error::InvalidState);
         }
@@ -178,6 +206,22 @@ impl State {
             )
         };
         Ok(target)
+    }
+
+    /// Overwrite this image with `source`, an inactive or just saved image.
+    pub fn copy_from(&mut self, source: &Self) -> Result<(), Error> {
+        if self.config != source.config {
+            return Err(Error::InvalidState);
+        }
+        // SAFETY: identical layouts of two distinct owned allocations.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                source.pointer.as_ptr(),
+                self.pointer.as_ptr(),
+                self.layout.size(),
+            )
+        };
+        Ok(())
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -211,26 +255,32 @@ impl Drop for State {
     fn drop(&mut self) {
         // SAFETY: State exclusively owns this allocation and its original layout.
         unsafe {
-            for index in 0..self.layout.size() {
-                self.pointer.as_ptr().add(index).write_volatile(0);
-            }
+            core::ptr::write_bytes(self.pointer.as_ptr(), 0, self.layout.size());
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
             dealloc(self.pointer.as_ptr(), self.layout);
         }
     }
 }
 
+#[inline]
 pub fn config() -> Option<Config> {
-    *CONFIG.lock()
+    if CONFIG.ready.load(Ordering::Acquire) {
+        // SAFETY: published once in `init()` and never mutated again.
+        Some(unsafe { *CONFIG.value.get() })
+    } else {
+        None
+    }
 }
 
 /// Configure the BSP with interrupts masked, after the allocator is available.
 pub fn init() -> Result<(), Error> {
-    let mut published = CONFIG.lock();
-    if published.is_some() {
+    let _guard = INIT_LOCK.lock();
+    if CONFIG.ready.load(Ordering::Acquire) {
         return Err(Error::AlreadyInitialized);
     }
     let cpu = crate::cpuid::info().ok_or(Error::NotReady)?;
     let result = arch::fpu::init(&cpu);
+    #[cfg(not(target_arch = "x86_64"))]
     arch::fpu::disable();
     let configured = result?;
     if configured.format != Format::Unavailable {
@@ -244,13 +294,23 @@ pub fn init() -> Result<(), Error> {
         }
         // SAFETY: the template is a validated image and BSP IRQs are masked.
         unsafe {
+            #[cfg(not(target_arch = "x86_64"))]
             let _ = arch::fpu::enable();
             arch::fpu::restore(configured, initial.pointer.as_ptr());
+            #[cfg(not(target_arch = "x86_64"))]
             arch::fpu::disable();
         }
-        *INITIAL.lock() = Some(initial);
+        // SAFETY: serialized by INIT_LOCK before ready becomes true.
+        unsafe {
+            *INITIAL.value.get() = Some(initial);
+        }
+        INITIAL.ready.store(true, Ordering::Release);
     }
-    *published = Some(configured);
+    // SAFETY: serialized by INIT_LOCK before ready becomes true.
+    unsafe {
+        *CONFIG.value.get() = configured;
+    }
+    CONFIG.ready.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -261,18 +321,24 @@ pub fn init() -> Result<(), Error> {
 pub unsafe fn init_current_cpu(cpu: &CpuInfo) -> Result<(), Error> {
     let expected = config().ok_or(Error::NotReady)?;
     let result = arch::fpu::init(cpu);
+    #[cfg(not(target_arch = "x86_64"))]
     arch::fpu::disable();
     let actual = result?;
     if expected != actual {
         return Err(Error::IncompatibleCpu);
     }
     if actual.format != Format::Unavailable {
-        let initial = INITIAL.lock();
-        let initial = initial.as_ref().ok_or(Error::NotReady)?;
+        if !INITIAL.ready.load(Ordering::Acquire) {
+            return Err(Error::NotReady);
+        }
+        // SAFETY: INITIAL is immutable after BSP init.
+        let initial = unsafe { (*INITIAL.value.get()).as_ref().ok_or(Error::NotReady)? };
         // SAFETY: caller owns this CPU; template is immutable and compatible.
         unsafe {
+            #[cfg(not(target_arch = "x86_64"))]
             let _ = arch::fpu::enable();
             arch::fpu::restore(actual, initial.pointer.as_ptr());
+            #[cfg(not(target_arch = "x86_64"))]
             arch::fpu::disable();
         }
     }
@@ -283,39 +349,75 @@ pub unsafe fn init_current_cpu(cpu: &CpuInfo) -> Result<(), Error> {
 /// # Safety
 /// IRQs and preemption are disabled; this CPU owns the outgoing task's state.
 /// No active kernel FP section or NMI FP code may exist on this CPU.
+#[inline]
 pub unsafe fn save_current(state: &mut State) -> Result<(), Error> {
-    let config = state.check()?;
+    let config = state.config;
     // SAFETY: the caller owns live registers and State owns the save area.
     unsafe {
-        let _ = arch::fpu::enable();
-        arch::fpu::save(config, state.pointer.as_ptr());
-        arch::fpu::disable();
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = arch::fpu::enable();
+            arch::fpu::save(config, state.pointer.as_ptr());
+            arch::fpu::disable();
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            arch::fpu::save_opt(config, state.pointer.as_ptr());
+        }
     }
     Ok(())
+}
+
+/// Write every component of the live registers to `state`, for readers other
+/// than `restore_current`. `save_current` may skip components in their initial
+/// configuration and leave old bytes behind, which only XRSTOR ignores; Linux
+/// likewise uses plain XSAVE for signal frames.
+/// # Safety
+/// Same CPU ownership requirements as save_current.
+pub unsafe fn save_current_full(state: &mut State) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: the caller owns live registers and State owns the save area.
+        unsafe { arch::fpu::save(state.config, state.pointer.as_ptr()) };
+        Ok(())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: forwarded to the caller; these backends always save everything.
+    unsafe {
+        save_current(state)
+    }
 }
 
 /// Restore an incoming task, keeping the hardware gate closed for kernel code.
 /// # Safety
 /// IRQs and preemption are disabled; save the previous owner first. The task
 /// must not execute concurrently or migrate while its registers are live.
+#[inline]
 pub unsafe fn restore_current(state: &State) -> Result<(), Error> {
-    let config = state.check()?;
+    let config = state.config;
     // SAFETY: import and internal templates ensure valid hardware metadata.
     unsafe {
-        let _ = arch::fpu::enable();
-        arch::fpu::restore(config, state.pointer.as_ptr());
-        arch::fpu::disable();
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = arch::fpu::enable();
+            arch::fpu::restore(config, state.pointer.as_ptr());
+            arch::fpu::disable();
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            arch::fpu::restore(config, state.pointer.as_ptr());
+        }
     }
     Ok(())
 }
 
 /// Eager scheduler hook. Always save the outgoing owner, avoiding lazy-FPU
-/// register disclosure. Hardware remains disabled until the user-return hook.
+/// register disclosure. On x86_64 soft-float builds CR0.TS stays clear and
+/// XSAVEOPT writes only dirty components.
 /// # Safety
 /// Same CPU ownership requirements as save_current and restore_current.
+#[inline]
 pub unsafe fn switch(previous: &mut State, next: &State) -> Result<(), Error> {
-    previous.check()?;
-    next.check()?;
     // SAFETY: caller supplies exclusive scheduler ownership of both contexts.
     unsafe {
         save_current(previous)?;
@@ -329,23 +431,30 @@ pub unsafe fn switch(previous: &mut State, next: &State) -> Result<(), Error> {
 /// entry paths must close it, and scheduling must preserve that task first.
 ///
 /// Call it with interrupts disabled, as the last step before returning to
-/// user mode. Interrupt entry closes the gate (`disable_current`) and only
-/// reopens it when it interrupted user mode, so an interrupt taken in kernel
-/// mode after this call returns with the gate closed, and the task's first
-/// FP/SIMD instruction in user mode then traps (#NM on x86) as fatal.
+/// user mode.
+#[inline]
 pub unsafe fn enable_user() -> Result<(), Error> {
-    if config().ok_or(Error::NotReady)?.format == Format::Unavailable {
-        return Err(Error::Unsupported);
+    #[cfg(target_arch = "x86_64")]
+    {
+        Ok(())
     }
-    // SAFETY: the caller implements the user-return ownership boundary.
-    unsafe {
-        let _ = arch::fpu::enable();
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        if config().ok_or(Error::NotReady)?.format == Format::Unavailable {
+            return Err(Error::Unsupported);
+        }
+        // SAFETY: the caller implements the user-return ownership boundary.
+        unsafe {
+            let _ = arch::fpu::enable();
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Close the gate at kernel entry without modifying the user's register file.
+#[inline]
 pub fn disable_current() {
+    #[cfg(not(target_arch = "x86_64"))]
     arch::fpu::disable();
 }
 
@@ -393,12 +502,14 @@ pub unsafe fn with_kernel<T>(
         _cpu_local: PhantomData,
     };
     {
-        let initial = INITIAL.lock();
+        if !INITIAL.ready.load(Ordering::Acquire) {
+            return Err(Error::NotReady);
+        }
         // SAFETY: initialization precedes any State construction.
         unsafe {
             arch::fpu::restore(
                 config,
-                initial
+                (*INITIAL.value.get())
                     .as_ref()
                     .expect("FPU template required")
                     .pointer

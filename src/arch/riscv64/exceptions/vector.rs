@@ -86,11 +86,18 @@ extern "C" fn spacekernel_riscv64_irq(cause: u64, frame: *mut TrapFrame) {
     }
     crate::sched::irq_exit();
     if user {
-        crate::signal::deliver_on_interrupt(frame);
-        // SAFETY: returning to U-mode; the task's FPU state is restored on switch.
-        unsafe {
-            let _ = crate::fpu::enable_user();
-        }
+        return_to_user(frame);
+    }
+}
+
+/// Return to U-mode: run pending work, then hand the CPU back.
+fn return_to_user(frame: &mut TrapFrame) {
+    arch::disable_interrupts();
+    crate::signal::exit_to_user(frame);
+    // SAFETY: this CPU owns the task, whose FPU state was restored on switch,
+    // and interrupts are masked until SRET.
+    unsafe {
+        let _ = crate::fpu::enable_user();
     }
 }
 
@@ -112,45 +119,37 @@ extern "C" fn spacekernel_riscv64_user_exception(frame: *mut TrapFrame) {
         );
     }
     crate::fpu::disable_current();
+    // Resolving a fault and writing a signal frame may both sleep.
+    arch::enable_interrupts();
 
-    // Instruction (12), Load (13), or Store/AMO (15) page fault.
-    if matches!(cause, 12 | 13 | 15) {
-        let write = cause == 15;
-        let exec = cause == 12;
-        arch::enable_interrupts();
-        let handled = crate::sched::current()
-            .and_then(|task| task.address_space())
-            .is_some_and(|space| {
-                crate::user::uaccess::resolve_fault(&space, tval, write, exec).unwrap_or(false)
-            });
-        arch::disable_interrupts();
-        if handled {
-            // SAFETY: fault resolved; returning to U-mode with IRQs masked.
-            unsafe {
-                let _ = crate::fpu::enable_user();
+    let (sig, code, addr) = match cause {
+        // Instruction (12), Load (13), or Store/AMO (15) page fault.
+        12 | 13 | 15 => {
+            let handled = crate::sched::current()
+                .and_then(|task| task.address_space())
+                .is_some_and(|space| {
+                    crate::user::uaccess::resolve_fault(&space, tval, cause == 15, cause == 12)
+                        .unwrap_or(false)
+                });
+            if handled {
+                return_to_user(frame);
+                return;
             }
-            return;
+            (crate::signal::SIGSEGV, crate::signal::segv_code(tval), tval)
         }
-        crate::signal::deliver_sync_fault(frame, crate::signal::SIGSEGV, tval);
-        // SAFETY: returning to U-mode signal handler with IRQs masked.
-        unsafe {
-            let _ = crate::fpu::enable_user();
-        }
-        return;
-    }
-
-    let (sig, addr) = match cause {
-        0 | 4 | 6 => (crate::signal::SIGBUS, tval), // Address misaligned
-        1 | 5 | 7 => (crate::signal::SIGSEGV, tval), // Access fault
-        2 => (crate::signal::SIGILL, frame.sepc),   // Illegal instruction
-        3 => (crate::signal::SIGTRAP, frame.sepc),  // Breakpoint (ebreak)
-        _ => (crate::signal::SIGSEGV, tval),
+        0 | 4 | 6 => (crate::signal::SIGBUS, 1, tval), // Address misaligned
+        1 | 5 | 7 => (crate::signal::SIGSEGV, 2, tval), // Access fault
+        2 => (crate::signal::SIGILL, 1, frame.sepc),   // Illegal instruction
+        3 => (crate::signal::SIGTRAP, 1, frame.sepc),  // Breakpoint (ebreak)
+        _ => (crate::signal::SIGSEGV, 1, tval),
     };
-    crate::signal::deliver_sync_fault(frame, sig, addr);
-    // SAFETY: returning to U-mode signal handler with IRQs masked.
-    unsafe {
-        let _ = crate::fpu::enable_user();
-    }
+    let fault = crate::signal::Fault {
+        number: sig,
+        si_code: code,
+        address: addr,
+    };
+    crate::signal::deliver_sync_fault(frame, fault, "U-mode exception");
+    return_to_user(frame);
 }
 
 #[unsafe(no_mangle)]

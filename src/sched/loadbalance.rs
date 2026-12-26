@@ -139,6 +139,24 @@ fn build_groups_for_span(span: CpuMask, child_spans: &[CpuMask], has_smt: bool) 
     groups
 }
 
+#[inline]
+fn store_mask(dst: &[core::sync::atomic::AtomicU64; 4], mask: CpuMask) {
+    let words = mask.words();
+    for i in 0..4 {
+        dst[i].store(words[i], Ordering::Release);
+    }
+}
+
+#[inline]
+fn load_mask(src: &[core::sync::atomic::AtomicU64; 4]) -> CpuMask {
+    CpuMask::from_words([
+        src[0].load(Ordering::Acquire),
+        src[1].load(Ordering::Acquire),
+        src[2].load(Ordering::Acquire),
+        src[3].load(Ordering::Acquire),
+    ])
+}
+
 /// Build per-CPU hierarchical scheduler domains (`SMT` -> `MC` -> `SYS`) from
 /// discovered CPU topology, partitioning each level into `SchedGroup`s.
 pub(super) fn build_domains(sched: &Scheduler) {
@@ -230,7 +248,15 @@ pub(super) fn build_domains(sched: &Scheduler) {
             .rev()
             .find(|d| d.params.flags & SD_SHARE_LLC != 0)
             .map_or(smt, |d| d.span);
+        let wake_affine_span = levels
+            .iter()
+            .rev()
+            .find(|d| d.params.flags & SD_WAKE_AFFINE != 0)
+            .map_or(llc, |d| d.span);
 
+        store_mask(&sched.cpus[cpu].siblings_words, smt);
+        store_mask(&sched.cpus[cpu].llc_words, llc);
+        store_mask(&sched.cpus[cpu].wake_affine_words, wake_affine_span);
         *sched.cpus[cpu].domains.lock() = Domains {
             levels,
             siblings: smt,
@@ -294,17 +320,10 @@ pub(super) fn select_task_rq_fair(
         0
     };
 
-    // Snapshot topology masks without holding any runqueue locks.
-    let (prev_siblings, prev_llc, wake_affine_span) = {
-        let dom = sched.cpus[previous].domains.lock();
-        let aff = dom
-            .levels
-            .iter()
-            .rev()
-            .find(|d| d.params.flags & SD_WAKE_AFFINE != 0)
-            .map_or(dom.llc, |d| d.span);
-        (dom.siblings, dom.llc, aff)
-    };
+    // Read cached topology masks lock-free (no domains.lock() on wakeup).
+    let prev_siblings = load_mask(&sched.cpus[previous].siblings_words);
+    let prev_llc = load_mask(&sched.cpus[previous].llc_words);
+    let wake_affine_span = load_mask(&sched.cpus[previous].wake_affine_words);
 
     let target_bias = if let Some((waker_cpu, task_util)) = waker
         && waker_cpu != previous
@@ -331,12 +350,12 @@ pub(super) fn select_task_rq_fair(
     let target_llc = if target_bias == previous {
         prev_llc
     } else {
-        sched.cpus[target_bias].domains.lock().llc
+        load_mask(&sched.cpus[target_bias].llc_words)
     };
     let target_sibs = if target_bias == previous {
         prev_siblings
     } else {
-        sched.cpus[target_bias].domains.lock().siblings
+        load_mask(&sched.cpus[target_bias].siblings_words)
     };
 
     // 1. Fast path: `target_bias` itself is an idle physical core.
@@ -344,10 +363,12 @@ pub(super) fn select_task_rq_fair(
         return Some(target_bias);
     }
 
-    // 2. Wakeup path (`waker.is_some()`): check `previous` CPU if it's an idle core or idle CPU
-    // before hunting across the LLC when affinity kept `target_bias == previous`.
+    // 2. Linux `select_idle_sibling`: an idle, cache-sharing `previous` beats
+    // any other idle CPU even when wake-affine pulled the target to the waker.
+    // Without this a sync wakeup from a busy waker hops to an arbitrary idle
+    // CPU on every switch and never finds its working set in cache.
     if waker.is_some()
-        && target_bias == previous
+        && (target_bias == previous || target_llc.contains(previous))
         && mask.contains(previous)
         && smp::online(previous)
         && sched.cpus[previous].runnable.load(Ordering::Acquire) == 0
@@ -355,12 +376,15 @@ pub(super) fn select_task_rq_fair(
         return Some(previous);
     }
 
-    // 3. `select_idle_core` inside target LLC.
+    // 3. `select_idle_core` inside target LLC, scanning from the target like
+    // `for_each_cpu_wrap` so concurrent wakers do not all pick the lowest CPU.
     if let Some(idle_core_cpu) = target_llc
         .cpus()
+        .filter(|&cpu| cpu > target_bias)
+        .chain(target_llc.cpus().filter(|&cpu| cpu <= target_bias))
         .filter(|&cpu| mask.contains(cpu) && smp::online(cpu))
         .find(|&cpu| {
-            let sibs = sched.cpus[cpu].domains.lock().siblings;
+            let sibs = load_mask(&sched.cpus[cpu].siblings_words);
             is_idle_core(sched, cpu, sibs)
         })
     {
@@ -425,7 +449,7 @@ pub(super) fn select_task_rq_fair(
                     .filter(|&c| mask.contains(c) && smp::online(c))
                     .min_by_key(|&cpu| {
                         let nr = sched.cpus[cpu].runnable.load(Ordering::Acquire);
-                        let sibs = sched.cpus[cpu].domains.lock().siblings;
+                        let sibs = load_mask(&sched.cpus[cpu].siblings_words);
                         let smt_busy = sibs
                             .cpus()
                             .filter(|&p| p != cpu && smp::online(p))
@@ -451,7 +475,7 @@ pub(super) fn select_task_rq_fair(
         .filter(|&cpu| mask.contains(cpu) && smp::online(cpu))
         .min_by_key(|&cpu| {
             let nr = sched.cpus[cpu].runnable.load(Ordering::Acquire);
-            let sibs = sched.cpus[cpu].domains.lock().siblings;
+            let sibs = load_mask(&sched.cpus[cpu].siblings_words);
             let smt_busy = sibs
                 .cpus()
                 .filter(|&peer| peer != cpu && smp::online(peer))
@@ -648,7 +672,16 @@ pub(super) fn balance(sched: &Scheduler, cpu: usize, idle: bool) {
                 source.fair.ready.len() + usize::from(source.fair_current().is_some());
             let target_count =
                 target.fair.ready.len() + usize::from(target.fair_current().is_some());
-            if source_count <= 1 || (target_count > 0 && source_count <= target_count + 1) {
+            let allow_n_plus_1_rotate = target_count >= 1
+                && source_count == target_count + 1
+                && source.fair.ready.len() >= 1
+                && (source.sum_load_avg.max(0) as u64).saturating_mul(100)
+                    > (target.sum_load_avg.max(0) as u64)
+                        .max(1)
+                        .saturating_mul(params.imbalance_pct);
+            if source_count <= 1
+                || (target_count > 0 && source_count <= target_count + 1 && !allow_n_plus_1_rotate)
+            {
                 break;
             }
             let target_is_idle = target_count == 0;
@@ -749,10 +782,7 @@ fn publish_next_balance(sched: &Scheduler, cpu: usize) {
 /// Acquires only remote `try_lock()` so it can never deadlock regardless of lock order.
 pub(super) fn newidle_pull(rq: &mut CpuQueue, sched: &Scheduler) -> bool {
     let cpu = rq.cpu;
-    let llc = match sched.cpus[cpu].domains.try_lock() {
-        Some(dom) => dom.llc,
-        None => return false,
-    };
+    let llc = load_mask(&sched.cpus[cpu].llc_words);
     let donor = llc
         .cpus()
         .chain((0..sched.cpus.len()).filter(|&c| !llc.contains(c)))

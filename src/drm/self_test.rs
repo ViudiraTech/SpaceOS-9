@@ -545,7 +545,7 @@ fn exercise(
         "lastclose did not release the console"
     );
 
-    task.lock().address_space = old.clone();
+    task.lock().replace_address_space(old.clone());
     if let Some(old) = old {
         old.lock().activate();
     } else {

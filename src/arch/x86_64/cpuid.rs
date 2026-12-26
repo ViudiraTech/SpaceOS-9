@@ -122,6 +122,7 @@ pub fn detect(index: usize) -> CpuInfo {
             (0, Feature::Fpu),
             (4, Feature::Tsc),
             (9, Feature::Apic),
+            (13, Feature::Pge),
             (23, Feature::Mmx),
             (24, Feature::Fxsave),
             (25, Feature::Sse),
@@ -156,6 +157,7 @@ pub fn detect(index: usize) -> CpuInfo {
     }
     if let Some(r) = query(7, 0) {
         for (bit, feature) in [
+            (0, Feature::Fsgsbase),
             (3, Feature::Bmi1),
             (5, Feature::Avx2),
             (7, Feature::Smep),

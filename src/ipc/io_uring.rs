@@ -690,7 +690,7 @@ impl IoUringInode {
                 .ok_or(VfsError::BadFileDescriptor)
         } else {
             vfs::current_fd_table()
-                .lock()
+                .read()
                 .get(fd as usize)
                 .map(|entry| entry.file)
                 .ok_or(VfsError::BadFileDescriptor)
@@ -908,20 +908,16 @@ impl IoUringInode {
         };
         let flags = sqe.op_flags;
         let mode = sqe.len;
-        let tbl = vfs::current_fd_table();
-        let abs_path = {
-            let guard = tbl.lock();
-            match vfs::resolve_at_path(&guard, sqe.fd, &path_str) {
-                Ok(p) => p,
-                Err(e) => return e.to_errno() as i32,
-            }
+        let abs_path = match vfs::resolve_at_path(sqe.fd, &path_str) {
+            Ok(p) => p,
+            Err(e) => return e.to_errno() as i32,
         };
         let file = match vfs::open_abs(&abs_path, flags, mode) {
             Ok(f) => f,
             Err(e) => return e.to_errno() as i32,
         };
         let cloexec = (flags & abi::O_CLOEXEC) != 0;
-        match tbl.lock().alloc_fd(0, FdEntry { file, cloexec }) {
+        match vfs::fd::install(0, FdEntry { file, cloexec }) {
             Ok(fd) => fd as i32,
             Err(e) => e.to_errno() as i32,
         }
@@ -944,7 +940,7 @@ impl IoUringInode {
             }
             return 0;
         }
-        match vfs::current_fd_table().lock().close(sqe.fd as usize) {
+        match vfs::fd::close(sqe.fd as usize) {
             Ok(()) => 0,
             Err(e) => e.to_errno() as i32,
         }
@@ -994,7 +990,7 @@ impl IoUringInode {
                 Err(e) => return e.to_errno() as i32,
             };
             let accepted_file = crate::net::socket::socket_file(inode, "socket:inet", nonblock);
-            let new_fd = match vfs::current_fd_table().lock().alloc_fd(
+            let new_fd = match vfs::fd::install(
                 0,
                 FdEntry {
                     file: accepted_file,
@@ -1011,14 +1007,14 @@ impl IoUringInode {
                 let room = match uaccess::read_value::<u32>(sqe.off) {
                     Ok(r) => r as usize,
                     Err(e) => {
-                        let _ = vfs::current_fd_table().lock().close(new_fd);
+                        let _ = vfs::fd::close(new_fd);
                         return e.to_errno() as i32;
                     }
                 };
                 if let Err(e) = uaccess::write(sqe.addr, &peer[..room.min(peer.len())])
                     .and_then(|()| uaccess::write_value(sqe.off, &(peer.len() as u32)))
                 {
-                    let _ = vfs::current_fd_table().lock().close(new_fd);
+                    let _ = vfs::fd::close(new_fd);
                     return e.to_errno() as i32;
                 }
             }
@@ -1032,7 +1028,7 @@ impl IoUringInode {
             };
             let peer = accepted.peer_address();
             let open_flags = abi::O_RDWR | if nonblock { abi::O_NONBLOCK } else { 0 };
-            let new_fd = match vfs::current_fd_table().lock().alloc_fd(
+            let new_fd = match vfs::fd::install(
                 0,
                 FdEntry {
                     file: unix::open_file(accepted, open_flags),
@@ -1052,7 +1048,7 @@ impl IoUringInode {
                     if uaccess::write(sqe.addr, &encoded[..copy]).is_err()
                         || uaccess::write_value(sqe.off, &(encoded.len() as u32)).is_err()
                     {
-                        let _ = vfs::current_fd_table().lock().close(new_fd);
+                        let _ = vfs::fd::close(new_fd);
                         return -(abi::EFAULT as i32);
                     }
                 }
@@ -1463,7 +1459,7 @@ pub fn instance(fd: u32) -> Result<Arc<IoUringInode>, VfsError> {
         return Err(VfsError::BadFileDescriptor);
     }
     let inode = vfs::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)
         .ok_or(VfsError::BadFileDescriptor)?
         .file
@@ -1581,7 +1577,7 @@ pub fn io_uring_setup(entries: u32, params_ptr: u64) -> i64 {
         String::from("anon_inode:[io_uring]"),
         abi::O_RDWR,
     ));
-    match vfs::current_fd_table().lock().alloc_fd(
+    match vfs::fd::install(
         0,
         FdEntry {
             file,
@@ -1839,7 +1835,7 @@ pub fn io_uring_register(fd: u32, opcode: u32, arg: u64, nr_args: u32) -> i64 {
                 } else if raw_fd < 0 {
                     return -abi::EBADF;
                 } else {
-                    let Some(entry) = tbl.lock().get(raw_fd as usize) else {
+                    let Some(entry) = tbl.read().get(raw_fd as usize) else {
                         return -abi::EBADF;
                     };
                     files.push(Some(entry.file));
@@ -1873,7 +1869,7 @@ pub fn io_uring_register(fd: u32, opcode: u32, arg: u64, nr_args: u32) -> i64 {
             if raw_fd < 0 {
                 return -abi::EBADF;
             }
-            let Some(entry) = vfs::current_fd_table().lock().get(raw_fd as usize) else {
+            let Some(entry) = vfs::current_fd_table().read().get(raw_fd as usize) else {
                 return -abi::EBADF;
             };
             let any: Arc<dyn core::any::Any + Send + Sync> = entry.file.inode.clone();
@@ -2137,7 +2133,7 @@ pub fn self_test() {
 
         // Verify eventfd was signaled on completion.
         let efd_file = vfs::current_fd_table()
-            .lock()
+            .read()
             .get(efd as usize)
             .unwrap()
             .file;
@@ -2148,30 +2144,26 @@ pub fn self_test() {
             io_uring_register(ring_fd_u32, IORING_UNREGISTER_EVENTFD, 0, 0),
             0
         );
-        let _ = vfs::current_fd_table().lock().close(efd as usize);
+        let _ = vfs::fd::close(efd as usize);
 
         // 4. WRITE + READ on a pipe (also exercising REGISTER_FILES + IOSQE_FIXED_FILE)
         let (pipe_r, pipe_w) = vfs::create_pipe_pair_with_flags(abi::O_NONBLOCK);
-        let rfd = vfs::current_fd_table()
-            .lock()
-            .alloc_fd(
-                0,
-                FdEntry {
-                    file: pipe_r,
-                    cloexec: true,
-                },
-            )
-            .unwrap() as i32;
-        let wfd = vfs::current_fd_table()
-            .lock()
-            .alloc_fd(
-                0,
-                FdEntry {
-                    file: pipe_w,
-                    cloexec: true,
-                },
-            )
-            .unwrap() as i32;
+        let rfd = vfs::fd::install(
+            0,
+            FdEntry {
+                file: pipe_r,
+                cloexec: true,
+            },
+        )
+        .unwrap() as i32;
+        let wfd = vfs::fd::install(
+            0,
+            FdEntry {
+                file: pipe_w,
+                cloexec: true,
+            },
+        )
+        .unwrap() as i32;
 
         let mut reg_fds = [0u8; 8];
         reg_fds[0..4].copy_from_slice(&rfd.to_le_bytes());
@@ -2231,7 +2223,7 @@ pub fn self_test() {
 
         // Write 1 byte to wake POLL_ADD.
         let wfile = vfs::current_fd_table()
-            .lock()
+            .read()
             .get(wfd as usize)
             .unwrap()
             .file;
@@ -2305,9 +2297,9 @@ pub fn self_test() {
         );
         drop(dyn_inode);
         drop(ring_inode);
-        let _ = vfs::current_fd_table().lock().close(rfd as usize);
-        let _ = vfs::current_fd_table().lock().close(wfd as usize);
-        let _ = vfs::current_fd_table().lock().close(ring_fd as usize);
+        let _ = vfs::fd::close(rfd as usize);
+        let _ = vfs::fd::close(wfd as usize);
+        let _ = vfs::fd::close(ring_fd as usize);
     };
 
     let active_before = ACTIVE_RING_PAGES.load(Ordering::Acquire);
@@ -2326,7 +2318,7 @@ pub fn self_test() {
 
         run_with_user_space(Some(&scratch), 0x10000);
 
-        task.lock().address_space = old.clone();
+        task.lock().replace_address_space(old.clone());
         if let Some(old) = old {
             old.lock().activate();
         } else {

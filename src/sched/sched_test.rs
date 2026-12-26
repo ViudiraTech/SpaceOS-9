@@ -49,8 +49,16 @@ fn cpu_startup() {
             cpu,
             move || {
                 assert_eq!(smp::current_cpu(), cpu);
+                crate::user::UserAddressSpace::deactivate();
                 assert_eq!(arch::page_root(), crate::mm::vmm::root().unwrap());
                 assert_eq!(current().unwrap().lock().cpu(), cpu);
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(
+                    arch::fpu::is_enabled(),
+                    crate::fpu::config()
+                        .is_some_and(|c| c.format != crate::fpu::Format::Unavailable)
+                );
+                #[cfg(not(target_arch = "x86_64"))]
                 assert!(!arch::fpu::is_enabled());
                 let start = super::cpu_ticks(cpu);
                 sleep_micros(4000);

@@ -16,7 +16,7 @@
 //! executes 3-descriptor split-virtqueue transfers backed by a 64 KiB DMA bounce
 //! buffer with MSI-X / PCI INTx wakeups and early-boot polling fallback.
 
-use super::{BlockDevice, BlockDeviceInfo, BlockDeviceKind, BlockError};
+use super::{BlockDevice, BlockDeviceInfo, BlockDeviceKind, BlockError, Geometry};
 use crate::{
     kinfo, kwarn,
     mm::{pmm, vmm},
@@ -351,9 +351,68 @@ pub struct VirtioBlkDevice {
     queue: Mutex<VirtioBlkQueue>,
 }
 
+impl VirtioBlkDevice {
+    /// Move whole frames through the bounce buffer, as many per request as fit.
+    fn transfer_frames(&self, lba: u64, frames: &[u64], kind: u32) -> Result<(), BlockError> {
+        let blocks = 4096 / self.info.block_size;
+        let end = lba
+            .checked_add((frames.len() * blocks) as u64)
+            .ok_or(BlockError::OutOfRange)?;
+        if end > self.info.total_blocks {
+            return Err(BlockError::OutOfRange);
+        }
+        let batch = self.max_chunk_blocks / blocks;
+        if batch == 0 {
+            // The device takes less than a frame per request.
+            for (index, &frame) in frames.iter().enumerate() {
+                let lba = lba + (index * blocks) as u64;
+                // SAFETY: the caller lends the frame.
+                let page = unsafe { crate::mm::page_cache::frame_slice(frame) };
+                if kind == VIRTIO_BLK_T_IN {
+                    self.read_blocks(lba, blocks, page)?;
+                } else {
+                    self.write_blocks(lba, blocks, page)?;
+                }
+            }
+            return Ok(());
+        }
+        let mut queue = self.queue.lock();
+        for (index, frames) in frames.chunks(batch).enumerate() {
+            let sector = (lba + (index * batch * blocks) as u64) * self.sectors_per_block;
+            let copy = |queue: &VirtioBlkQueue| {
+                for (page, &frame) in frames.iter().enumerate() {
+                    let bounce = (queue.bounce.virt as usize + page * 4096) as *mut u8;
+                    let frame = pmm::phys_to_virt(frame) as *mut u8;
+                    // SAFETY: at most `BOUNCE_PAGES` pages of the locked bounce
+                    // buffer; the caller lends the frames.
+                    unsafe {
+                        if kind == VIRTIO_BLK_T_IN {
+                            core::ptr::copy_nonoverlapping(bounce, frame, 4096);
+                        } else {
+                            core::ptr::copy_nonoverlapping(frame, bounce, 4096);
+                        }
+                    }
+                }
+            };
+            if kind == VIRTIO_BLK_T_OUT {
+                copy(&queue);
+            }
+            queue.submit_sync(kind, sector, frames.len() * 4096)?;
+            if kind == VIRTIO_BLK_T_IN {
+                copy(&queue);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl BlockDevice for VirtioBlkDevice {
     fn info(&self) -> BlockDeviceInfo {
         self.info.clone()
+    }
+
+    fn geometry(&self) -> Geometry {
+        self.info.geometry()
     }
 
     fn read_blocks(&self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), BlockError> {
@@ -443,6 +502,17 @@ impl BlockDevice for VirtioBlkDevice {
             done += batch;
         }
         Ok(())
+    }
+
+    fn read_frames(&self, lba: u64, frames: &[u64]) -> Result<(), BlockError> {
+        self.transfer_frames(lba, frames, VIRTIO_BLK_T_IN)
+    }
+
+    fn write_frames(&self, lba: u64, frames: &[u64]) -> Result<(), BlockError> {
+        if self.info.read_only {
+            return Err(BlockError::ReadOnly);
+        }
+        self.transfer_frames(lba, frames, VIRTIO_BLK_T_OUT)
     }
 
     fn flush(&self) -> Result<(), BlockError> {

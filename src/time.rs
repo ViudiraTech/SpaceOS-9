@@ -74,6 +74,30 @@ pub fn init() {
         ntp.anchor_mono_ns = 0;
         ntp.anchor_real_ns = i128::from(seconds) * 1_000_000_000;
     }
+    sync_vdso();
+}
+
+pub fn sync_vdso() {
+    let active = FREQUENCY.load(Ordering::Acquire) != 0;
+    let has_rdtscp = crate::cpuid::has(crate::cpuid::Feature::Rdtscp);
+    let ntp_active = NTP_ACTIVE.load(Ordering::Acquire);
+    let tai = TAI_OFFSET.load(Ordering::Acquire);
+    let origin = ORIGIN.load(Ordering::Acquire);
+    let mult = NANOS_MULT.load(Ordering::Relaxed);
+    let shift = NANOS_SHIFT.load(Ordering::Relaxed);
+    let real_base = REALTIME_BASE.load(Ordering::Acquire);
+    let mono = uptime_nanos();
+    let real = realtime_nanos();
+    crate::user::vdso::update_clocksource(
+        active, has_rdtscp, ntp_active, tai, origin, mult, shift, real_base, mono, real,
+    );
+}
+
+pub fn tick_update_vdso() {
+    if FREQUENCY.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    crate::user::vdso::update_coarse(uptime_nanos(), realtime_nanos());
 }
 
 pub fn uptime_micros() -> u64 {
@@ -108,6 +132,18 @@ pub fn realtime_nanos() -> u64 {
     real_ns.clamp(0, i128::from(u64::MAX)) as u64
 }
 
+/// Sample both clocks at the same counter value so rounding to seconds
+/// cannot move btime backwards just after a whole-second RTC initialization.
+pub fn boot_time_secs() -> u64 {
+    if !NTP_ACTIVE.load(Ordering::Acquire) {
+        return REALTIME_BASE.load(Ordering::Acquire) / 1_000_000_000;
+    }
+    let ntp = NTP.lock();
+    let mono = uptime_nanos();
+    let (real, _) = ntp.evaluate(mono);
+    ((real - i128::from(mono)).max(0) / 1_000_000_000) as u64
+}
+
 /// Wall-clock microseconds since the Unix epoch.
 ///
 /// The base comes from the battery-backed RTC at boot and advances with the
@@ -139,6 +175,7 @@ pub fn set_realtime_nanos(value: u64) -> Result<(), crate::vfs::VfsError> {
         ntp.clear_phase();
         ntp.publish();
     }
+    sync_vdso();
     crate::syscall::posix_timers::wake();
     Ok(())
 }
@@ -504,6 +541,7 @@ pub fn adjtimex(tx: &mut KernelTimex, can_write: bool) -> Result<i32, crate::vfs
         (result.0, changed)
     };
     if stepped {
+        sync_vdso();
         crate::syscall::posix_timers::wake();
     }
     Ok(state)

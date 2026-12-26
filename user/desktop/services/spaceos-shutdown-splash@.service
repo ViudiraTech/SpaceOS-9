@@ -18,6 +18,8 @@ ConditionKernelCommandLine=splash
 ConditionPathIsReadWrite=/sys/kernel/splash
 
 [Service]
+# Avoid creating a per-template slice that conflicts with shutdown.target.
+Slice=system.slice
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/sh -c "echo %i >/sys/kernel/splash"

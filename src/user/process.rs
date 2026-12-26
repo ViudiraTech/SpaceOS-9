@@ -19,15 +19,7 @@ use alloc::sync::Arc;
 
 pub unsafe fn install_tls(tp: u64) {
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") 0xc000_0100u32,
-            in("eax") (tp as u32),
-            in("edx") ((tp >> 32) as u32),
-            options(nostack)
-        );
-    }
+    crate::arch::write_fs_base(tp);
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("msr tpidr_el0, {}", in(reg) tp, options(nostack));
@@ -64,6 +56,7 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
     let entry_va = loaded.initial_pc;
     let tls_tp = loaded.tls_tp;
     let spec = sched::UserTaskSpec {
+        fpu: None,
         vfork_done: None,
         tgid: 1,
         ltid: 1,
@@ -76,10 +69,11 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
         groups: alloc::vec::Vec::new(),
         comm: sched::comm_from_path(path),
         no_new_privs: false,
+        dumpable: 1,
         caps: sched::cap::CapSet::root(),
         ns_proxy: sched::ns::init_ns_proxy(),
         cgroup: crate::vfs::cgroup::root_cgroup(),
-        fd_table: Arc::new(SpinLock::new(
+        fd_table: Arc::new(crate::sync::RwLock::new(
             crate::vfs::FileDescriptorTable::new_with_stdio(),
         )),
         files_shared: false,
@@ -103,6 +97,7 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
                 // the gate and the return to user mode.
                 arch::disable_interrupts();
                 let _ = crate::fpu::enable_user();
+                arch::set_in_kernel(0);
                 arch::enter_user_mode(entry_va, user_sp);
             }
         },
@@ -119,12 +114,31 @@ pub fn spawn_user_elf(data: &[u8], name: &str) -> Result<u64, &'static str> {
     let mut space = UserAddressSpace::new()?;
     let loaded = elf::load_elf(&mut space, data)?;
     let user_sp = stack::setup_user_stack(&mut space, &loaded, name)?;
+    spawn_image(
+        space,
+        loaded,
+        user_sp,
+        name,
+        crate::vfs::FileDescriptorTable::new_with_stdio(),
+        false,
+    )
+}
+
+pub(super) fn spawn_image(
+    space: UserAddressSpace,
+    loaded: elf::LoadedElf,
+    user_sp: u64,
+    name: &str,
+    files: crate::vfs::FileDescriptorTable,
+    core_helper: bool,
+) -> Result<u64, &'static str> {
     let space_arc = Arc::new(Mutex::new(space));
 
     let entry_va = loaded.initial_pc;
     let tls_tp = loaded.tls_tp;
     let pid = sched::alloc_pid();
     let spec = sched::UserTaskSpec {
+        fpu: None,
         vfork_done: None,
         tgid: pid,
         ltid: pid,
@@ -137,12 +151,11 @@ pub fn spawn_user_elf(data: &[u8], name: &str) -> Result<u64, &'static str> {
         groups: alloc::vec::Vec::new(),
         comm: sched::comm_from_path(name),
         no_new_privs: false,
+        dumpable: 1,
         caps: sched::cap::CapSet::root(),
         ns_proxy: sched::ns::init_ns_proxy(),
         cgroup: crate::vfs::cgroup::root_cgroup(),
-        fd_table: Arc::new(SpinLock::new(
-            crate::vfs::FileDescriptorTable::new_with_stdio(),
-        )),
+        fd_table: Arc::new(crate::sync::RwLock::new(files)),
         files_shared: false,
         fs: Arc::new(SpinLock::new(crate::vfs::FsContext::new())),
         mount_ns: crate::vfs::init_mount_namespace(),
@@ -152,6 +165,11 @@ pub fn spawn_user_elf(data: &[u8], name: &str) -> Result<u64, &'static str> {
         address_space: space_arc,
     };
 
+    let cg = spec.cgroup.clone();
+    crate::vfs::cgroup::check_and_charge_pid(&cg).map_err(|_| "user task limit")?;
+    if core_helper {
+        crate::syscall::mark_core_helper(pid);
+    }
     let task = sched::spawn_user(
         move || {
             crate::verbose::log(format_args!(
@@ -166,6 +184,7 @@ pub fn spawn_user_elf(data: &[u8], name: &str) -> Result<u64, &'static str> {
                 // the gate and the return to user mode.
                 arch::disable_interrupts();
                 let _ = crate::fpu::enable_user();
+                arch::set_in_kernel(0);
                 arch::enter_user_mode(entry_va, user_sp);
             }
         },
@@ -173,7 +192,13 @@ pub fn spawn_user_elf(data: &[u8], name: &str) -> Result<u64, &'static str> {
         sched::CpuMask::all(),
         spec,
     )
-    .map_err(|_| "failed to spawn user task")?;
+    .map_err(|_| {
+        crate::vfs::cgroup::uncharge_pid(&cg);
+        if core_helper {
+            crate::syscall::drop_limits(pid);
+        }
+        "failed to spawn user task"
+    })?;
 
     Ok(task.stats().tgid)
 }

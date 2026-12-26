@@ -231,7 +231,7 @@ impl AutofsFs {
             if let Some(dir) = (&*root as &dyn core::any::Any).downcast_ref::<AutofsDir>()
                 && dir.fs().is_some_and(|f| f.devid == self.devid)
             {
-                return Some(m.mount_point);
+                return Some(m.mount_point.clone());
             }
         }
         None
@@ -319,7 +319,7 @@ impl AutofsFs {
                         .is_some_and(|d| core::ptr::eq(d, &*self.root))
                 }
             })
-            .map(super::mount_dev_id)
+            .map(|mount| super::mount_dev_id(mount))
             .unwrap_or(self.devid);
         pkt[12..16].copy_from_slice(&(dev as u32).to_le_bytes());
         pkt[16..24].copy_from_slice(&self.root.ino.to_le_bytes());
@@ -414,7 +414,7 @@ impl AutofsFs {
                 return false;
             }
             let files = task.files();
-            let table = files.lock();
+            let table = files.read();
             table.open_files().any(|file| {
                 let under = file.abs_path == path
                     || file
@@ -508,7 +508,7 @@ impl AutofsFs {
             return Err(VfsError::BadFileDescriptor);
         }
         let entry = super::current_fd_table()
-            .lock()
+            .read()
             .get(fd as usize)
             .ok_or(VfsError::BadFileDescriptor)?;
         if !entry.file.can_write() || entry.file.pipe().is_none() {
@@ -948,7 +948,7 @@ pub fn mount_from_options(data: &str) -> Result<Arc<AutofsFs>, VfsError> {
             return Err(VfsError::BadFileDescriptor);
         }
         let entry = super::current_fd_table()
-            .lock()
+            .read()
             .get(pipe_fd as usize)
             .ok_or(VfsError::BadFileDescriptor)?;
         if !entry.file.can_write() || entry.file.pipe().is_none() {
@@ -994,7 +994,7 @@ fn autofs_fs_from_fd(fd: i32) -> Result<Arc<AutofsFs>, VfsError> {
         return Err(VfsError::BadFileDescriptor);
     }
     let entry = super::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)
         .ok_or(VfsError::BadFileDescriptor)?;
     let dir = (&*entry.file.inode as &dyn core::any::Any)
@@ -1003,7 +1003,7 @@ fn autofs_fs_from_fd(fd: i32) -> Result<Arc<AutofsFs>, VfsError> {
     dir.fs().ok_or(VfsError::NoDevice)
 }
 
-fn autofs_mount_at(path: &str) -> Result<(super::MountEntry, Arc<AutofsFs>), VfsError> {
+fn autofs_mount_at(path: &str) -> Result<(Arc<super::MountEntry>, Arc<AutofsFs>), VfsError> {
     let path = super::normalize_path("/", path);
     let mount = super::list_mounts()
         .into_iter()
@@ -1048,7 +1048,7 @@ pub fn touch_path(abs_path: &str) {
     }
     let ns = super::current_mount_namespace();
     let mounts: Vec<_> = ns
-        .lock()
+        .read()
         .mounts
         .iter()
         .filter(|m| matches!(m.fs_type, "autofs" | "autofs4"))
@@ -1211,7 +1211,7 @@ impl Inode for AutofsDevInode {
                     return Err(VfsError::NotFound);
                 }
                 let file = Arc::new(OpenFile::new(fs.root.clone(), path, abi::O_RDONLY));
-                let fd = super::current_fd_table().lock().alloc_fd(
+                let fd = super::fd::install(
                     0,
                     super::FdEntry {
                         file,
@@ -1220,7 +1220,7 @@ impl Inode for AutofsDevInode {
                 )?;
                 w32(&mut hdr, 12, fd as u32);
                 if let Err(err) = uaccess::write(arg, &hdr) {
-                    let _ = super::current_fd_table().lock().close(fd);
+                    let _ = super::fd::close(fd);
                     return Err(err);
                 }
                 Ok(0)
@@ -1229,10 +1229,7 @@ impl Inode for AutofsDevInode {
                 if ioctlfd < 0 {
                     return Err(VfsError::BadFileDescriptor);
                 }
-                super::current_fd_table()
-                    .lock()
-                    .close(ioctlfd as usize)
-                    .map_err(|_| VfsError::BadFileDescriptor)?;
+                super::fd::close(ioctlfd as usize).map_err(|_| VfsError::BadFileDescriptor)?;
                 Ok(0)
             }
             AUTOFS_DEV_IOCTL_READY_CMD => {
@@ -1299,7 +1296,7 @@ impl Inode for AutofsDevInode {
             AUTOFS_DEV_IOCTL_EXPIRE_CMD => {
                 let fs = autofs_fs_from_fd(ioctlfd)?;
                 let entry = super::current_fd_table()
-                    .lock()
+                    .read()
                     .get(ioctlfd as usize)
                     .ok_or(VfsError::BadFileDescriptor)?;
                 let how = r32(16);
@@ -1309,7 +1306,7 @@ impl Inode for AutofsDevInode {
             AUTOFS_DEV_IOCTL_ASKUMOUNT_CMD => {
                 let fs = autofs_fs_from_fd(ioctlfd)?;
                 let entry = super::current_fd_table()
-                    .lock()
+                    .read()
                     .get(ioctlfd as usize)
                     .ok_or(VfsError::BadFileDescriptor)?;
                 let may_umount = u32::from(!fs.has_submounts(&entry.file.abs_path));

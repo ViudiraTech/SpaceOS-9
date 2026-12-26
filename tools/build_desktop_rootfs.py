@@ -121,6 +121,21 @@ ARCH_PACKAGES = [
     "tree",
     "fastfetch",
 ]
+# Optional desktop environments and applications (--extras). GNOME 51 and
+# Plasma 6.8 are Wayland-only: mutter and kwin_wayland drive KMS directly and
+# take the DRM and evdev devices from logind, so these sets need no Xorg.
+EXTRA_SETS = {
+    "gnome": [
+        "gnome-shell", "gnome-session", "gnome-settings-daemon", "gnome-control-center",
+        "gnome-console", "nautilus", "xdg-desktop-portal-gnome", "xorg-xwayland", "gdm",
+    ],
+    "kde": [
+        "plasma-desktop", "plasma-workspace", "kwin", "konsole", "dolphin",
+        "xdg-desktop-portal-kde", "breeze", "xorg-xwayland", "sddm",
+    ],
+    "chromium": ["chromium"],
+    "vscode": ["code"],
+}
 ARCH_PROVIDER_PREFERENCE = {
     "dbus-units": "dbus-broker-units",
     "init-system": "systemd-sysvcompat",
@@ -141,6 +156,11 @@ ARCH_PROVIDER_PREFERENCE = {
     "libdbus-1.so": "dbus",
     "libudev.so": "systemd-libs",
     "libsystemd.so": "systemd-libs",
+    # Choices pacman would ask about when pulling in GNOME, Plasma or Electron.
+    "phonon-qt6-backend": "phonon-qt6-vlc",
+    "qt6-multimedia-backend": "qt6-multimedia-ffmpeg",
+    "jack": "pipewire-jack",
+    "pipewire-session-manager": "wireplumber",
 }
 SYSTEMD_MASKED_UNITS = (
     "dev-hugepages.mount",
@@ -571,17 +591,38 @@ def generate_fallback_wallpaper(filename: str, dest: pathlib.Path) -> None:
     temp.rename(dest)
 
 
-def fetch_arch(rel_url: str, path: pathlib.Path) -> None:
-    if path.exists():
+def fetch_arch(
+    rel_url: str, path: pathlib.Path, refresh: bool = False, *, size: int = 0
+) -> None:
+    if path.exists() and not refresh:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".part")
     last_err: Exception | None = None
     for mirror in ARCH_MIRRORS:
         url = f"{mirror}/{rel_url.lstrip('/')}"
+        log(f"downloading {url}")
         try:
-            with urllib.request.urlopen(url, timeout=180) as response, open(temporary, "wb") as out:
-                shutil.copyfileobj(response, out)
+            # Limit idle socket time, not the duration of a large transfer.
+            with urllib.request.urlopen(url, timeout=45) as response, open(temporary, "wb") as out:
+                length = response.headers.get("Content-Length")
+                expected = int(length) if length is not None else size
+                started = last = time.monotonic()
+                # read1 returns available data even on a slow connection.
+                while chunk := response.read1(256 * 1024):
+                    out.write(chunk)
+                    now = time.monotonic()
+                    if now - last >= 5:
+                        received = out.tell()
+                        progress = f"{received / 1048576:.1f} MiB"
+                        if expected:
+                            progress += f" / {expected / 1048576:.1f} MiB ({received / expected:.0%})"
+                        speed = received / (now - started) / 1024
+                        log(f"{path.name}: {progress}, {speed:.0f} KiB/s")
+                        last = now
+                # A mirror that closes early leaves a short file and no error.
+                if (length is not None or size) and out.tell() != expected:
+                    raise OSError(f"short read: {out.tell()} of {expected} bytes")
             temporary.rename(path)
             return
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -618,12 +659,13 @@ def arch_first(record: dict, key: str, default: str = "") -> str:
     return vals[0] if vals else default
 
 
-def load_arch_indexes() -> tuple[dict[str, dict], dict[str, list[str]]]:
+def load_arch_indexes(refresh: bool = False) -> tuple[dict[str, dict], dict[str, list[str]]]:
+    """Read the repository databases; refresh re-downloads them like pacman -Sy."""
     packages: dict[str, dict] = {}
     providers: dict[str, list[str]] = {}
     for repo in ARCH_REPOS:
         db_path = ARCH_CACHE / f"{repo}.db"
-        fetch_arch(f"{repo}/os/x86_64/{repo}.db", db_path)
+        fetch_arch(f"{repo}/os/x86_64/{repo}.db", db_path, refresh)
         with tarfile.open(db_path, mode="r:*") as archive:
             for member in archive.getmembers():
                 if not member.isfile() or not member.name.endswith("/desc"):
@@ -645,10 +687,13 @@ def load_arch_indexes() -> tuple[dict[str, dict], dict[str, list[str]]]:
     return packages, providers
 
 
-def resolve_arch(packages: dict[str, dict], providers: dict[str, list[str]]) -> dict[str, dict]:
-    roots = set(ARCH_PACKAGES)
+def resolve_arch(
+    packages: dict[str, dict], providers: dict[str, list[str]], extras: tuple[str, ...] = ()
+) -> dict[str, dict]:
+    wanted = list(ARCH_PACKAGES) + [pkg for name in extras for pkg in EXTRA_SETS[name]]
+    roots = set(wanted)
     selected: dict[str, dict] = {}
-    pending = list(ARCH_PACKAGES)
+    pending = list(wanted)
     while pending:
         raw = pending.pop().strip()
         if not raw or raw.startswith("!"):
@@ -689,8 +734,8 @@ def download_arch(record: dict) -> pathlib.Path:
     filename = arch_first(record, "FILENAME")
     repo = record["repository"]
     path = ARCH_CACHE / "packages" / filename
-    fetch_arch(f"{repo}/os/x86_64/{filename}", path)
     expected_size = int(arch_first(record, "CSIZE", "0"))
+    fetch_arch(f"{repo}/os/x86_64/{filename}", path, size=expected_size)
     if expected_size and path.stat().st_size != expected_size:
         path.unlink()
         raise SystemExit(f"{filename}: size mismatch (expected {expected_size})")
@@ -1450,6 +1495,8 @@ EndSection
 """)
 
     configure_systemd_units()
+    if any((STAGE / f"usr/share/wayland-sessions/{name}").exists() for name in ("gnome.desktop", "plasma.desktop")):
+        install_binary(ROOT / "user/desktop/wayland-session", "/usr/lib/spaceos/wayland-session", 0o755)
     if INIT_SYSTEM == "systemg":
         configure_systemg_units()
 
@@ -1524,6 +1571,7 @@ EndSection
 
 
 def make_image(size_mib: int) -> None:
+    log(f"building {size_mib} MiB ext4 image: {IMAGE}")
     for root, _, filenames in os.walk(STAGE):
         for fname in filenames:
             fpath = os.path.join(root, fname)
@@ -1545,6 +1593,7 @@ def make_image(size_mib: int) -> None:
         ],
         check=True,
     )
+    log(f"checking ext4 image: {IMAGE}")
     subprocess.run(["/usr/sbin/e2fsck", "-fn", str(IMAGE)], check=True, stdout=subprocess.DEVNULL)
 
 
@@ -1556,10 +1605,23 @@ def main() -> int:
                         help="Skip package extraction and only refresh SpaceOS files")
     parser.add_argument("--image", type=pathlib.Path,
                         help="Write the ext4 image here instead of build/rootfs/ext4.img")
+    parser.add_argument("--extras", default=os.environ.get("DESKTOP_EXTRAS", ""),
+                        help="Comma-separated optional sets: " + ",".join(EXTRA_SETS))
+    parser.add_argument("--refresh-index", action="store_true",
+                        help="Re-download the Arch repository databases (pacman -Sy)")
+    parser.add_argument("--stage", type=pathlib.Path,
+                        help="Assemble the tree here instead of build/rootfs/stage")
     parser.add_argument("--init", choices=("systemd", "systemg"), default=INIT_SYSTEM,
                         help="Init system the image boots (default: $INIT_SYSTEM or systemd)")
     arguments = parser.parse_args()
     INIT_SYSTEM = arguments.init
+    extras = tuple(name for name in arguments.extras.replace(" ", "").split(",") if name)
+    unknown = [name for name in extras if name not in EXTRA_SETS]
+    if unknown:
+        parser.error(f"unknown --extras: {','.join(unknown)}")
+    if arguments.stage:
+        global STAGE
+        STAGE = arguments.stage.resolve()
     if arguments.image:
         global IMAGE
         IMAGE = arguments.image.resolve()
@@ -1568,8 +1630,8 @@ def main() -> int:
     BUILD.mkdir(parents=True, exist_ok=True)
     arch_packages: dict[str, dict] | None = None
     if not arguments.reuse_stage or not STAGE.exists():
-        arch_packages, providers = load_arch_indexes()
-        selected = resolve_arch(arch_packages, providers)
+        arch_packages, providers = load_arch_indexes(arguments.refresh_index)
+        selected = resolve_arch(arch_packages, providers, extras)
         total = sum(int(arch_first(record, "ISIZE", "0")) for record in selected.values())
         log(f"Arch Linux: {len(selected)} packages, {total / 1048576:.0f} MiB installed")
         if STAGE.exists():
@@ -1583,10 +1645,12 @@ def main() -> int:
             pkg_path = download_arch(selected[name])
             log(f"extracting {name} {arch_first(selected[name], 'VERSION')}")
             pkg_files[name] = extract_arch_pkg(pkg_path)
+        log("writing pacman database")
         write_pacman_db(selected, pkg_files)
         (BUILD / "packages.txt").write_text(
             "".join(f"{name} {arch_first(selected[name], 'VERSION')}\n" for name in sorted(selected))
         )
+    log("configuring desktop files")
     configure(arch_packages)
     make_image(arguments.size_mib)
     log(f"image ready: {IMAGE}")

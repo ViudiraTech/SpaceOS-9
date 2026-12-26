@@ -16,6 +16,7 @@
 
 pub mod cap;
 mod eevdf;
+mod idle;
 mod lb_model;
 mod loadbalance;
 #[cfg(feature = "boot-self-test")]
@@ -25,7 +26,7 @@ mod pelt;
 mod rbtree;
 #[cfg(feature = "boot-self-test")]
 pub mod sched_test;
-mod task;
+pub mod task;
 mod wait;
 
 use crate::{
@@ -34,7 +35,9 @@ use crate::{
     time,
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 pub use eevdf::{NICE_0_WEIGHT, nice_to_weight};
 use rbtree::{Node, RBTree};
 use task::Task;
@@ -49,24 +52,16 @@ pub const fn cpu_mask_bytes() -> usize {
     smp::MAX_CPUS / 8
 }
 pub(crate) use task::{UserTaskSpec, has_children, take_zombie, zombies};
-pub use wait::{Completion, WaitQueue, WaitQueueHead, WaitResult};
+pub use wait::{Completion, WaitQueue, WaitQueueHead, WaitResult, WakeQueue};
 
 type Entity = Box<Node<TaskRef>>;
 static SCHEDULER: AtomicPtr<Scheduler> = AtomicPtr::new(core::ptr::null_mut());
-static TIMERS: SpinLock<RBTree<TaskRef>> = SpinLock::new(RBTree::new());
-/// Tasks blocked in `park`, keyed `(deadline or i128::MAX, tid)`. A task's
-/// `park_key` names its node here, so `wake_task` can find it directly.
-static PARKED: SpinLock<RBTree<TaskRef>> = SpinLock::new(RBTree::new());
 /// Linux `current`: the task each CPU runs, published under that CPU's
 /// runqueue lock whenever `CpuQueue::current` changes. The runqueue node keeps
 /// the task alive while it is published, and only the owning CPU reads its
 /// slot, with interrupts masked so no switch can intervene.
 static CURRENT: [AtomicPtr<task::TaskLock>; smp::MAX_CPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; smp::MAX_CPUS];
-static USER_NS: [AtomicU64; smp::MAX_CPUS] = [const { AtomicU64::new(0) }; smp::MAX_CPUS];
-static SYSTEM_NS: [AtomicU64; smp::MAX_CPUS] = [const { AtomicU64::new(0) }; smp::MAX_CPUS];
-static IDLE_NS: [AtomicU64; smp::MAX_CPUS] = [const { AtomicU64::new(0) }; smp::MAX_CPUS];
-static CONTEXT_SWITCHES: AtomicU64 = AtomicU64::new(0);
 static LOAD_AVG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static LAST_LOAD_US: AtomicU64 = AtomicU64::new(0);
 
@@ -83,21 +78,33 @@ pub fn sync_accounting() {
 }
 
 pub fn cpu_time(cpu: usize) -> [u64; 3] {
-    if let Some(sched) = try_scheduler() {
-        if cpu < sched.cpus.len() && sched.cpus[cpu].active.load(Ordering::Acquire) {
-            let flags = arch::irq_save();
-            sched.cpus[cpu].queue.lock().account();
-            arch::irq_restore(flags);
-        }
+    let Some(sched) = try_scheduler() else {
+        return [0; 3];
+    };
+    if cpu >= sched.cpus.len() {
+        return [0; 3];
     }
+    if sched.cpus[cpu].active.load(Ordering::Acquire) {
+        let flags = arch::irq_save();
+        sched.cpus[cpu].queue.lock().account();
+        arch::irq_restore(flags);
+    }
+    let c = &sched.cpus[cpu];
     [
-        USER_NS[cpu].load(Ordering::Relaxed),
-        SYSTEM_NS[cpu].load(Ordering::Relaxed),
-        IDLE_NS[cpu].load(Ordering::Relaxed),
+        c.user_ns.load(Ordering::Relaxed),
+        c.system_ns.load(Ordering::Relaxed),
+        c.idle_ns.load(Ordering::Relaxed),
     ]
 }
 pub fn context_switches() -> u64 {
-    CONTEXT_SWITCHES.load(Ordering::Relaxed)
+    let Some(sched) = try_scheduler() else {
+        return 0;
+    };
+    sched
+        .cpus
+        .iter()
+        .map(|c| c.context_switches.load(Ordering::Relaxed))
+        .sum()
 }
 pub fn loadavg() -> [(u64, u64); 3] {
     let mut out = [(0u64, 0u64); 3];
@@ -121,13 +128,30 @@ pub fn set_init_pid(pid: u64) {
     INIT_PID.store(pid, Ordering::Release);
 }
 
+/// Linux `TIF_NEED_RESCHED` for the task running on a CPU.
+const RESCHED: u32 = 1 << 0;
+/// Linux `TIF_POLLING_NRFLAG`: the idle loop is watching `flags`, so setting
+/// `RESCHED` is enough to wake the CPU. Clear whenever idle is not running.
+const POLLING: u32 = 1 << 1;
+
 struct Scheduler {
     cpus: Vec<Cpu>,
 }
+#[repr(C, align(64))]
 struct Cpu {
     queue: SpinLock<CpuQueue>,
-    reschedule: AtomicBool,
+    /// `RESCHED` and `POLLING`, combined so that a waker sets the former and
+    /// learns the latter in one atomic step.
+    flags: AtomicU32,
+    /// Set once this CPU's idle task has entered its idle loop, which from
+    /// then on reschedules by itself: interrupts return to it.
+    idle_loop: AtomicBool,
+    /// Identity of this CPU's idle task, compared with `CURRENT`.
+    idle_task: *const task::TaskLock,
     active: AtomicBool,
+    has_retired: AtomicBool,
+    prev_saving: AtomicPtr<task::TaskLock>,
+    next_timer_us: AtomicU64,
     ticks: AtomicU64,
     load: AtomicU64,
     load_avg: AtomicU64,
@@ -136,10 +160,29 @@ struct Cpu {
     runnable: AtomicUsize,
     last_balance: AtomicU64,
     active_balance: AtomicIsize,
+    user_ns: AtomicU64,
+    system_ns: AtomicU64,
+    idle_ns: AtomicU64,
+    context_switches: AtomicU64,
+    siblings_words: [AtomicU64; 4],
+    llc_words: [AtomicU64; 4],
+    wake_affine_words: [AtomicU64; 4],
     domains: SpinLock<loadbalance::Domains>,
+}
+impl Cpu {
+    #[inline]
+    fn need_resched(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & RESCHED != 0
+    }
+    /// For the CPU itself; remote CPUs go through `request_reschedule`.
+    #[inline]
+    fn set_need_resched(&self) {
+        self.flags.fetch_or(RESCHED, Ordering::AcqRel);
+    }
 }
 struct CpuQueue {
     fair: eevdf::RunQueue<TaskRef>,
+    timers: RBTree<TaskRef>,
     current: Option<Entity>,
     idle: Option<Entity>,
     retired: Option<Entity>,
@@ -201,18 +244,25 @@ impl CpuQueue {
                 delta = node.pelt.update(now, node.weight, true, true);
                 let mut task = node.value.lock();
                 let is_user = task.address_space.is_some();
+                let charge_user = is_user && !arch::in_kernel(self.cpu);
                 task.runtime_ns = task.runtime_ns.saturating_add(elapsed);
-                if is_user {
+                if charge_user {
                     task.user_ns = task.user_ns.saturating_add(elapsed);
-                    USER_NS[self.cpu].fetch_add(elapsed, Ordering::Relaxed);
+                    scheduler().cpus[self.cpu]
+                        .user_ns
+                        .fetch_add(elapsed, Ordering::Relaxed);
                 } else {
                     task.system_ns = task.system_ns.saturating_add(elapsed);
-                    SYSTEM_NS[self.cpu].fetch_add(elapsed, Ordering::Relaxed);
+                    scheduler().cpus[self.cpu]
+                        .system_ns
+                        .fetch_add(elapsed, Ordering::Relaxed);
                 }
-                crate::vfs::cgroup::account_cpu_usage(&task.cgroup, elapsed_us, now, is_user);
+                crate::vfs::cgroup::account_cpu_usage(&task.cgroup, elapsed_us, now, charge_user);
             }
             if node.weight == 0 {
-                IDLE_NS[self.cpu].fetch_add(elapsed, Ordering::Relaxed);
+                scheduler().cpus[self.cpu]
+                    .idle_ns
+                    .fetch_add(elapsed, Ordering::Relaxed);
             }
             node.last_run_us = now;
         }
@@ -237,7 +287,8 @@ impl CpuQueue {
             Ordering::Release,
         );
     }
-    fn admit(&mut self, mut entity: Entity, fresh: bool) {
+    /// Queue a runnable entity. Returns whether it should preempt this CPU.
+    fn admit(&mut self, mut entity: Entity, fresh: bool) -> bool {
         self.account();
         if fresh {
             entity.pelt.seed_new(entity.weight, self.clock_us);
@@ -255,10 +306,16 @@ impl CpuQueue {
             task.state = TaskState::Ready;
             task.on_cpu = self.cpu;
         }
+        let key = entity.key;
         self.fair.ready.insert(entity);
         self.publish();
+        self.fair_current()
+            .is_none_or(|current| self.fair.preempts(key, current))
     }
 }
+// SAFETY: `idle_task` is only compared, never dereferenced.
+unsafe impl Send for Cpu {}
+unsafe impl Sync for Cpu {}
 fn try_scheduler() -> Option<&'static Scheduler> {
     let pointer = SCHEDULER.load(Ordering::Acquire);
     // SAFETY: init publishes a complete permanent Box exactly once.
@@ -286,9 +343,20 @@ pub fn init(num_cpus: usize) {
     for cpu in 0..num_cpus {
         let task = Task::create(None, cpu, CpuMask::one(cpu)).expect("idle task allocation failed");
         let tid = task.lock().tid;
+        let init_mask = CpuMask::one(cpu).words();
+        let make_words = || {
+            [
+                AtomicU64::new(init_mask[0]),
+                AtomicU64::new(init_mask[1]),
+                AtomicU64::new(init_mask[2]),
+                AtomicU64::new(init_mask[3]),
+            ]
+        };
+        let idle_task = task.as_raw();
         cpus.push(Cpu {
             queue: SpinLock::new(CpuQueue {
                 fair: eevdf::RunQueue::new(),
+                timers: RBTree::new(),
                 current: None,
                 idle: Some(Node::new(tid, task, 0)),
                 retired: None,
@@ -299,8 +367,13 @@ pub fn init(num_cpus: usize) {
                 sum_runnable_avg: 0,
                 sum_util_avg: 0,
             }),
-            reschedule: AtomicBool::new(false),
+            flags: AtomicU32::new(0),
+            idle_loop: AtomicBool::new(false),
+            idle_task,
             active: AtomicBool::new(false),
+            has_retired: AtomicBool::new(false),
+            prev_saving: AtomicPtr::new(core::ptr::null_mut()),
+            next_timer_us: AtomicU64::new(u64::MAX),
             ticks: AtomicU64::new(0),
             load: AtomicU64::new(0),
             load_avg: AtomicU64::new(0),
@@ -309,6 +382,13 @@ pub fn init(num_cpus: usize) {
             runnable: AtomicUsize::new(0),
             last_balance: AtomicU64::new(0),
             active_balance: AtomicIsize::new(-1),
+            user_ns: AtomicU64::new(0),
+            system_ns: AtomicU64::new(0),
+            idle_ns: AtomicU64::new(0),
+            context_switches: AtomicU64::new(0),
+            siblings_words: make_words(),
+            llc_words: make_words(),
+            wake_affine_words: make_words(),
             domains: SpinLock::new(loadbalance::Domains::system(cpu)),
         });
     }
@@ -322,7 +402,9 @@ pub(crate) fn activate_cpu(cpu: usize) {
     assert!(rq.current.is_none());
     let idle = rq.idle.take().unwrap();
     idle.value.lock().state = TaskState::Running;
-    CURRENT[cpu].store(idle.value.as_raw().cast_mut(), Ordering::Release);
+    let raw = idle.value.as_raw();
+    CURRENT[cpu].store(raw.cast_mut(), Ordering::Release);
+    arch::set_current_task(cpu, raw as u64);
     rq.current = Some(idle);
     rq.clock_us = time::uptime_micros();
     rq.publish();
@@ -335,6 +417,16 @@ pub(crate) fn start_current_cpu() {
     scheduler().cpus[cpu].active.store(true, Ordering::Release);
     arch::arm_scheduler_tick().expect("scheduler timer arm failed");
     arch::enable_interrupts();
+}
+
+/// Whether this CPU switches between tasks yet. The boot code runs as its idle
+/// task before that and must not wait for other tasks.
+pub fn is_active() -> bool {
+    try_scheduler().is_some_and(|scheduler| {
+        scheduler.cpus[smp::current_cpu()]
+            .active
+            .load(Ordering::Acquire)
+    })
 }
 
 /// Spawn an owned, Send kernel closure; its stack and queue node are allocated
@@ -365,7 +457,7 @@ pub fn spawn_with_fds(
     entry: impl FnOnce() + Send + 'static,
     nice: i32,
     affinity: CpuMask,
-    fd_table: Option<Arc<SpinLock<crate::vfs::FileDescriptorTable>>>,
+    fd_table: Option<crate::vfs::SharedFdTable>,
 ) -> Result<u64, &'static str> {
     let sched = try_scheduler().ok_or("scheduler not initialized")?;
     let cpu = loadbalance::select_cpu(sched, affinity, smp::current_cpu())
@@ -447,7 +539,7 @@ pub fn current_fs() -> Option<Arc<SpinLock<crate::vfs::FsContext>>> {
     current().map(|task| task.fs())
 }
 
-pub fn current_mount_namespace() -> Option<Arc<SpinLock<crate::vfs::MountNamespace>>> {
+pub fn current_mount_namespace() -> Option<crate::vfs::SharedMountNamespace> {
     current().map(|task| task.mount_namespace())
 }
 
@@ -471,6 +563,27 @@ pub fn exit_group(status: i32) -> ! {
         }
     }
     exit(status)
+}
+
+/// Borrow the currently running task without toggling IRQs or cloning its Arc
+/// on architectures with a fast CPU-local current-task slot (x86_64 GS base).
+#[inline]
+pub fn with_current<R>(f: impl FnOnce(&TaskRef) -> R) -> Option<R> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let raw = arch::current_task_raw() as *const task::TaskLock;
+        if raw.is_null() {
+            None
+        } else {
+            // SAFETY: this CPU is executing this task; it cannot be retired
+            // until it exits and switches off-CPU.
+            Some(unsafe { task::TaskRef::with_raw(raw, f) })
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        current().as_ref().map(f)
+    }
 }
 
 /// Obtain an ownership handle for this task with a consistent CPU-local lookup.
@@ -504,19 +617,49 @@ pub fn set_need_resched() {
 }
 pub fn need_resched() -> bool {
     let flags = arch::irq_save();
-    let needed = try_scheduler().is_some_and(|sched| {
-        sched.cpus[smp::current_cpu()]
-            .reschedule
-            .load(Ordering::Acquire)
-    });
+    let needed = try_scheduler().is_some_and(|sched| sched.cpus[smp::current_cpu()].need_resched());
     arch::irq_restore(flags);
     needed
 }
 
+/// `need_resched` for callers that already run with interrupts masked.
+#[inline]
+pub(crate) fn resched_pending() -> bool {
+    try_scheduler().is_some_and(|sched| sched.cpus[smp::current_cpu()].need_resched())
+}
+
+/// Give up the CPU because `resched_pending` said so.
+pub(crate) fn preempt() {
+    let flags = arch::irq_save();
+    let rq = scheduler().cpus[smp::current_cpu()].queue.lock();
+    dispatch(rq, Disposition::Runnable, false);
+    arch::irq_restore(flags);
+}
+
+/// Linux `kick_process`: if `task` is running on another CPU, make that CPU
+/// enter the kernel so it notices new thread flags on its way back out.
+pub(crate) fn kick_task(task: &TaskRef) {
+    let flags = arch::irq_save();
+    let cpu = {
+        let task = task.lock();
+        (task.state == TaskState::Running).then_some(task.on_cpu)
+    };
+    if let Some(cpu) = cpu
+        && cpu != smp::current_cpu()
+        && smp::online(cpu)
+    {
+        arch::send_reschedule(cpu).expect("reschedule IPI failed");
+    }
+    arch::irq_restore(flags);
+}
+
 fn request_reschedule(cpu: usize) {
-    let sched = scheduler();
-    sched.cpus[cpu].reschedule.store(true, Ordering::Release);
-    if cpu != smp::current_cpu() && smp::online(cpu) {
+    // Linux resched_curr(): whoever set the flag first sent the interrupt, and
+    // a polling idle loop needs none.
+    let previous = scheduler().cpus[cpu]
+        .flags
+        .fetch_or(RESCHED, Ordering::AcqRel);
+    if previous == 0 && cpu != smp::current_cpu() && smp::online(cpu) {
         arch::send_reschedule(cpu).expect("reschedule IPI failed");
     }
 }
@@ -578,8 +721,8 @@ pub fn exit(exit_code: i32) -> ! {
         // runqueue lock so drop handlers never run inside finish_switch/IRQs.
         let (closed_fds, space) = {
             let mut task = current_task.lock();
-            let closed_fds = (!task.files_shared).then(|| task.fd_table.lock().take_all());
-            let space = task.address_space.take();
+            let closed_fds = (!task.files_shared).then(|| task.fd_table.write().take_all());
+            let space = task.take_address_space();
             (closed_fds, space)
         };
         // A vfork parent may continue once this task stops using its memory.
@@ -637,109 +780,272 @@ pub fn park(deadline: Option<u64>) {
 
 /// Linux `try_to_wake_up`: make a parked task runnable, or post the wakeup so
 /// its next `park` returns immediately. Safe from IRQ context but not while
-/// holding a runqueue or park-tree lock. Returns whether a task was unparked.
+/// holding a runqueue lock. Returns whether a task was unparked.
 pub fn wake_task(task: &TaskRef) -> bool {
-    let entity = {
-        let mut parked = PARKED.lock();
-        let mut guard = task.lock();
-        match guard.park_key.take() {
-            Some(key) => {
-                let tid = guard.tid;
-                drop(guard);
-                parked.remove((key, tid))
+    wake_task_inner(task, false)
+}
+
+/// `WF_SYNC` variant of `wake_task`: hints that the waker is about to sleep,
+/// biasing `select_task_rq_fair` toward the waker's cache-hot CPU.
+pub fn wake_task_sync(task: &TaskRef) -> bool {
+    wake_task_inner(task, true)
+}
+
+fn wake_task_inner(task: &TaskRef, sync_wake: bool) -> bool {
+    loop {
+        let (state, tcpu) = {
+            let guard = task.lock();
+            (guard.parked_state, guard.timer_cpu)
+        };
+        match state {
+            task::PARKED_NONE => {
+                let mut guard = task.lock();
+                if guard.parked_state == task::PARKED_NONE {
+                    guard.wake_token = true;
+                    return false;
+                }
+                continue;
             }
-            None => {
-                guard.wake_token = true;
-                None
+            task::PARKED_UNTIMED => {
+                let entity = {
+                    let mut guard = task.lock();
+                    if guard.parked_state != task::PARKED_UNTIMED {
+                        continue;
+                    }
+                    guard.parked_state = task::PARKED_NONE;
+                    guard.parked_entity.take()
+                };
+                if let Some(entity) = entity {
+                    wake_entity_inner(entity, sync_wake);
+                    return true;
+                }
+                return false;
             }
+            task::PARKED_TIMED => {
+                // Strict lock order: CpuQueue -> Task.
+                let entity = {
+                    let mut rq = scheduler().cpus[tcpu].queue.lock();
+                    let (deadline, tid) = {
+                        let mut guard = task.lock();
+                        if guard.parked_state != task::PARKED_TIMED || guard.timer_cpu != tcpu {
+                            continue;
+                        }
+                        guard.parked_state = task::PARKED_NONE;
+                        (guard.timer_deadline, guard.tid)
+                    };
+                    rq.timers.remove((deadline, tid))
+                };
+                if let Some(entity) = entity {
+                    wake_entity_inner(entity, sync_wake);
+                    return true;
+                }
+                return false;
+            }
+            _ => return false,
         }
+    }
+}
+
+fn rearm_cpu_timer(
+    cpu: usize,
+    now: u64,
+    ready_len: usize,
+    has_current: bool,
+    earliest: Option<u64>,
+) {
+    let tick_interval = if ready_len > 0 {
+        1_000
+    } else if has_current || cpu == 0 {
+        4_000
+    } else {
+        10_000
     };
-    match entity {
-        Some(entity) => {
-            wake_entity(entity);
-            true
-        }
-        None => false,
+    let tick_target = now.saturating_add(tick_interval);
+    let target = earliest.map_or(tick_target, |d| {
+        d.max(now.saturating_add(50)).min(tick_target)
+    });
+    scheduler().cpus[cpu]
+        .next_timer_us
+        .store(target, Ordering::Release);
+    let _ = arch::arm_timer_at_micros(target);
+}
+
+fn maybe_arm_earlier_timer(cpu: usize, now: u64, deadline: u64) {
+    let target = deadline.max(now.saturating_add(50));
+    let cur = scheduler().cpus[cpu].next_timer_us.load(Ordering::Acquire);
+    if target < cur {
+        scheduler().cpus[cpu]
+            .next_timer_us
+            .store(target, Ordering::Release);
+        let _ = arch::arm_timer_at_micros(target);
     }
 }
 
 fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntary: bool) {
     let cpu = rq.cpu;
     rq.account();
+    let now = rq.clock_us;
     let mut previous = rq.current.take().expect("CPU not activated");
     let previous_tid = previous.key.1;
     let previous_context;
     let previous_fpu;
-    {
-        let mut task = previous.value.lock();
-        if let Some(stack) = &task.stack {
-            stack.check();
-        }
-        previous_context = task.context.get();
-        previous_fpu = task.fpu_state.get();
-        if voluntary {
-            task.voluntary_switches += 1;
-        } else {
-            task.involuntary_switches += 1;
-        }
-    }
+    let mut prev_saving_raw: *mut task::TaskLock = core::ptr::null_mut();
+
     match disposition {
-        Disposition::Runnable if previous.weight == 0 => rq.idle = Some(previous),
+        Disposition::Runnable if previous.weight == 0 => {
+            let task = previous.value.lock();
+            if let Some(stack) = &task.stack {
+                stack.check();
+            }
+            previous_context = task.context.get();
+            previous_fpu = task.fpu_state.get();
+            drop(task);
+            rq.idle = Some(previous);
+        }
         Disposition::Runnable => {
-            previous.value.lock().state = TaskState::Ready;
+            {
+                let mut task = previous.value.lock();
+                if let Some(stack) = &task.stack {
+                    stack.check();
+                }
+                previous_context = task.context.get();
+                previous_fpu = task.fpu_state.get();
+                if voluntary {
+                    task.voluntary_switches += 1;
+                } else {
+                    task.involuntary_switches += 1;
+                }
+                task.state = TaskState::Ready;
+            }
             previous.key.0 = previous.deadline;
             rq.fair.ready.insert(previous);
         }
         Disposition::Sleep(wake) => {
             assert_ne!(previous.weight, 0, "idle cannot sleep");
+            let wake_key = i128::from(wake);
             rq.subtract_node_pelt(&previous);
             rq.fair.save_lag(&mut previous, None);
-            previous.value.lock().state = TaskState::Blocked;
-            previous.key.0 = i128::from(wake);
-            TIMERS.lock().insert(previous);
-        }
-        Disposition::Park(deadline) => {
-            assert_ne!(previous.weight, 0, "idle cannot park");
-            // The park tree lock orders this against wake_task: a wakeup
-            // either left a token before this point or finds the node after.
-            let mut parked = PARKED.lock();
-            let posted = {
+            {
                 let mut task = previous.value.lock();
-                if task.wake_token {
-                    task.wake_token = false;
-                    task.state = TaskState::Ready;
-                    true
-                } else {
-                    let key = deadline.map_or(i128::MAX, i128::from);
-                    task.park_key = Some(key);
-                    task.state = TaskState::Blocked;
-                    false
+                if let Some(stack) = &task.stack {
+                    stack.check();
                 }
-            };
-            if posted {
-                drop(parked);
+                previous_context = task.context.get();
+                previous_fpu = task.fpu_state.get();
+                if voluntary {
+                    task.voluntary_switches += 1;
+                } else {
+                    task.involuntary_switches += 1;
+                }
+                task.state = TaskState::Blocked;
+                task.parked_state = task::PARKED_NONE;
+                task.timer_cpu = cpu;
+                task.timer_deadline = wake_key;
+                task.on_cpu_saving.store(true, Ordering::Release);
+                prev_saving_raw = previous.value.as_raw().cast_mut();
+            }
+            previous.key.0 = wake_key;
+            rq.timers.insert(previous);
+            maybe_arm_earlier_timer(cpu, now, wake);
+        }
+        Disposition::Park(None) => {
+            assert_ne!(previous.weight, 0, "idle cannot park");
+            let task_ref = previous.value.clone();
+            let mut task = task_ref.lock();
+            if let Some(stack) = &task.stack {
+                stack.check();
+            }
+            previous_context = task.context.get();
+            previous_fpu = task.fpu_state.get();
+            if voluntary {
+                task.voluntary_switches += 1;
+            } else {
+                task.involuntary_switches += 1;
+            }
+            if task.wake_token {
+                task.wake_token = false;
+                task.state = TaskState::Ready;
+                drop(task);
+                drop(task_ref);
                 previous.key.0 = previous.deadline;
                 rq.fair.ready.insert(previous);
             } else {
                 rq.subtract_node_pelt(&previous);
                 rq.fair.save_lag(&mut previous, None);
-                previous.key.0 = deadline.map_or(i128::MAX, i128::from);
-                parked.insert(previous);
+                task.state = TaskState::Blocked;
+                task.parked_state = task::PARKED_UNTIMED;
+                task.on_cpu_saving.store(true, Ordering::Release);
+                prev_saving_raw = task_ref.as_raw().cast_mut();
+                task.parked_entity = Some(previous);
+                drop(task);
+                drop(task_ref);
+            }
+        }
+        Disposition::Park(Some(deadline)) => {
+            assert_ne!(previous.weight, 0, "idle cannot park");
+            let wake_key = i128::from(deadline);
+            let task_ref = previous.value.clone();
+            let mut task = task_ref.lock();
+            if let Some(stack) = &task.stack {
+                stack.check();
+            }
+            previous_context = task.context.get();
+            previous_fpu = task.fpu_state.get();
+            if voluntary {
+                task.voluntary_switches += 1;
+            } else {
+                task.involuntary_switches += 1;
+            }
+            if task.wake_token || deadline <= now {
+                task.wake_token = false;
+                task.state = TaskState::Ready;
+                drop(task);
+                drop(task_ref);
+                previous.key.0 = previous.deadline;
+                rq.fair.ready.insert(previous);
+            } else {
+                rq.subtract_node_pelt(&previous);
+                rq.fair.save_lag(&mut previous, None);
+                task.state = TaskState::Blocked;
+                task.parked_state = task::PARKED_TIMED;
+                task.timer_cpu = cpu;
+                task.timer_deadline = wake_key;
+                task.on_cpu_saving.store(true, Ordering::Release);
+                prev_saving_raw = task_ref.as_raw().cast_mut();
+                drop(task);
+                drop(task_ref);
+                previous.key.0 = wake_key;
+                rq.timers.insert(previous);
+                maybe_arm_earlier_timer(cpu, now, deadline);
             }
         }
         Disposition::Exit(code) => {
             assert_ne!(previous.weight, 0, "idle cannot exit");
             rq.subtract_node_pelt(&previous);
-            let mut task = previous.value.lock();
-            if task.user {
-                task.become_zombie(code);
-            } else {
-                task.state = TaskState::Dead;
-                task.exit_code = code;
+            {
+                let mut task = previous.value.lock();
+                if let Some(stack) = &task.stack {
+                    stack.check();
+                }
+                previous_context = task.context.get();
+                previous_fpu = task.fpu_state.get();
+                if voluntary {
+                    task.voluntary_switches += 1;
+                } else {
+                    task.involuntary_switches += 1;
+                }
+                if task.user {
+                    task.become_zombie(code);
+                } else {
+                    task.state = TaskState::Dead;
+                    task.exit_code = code;
+                }
             }
-            drop(task);
             assert!(rq.retired.is_none());
             rq.retired = Some(previous);
+            scheduler().cpus[cpu]
+                .has_retired
+                .store(true, Ordering::Release);
         }
     }
     let mut picked = rq.fair.pick_next();
@@ -762,20 +1068,25 @@ fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntar
         task.on_cpu = cpu;
         if previous_tid != next_tid {
             task.switches += 1;
-            CONTEXT_SWITCHES.fetch_add(1, Ordering::Relaxed);
+            scheduler().cpus[cpu]
+                .context_switches
+                .fetch_add(1, Ordering::Relaxed);
         }
         next_context = task.context.get().cast_const();
         next_fpu = task.fpu_state.get().cast_const();
     }
-    CURRENT[cpu].store(next.value.as_raw().cast_mut(), Ordering::Release);
+    let raw = next.value.as_raw();
+    CURRENT[cpu].store(raw.cast_mut(), Ordering::Release);
+    arch::set_current_task(cpu, raw as u64);
     rq.current = Some(next);
     rq.publish();
-    scheduler().cpus[cpu]
-        .reschedule
-        .store(false, Ordering::Release);
+    scheduler().cpus[cpu].flags.store(0, Ordering::Release);
     if previous_tid == next_tid {
         return;
     }
+    scheduler().cpus[cpu]
+        .prev_saving
+        .store(prev_saving_raw, Ordering::Release);
 
     // SAFETY: queue/wait/retirement ownership pins both tasks. This runqueue
     // excludes migration and wakeup until the outgoing state is saved. These
@@ -797,12 +1108,25 @@ fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntar
 
 pub(crate) fn finish_switch() {
     let cpu = smp::current_cpu();
-    let queue = &scheduler().cpus[cpu].queue;
+    let cpu_state = &scheduler().cpus[cpu];
+    let prev = cpu_state
+        .prev_saving
+        .swap(core::ptr::null_mut(), Ordering::AcqRel);
+    if !prev.is_null() {
+        // SAFETY: `prev` is either pinned by this CPU's runqueue/retired slot
+        // or held by a waker spinning on `on_cpu_saving` until we store false.
+        unsafe {
+            (*core::ptr::addr_of!((*(*prev).as_ptr()).on_cpu_saving))
+                .store(false, Ordering::Release);
+        }
+    }
+    let queue = &cpu_state.queue;
     // SAFETY: every arch::switch continuation and first-entry trampoline owns
     // exactly the handoff on the CPU where it is now executing.
     unsafe {
         queue.unlock_handoff();
     }
+    arch::set_in_kernel(1);
     loadbalance::finish_active_balance(scheduler(), cpu);
     if let Some(current_task) = current() {
         let task = current_task.lock();
@@ -812,16 +1136,20 @@ pub(crate) fn finish_switch() {
                 arch::set_kernel_stack(cpu, stack_top as u64);
             }
         } else {
-            crate::user::UserAddressSpace::deactivate();
+            crate::user::UserAddressSpace::enter_lazy();
         }
     }
-    let retired = queue.lock().retired.take();
+    let retired = if cpu_state.has_retired.swap(false, Ordering::AcqRel) {
+        queue.lock().retired.take()
+    } else {
+        None
+    };
     if let Some(retired) = retired {
         let stats = retired.value.stats();
         let (space, closed_fds) = {
             let mut task = retired.value.lock();
-            let space = task.address_space.take();
-            let closed_fds = (!task.files_shared).then(|| task.fd_table.lock().take_all());
+            let space = task.take_address_space();
+            let closed_fds = (!task.files_shared).then(|| task.fd_table.write().take_all());
             (space, closed_fds)
         };
         retired.value.complete_vfork();
@@ -860,11 +1188,13 @@ pub(crate) fn finish_switch() {
                 } else {
                     (crate::signal::CLD_KILLED, stats.exit_code & 0x7f)
                 };
+                crate::syscall::drop_limits(stats.tgid);
                 crate::syscall::release_process_locks(stats.tgid, None);
                 crate::signal::notify_child_exit(stats.ppid, stats.tgid, code, status);
             }
         }
         if stats.user {
+            crate::ipc::wake_object(retired.value.exit_event());
             // An exec in this thread group waits for the other threads to go.
             if let Some(leader) = retired.value.signals().exec_leader()
                 && let Some(task) = find_by_ltid(leader)
@@ -878,16 +1208,18 @@ pub(crate) fn finish_switch() {
 }
 
 pub(crate) fn wake_entity(entity: Entity) {
+    wake_entity_inner(entity, false);
+}
+
+fn wake_entity_inner(entity: Entity, sync_wake: bool) {
     let (source, affinity) = {
         let task = entity.value.lock();
         (task.on_cpu, task.affinity)
     };
-    // Synchronize with the outgoing stack save before considering a new CPU.
-    // The detached node is exclusively owned here, so after this barrier it
-    // cannot run or be migrated until admission. No paired locks are needed.
-    {
-        let _source = scheduler().cpus[source].queue.lock();
-        assert_eq!(entity.value.lock().state, TaskState::Blocked);
+    // Spin-wait until the outgoing CPU has completely finished saving this
+    // task's context onto its kernel stack (replaces locking source runqueue).
+    while entity.value.is_saving() {
+        core::hint::spin_loop();
     }
     let waker = smp::current_cpu();
     let task_util = u64::from(entity.pelt.util_avg);
@@ -896,24 +1228,32 @@ pub(crate) fn wake_entity(entity: Entity) {
         affinity,
         source,
         Some((waker, task_util)),
-        false,
+        sync_wake,
     )
     .expect("blocked task has no online CPU");
     if cpu != source {
         entity.value.lock().migrations += 1;
     }
-    scheduler().cpus[cpu].queue.lock().admit(entity, false);
-    request_reschedule(cpu);
+    let should_preempt = scheduler().cpus[cpu].queue.lock().admit(entity, false);
+    if should_preempt {
+        request_reschedule(cpu);
+    }
 }
 
 pub fn timer_interrupt(_irq: u32) {
-    arch::arm_scheduler_tick().expect("scheduler tick rearm failed");
+    let Some(sched) = try_scheduler() else {
+        let _ = arch::arm_scheduler_tick();
+        return;
+    };
+    let cpu = smp::current_cpu();
+    if !sched.cpus[cpu].active.load(Ordering::Acquire) {
+        let _ = arch::arm_scheduler_tick();
+        return;
+    }
     tick();
 }
 pub fn reschedule_interrupt(_irq: u32) {
-    scheduler().cpus[smp::current_cpu()]
-        .reschedule
-        .store(true, Ordering::Release);
+    scheduler().cpus[smp::current_cpu()].set_need_resched();
 }
 pub fn tick() {
     let sched = scheduler();
@@ -922,7 +1262,11 @@ pub fn tick() {
         return;
     }
     sched.cpus[cpu].ticks.fetch_add(1, Ordering::Relaxed);
-    {
+    let now = time::uptime_micros();
+    let mut expired_timers = [const { None }; 16];
+    let mut expired_len = 0usize;
+    let mut expired_overflow = Vec::new();
+    let (ready_len, has_current, earliest) = {
         let mut rq = sched.cpus[cpu].queue.lock();
         let expired = rq.account();
         let virtual_time = rq.fair.virtual_time(rq.fair_current());
@@ -932,12 +1276,33 @@ pub fn tick() {
                     current.vruntime > virtual_time || candidate.deadline < current.deadline
                 })
             {
-                sched.cpus[cpu].reschedule.store(true, Ordering::Release);
+                sched.cpus[cpu].set_need_resched();
             }
         }
-    }
-    let now = time::uptime_micros();
+        for _ in 0..64 {
+            if rq
+                .timers
+                .first()
+                .is_none_or(|node| node.key.0 > i128::from(now))
+            {
+                break;
+            }
+            if let Some(entity) = rq.timers.pop_first() {
+                entity.value.lock().parked_state = task::PARKED_NONE;
+                if expired_len < expired_timers.len() {
+                    expired_timers[expired_len] = Some(entity);
+                    expired_len += 1;
+                } else {
+                    expired_overflow.push(entity);
+                }
+            }
+        }
+        let earliest = rq.timers.first().map(|node| node.key.0.max(0) as u64);
+        (rq.fair.ready.len(), rq.fair_current().is_some(), earliest)
+    };
+    rearm_cpu_timer(cpu, now, ready_len, has_current, earliest);
     if cpu == 0 {
+        time::tick_update_vdso();
         let last = LAST_LOAD_US.load(Ordering::Relaxed);
         if now.saturating_sub(last) >= 50_000
             && LAST_LOAD_US
@@ -963,42 +1328,12 @@ pub fn tick() {
             }
         }
     }
-    for _ in 0..64 {
-        let entity = {
-            let mut timers = TIMERS.lock();
-            if timers
-                .first()
-                .is_none_or(|node| node.key.0 > i128::from(now))
-            {
-                None
-            } else {
-                timers.pop_first()
-            }
-        };
-        let Some(entity) = entity else {
-            break;
-        };
-        wake_entity(entity);
+    for slot in &mut expired_timers[..expired_len] {
+        if let Some(entity) = slot.take() {
+            wake_entity(entity);
+        }
     }
-    for _ in 0..64 {
-        let entity = {
-            let mut parked = PARKED.lock();
-            if parked
-                .first()
-                .is_none_or(|node| node.key.0 > i128::from(now))
-            {
-                None
-            } else {
-                let entity = parked.pop_first();
-                if let Some(entity) = &entity {
-                    entity.value.lock().park_key = None;
-                }
-                entity
-            }
-        };
-        let Some(entity) = entity else {
-            break;
-        };
+    for entity in expired_overflow {
         wake_entity(entity);
     }
     if cpu == 0 {
@@ -1017,25 +1352,24 @@ pub(crate) fn irq_exit() {
     }
     loadbalance::balance(sched, cpu, false);
     if sched.cpus[cpu].active_balance.load(Ordering::Relaxed) >= 0 {
-        sched.cpus[cpu].reschedule.store(true, Ordering::Release);
+        sched.cpus[cpu].set_need_resched();
     }
-    if sched.cpus[cpu].reschedule.load(Ordering::Acquire) {
+    // Linux runs idle with preemption disabled: its loop notices the flag, and
+    // staying on top of it keeps POLLING and the halt accounting truthful.
+    if sched.cpus[cpu].idle_loop.load(Ordering::Relaxed)
+        && core::ptr::eq(
+            CURRENT[cpu].load(Ordering::Relaxed),
+            sched.cpus[cpu].idle_task,
+        )
+    {
+        return;
+    }
+    if sched.cpus[cpu].need_resched() {
         let rq = sched.cpus[cpu].queue.lock();
         dispatch(rq, Disposition::Runnable, false);
     }
 }
-pub(crate) fn idle_loop() -> ! {
-    loop {
-        arch::disable_interrupts();
-        let cpu = smp::current_cpu();
-        loadbalance::balance(scheduler(), cpu, true);
-        if need_resched() {
-            let rq = scheduler().cpus[cpu].queue.lock();
-            dispatch(rq, Disposition::Runnable, false);
-        }
-        arch::idle_wait();
-    }
-}
+pub(crate) use idle::idle_loop;
 
 #[cfg(feature = "boot-self-test")]
 fn spawn_placed(
@@ -1059,35 +1393,13 @@ fn spawn_placed(
 }
 
 pub fn task_snapshots() -> Vec<TaskStats> {
-    let mut list = Vec::new();
-    let Some(s) = try_scheduler() else {
-        return list;
-    };
-    for cpu in &s.cpus {
-        let q = cpu.queue.lock();
-        if let Some(ref node) = q.current {
-            list.push(node.value.stats());
-        }
-        if let Some(ref node) = q.idle {
-            list.push(node.value.stats());
-        }
-        q.fair.ready.for_each(|node| {
-            list.push(node.value.stats());
-        });
-    }
-    TIMERS.lock().for_each(|node| {
-        list.push(node.value.stats());
-    });
-    PARKED.lock().for_each(|node| {
-        list.push(node.value.stats());
-    });
-    list
+    task_list()
 }
 
 pub fn task_list() -> Vec<TaskStats> {
     task::all().into_iter().map(|task| task.stats()).collect()
 }
 
-pub fn current_fd_table() -> Option<alloc::sync::Arc<SpinLock<crate::vfs::FileDescriptorTable>>> {
+pub fn current_fd_table() -> Option<crate::vfs::SharedFdTable> {
     current().map(|task| task.lock().fd_table.clone())
 }

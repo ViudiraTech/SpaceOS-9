@@ -8,15 +8,19 @@
  *
  */
 
-//! Epoll is implemented as a polled interest list.  Readiness is recomputed
-//! from each inode's `poll` on every wait, so no wakeup plumbing is required;
-//! level triggering reports every ready wait, edge triggering reports only
-//! newly-set bits and fresh I/O notifications, and EPOLLONESHOT disables an
-//! interest until `EPOLL_CTL_MOD` re-arms it.  An interest whose fd no longer
-//! refers to the registered open file is dropped, matching Linux's
-//! file-release cleanup.
+//! Readiness is recomputed from each inode's `poll` on every wait. Level
+//! triggering reports every ready wait, edge triggering reports only newly-set
+//! bits and fresh I/O notifications, and EPOLLONESHOT disables an interest
+//! until `EPOLL_CTL_MOD` re-arms it.
+//!
+//! An interest belongs to an open file description, not to a descriptor, and
+//! lasts until that description is released (Linux `eventpoll_release`): the
+//! file lists the instances that watch it and leaves them when dropped. An
+//! instance keeps its wait-queue registrations between waits, so waiting again
+//! on the same files does not have to file them anew.
 
 use crate::{
+    ipc::pollwait::{PollSources, PollWait},
     sync::SpinLock,
     user::uaccess,
     vfs::{self, Inode, InodeKind, OpenFile, Stat, VfsError},
@@ -45,7 +49,10 @@ const MAX_NESTING: usize = 4;
 
 struct Interest {
     fd: i32,
-    file: Arc<OpenFile>,
+    /// Identifies the open file. Valid while the interest exists, because the
+    /// file removes the interest before it is freed.
+    file: *const OpenFile,
+    inode: Arc<dyn Inode>,
     events: u32,
     data: u64,
     enabled: bool,
@@ -55,8 +62,29 @@ struct Interest {
     last_write_generation: u64,
 }
 
+// SAFETY: `file` is only compared, never dereferenced.
+unsafe impl Send for Interest {}
+
+#[derive(Default)]
+struct Interests {
+    list: Vec<Interest>,
+    /// Where the next scan starts, so that a caller who takes fewer events than
+    /// are ready gets the others next time.
+    next: usize,
+}
+
+impl Interests {
+    fn position(&self, fd: i32, file: *const OpenFile) -> Option<usize> {
+        self.list
+            .iter()
+            .position(|interest| interest.fd == fd && core::ptr::eq(interest.file, file))
+    }
+}
+
 pub struct EpollInstance {
-    interests: SpinLock<Vec<Interest>>,
+    interests: SpinLock<Interests>,
+    /// The wait of the last caller, still registered with every source.
+    spare_wait: SpinLock<Option<PollWait>>,
     nonblock: AtomicBool,
     ino: u64,
 }
@@ -64,7 +92,8 @@ pub struct EpollInstance {
 impl EpollInstance {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            interests: SpinLock::new(Vec::new()),
+            interests: SpinLock::new(Interests::default()),
+            spare_wait: SpinLock::new(None),
             nonblock: AtomicBool::new(false),
             ino: vfs::tree::ino(),
         })
@@ -79,48 +108,35 @@ impl EpollInstance {
             return Err(VfsError::BadFileDescriptor);
         }
         vfs::current_fd_table()
-            .lock()
+            .read()
             .get(fd as usize)
             .map(|entry| entry.file)
             .ok_or(VfsError::BadFileDescriptor)
     }
 
-    fn find(&self, fd: i32, file: &Arc<OpenFile>) -> Option<usize> {
-        self.interests
-            .lock()
-            .iter()
-            .position(|interest| interest.fd == fd && Arc::ptr_eq(&interest.file, file))
-    }
-
-    pub fn control(&self, op: u32, fd: i32, event: u64) -> Result<(), VfsError> {
+    pub fn control(self: &Arc<Self>, op: u32, fd: i32, event: u64) -> Result<(), VfsError> {
         let result = self.apply_control(op, fd, event);
-        crate::ipc::wake_object(self as *const Self);
+        crate::ipc::wake_object(Arc::as_ptr(self));
         result
     }
 
-    fn apply_control(&self, op: u32, fd: i32, event: u64) -> Result<(), VfsError> {
+    fn apply_control(self: &Arc<Self>, op: u32, fd: i32, event: u64) -> Result<(), VfsError> {
         let file = self.file_of(fd)?;
         match op {
             EPOLL_CTL_ADD => {
                 let (events, data) = read_event(event)?;
-                if inode_ptr(&file.inode) == self as *const Self as *const () {
+                if inode_ptr(&file.inode) == Arc::as_ptr(self) as *const () {
                     return Err(VfsError::InvalidArgument);
                 }
                 if let Some(instance) = as_epoll(&file.inode)
-                    && instance.transitively_contains(self as *const Self as *const (), 0)
+                    && instance.transitively_contains(Arc::as_ptr(self) as *const (), 0)
                 {
                     return Err(VfsError::TooManySymlinks);
                 }
-                let mut interests = self.interests.lock();
-                if interests
-                    .iter()
-                    .any(|interest| interest.fd == fd && Arc::ptr_eq(&interest.file, &file))
-                {
-                    return Err(VfsError::AlreadyExists);
-                }
-                interests.push(Interest {
+                let interest = Interest {
                     fd,
-                    file,
+                    file: Arc::as_ptr(&file),
+                    inode: file.inode.clone(),
                     events,
                     data,
                     enabled: true,
@@ -128,18 +144,25 @@ impl EpollInstance {
                     last_ready: 0,
                     last_read_generation: 0,
                     last_write_generation: 0,
-                });
+                };
+                {
+                    let mut interests = self.interests.lock();
+                    if interests.position(fd, Arc::as_ptr(&file)).is_some() {
+                        return Err(VfsError::AlreadyExists);
+                    }
+                    interests.list.push(interest);
+                }
+                // `file` is held here, so it cannot be released in between.
+                file.watched_by(Arc::downgrade(self));
                 Ok(())
             }
             EPOLL_CTL_MOD => {
                 let (events, data) = read_event(event)?;
                 let mut interests = self.interests.lock();
-                let Some(interest) = interests
-                    .iter_mut()
-                    .find(|interest| interest.fd == fd && Arc::ptr_eq(&interest.file, &file))
-                else {
-                    return Err(VfsError::NotFound);
-                };
+                let index = interests
+                    .position(fd, Arc::as_ptr(&file))
+                    .ok_or(VfsError::NotFound)?;
+                let interest = &mut interests.list[index];
                 interest.events = events;
                 interest.data = data;
                 interest.enabled = true;
@@ -150,43 +173,57 @@ impl EpollInstance {
                 Ok(())
             }
             EPOLL_CTL_DEL => {
-                let mut interests = self.interests.lock();
-                let Some(index) = interests
-                    .iter()
-                    .position(|interest| interest.fd == fd && Arc::ptr_eq(&interest.file, &file))
-                else {
-                    return Err(VfsError::NotFound);
+                let (removed, last) = {
+                    let mut interests = self.interests.lock();
+                    let index = interests
+                        .position(fd, Arc::as_ptr(&file))
+                        .ok_or(VfsError::NotFound)?;
+                    let removed = interests.list.remove(index);
+                    let last = !interests
+                        .list
+                        .iter()
+                        .any(|interest| core::ptr::eq(interest.file, removed.file));
+                    (removed, last)
                 };
-                interests.remove(index);
+                drop(removed);
+                if last {
+                    file.unwatched_by(self);
+                }
                 Ok(())
             }
             _ => Err(VfsError::InvalidArgument),
         }
     }
 
-    /// Remove interests whose fd no longer references the registered file.
-    fn prune(&self) {
-        let table = vfs::current_fd_table();
-        let table = table.lock();
-        self.interests
-            .lock()
-            .retain(|interest| fd_table_has(&table, &interest.file));
+    /// `file` is being released: forget it. Called by the file itself.
+    pub(crate) fn release(&self, file: *const OpenFile) {
+        let mut released = Vec::new();
+        let mut interests = self.interests.lock();
+        let mut index = 0;
+        while index < interests.list.len() {
+            if core::ptr::eq(interests.list[index].file, file) {
+                released.push(interests.list.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        drop(interests);
     }
 
     // A parent epoll polling a child must see the same ready list as
     // epoll_wait, without consuming its edges. A poll method may itself
     // acknowledge an event (e.g. /proc/self/mountinfo).
     fn ready_mask(interest: &mut Interest) -> u32 {
-        let ready = interest.file.inode.poll() & (interest.events | EPOLLERR | EPOLLHUP);
+        let ready = interest.inode.poll() & (interest.events | EPOLLERR | EPOLLHUP);
         if interest.events & EPOLLET == 0 {
             return ready;
         }
-        let generation = interest.file.inode.poll_read_generation();
+        let generation = interest.inode.poll_read_generation();
         interest.pending_edges |= ready & !interest.last_ready;
         if generation != interest.last_read_generation {
             interest.pending_edges |= ready & EPOLLIN;
         }
-        let writes = interest.file.inode.poll_write_generation();
+        let writes = interest.inode.poll_write_generation();
         if writes != interest.last_write_generation {
             interest.pending_edges |= ready & EPOLLOUT;
         }
@@ -205,42 +242,33 @@ impl EpollInstance {
         } else {
             crate::time::uptime_micros().saturating_add((timeout_ms as u64).saturating_mul(1000))
         };
-        let mut wait = crate::ipc::pollwait::PollWait::new();
+        let mut wait = self.spare_wait.lock().take().unwrap_or_else(PollWait::new);
+        let result = self.wait_with(&mut wait, events_pointer, maxevents, deadline);
+        if wait.registered() {
+            let mut spare = self.spare_wait.lock();
+            if spare.is_none() {
+                *spare = Some(wait);
+            }
+        }
+        result
+    }
+
+    fn wait_with(
+        &self,
+        wait: &mut PollWait,
+        events_pointer: u64,
+        maxevents: u32,
+        deadline: u64,
+    ) -> i64 {
+        let limit = (maxevents as usize).min(MAX_WAIT_EVENTS);
         loop {
-            self.prune();
-            if wait.registered() {
-                let mut sources = crate::ipc::pollwait::PollSources::new();
+            wait.arm_with(|sources| {
                 if deadline != u64::MAX {
                     sources.expire_at(deadline);
                 }
-                self.gather_sources(&mut sources);
-                wait.arm(&sources);
-            }
-            let mut output = Vec::new();
-            let limit = (maxevents as usize).min(MAX_WAIT_EVENTS);
-            {
-                let mut interests = self.interests.lock();
-                for interest in interests.iter_mut() {
-                    if !interest.enabled {
-                        continue;
-                    }
-                    let report = Self::ready_mask(interest);
-                    interest.pending_edges = 0;
-                    if report == 0 {
-                        continue;
-                    }
-                    if interest.events & EPOLLONESHOT != 0 {
-                        interest.enabled = false;
-                    }
-                    let mut record = [0u8; EPOLL_EVENT_SIZE];
-                    record[0..4].copy_from_slice(&report.to_le_bytes());
-                    record[4..12].copy_from_slice(&interest.data.to_le_bytes());
-                    output.extend_from_slice(&record);
-                    if output.len() >= limit * EPOLL_EVENT_SIZE {
-                        break;
-                    }
-                }
-            }
+                self.gather_sources(sources);
+            });
+            let output = self.collect(limit);
             if !output.is_empty() {
                 if let Err(error) = uaccess::write(events_pointer, &output) {
                     return error.to_errno();
@@ -257,12 +285,45 @@ impl EpollInstance {
         }
     }
 
-    fn gather_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
+    /// Up to `limit` event records, consuming the edges they report.
+    fn collect(&self, limit: usize) -> Vec<u8> {
+        let mut output = Vec::new();
+        let mut interests = self.interests.lock();
+        let count = interests.list.len();
+        let start = if interests.next < count {
+            interests.next
+        } else {
+            0
+        };
+        for index in (start..count).chain(0..start) {
+            let interest = &mut interests.list[index];
+            if !interest.enabled {
+                continue;
+            }
+            let report = Self::ready_mask(interest);
+            interest.pending_edges = 0;
+            if report == 0 {
+                continue;
+            }
+            if interest.events & EPOLLONESHOT != 0 {
+                interest.enabled = false;
+            }
+            output.extend_from_slice(&report.to_le_bytes());
+            output.extend_from_slice(&interest.data.to_le_bytes());
+            if output.len() >= limit * EPOLL_EVENT_SIZE {
+                interests.next = index + 1;
+                break;
+            }
+        }
+        output
+    }
+
+    fn gather_sources(&self, sources: &mut PollSources) {
         // EPOLL_CTL from another thread announces itself through this object.
         sources.object(self as *const Self);
-        for interest in self.interests.lock().iter() {
+        for interest in &self.interests.lock().list {
             if interest.enabled {
-                interest.file.inode.poll_sources(sources);
+                interest.inode.poll_sources(sources);
             }
         }
     }
@@ -272,11 +333,11 @@ impl EpollInstance {
             return true;
         }
         let interests = self.interests.lock();
-        for interest in interests.iter() {
-            if inode_ptr(&interest.file.inode) == target {
+        for interest in &interests.list {
+            if inode_ptr(&interest.inode) == target {
                 return true;
             }
-            if let Some(inner) = as_epoll(&interest.file.inode)
+            if let Some(inner) = as_epoll(&interest.inode)
                 && inner.transitively_contains(target, depth + 1)
             {
                 return true;
@@ -295,15 +356,9 @@ fn as_epoll(inode: &Arc<dyn Inode>) -> Option<Arc<EpollInstance>> {
     any.downcast::<EpollInstance>().ok()
 }
 
-fn fd_table_has(table: &crate::vfs::FileDescriptorTable, file: &Arc<OpenFile>) -> bool {
-    table
-        .snapshot()
-        .iter()
-        .any(|(_, entry)| Arc::ptr_eq(&entry.file, file))
-}
-
 fn read_event(pointer: u64) -> Result<(u32, u64), VfsError> {
-    let bytes = uaccess::read_vec(pointer, EPOLL_EVENT_SIZE, EPOLL_EVENT_SIZE)?;
+    let mut bytes = [0; EPOLL_EVENT_SIZE];
+    uaccess::read(pointer, &mut bytes)?;
     let events = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let data = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
     Ok((events, data))
@@ -322,14 +377,13 @@ impl Inode for EpollInstance {
         Err(VfsError::InvalidArgument)
     }
 
-    fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
+    fn poll_sources(&self, sources: &mut PollSources) {
         self.gather_sources(sources);
     }
 
     fn poll(&self) -> u32 {
-        self.prune();
         let mut interests = self.interests.lock();
-        for interest in interests.iter_mut() {
+        for interest in &mut interests.list {
             if !interest.enabled {
                 continue;
             }
@@ -352,7 +406,7 @@ pub fn instance(fd: u64) -> Result<Arc<EpollInstance>, VfsError> {
         return Err(VfsError::BadFileDescriptor);
     }
     let inode = vfs::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)
         .ok_or(VfsError::BadFileDescriptor)?
         .file

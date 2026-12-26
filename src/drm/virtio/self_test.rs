@@ -88,7 +88,7 @@ pub fn run() -> &'static str {
     assert_eq!(&bytes, b"GEM lifetime");
     put32(&mut close, 0, imported);
     call(&second, 9, &mut close, &scratch).unwrap();
-    vfs::current_fd_table().lock().close(fd as usize).unwrap();
+    vfs::fd::close(fd as usize).unwrap();
     scratch.lock().unmap(0x40000, 4096).unwrap();
     let mut sync = empty(8);
     put32(&mut sync, 4, 1);
@@ -158,10 +158,7 @@ pub fn run() -> &'static str {
         1 | 8,
         "error fence must report POLLIN|POLLERR"
     );
-    vfs::current_fd_table()
-        .lock()
-        .close(err_fd as usize)
-        .unwrap();
+    vfs::fd::close(err_fd as usize).unwrap();
     modeset(&gpu, &first, &scratch);
     let mut verified_virgl = false;
     let mut verified_venus = false;
@@ -216,7 +213,7 @@ pub fn run() -> &'static str {
     // GPU ownership is covered above by live_resources/session/host_ranges.
 
     {
-        task.lock().address_space = old.clone();
+        task.lock().replace_address_space(old.clone());
     }
     if let Some(old) = old {
         old.lock().activate();
@@ -482,10 +479,7 @@ fn venus(gpu: &Arc<Gpu>, space: &Arc<Mutex<UserAddressSpace>>) {
     let sync_poll = fd_inode(sync_fd).unwrap().poll();
     assert!(sync_poll & 1 != 0, "Venus fence did not signal");
     assert_eq!(sync_poll & 8, 0, "Venus fence signalled an error");
-    vfs::current_fd_table()
-        .lock()
-        .close(sync_fd as usize)
-        .unwrap();
+    vfs::fd::close(sync_fd as usize).unwrap();
     assert!(file.poll() & 1 != 0);
     let mut ring_ev = [0u8; 8];
     assert_eq!(file.read_at(0, &mut ring_ev).unwrap(), 8);
@@ -674,7 +668,7 @@ fn modeset(gpu: &Arc<Gpu>, file: &Arc<dyn Inode>, space: &Arc<Mutex<UserAddressS
     space.lock().read_bytes(0x19000, &mut fd).unwrap();
     let fd = u32::from_le_bytes(fd);
     assert!(fd_inode(fd).unwrap().poll() & 1 != 0);
-    vfs::current_fd_table().lock().close(fd as usize).unwrap();
+    vfs::fd::close(fd as usize).unwrap();
     let mut event = [0; 32];
     assert_eq!(file.read_at(0, &mut event).unwrap(), 32);
     assert_eq!(u32_at(&event, 0).unwrap(), 2);
@@ -701,10 +695,7 @@ fn modeset(gpu: &Arc<Gpu>, file: &Arc<dyn Inode>, space: &Arc<Mutex<UserAddressS
         0,
         "NONBLOCK OUT_FENCE_PTR did not signal at vblank"
     );
-    vfs::current_fd_table()
-        .lock()
-        .close(nb_fd as usize)
-        .unwrap();
+    vfs::fd::close(nb_fd as usize).unwrap();
     let ev_deadline = crate::time::uptime_micros() + 1_000_000;
     while file.poll() & 1 == 0 && crate::time::uptime_micros() < ev_deadline {
         crate::sched::sleep_micros(2000);

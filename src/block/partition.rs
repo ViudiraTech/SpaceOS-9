@@ -10,7 +10,7 @@
 
 //! Automatic discovery of MBR and GPT partitions on block devices.
 
-use super::{BlockDevice, BlockDeviceInfo, BlockDeviceKind, BlockError, SECTOR_SIZE};
+use super::{BlockDevice, BlockDeviceInfo, BlockDeviceKind, BlockError, Geometry, SECTOR_SIZE};
 use crate::kinfo;
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 
@@ -59,6 +59,15 @@ impl PartitionDevice {
         }
     }
 
+    /// Where a run of 4 KiB frames at `lba` lies on the whole disk.
+    fn frames_lba(&self, lba: u64, frames: usize) -> Result<u64, BlockError> {
+        let blocks = (frames * 4096 / self.info.block_size) as u64;
+        match lba.checked_add(blocks) {
+            Some(end) if end <= self.sector_count => Ok(self.start_lba + lba),
+            _ => Err(BlockError::OutOfRange),
+        }
+    }
+
     pub fn part_type(&self) -> u8 {
         self.part_type
     }
@@ -75,6 +84,20 @@ impl BlockDevice for PartitionDevice {
 
     fn info(&self) -> BlockDeviceInfo {
         self.info.clone()
+    }
+
+    fn geometry(&self) -> Geometry {
+        self.info.geometry()
+    }
+
+    fn read_frames(&self, lba: u64, frames: &[u64]) -> Result<(), BlockError> {
+        self.parent
+            .read_frames(self.frames_lba(lba, frames.len())?, frames)
+    }
+
+    fn write_frames(&self, lba: u64, frames: &[u64]) -> Result<(), BlockError> {
+        self.parent
+            .write_frames(self.frames_lba(lba, frames.len())?, frames)
     }
 
     fn read_blocks(&self, lba: u64, count: usize, buf: &mut [u8]) -> Result<(), BlockError> {

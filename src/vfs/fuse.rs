@@ -1681,7 +1681,7 @@ pub fn mount_from_options(data: &str) -> Result<Arc<FuseFs>, VfsError> {
 
     let fd = fd_opt.ok_or(VfsError::InvalidArgument)?;
     let entry = super::current_fd_table()
-        .lock()
+        .read()
         .get(fd)
         .ok_or(VfsError::BadFileDescriptor)?;
     let conn = extract_connection_from_inode(&entry.file.inode)?;
@@ -2724,23 +2724,21 @@ pub fn self_test() {
 
     // Mount through `mount_from_options("fd=N,...")` using the current task's
     // fd table, matching real userspace `mount -t fuse`.
-    let fd = super::current_fd_table()
-        .lock()
-        .alloc_fd(
-            3,
-            FdEntry {
-                file: Arc::new(OpenFile::new(
-                    session.clone(),
-                    String::from("/dev/fuse"),
-                    abi::O_RDWR,
-                )),
-                cloexec: false,
-            },
-        )
-        .expect("alloc fd for /dev/fuse");
+    let fd = super::fd::install(
+        3,
+        FdEntry {
+            file: Arc::new(OpenFile::new(
+                session.clone(),
+                String::from("/dev/fuse"),
+                abi::O_RDWR,
+            )),
+            cloexec: false,
+        },
+    )
+    .expect("alloc fd for /dev/fuse");
     let opts = alloc::format!("fd={},rootmode=40755,user_id=0,group_id=0", fd);
     let fs = mount_from_options(&opts).expect("fuse mount_from_options failed");
-    let _ = super::current_fd_table().lock().close(fd);
+    let _ = super::fd::close(fd);
 
     let done = Arc::new(Completion::new());
     let daemon_done = done.clone();

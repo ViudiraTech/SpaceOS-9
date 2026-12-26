@@ -1,24 +1,51 @@
 /*
  *
  *       src/ipc/futex.rs
- *       Linux futex wait/wake/requeue/wake-op subset for threads and shared memory
+ *       Linux futex hash-bucket implementation (wait/wake/requeue/wake-op)
  *
  *       2026/10/25 By JiTianYu391
  *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 
+//! 256 cache-line-aligned futex hash buckets modeled after Linux
+//! `kernel/futex/{core,waitwake,requeue}.c`.
+//!
 //! Shared mappings use the physical word address. Private mappings use
-//! the address-space root and virtual address. A global queue lock is
-//! held across the value re-check and enqueue, and wake also takes it, so a
-//! wake racing with the wait cannot be lost.  A waiter calls `prepare_wait`
-//! before it is published, so a wake that lands before it parks leaves a
-//! token and its `park` returns at once; later wakes unpark it directly.
+//! `(mm_root_phys, virtual_address)` obtained lock-free from the current task.
+//!
+//! Each waiter is an intrusive node on the waiting thread's kernel stack, so
+//! nothing is allocated under a bucket lock. `Waiter::bucket` plays the role
+//! of Linux `futex_q::lock_ptr`: it names the bucket holding the node, changes
+//! when the waiter is requeued, and becomes `UNQUEUED` as the very last access
+//! a waker makes to the node.
+//!
+//! Ordering of the lockless "bucket is empty" test in `wake_key`:
+//!
+//! ```text
+//! waiter                          waker
+//! waiters += 1   (A, full mb)     *uaddr = new
+//! lock(bucket)                    full mb        (B)
+//! if *uaddr != val: bail out      if waiters == 0: return
+//! ```
+//!
+//! The counter must rise before the futex word is read. Raising it only when
+//! the node is queued lets a waker store the word and see zero waiters in
+//! between, which loses the wakeup.
 
 use super::futex_op;
-use crate::{sched, sync::SpinLock, user::uaccess, vfs::abi};
-use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::{
+    sched::{self, TaskRef, WakeQueue},
+    sync::{Guard, SpinLock},
+    user::{UserAddressSpace, uaccess},
+    vfs::abi,
+};
+use core::{
+    cell::UnsafeCell,
+    marker::PhantomPinned,
+    ptr::null,
+    sync::atomic::{AtomicU32, Ordering, fence},
+};
 
 const FUTEX_WAIT: u32 = 0;
 const FUTEX_WAKE: u32 = 1;
@@ -31,36 +58,252 @@ const FUTEX_WAKE_BITSET: u32 = 10;
 const FUTEX_PRIVATE_FLAG: u32 = 128;
 const FUTEX_CLOCK_REALTIME: u32 = 256;
 
+const BUCKET_COUNT: usize = 256;
+/// `Waiter::bucket` of a node on no bucket: not queued yet, or woken.
+const UNQUEUED: u32 = u32::MAX;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Key {
     space: u64,
     address: u64,
 }
 
-struct Waiter {
-    id: u64,
-    key: Key,
-    bitset: u32,
-    woken: Arc<AtomicBool>,
-    task: sched::TaskRef,
-}
-
-/// Wake tasks that were taken off the waiter list. Runs after the futex
-/// lock is released because `wake_task` takes scheduler locks.
-fn wake_tasks(tasks: Vec<sched::TaskRef>) {
-    for task in tasks {
-        sched::wake_task(&task);
+impl Key {
+    #[inline]
+    fn bucket(self) -> usize {
+        // SplitMix64-style mixing over space root and word address.
+        let mut h = self.space.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ self.address;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        (h as usize) & (BUCKET_COUNT - 1)
     }
 }
 
-static WAITERS: SpinLock<Vec<Waiter>> = SpinLock::new(Vec::new());
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Fields only accessed with the lock of the bucket holding the node.
+struct Links {
+    previous: *const Waiter,
+    next: *const Waiter,
+    key: Key,
+}
+
+/// Linux `struct futex_q`, living on the waiting thread's kernel stack.
+struct Waiter {
+    links: UnsafeCell<Links>,
+    bucket: AtomicU32,
+    bitset: u32,
+    task: TaskRef,
+    /// Chains hold raw pointers to the node: it must not move while queued.
+    _pinned: PhantomPinned,
+}
+
+impl Waiter {
+    fn new(task: TaskRef, key: Key, bitset: u32) -> Self {
+        Self {
+            links: UnsafeCell::new(Links {
+                previous: null(),
+                next: null(),
+                key,
+            }),
+            bucket: AtomicU32::new(UNQUEUED),
+            bitset,
+            task,
+            _pinned: PhantomPinned,
+        }
+    }
+
+    /// Whether a waker took the node off its bucket.
+    #[inline]
+    fn woken(&self) -> bool {
+        self.bucket.load(Ordering::Acquire) == UNQUEUED
+    }
+
+    /// Linux `futex_unqueue`: leave the bucket. False when a waker was first,
+    /// in which case the wakeup belongs to this waiter and must be reported.
+    fn unqueue(&self) -> bool {
+        loop {
+            let index = self.bucket.load(Ordering::Acquire);
+            if index == UNQUEUED {
+                return false;
+            }
+            let bucket = &BUCKETS[index as usize];
+            let mut chain = bucket.chain.lock();
+            // A requeue may have moved the node before the lock was taken.
+            if self.bucket.load(Ordering::Relaxed) != index {
+                continue;
+            }
+            // SAFETY: the node is on this chain and its lock is held.
+            unsafe { chain.remove(self) };
+            self.bucket.store(UNQUEUED, Ordering::Relaxed);
+            drop(chain);
+            bucket.waiters.fetch_sub(1, Ordering::Release);
+            return true;
+        }
+    }
+}
+
+/// FIFO list of queued waiters.
+struct Chain {
+    head: *const Waiter,
+    tail: *const Waiter,
+}
+
+// SAFETY: every queued node outlives its membership (its owner leaves `wait`
+// only once unqueued) and is only reached under the bucket lock.
+unsafe impl Send for Chain {}
+
+impl Chain {
+    /// # Safety
+    /// The node is on no chain, stays pinned until removed, and the caller
+    /// holds this chain's lock.
+    unsafe fn push(&mut self, node: *const Waiter) {
+        // SAFETY: exclusive link access follows from the bucket lock.
+        unsafe {
+            let links = (*node).links.get();
+            (*links).previous = self.tail;
+            (*links).next = null();
+            if self.tail.is_null() {
+                self.head = node;
+            } else {
+                (*(*self.tail).links.get()).next = node;
+            }
+        }
+        self.tail = node;
+    }
+
+    /// # Safety
+    /// The node is on this chain and the caller holds its lock.
+    unsafe fn remove(&mut self, node: *const Waiter) {
+        // SAFETY: neighbours are queued on the same chain, hence alive.
+        unsafe {
+            let (previous, next) = {
+                let links = &*(*node).links.get();
+                (links.previous, links.next)
+            };
+            if previous.is_null() {
+                self.head = next;
+            } else {
+                (*(*previous).links.get()).next = next;
+            }
+            if next.is_null() {
+                self.tail = previous;
+            } else {
+                (*(*next).links.get()).previous = previous;
+            }
+        }
+    }
+
+    /// Visit the waiters queued on `key`, oldest first, until `visit` returns
+    /// false. `visit` may unlink the node it is given.
+    fn for_each_match(
+        &mut self,
+        key: Key,
+        mut visit: impl FnMut(&mut Self, *const Waiter) -> bool,
+    ) {
+        let mut cursor = self.head;
+        while !cursor.is_null() {
+            // SAFETY: queued nodes are alive while the bucket lock is held.
+            let (next, matches) = unsafe {
+                let links = &*(*cursor).links.get();
+                (links.next, links.key == key)
+            };
+            if matches && !visit(self, cursor) {
+                return;
+            }
+            cursor = next;
+        }
+    }
+
+    /// Linux `futex_wake_mark` over at most `count` matching waiters.
+    fn wake(&mut self, key: Key, bitset: u32, count: u32, queue: &mut WakeQueue) -> u32 {
+        let mut woken = 0;
+        if count == 0 {
+            return 0;
+        }
+        self.for_each_match(key, |chain, node| {
+            // SAFETY: the node is queued here until `bucket` is released, after
+            // which its owner may return and pop it off the stack. Hold the
+            // task separately and touch nothing of the node afterwards.
+            unsafe {
+                if (*node).bitset & bitset == 0 {
+                    return true;
+                }
+                let task = (*node).task.clone();
+                chain.remove(node);
+                (*node).bucket.store(UNQUEUED, Ordering::Release);
+                queue.add(task);
+            }
+            woken += 1;
+            woken < count
+        });
+        woken
+    }
+}
+
+#[repr(C, align(64))]
+struct Bucket {
+    /// Waiters queued here or about to look at their futex word.
+    waiters: AtomicU32,
+    chain: SpinLock<Chain>,
+}
+
+static BUCKETS: [Bucket; BUCKET_COUNT] = [const {
+    Bucket {
+        waiters: AtomicU32::new(0),
+        chain: SpinLock::new(Chain {
+            head: null(),
+            tail: null(),
+        }),
+    }
+}; BUCKET_COUNT];
+
+/// Linux `double_lock_hb`: one or two bucket locks taken in index order.
+///
+/// Fields drop in declaration order: the inner lock must go first because the
+/// outer guard restores the caller's interrupt state.
+struct BucketPair {
+    inner: Option<Guard<'static, Chain>>,
+    outer: Guard<'static, Chain>,
+    outer_index: usize,
+}
+
+impl BucketPair {
+    fn lock(a: usize, b: usize) -> Self {
+        let (low, high) = (a.min(b), a.max(b));
+        let outer = BUCKETS[low].chain.lock();
+        let inner = (low != high).then(|| BUCKETS[high].chain.lock());
+        Self {
+            inner,
+            outer,
+            outer_index: low,
+        }
+    }
+
+    fn chain(&mut self, index: usize) -> &mut Chain {
+        match &mut self.inner {
+            Some(inner) if index != self.outer_index => inner,
+            _ => &mut self.outer,
+        }
+    }
+}
 
 fn key_for(address: u64, private: bool) -> Result<Key, i64> {
     if address & 3 != 0 {
         return Err(-abi::EINVAL);
     }
-    // Resolve lazy MAP_SHARED pages outside the queue spinlock.
+    if private {
+        if !UserAddressSpace::valid_range(address, 4) {
+            return Err(-abi::EFAULT);
+        }
+        let root = sched::with_current(|task| task.mm_root_phys()).unwrap_or(0);
+        if root != 0 {
+            return Ok(Key {
+                space: root,
+                address,
+            });
+        }
+    }
+    // Resolve lazy MAP_SHARED pages outside the bucket spinlock.
     if !private {
         uaccess::check(address, 4, false).map_err(|e| e.to_errno())?;
     }
@@ -93,8 +336,41 @@ fn parse_timeout(pointer: u64, absolute: bool) -> Result<Option<u64>, i64> {
     }))
 }
 
-fn remove(id: u64) {
-    WAITERS.lock().retain(|waiter| waiter.id != id);
+/// Linux `futex_wait_setup`: queue `waiter` if the futex word still holds
+/// `expected`. The word is read under the bucket lock without faulting; an
+/// absent page is faulted in with the lock dropped and the check repeated.
+fn queue_if_unchanged(
+    waiter: &Waiter,
+    private: bool,
+    address: u64,
+    expected: u32,
+) -> Result<(), i64> {
+    loop {
+        // SAFETY: the node is not queued, so this thread owns its links.
+        let index = unsafe { (*waiter.links.get()).key }.bucket();
+        let bucket = &BUCKETS[index];
+        bucket.waiters.fetch_add(1, Ordering::SeqCst); // (A)
+        let mut chain = bucket.chain.lock();
+        let value = uaccess::read_u32_nofault(address);
+        if value == Ok(expected) {
+            waiter.bucket.store(index as u32, Ordering::Relaxed);
+            // SAFETY: `wait` keeps the node pinned until it is unqueued.
+            unsafe { chain.push(waiter) };
+            return Ok(());
+        }
+        drop(chain);
+        bucket.waiters.fetch_sub(1, Ordering::Release);
+        if value.is_ok() {
+            return Err(-abi::EAGAIN);
+        }
+        uaccess::read_value::<u32>(address).map_err(|error| error.to_errno())?;
+        if !private {
+            // The page behind a shared futex may have been replaced.
+            let key = key_for(address, private)?;
+            // SAFETY: as above, the node is still private to this thread.
+            unsafe { (*waiter.links.get()).key = key };
+        }
+    }
 }
 
 fn wait(
@@ -106,105 +382,67 @@ fn wait(
     absolute: bool,
     realtime: bool,
 ) -> i64 {
+    let deadline = match parse_timeout(timeout, absolute) {
+        Ok(deadline) => deadline,
+        Err(error) => return error,
+    };
     if bitset == 0 {
         return -abi::EINVAL;
-    }
-    if realtime {
-        // No wall-clock source exists yet; do not pretend CLOCK_REALTIME
-        // deadlines work.
-        return -abi::ENOSYS;
     }
     let key = match key_for(address, private) {
         Ok(key) => key,
         Err(error) => return error,
     };
-    let deadline = match parse_timeout(timeout, absolute) {
-        Ok(deadline) => deadline,
-        Err(error) => return error,
+    let Some(current) = sched::current() else {
+        return -abi::ESRCH;
     };
-    let current = match sched::current() {
-        Some(task) => task,
-        None => return -abi::ESRCH,
-    };
-    let woken = Arc::new(AtomicBool::new(false));
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let waiter = Waiter::new(current.clone(), key, bitset);
     sched::prepare_wait(&current);
-    {
-        let mut waiters = WAITERS.lock();
-        let value = match uaccess::read_value::<u32>(address) {
-            Ok(value) => value,
-            Err(error) => return error.to_errno(),
-        };
-        if value != expected {
-            return -abi::EAGAIN;
-        }
-        waiters.push(Waiter {
-            id,
-            key,
-            bitset,
-            woken: woken.clone(),
-            task: current.clone(),
-        });
+    if let Err(error) = queue_if_unchanged(&waiter, private, address, expected) {
+        return error;
     }
+    // From here every return is preceded by the node leaving its bucket.
     loop {
-        if woken.load(Ordering::Acquire) {
+        if waiter.woken() {
             return 0;
         }
-        // On EINTR/ETIMEDOUT, a wake that raced the removal still counts as
-        // success so that the waker's wakeup is not lost.
+        let now = if realtime {
+            crate::time::realtime_micros()
+        } else {
+            crate::time::uptime_micros()
+        };
+        // A wake that races the timeout or signal still counts as success, so
+        // the waker's wakeup is not lost.
+        if deadline.is_some_and(|end| now >= end) {
+            return if waiter.unqueue() { -abi::ETIMEDOUT } else { 0 };
+        }
         if crate::signal::pending_for_current() {
-            remove(id);
-            return if woken.load(Ordering::Acquire) {
-                0
-            } else {
-                -abi::EINTR
-            };
+            return if waiter.unqueue() { -abi::EINTR } else { 0 };
         }
-        if deadline.is_some_and(|deadline| crate::time::uptime_micros() >= deadline) {
-            remove(id);
-            return if woken.load(Ordering::Acquire) {
-                0
-            } else {
-                -abi::ETIMEDOUT
-            };
-        }
-        sched::park(deadline);
+        // Re-read a settable clock at least once a second.
+        let park_until = if realtime {
+            deadline
+                .map(|end| crate::time::uptime_micros().saturating_add((end - now).min(1_000_000)))
+        } else {
+            deadline
+        };
+        sched::park(park_until);
     }
 }
 
 /// Wake at most `count` waiters on `key` whose bitsets intersect `bitset`.
 pub fn wake_key(key: Key, bitset: u32, count: u32) -> u32 {
-    if count == 0 || bitset == 0 {
+    let bucket = &BUCKETS[key.bucket()];
+    // (B): order the caller's store to the futex word before this load.
+    fence(Ordering::SeqCst);
+    if bucket.waiters.load(Ordering::Relaxed) == 0 {
         return 0;
     }
-    let mut tasks = Vec::new();
-    let woken = take_waiters(&mut WAITERS.lock(), key, bitset, count, &mut tasks);
-    wake_tasks(tasks);
+    let mut queue = WakeQueue::new();
+    let woken = bucket.chain.lock().wake(key, bitset, count, &mut queue);
+    bucket.waiters.fetch_sub(woken, Ordering::Release);
+    queue.wake();
     woken
-}
-
-/// Move at most `count` waiters on `key` whose bitsets intersect `bitset`
-/// from `waiters` into `tasks`, marking them woken. Returns how many moved.
-fn take_waiters(
-    waiters: &mut Vec<Waiter>,
-    key: Key,
-    bitset: u32,
-    count: u32,
-    tasks: &mut Vec<sched::TaskRef>,
-) -> u32 {
-    let mut taken = 0;
-    let mut index = 0;
-    while index < waiters.len() && taken < count {
-        if waiters[index].key == key && waiters[index].bitset & bitset != 0 {
-            let waiter = waiters.remove(index);
-            waiter.woken.store(true, Ordering::Release);
-            tasks.push(waiter.task);
-            taken += 1;
-        } else {
-            index += 1;
-        }
-    }
-    taken
 }
 
 /// Called after CLONE_CHILD_CLEARTID publishes zero so `pthread_join` waiters
@@ -220,15 +458,19 @@ pub fn wake_cleared(root_physical: u64, address: u64, count: u32) {
     );
 }
 
+/// Linux tests the wake count after waking, so counts below one wake one.
+fn wake_count(count: u32) -> u32 {
+    (count as i32).max(1) as u32
+}
+
 fn wake(private: bool, address: u64, count: u32, bitset: u32) -> i64 {
     if bitset == 0 {
         return -abi::EINVAL;
     }
-    let key = match key_for(address, private) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    wake_key(key, bitset, count) as i64
+    match key_for(address, private) {
+        Ok(key) => wake_key(key, bitset, wake_count(count)) as i64,
+        Err(error) => error,
+    }
 }
 
 fn requeue(
@@ -238,47 +480,77 @@ fn requeue(
     requeue_count: u32,
     target_address: u64,
     compare: Option<u32>,
-    bitset: u32,
 ) -> i64 {
-    let key = match key_for(address, private) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    let target = match key_for(target_address, private) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    let mut waiters = WAITERS.lock();
-    if let Some(expected) = compare {
-        let value = match uaccess::read_value::<u32>(address) {
-            Ok(value) => value,
-            Err(error) => return error.to_errno(),
-        };
-        if value != expected {
-            return -abi::EAGAIN;
-        }
+    if (count as i32) < 0 || (requeue_count as i32) < 0 {
+        return -abi::EINVAL;
     }
-    let mut tasks = Vec::new();
-    let woken = take_waiters(&mut waiters, key, bitset, count, &mut tasks);
-    let mut moved = 0;
-    for waiter in waiters.iter_mut() {
-        if moved >= requeue_count {
-            break;
+    loop {
+        let (key, target) = match (key_for(address, private), key_for(target_address, private)) {
+            (Ok(key), Ok(target)) => (key, target),
+            (Err(error), _) | (_, Err(error)) => return error,
+        };
+        let (from, to) = (key.bucket(), target.bucket());
+        let mut queue = WakeQueue::new();
+        // As in `queue_if_unchanged`: announce waiters on the target bucket
+        // before looking at the futex word.
+        BUCKETS[to].waiters.fetch_add(1, Ordering::SeqCst);
+        let mut buckets = BucketPair::lock(from, to);
+        if let Some(expected) = compare {
+            let value = uaccess::read_u32_nofault(address);
+            if value != Ok(expected) {
+                drop(buckets);
+                BUCKETS[to].waiters.fetch_sub(1, Ordering::Release);
+                if value.is_ok() {
+                    return -abi::EAGAIN;
+                }
+                if let Err(error) = uaccess::read_value::<u32>(address) {
+                    return error.to_errno();
+                }
+                continue;
+            }
         }
-        if waiter.key == key && waiter.bitset & bitset != 0 {
-            waiter.key = target;
+        let woken = buckets.chain(from).wake(key, !0, count, &mut queue);
+        let mut moved = 0;
+        while moved < requeue_count {
+            let mut found = null();
+            buckets.chain(from).for_each_match(key, |chain, node| {
+                if from == to {
+                    if key != target {
+                        // SAFETY: links of a queued node, bucket lock held.
+                        unsafe { (*(*node).links.get()).key = target };
+                    }
+                    moved += 1;
+                    return moved < requeue_count;
+                }
+                // SAFETY: the node is on this chain and its lock is held.
+                unsafe { chain.remove(node) };
+                found = node;
+                false
+            });
+            if found.is_null() {
+                break;
+            }
+            // SAFETY: both bucket locks are held and the node is on no chain.
+            unsafe {
+                (*(*found).links.get()).key = target;
+                buckets.chain(to).push(found);
+                BUCKETS[to].waiters.fetch_add(1, Ordering::Relaxed);
+                (*found).bucket.store(to as u32, Ordering::Release);
+            }
             moved += 1;
         }
+        drop(buckets);
+        let left = if from == to { woken } else { woken + moved };
+        BUCKETS[from].waiters.fetch_sub(left, Ordering::Release);
+        BUCKETS[to].waiters.fetch_sub(1, Ordering::Release);
+        queue.wake();
+        return (woken + moved) as i64;
     }
-    drop(waiters);
-    wake_tasks(tasks);
-    (woken + moved) as i64
 }
 
 /// `FUTEX_WAKE_OP`: atomically update `*address2`, wake up to `count` waiters
 /// on `address`, then, if the old value of `*address2` satisfies the encoded
-/// comparison, wake up to `count2` waiters on `address2`. glibc uses this for
-/// `pthread_cond_signal`/`broadcast` on older condvar implementations.
+/// comparison, wake up to `count2` waiters on `address2`.
 fn wake_op(
     private: bool,
     address: u64,
@@ -290,35 +562,39 @@ fn wake_op(
     let Some(operation) = futex_op::decode(encoded) else {
         return -abi::ENOSYS;
     };
-    let key = match key_for(address, private) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    let key2 = match key_for(address2, private) {
-        Ok(key) => key,
-        Err(error) => return error,
-    };
-    // Fault the target page in (and break COW) before taking the spinlock.
-    if let Err(error) = uaccess::check(address2, 4, true) {
-        return error.to_errno();
-    }
-    let mut tasks = Vec::new();
-    let woken = {
-        // Holding the queue lock across the update orders it against a
-        // waiter's value re-check, so a waiter on address2 cannot miss it.
-        let mut waiters = WAITERS.lock();
-        let old = match uaccess::atomic_update_u32(address2, |old| operation.apply(old)) {
-            Ok(old) => old,
-            Err(error) => return error.to_errno(),
+    loop {
+        let (key, key2) = match (key_for(address, private), key_for(address2, private)) {
+            (Ok(key), Ok(key2)) => (key, key2),
+            (Err(error), _) | (_, Err(error)) => return error,
         };
-        let mut woken = take_waiters(&mut waiters, key, !0, count, &mut tasks);
-        if operation.compare(old) {
-            woken += take_waiters(&mut waiters, key2, !0, count2, &mut tasks);
-        }
-        woken
-    };
-    wake_tasks(tasks);
-    woken as i64
+        let (b1, b2) = (key.bucket(), key2.bucket());
+        let mut queue = WakeQueue::new();
+        let mut buckets = BucketPair::lock(b1, b2);
+        let Ok(old) = uaccess::atomic_update_u32_nofault(address2, |old| operation.apply(old))
+        else {
+            drop(buckets);
+            // Linux `fault_in_user_writeable`: also breaks copy-on-write.
+            if let Err(error) = uaccess::check(address2, 4, true) {
+                return error.to_errno();
+            }
+            continue;
+        };
+        let first = buckets
+            .chain(b1)
+            .wake(key, !0, wake_count(count), &mut queue);
+        let second = if operation.compare(old) {
+            buckets
+                .chain(b2)
+                .wake(key2, !0, wake_count(count2), &mut queue)
+        } else {
+            0
+        };
+        drop(buckets);
+        BUCKETS[b1].waiters.fetch_sub(first, Ordering::Release);
+        BUCKETS[b2].waiters.fetch_sub(second, Ordering::Release);
+        queue.wake();
+        return (first + second) as i64;
+    }
 }
 
 pub fn futex(address: u64, op: u32, value: u32, timeout: u64, address2: u64, value3: u32) -> i64 {
@@ -337,7 +613,7 @@ pub fn futex(address: u64, op: u32, value: u32, timeout: u64, address2: u64, val
         FUTEX_WAIT_BITSET => wait(private, address, value, timeout, value3, true, realtime),
         FUTEX_WAKE => wake(private, address, value, !0),
         FUTEX_WAKE_BITSET => wake(private, address, value, value3),
-        FUTEX_REQUEUE => requeue(private, address, value, timeout as u32, address2, None, !0),
+        FUTEX_REQUEUE => requeue(private, address, value, timeout as u32, address2, None),
         FUTEX_CMP_REQUEUE => requeue(
             private,
             address,
@@ -345,7 +621,6 @@ pub fn futex(address: u64, op: u32, value: u32, timeout: u64, address2: u64, val
             timeout as u32,
             address2,
             Some(value3),
-            !0,
         ),
         FUTEX_WAKE_OP => wake_op(private, address, value, address2, timeout as u32, value3),
         _ => -abi::ENOSYS,

@@ -321,7 +321,7 @@ fn open_file(fd: i32) -> Result<Arc<OpenFile>, Errno> {
         return Err(abi::EBADF);
     }
     vfs::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)
         .map(|entry| entry.file)
         .ok_or(abi::EBADF)
@@ -329,16 +329,14 @@ fn open_file(fd: i32) -> Result<Arc<OpenFile>, Errno> {
 
 fn install(inode: Arc<dyn Inode>, name: &str, flags: u32) -> Result<i64, Errno> {
     let file = Arc::new(OpenFile::new(inode, String::from(name), flags));
-    let fd = vfs::current_fd_table()
-        .lock()
-        .alloc_fd(
-            0,
-            FdEntry {
-                file,
-                cloexec: true,
-            },
-        )
-        .map_err(verr)?;
+    let fd = vfs::fd::install(
+        0,
+        FdEntry {
+            file,
+            cloexec: true,
+        },
+    )
+    .map_err(verr)?;
     Ok(fd as i64)
 }
 
@@ -833,7 +831,7 @@ fn obj_path(attr: &Attr) -> Result<String, Errno> {
     if path.is_empty() {
         return Err(abi::ENOENT);
     }
-    vfs::resolve_at_path(&vfs::current_fd_table().lock(), path_fd, &path).map_err(verr)
+    vfs::resolve_at_path(path_fd, &path).map_err(verr)
 }
 
 fn obj_pin(attr: &Attr) -> Result<i64, Errno> {

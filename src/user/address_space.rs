@@ -12,7 +12,12 @@
 //!
 //! Kernel higher-half tables are shared across all address spaces, while the
 //! canonical lower-half is private to each user process.
+//!
+//! An address space is a set of `Vma`s, which say what may be accessed and
+//! where contents come from, and the hardware page tables, which are the only
+//! record of the pages that are resident. Every resident page lies in a VMA.
 
+use super::pte;
 use crate::vfs::{Inode, VfsError};
 use crate::{
     arch,
@@ -25,19 +30,12 @@ pub const PAGE_SIZE: u64 = 4096;
 pub const PROT_READ: u32 = 1;
 pub const PROT_WRITE: u32 = 2;
 pub const PROT_EXEC: u32 = 4;
+const PROT_ALL: u32 = PROT_READ | PROT_WRITE | PROT_EXEC;
 const MAX_MAPPING: u64 = 64 * 1024 * 1024 * 1024;
-
-#[derive(Clone)]
-struct Mapping {
-    physical: u64,
-    kernel: u64,
-    uncached: bool,
-    prot: u32,
-    max_prot: u32,
-    owned: bool,
-    cow: bool,
-    owner: Option<Arc<dyn Inode>>,
-}
+/// Lowest address `find_free` returns.
+const MMAP_BASE: u64 = 0x4000_0000;
+/// Bytes one last-level table maps.
+const TABLE_SPAN: u64 = 512 * PAGE_SIZE;
 
 #[derive(Clone)]
 pub struct ProcessImage {
@@ -48,31 +46,141 @@ pub struct ProcessImage {
     pub auxv: Vec<u8>,
 }
 
-/// A reserved range whose pages materialize on first access.
-///
-/// Anonymous memory is zero-filled. Private file mappings read their page
-/// outside the address-space spin lock, because filesystems may sleep.
+/// Where the pages of a VMA come from.
 #[derive(Clone)]
-struct LazyRegion {
-    end: u64,
-    prot: u32,
-    max_prot: u32,
-    file: Option<Arc<dyn Inode>>,
-    /// File offset of the region's start address.
-    offset: u64,
-    /// When set, faults map the file's shared pages instead of copying them.
-    shared: bool,
+enum Backing {
+    /// Private zero-filled memory.
+    Anonymous,
+    /// Private copy of a file from `offset` on.
+    Private { file: Arc<dyn Inode>, offset: u64 },
+    /// The file's own pages, mapped on first access.
+    Shared { file: Arc<dyn Inode>, offset: u64 },
+    /// Pages mapped in advance that `owner` keeps alive. `alias` is where the
+    /// kernel can access the start of the range: `None` for RAM, reached
+    /// through the direct map, and zero for memory it cannot access.
+    Device {
+        owner: Arc<dyn Inode>,
+        alias: Option<u64>,
+    },
+    /// Permanent kernel pages, such as the vDSO.
+    Special,
 }
 
-/// What a fault handler must do outside the spin lock.
+impl Backing {
+    /// Backing of the part that starts `distance` bytes later.
+    fn advanced(&self, distance: u64) -> Self {
+        let mut result = self.clone();
+        match &mut result {
+            Self::Private { offset, .. } | Self::Shared { offset, .. } => {
+                *offset = offset.wrapping_add(distance);
+            }
+            Self::Device {
+                alias: Some(alias), ..
+            } if *alias != 0 => *alias += distance,
+            _ => {}
+        }
+        result
+    }
+
+    /// Whether `next` continues this one `length` bytes after its start.
+    fn continued_by(&self, length: u64, next: &Self) -> bool {
+        match (self, next) {
+            (Self::Anonymous, Self::Anonymous) | (Self::Special, Self::Special) => true,
+            (
+                Self::Private { file, offset },
+                Self::Private {
+                    file: next_file,
+                    offset: next_offset,
+                },
+            )
+            | (
+                Self::Shared { file, offset },
+                Self::Shared {
+                    file: next_file,
+                    offset: next_offset,
+                },
+            ) => same_inode(file, next_file) && offset.wrapping_add(length) == *next_offset,
+            (
+                Self::Device { owner, alias },
+                Self::Device {
+                    owner: next_owner,
+                    alias: next_alias,
+                },
+            ) => {
+                same_inode(owner, next_owner)
+                    && match (alias, next_alias) {
+                        (Some(0), Some(0)) | (None, None) => true,
+                        (Some(alias), Some(next)) => *alias != 0 && alias + length == *next,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// Private pages belong to this address space and are copied on write.
+    fn is_private(&self) -> bool {
+        matches!(self, Self::Anonymous | Self::Private { .. })
+    }
+
+    /// Whether other address spaces see writes to these pages.
+    fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared { .. } | Self::Device { .. })
+    }
+
+    fn inode(&self) -> Option<&Arc<dyn Inode>> {
+        match self {
+            Self::Private { file, .. } | Self::Shared { file, .. } => Some(file),
+            Self::Device { owner, .. } => Some(owner),
+            Self::Anonymous | Self::Special => None,
+        }
+    }
+}
+
+fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
+    core::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+}
+
+/// A range of addresses with equal permissions and one backing (Linux
+/// `vm_area_struct`), keyed by its start.
+#[derive(Clone)]
+struct Vma {
+    end: u64,
+    prot: u32,
+    /// Most that `mprotect` may grant.
+    max_prot: u32,
+    backing: Backing,
+}
+
+impl Vma {
+    fn continued_by(&self, start: u64, next_start: u64, next: &Self) -> bool {
+        self.end == next_start
+            && self.prot == next.prot
+            && self.max_prot == next.max_prot
+            && self.backing.continued_by(next_start - start, &next.backing)
+    }
+
+    /// Kernel address of a resident page.
+    fn kernel_address(&self, start: u64, page: u64, entry: u64) -> Option<*mut u8> {
+        match self.backing {
+            Backing::Device { alias: Some(0), .. } => None,
+            Backing::Device {
+                alias: Some(alias), ..
+            } => Some((alias + (page - start)) as *mut u8),
+            _ => Some(pmm::phys_to_virt(pte::physical(entry)) as *mut u8),
+        }
+    }
+}
+
+/// What a fault handler must do without the lock.
 pub enum FaultWork {
-    /// The page was resolved under the lock, or is already present.
+    /// The page is there now, or already was.
     Done,
     /// No mapping allows this access.
     Violation,
-    /// Read a page of `file` at `offset`, then call `finish_file_fault`.
+    /// Get the page of `file` at `offset`, then call `finish_file_fault`.
     ReadFile { file: Arc<dyn Inode>, offset: u64 },
-    /// Ask `file` to install shared pages for this page.
+    /// Ask `file` to install its page.
     MapShared {
         file: Arc<dyn Inode>,
         page: u64,
@@ -82,10 +190,14 @@ pub enum FaultWork {
 }
 
 pub struct UserAddressSpace {
-    root_phys: u64,
-    allocated_tables: Vec<u64>,
-    mapped_frames: BTreeMap<u64, Mapping>,
-    lazy: BTreeMap<u64, LazyRegion>,
+    /// In an `Arc` so that the context switch can use it without the lock.
+    context: Arc<arch::MmContext>,
+    vmas: BTreeMap<u64, Vma>,
+    /// Everything from `MMAP_BASE` up to here is mapped, so `find_free` need
+    /// not look there.
+    packed_end: u64,
+    /// Number of nonzero leaf entries.
+    resident: usize,
     // Disjoint half-open intervals survive page faults and VMA splits.
     sealed: BTreeMap<u64, u64>,
     pub brk_base: u64,
@@ -93,34 +205,173 @@ pub struct UserAddressSpace {
     pub image: Option<ProcessImage>,
 }
 
-unsafe impl Send for UserAddressSpace {}
-unsafe impl Sync for UserAddressSpace {}
+/// Nonzero leaf entries of a range in ascending order: page, location, value.
+///
+/// Holds no borrow, so that the caller can change the entries it is given. The
+/// caller has the address space locked, which keeps the tables in place: they
+/// are only freed with it.
+struct Leaves {
+    root: u64,
+    cursor: u64,
+    end: u64,
+    table: *mut u64,
+}
+
+impl Leaves {
+    /// Last-level table for `address`, or the size of the hole there.
+    fn table(root: u64, address: u64) -> Result<*mut u64, u64> {
+        let mut table = root;
+        for level in (1..arch::paging_geometry().levels).rev() {
+            // SAFETY: `table` is a live table of this address space.
+            let entry = unsafe { entry_pointer(table, address, level).read_volatile() };
+            if !arch::pte_present(entry) {
+                return Err(1 << (12 + level * 9));
+            }
+            table = arch::pte_phys(entry);
+        }
+        Ok(pmm::phys_to_virt(table) as *mut u64)
+    }
+}
+
+impl Iterator for Leaves {
+    type Item = (u64, *mut u64, u64);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.cursor < self.end {
+            if self.table.is_null() || self.cursor.is_multiple_of(TABLE_SPAN) {
+                match Self::table(self.root, self.cursor) {
+                    Ok(table) => self.table = table,
+                    Err(hole) => {
+                        self.table = core::ptr::null_mut();
+                        self.cursor = (self.cursor & !(hole - 1)) + hole;
+                        continue;
+                    }
+                }
+            }
+            let page = self.cursor;
+            self.cursor += PAGE_SIZE;
+            // SAFETY: the table has 512 entries.
+            let leaf = unsafe { self.table.add((page / PAGE_SIZE % 512) as usize) };
+            let entry = unsafe { leaf.read_volatile() };
+            if entry != 0 {
+                return Some((page, leaf, entry));
+            }
+        }
+        None
+    }
+}
+
+fn entry_pointer(table: u64, address: u64, level: usize) -> *mut u64 {
+    let index = ((address >> (12 + level * 9)) & 511) as usize;
+    (pmm::phys_to_virt(table) as *mut u64).wrapping_add(index)
+}
+
+/// Pages taken out of the page tables, whose frames are released once no TLB
+/// refers to them any more (Linux `mmu_gather`).
+struct Gather<'a> {
+    context: &'a arch::MmContext,
+    frames: Vec<u64>,
+    start: u64,
+    end: u64,
+}
+
+impl<'a> Gather<'a> {
+    const BATCH: usize = 512;
+
+    fn new(context: &'a arch::MmContext) -> Self {
+        Self {
+            context,
+            frames: Vec::new(),
+            start: u64::MAX,
+            end: 0,
+        }
+    }
+
+    /// Note that `entry` no longer maps `page`.
+    fn add(&mut self, page: u64, entry: u64) {
+        self.start = self.start.min(page);
+        self.end = page + PAGE_SIZE;
+        if !pte::owned(entry) {
+            return;
+        }
+        if self.frames.len() == self.frames.capacity()
+            && (self.frames.len() >= Self::BATCH
+                || self.frames.try_reserve(self.frames.len().max(16)).is_err())
+        {
+            self.flush();
+            self.start = page;
+            self.end = page + PAGE_SIZE;
+        }
+        if self.frames.capacity() == 0 {
+            // No memory at all for the list: go page by page.
+            self.context.flush(page, 1);
+            let _ = pmm::release(pte::physical(entry), 1);
+        } else {
+            self.frames.push(pte::physical(entry));
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.start >= self.end {
+            return;
+        }
+        self.context
+            .flush(self.start, ((self.end - self.start) / PAGE_SIZE) as usize);
+        for frame in self.frames.drain(..) {
+            let _ = pmm::release(frame, 1);
+        }
+        self.start = u64::MAX;
+        self.end = 0;
+    }
+}
+
+impl Drop for Gather<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Hardware permissions for a private or other page: a private frame that
+/// anyone else still refers to is mapped read-only and copied on write.
+fn effective_prot(vma: &Vma, entry_or_frame: u64, is_entry: bool) -> u32 {
+    let frame = if is_entry {
+        pte::physical(entry_or_frame)
+    } else {
+        entry_or_frame
+    };
+    if vma.prot & PROT_WRITE != 0
+        && vma.backing.is_private()
+        && pmm::refcount(frame).map_or(true, |count| count > 1)
+    {
+        vma.prot & !PROT_WRITE
+    } else {
+        vma.prot
+    }
+}
 
 impl UserAddressSpace {
     pub fn new() -> Result<Self, &'static str> {
-        let root_phys = pmm::alloc(1).ok_or("failed to allocate user root page table")?;
-        let root_virt = pmm::phys_to_virt(root_phys) as *mut u64;
-
-        // Zero the entire 4 KiB root table frame
-        unsafe {
-            core::ptr::write_bytes(root_virt, 0, 512);
-        }
-
-        // On x86_64 and RISC-V, copy the kernel's top-half mappings into entries 256..512
+        let root = pmm::alloc(1).ok_or("failed to allocate user root page table")?;
+        let table = pmm::phys_to_virt(root) as *mut u64;
+        // SAFETY: a fresh frame.
+        unsafe { core::ptr::write_bytes(table, 0, 512) };
+        // On x86_64 and RISC-V, share the kernel's half of the root.
         #[cfg(not(target_arch = "aarch64"))]
         {
             let kernel_root = vmm::root().ok_or("kernel VMM root unavailable")?;
-            let kernel_virt = pmm::phys_to_virt(kernel_root) as *const u64;
+            let kernel_table = pmm::phys_to_virt(kernel_root) as *const u64;
+            // SAFETY: both are tables of 512 entries.
             unsafe {
-                core::ptr::copy_nonoverlapping(kernel_virt.add(256), root_virt.add(256), 256);
+                core::ptr::copy_nonoverlapping(kernel_table.add(256), table.add(256), 256);
             }
         }
-
+        #[cfg(target_arch = "aarch64")]
+        vmm::root().ok_or("kernel VMM root unavailable")?;
         Ok(Self {
-            root_phys,
-            allocated_tables: Vec::new(),
-            mapped_frames: BTreeMap::new(),
-            lazy: BTreeMap::new(),
+            context: Arc::new(arch::MmContext::new(root)),
+            vmas: BTreeMap::new(),
+            packed_end: MMAP_BASE,
+            resident: 0,
             sealed: BTreeMap::new(),
             brk_base: 0x2000_0000,
             brk: 0x2000_0000,
@@ -128,624 +379,465 @@ impl UserAddressSpace {
         })
     }
 
+    // ---- page tables ----------------------------------------------------
+
+    fn leaves(&self, start: u64, end: u64) -> Leaves {
+        Leaves {
+            root: self.context.root(),
+            cursor: start,
+            end,
+            table: core::ptr::null_mut(),
+        }
+    }
+
+    /// Entry of `page`, zero if nothing is mapped.
+    fn entry(&self, page: u64) -> u64 {
+        self.leaves(page, page + PAGE_SIZE)
+            .next()
+            .map_or(0, |(_, _, entry)| entry)
+    }
+
+    /// Location of the leaf entry for `page`, creating its tables.
+    fn leaf(&mut self, page: u64) -> Result<*mut u64, VfsError> {
+        debug_assert!(page.is_multiple_of(PAGE_SIZE) && page < Self::user_limit());
+        let mut table = self.context.root();
+        for level in (1..arch::paging_geometry().levels).rev() {
+            let pointer = entry_pointer(table, page, level);
+            // SAFETY: a live table of this address space, which is locked.
+            let entry = unsafe { pointer.read_volatile() };
+            table = if arch::pte_present(entry) {
+                arch::pte_phys(entry)
+            } else {
+                let frame = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
+                // SAFETY: a fresh frame, zeroed before the hardware sees it.
+                unsafe {
+                    core::ptr::write_bytes(pmm::phys_to_virt(frame) as *mut u8, 0, 4096);
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                    pointer.write_volatile(make_user_table_entry(frame));
+                }
+                frame
+            };
+        }
+        Ok(entry_pointer(table, page, 0))
+    }
+
+    /// Map `page`, which must be empty and inside a VMA. The entry takes over
+    /// a reference to the frame if `owned`; on failure the caller keeps it.
+    fn install(&mut self, page: u64, entry: u64) -> Result<(), VfsError> {
+        let leaf = self.leaf(page)?;
+        #[cfg(not(target_arch = "x86_64"))]
+        if pte::executable(entry) {
+            let kernel = pmm::phys_to_virt(pte::physical(entry)) as u64;
+            arch::sync_instruction_cache(kernel, PAGE_SIZE as usize);
+        }
+        // SAFETY: a leaf of this locked address space.
+        unsafe {
+            if leaf.read_volatile() != 0 {
+                return Err(VfsError::AlreadyExists);
+            }
+            leaf.write_volatile(entry);
+        }
+        self.resident += 1;
+        arch::publish_user_page(page);
+        Ok(())
+    }
+
+    /// Map a zeroed frame at `page`.
+    fn install_zeroed(&mut self, page: u64, prot: u32) -> Result<(), VfsError> {
+        let frame = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
+        // SAFETY: a fresh frame.
+        unsafe { core::ptr::write_bytes(pmm::phys_to_virt(frame) as *mut u8, 0, 4096) };
+        self.install(page, pte::new(frame, prot, true, false))
+            .inspect_err(|_| {
+                let _ = pmm::free(frame, 1);
+            })
+    }
+
+    /// Remove every resident page in the range.
+    fn zap(&mut self, start: u64, end: u64) {
+        let leaves = self.leaves(start, end);
+        let mut gather = Gather::new(&self.context);
+        for (page, leaf, entry) in leaves {
+            // SAFETY: a leaf of this locked address space.
+            unsafe { leaf.write_volatile(0) };
+            self.resident -= 1;
+            gather.add(page, entry);
+        }
+    }
+
+    // ---- VMAs -----------------------------------------------------------
+
+    fn vma(&self, address: u64) -> Option<(u64, &Vma)> {
+        let (&start, vma) = self.vmas.range(..=address).next_back()?;
+        (address < vma.end).then_some((start, vma))
+    }
+
+    /// VMAs that overlap the range.
+    fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, &Vma)> {
+        let first = self.vma(start).map_or(start, |(first, _)| first);
+        self.vmas
+            .range(first..end.max(first))
+            .map(|(&start, vma)| (start, vma))
+    }
+
+    /// Add a VMA to a free range, joining it with its neighbours if they
+    /// continue each other (Linux `vma_merge`).
+    fn insert_vma(&mut self, mut start: u64, mut vma: Vma) {
+        if start <= self.packed_end && vma.end > self.packed_end {
+            self.packed_end = vma.end;
+        }
+        if let Some(next) = self.vmas.get(&vma.end)
+            && vma.continued_by(start, vma.end, next)
+        {
+            let end = next.end;
+            self.vmas.remove(&vma.end);
+            vma.end = end;
+        }
+        if let Some((&previous_start, previous)) = self.vmas.range_mut(..start).next_back()
+            && previous.continued_by(previous_start, start, &vma)
+        {
+            previous.end = vma.end;
+            start = previous_start;
+        } else {
+            self.vmas.insert(start, vma);
+        }
+        // The range may close the gap before an existing neighbour.
+        while self.packed_end >= start
+            && let Some((_, next)) = self.vma(self.packed_end)
+        {
+            self.packed_end = next.end;
+        }
+    }
+
+    /// Cut the VMA around `address` in two there.
+    fn split_vma(&mut self, address: u64) {
+        if let Some((start, vma)) = self.vma(address)
+            && start < address
+        {
+            let right = Vma {
+                backing: vma.backing.advanced(address - start),
+                ..vma.clone()
+            };
+            self.vmas.insert(address, right);
+            self.vmas.get_mut(&start).expect("just found").end = address;
+        }
+    }
+
+    /// Take the VMAs of a range out. They must be dropped only after the pages
+    /// are gone from every TLB, because their inodes may own the frames.
+    fn take_vmas(&mut self, start: u64, end: u64) -> Vec<(u64, Vma)> {
+        self.split_vma(start);
+        self.split_vma(end);
+        let mut taken = Vec::new();
+        while let Some((&key, _)) = self.vmas.range(start..end).next() {
+            taken.push((key, self.vmas.remove(&key).expect("just found")));
+        }
+        if !taken.is_empty() && self.packed_end > start {
+            self.packed_end = start.max(MMAP_BASE);
+        }
+        taken
+    }
+
+    /// Change the VMAs of a range, which may split and join them.
+    fn update_vmas(&mut self, start: u64, end: u64, change: impl Fn(&mut Vma)) {
+        self.split_vma(start);
+        self.split_vma(end);
+        let keys: Vec<u64> = self.vmas.range(start..end).map(|(&key, _)| key).collect();
+        for key in keys {
+            let mut vma = self.vmas.remove(&key).expect("just listed");
+            change(&mut vma);
+            self.insert_vma(key, vma);
+        }
+        // `end` may continue the last one without having been touched itself.
+        if let Some(vma) = self.vmas.remove(&end) {
+            self.insert_vma(end, vma);
+        }
+    }
+
+    fn check_map_growth(&self, extra: usize) -> Result<(), VfsError> {
+        let max = crate::vfs::procfs::MAX_MAP_COUNT.get() as usize;
+        if extra != 0 && self.vmas.len() + extra > max {
+            return Err(VfsError::NoMemory);
+        }
+        Ok(())
+    }
+
+    /// Number of VMAs that cutting at the ends of the range adds.
+    fn splits(&self, start: u64, end: u64) -> usize {
+        let cut = |address: u64| self.vma(address).is_some_and(|(start, _)| start < address);
+        usize::from(cut(start)) + usize::from(cut(end))
+    }
+
+    // ---- fork and faults ------------------------------------------------
+
     /// Copy this address space for `fork`/`clone` without CLONE_VM.
     ///
-    /// Every privately owned page is retained and mapped read-only in both
-    /// parent and child.  The first write fault copies the page.  Shared
-    /// device/file mappings keep their physical page and are not refcounted;
-    /// their `Inode` owner already outlives the mapping.
+    /// Private pages are shared read-only until either side writes. Pages of
+    /// shared files are left out, since a fault finds them again; pages mapped
+    /// in advance are copied, since nothing else could restore them.
     pub fn fork_copy(&mut self) -> Result<Self, &'static str> {
         let mut child = Self::new()?;
+        child.vmas = self.vmas.clone();
+        child.packed_end = self.packed_end;
+        child.sealed = self.sealed.clone();
         child.brk_base = self.brk_base;
         child.brk = self.brk;
         child.image = self.image.clone();
-        child.lazy = self.lazy.clone();
-        child.sealed = self.sealed.clone();
 
-        for (&address, mapping) in &self.mapped_frames {
-            let mut copy = mapping.clone();
-            if mapping.owned {
-                pmm::retain(mapping.physical, 1)?;
-                copy.cow = true;
-            } else {
-                copy.cow = false;
-            }
-            if let Err(error) = child.install_mapping(address, copy) {
-                if mapping.owned {
-                    let _ = pmm::release(mapping.physical, 1);
+        let (mut protected, mut first) = (0usize, 0);
+        let result = (|| {
+            // Location of the child's leaf for the page after the last one.
+            let mut target: *mut u64 = core::ptr::null_mut();
+            let mut target_page = u64::MAX;
+            for (&start, vma) in &self.vmas {
+                if matches!(vma.backing, Backing::Shared { .. }) {
+                    continue;
                 }
-                return Err(error);
+                for (page, leaf, mut entry) in self.leaves(start, vma.end) {
+                    if page != target_page || page.is_multiple_of(TABLE_SPAN) {
+                        target = child.leaf(page)?;
+                    }
+                    if pte::owned(entry) {
+                        pmm::retain(pte::physical(entry), 1).map_err(|_| VfsError::NoMemory)?;
+                        if pte::writable(entry) {
+                            entry = pte::with_prot(entry, vma.prot & !PROT_WRITE);
+                            // SAFETY: a leaf of this locked address space.
+                            unsafe { leaf.write_volatile(entry) };
+                            if protected == 0 {
+                                first = page;
+                            }
+                            protected += 1;
+                        }
+                    }
+                    // SAFETY: an empty leaf of the child, unknown to any CPU,
+                    // and the step stays within or just past its table.
+                    unsafe {
+                        target.write_volatile(entry);
+                        target = target.wrapping_add(1);
+                    }
+                    target_page = page + PAGE_SIZE;
+                    child.resident += 1;
+                }
             }
+            Ok::<(), VfsError>(())
+        })();
+        // Also after a failure: pages left read-only become writable again on
+        // the next write, as their only reference is this space's.
+        if protected != 0 {
+            self.context
+                .flush(first, if protected == 1 { 1 } else { 0 });
         }
-
-        // Publish the parent side only after the child is complete, so a
-        // failed fork never leaves the parent with dangling COW state.
-        let owned: Vec<(u64, u64, u32)> = self
-            .mapped_frames
-            .iter()
-            .filter(|(_, mapping)| mapping.owned)
-            .map(|(&address, mapping)| (address, mapping.physical, mapping.prot))
-            .collect();
-        let owned_count = owned.len();
-        let first_owned = owned.first().map(|&(address, _, _)| address);
-        for (address, physical, prot) in owned {
-            let leaf = self.leaf(address, false)?;
-            // SAFETY: the address is present in mapped_frames and the leaf
-            // belongs to this private address space.
-            unsafe { leaf.write_volatile(user_leaf(physical, prot & !PROT_WRITE)) };
-            if let Some(mapping) = self.mapped_frames.get_mut(&address) {
-                mapping.cow = true;
-            }
-        }
-        if let Some(address) = first_owned {
-            if owned_count == 1 {
-                arch::tlb_shootdown_root(self.root_phys, address, 1);
-            } else {
-                arch::tlb_shootdown_root(self.root_phys, 0, 0);
-            }
-        }
+        result.map_err(|_| "out of memory copying the address space")?;
         Ok(child)
     }
 
-    /// Resolve a write fault on a COW page.  Returns false when the address is
-    /// not a writable COW mapping, so the arch fault path can deliver SIGSEGV.
-    pub fn cow_break(&mut self, address: u64) -> Result<bool, VfsError> {
-        self.cow_break_inner(address)
-    }
-
-    fn lazy_region(&self, address: u64) -> Option<(u64, &LazyRegion)> {
-        let (&start, region) = self.lazy.range(..=address).next_back()?;
-        (address < region.end).then_some((start, region))
-    }
-
-    /// Resolve an access to a non-present or read-only page.
-    ///
-    /// Anonymous lazy pages and copy-on-write are handled here. File-backed
-    /// pages need I/O and return work for the caller to perform unlocked.
+    /// Resolve an access to `address`. Pages that need I/O are returned as
+    /// work to do without the lock.
     pub fn fault(&mut self, address: u64, write: bool, exec: bool) -> Result<FaultWork, VfsError> {
-        let page = address & !4095;
-        if let Some(mapping) = self.mapped_frames.get(&page) {
-            let prot = mapping.prot;
-            if (write && prot & PROT_WRITE == 0)
-                || (exec && prot & PROT_EXEC == 0)
-                || (!write && !exec && prot == 0)
-            {
-                return Ok(FaultWork::Violation);
-            }
-            if write && mapping.cow {
-                self.cow_break_inner(page)?;
-            }
-            return Ok(FaultWork::Done);
-        }
-        let Some((start, region)) = self.lazy_region(page) else {
+        let page = address & !(PAGE_SIZE - 1);
+        let Some((start, vma)) = self.vma(page) else {
             return Ok(FaultWork::Violation);
         };
-        let prot = region.prot;
+        let prot = vma.prot;
         if prot == 0 || (write && prot & PROT_WRITE == 0) || (exec && prot & PROT_EXEC == 0) {
             return Ok(FaultWork::Violation);
         }
-        match &region.file {
-            None => {
-                let frame = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
-                // SAFETY: freshly allocated frame, not yet visible to user code.
-                unsafe { core::ptr::write_bytes(pmm::phys_to_virt(frame) as *mut u8, 0, 4096) };
-                let max_prot = region.max_prot;
-                if self.install(page, frame, prot, true, None).is_err() {
-                    let _ = pmm::free(frame, 1);
-                    return Err(VfsError::NoMemory);
-                }
-                if let Some(mapping) = self.mapped_frames.get_mut(&page) {
-                    mapping.max_prot = max_prot;
-                }
+        let entry = self.entry(page);
+        if entry != 0 {
+            if write && !pte::writable(entry) {
+                self.make_writable(page)?;
+            } else {
+                arch::flush_spurious_fault(page);
+            }
+            return Ok(FaultWork::Done);
+        }
+        match &vma.backing {
+            Backing::Anonymous => {
+                self.install_zeroed(page, prot)?;
                 Ok(FaultWork::Done)
             }
-            Some(file) if region.shared => Ok(FaultWork::MapShared {
+            Backing::Private { file, offset } => Ok(FaultWork::ReadFile {
+                file: file.clone(),
+                offset: offset.wrapping_add(page - start),
+            }),
+            Backing::Shared { file, offset } => Ok(FaultWork::MapShared {
                 file: file.clone(),
                 page,
-                offset: region.offset + (page - start),
+                offset: offset.wrapping_add(page - start),
                 prot,
             }),
-            Some(file) => Ok(FaultWork::ReadFile {
-                file: file.clone(),
-                offset: region.offset + (page - start),
-            }),
+            Backing::Device { .. } | Backing::Special => Ok(FaultWork::Violation),
         }
     }
 
-    /// Install the page read for `FaultWork::ReadFile`, which takes ownership
-    /// of `frame`. A racing fault or unmap simply drops the frame.
-    pub fn finish_file_fault(&mut self, address: u64, frame: u64) {
-        let page = address & !4095;
-        let region = self.lazy_region(page).map(|(_, r)| (r.prot, r.max_prot));
-        let present = self.mapped_frames.contains_key(&page);
-        match region {
-            Some((prot, max_prot)) if !present => {
-                if self.install(page, frame, prot, true, None).is_err() {
-                    let _ = pmm::free(frame, 1);
-                } else if let Some(mapping) = self.mapped_frames.get_mut(&page) {
-                    mapping.max_prot = max_prot;
-                }
-            }
-            _ => {
-                let _ = pmm::free(frame, 1);
-            }
-        }
-    }
-
-    /// Reserve a lazily populated mapping. The range must already be free.
-    pub fn map_lazy(
+    /// Install the page fetched for `FaultWork::ReadFile`, whose reference to
+    /// `frame` it takes over. The frame may be the file's cached page: with
+    /// other references left it is mapped read-only and copied on write. If
+    /// the mapping has changed meanwhile, the frame is just dropped and the
+    /// access faults again.
+    pub fn finish_file_fault(
         &mut self,
         address: u64,
-        length: u64,
-        prot: u32,
-        max_prot: u32,
-        file: Option<Arc<dyn Inode>>,
+        frame: u64,
+        file: &Arc<dyn Inode>,
         offset: u64,
-        shared: bool,
     ) -> Result<(), VfsError> {
-        if address & 4095 != 0 || length & 4095 != 0 || length == 0 {
-            return Err(VfsError::InvalidArgument);
-        }
-        if !Self::valid_range(address, length as usize) {
-            return Err(VfsError::NoMemory);
-        }
-        self.lazy.insert(
-            address,
-            LazyRegion {
-                end: address + length,
-                prot,
-                max_prot,
-                file,
-                offset,
-                shared,
-            },
-        );
-        Ok(())
-    }
-
-    /// Remove `[start, end)` from the lazy map, splitting regions as needed.
-    fn lazy_carve(&mut self, start: u64, end: u64) {
-        let overlapping: Vec<u64> = self
-            .lazy
-            .range(..end)
-            .filter(|(_, region)| region.end > start)
-            .map(|(&key, _)| key)
-            .collect();
-        for key in overlapping {
-            let region = self.lazy.remove(&key).unwrap();
-            if key < start {
-                let mut left = region.clone();
-                left.end = start;
-                self.lazy.insert(key, left);
-            }
-            if region.end > end {
-                let mut right = region.clone();
-                right.offset = region.offset + (end - key);
-                right.end = region.end;
-                self.lazy.insert(end, right);
+        let page = address & !(PAGE_SIZE - 1);
+        let entry = self.vma(page).and_then(|(start, vma)| match &vma.backing {
+            Backing::Private {
+                file: current,
+                offset: base,
+            } if same_inode(current, file) && base.wrapping_add(page - start) == offset => Some(
+                pte::new(frame, effective_prot(vma, frame, false), true, false),
+            ),
+            _ => None,
+        });
+        let result = match entry {
+            Some(entry) => self.install(page, entry),
+            None => Err(VfsError::AlreadyExists),
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = pmm::release(frame, 1);
+                if error == VfsError::NoMemory {
+                    Err(error)
+                } else {
+                    Ok(())
+                }
             }
         }
     }
 
-    /// Whether every page in `[address, address + length)` is mapped or reserved.
-    pub fn range_mapped(&self, address: u64, length: u64) -> bool {
-        let end = address.saturating_add(length);
-        let mut cursor = address & !4095;
-        while cursor < end {
-            if self.mapped_frames.contains_key(&cursor) {
-                cursor += PAGE_SIZE;
-            } else if let Some((_, region)) = self.lazy_region(cursor) {
-                cursor = region.end;
-            } else {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// `MADV_DONTNEED`: drop private pages so the next touch reads zero, or the
-    /// file again for private file mappings. Shared pages stay mapped.
-    pub fn discard_private(&mut self, address: u64, length: u64) -> Result<(), VfsError> {
-        let end = address + length;
-        let pages: Vec<u64> = self
-            .mapped_frames
-            .range(address..end)
-            .filter(|(_, mapping)| mapping.owned)
-            .map(|(&page, _)| page)
-            .collect();
-        // Anything no lazy region covers came from an eager mapping, such as
-        // the ELF image; keep the range valid as anonymous memory afterwards.
-        for &page in &pages {
-            if self.lazy_region(page).is_none() {
-                let mapping = &self.mapped_frames[&page];
-                let (prot, max_prot) = (mapping.prot, mapping.max_prot);
-                self.lazy.insert(
-                    page,
-                    LazyRegion {
-                        end: page + PAGE_SIZE,
-                        prot,
-                        max_prot,
-                        file: None,
-                        offset: 0,
-                        shared: false,
-                    },
-                );
-            }
-            let leaf = self.leaf(page, false).map_err(|_| VfsError::Fault)?;
-            // SAFETY: the leaf belongs to this exclusively locked address space.
-            unsafe { leaf.write_volatile(0) };
-        }
-        if !pages.is_empty() {
-            arch::tlb_shootdown_root(self.root_phys, address, (length / PAGE_SIZE) as usize);
-        }
-        for page in pages {
-            if let Some(mapping) = self.mapped_frames.remove(&page) {
-                let _ = pmm::release(mapping.physical, 1);
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether any page in `[start, end)` is mapped or reserved.
-    pub fn range_in_use(&self, start: u64, end: u64) -> bool {
-        self.mapped_frames.range(start..end).next().is_some()
-            || self
-                .lazy
-                .range(..end)
-                .next_back()
-                .is_some_and(|(_, region)| region.end > start)
-    }
-
-    /// Move or resize a mapping (`mremap`). Returns the resulting address.
-    ///
-    /// Present pages move by rewriting PTEs, so nothing is copied and shared
-    /// pages stay shared; reserved ranges move with their file offset intact.
-    pub fn remap(
-        &mut self,
-        old: u64,
-        old_size: u64,
-        new_size: u64,
-        may_move: bool,
-        fixed: Option<u64>,
-    ) -> Result<u64, VfsError> {
-        let old_end = old.checked_add(old_size).ok_or(VfsError::Fault)?;
-        self.check_unsealed(old, old_end)?;
-        // The whole old range has to be mapped by something.
-        for page in (old..old_end).step_by(4096) {
-            if !self.mapped_frames.contains_key(&page) && self.lazy_region(page).is_none() {
-                return Err(VfsError::Fault);
-            }
-        }
-        if let Some(target) = fixed {
-            if target & 4095 != 0 || !Self::valid_range(target, new_size as usize) {
-                return Err(VfsError::InvalidArgument);
-            }
-            let target_end = target + new_size;
-            if target < old_end && old < target_end {
-                return Err(VfsError::InvalidArgument);
-            }
-            self.unmap(target, new_size)?;
-        }
-        if fixed.is_none() && new_size <= old_size {
-            if new_size < old_size {
-                self.unmap(old + new_size, old_size - new_size)?;
-            }
-            return Ok(old);
-        }
-        // Region describing the bytes past the old end when growing.
-        let tail_template = self
-            .lazy_region(old_end - 1)
-            .map(|(start, region)| (start, region.clone()))
-            .or_else(|| {
-                self.mapped_frames.get(&(old_end - 4096)).map(|mapping| {
-                    (
-                        old,
-                        LazyRegion {
-                            end: old_end,
-                            prot: mapping.prot,
-                            max_prot: mapping.max_prot,
-                            file: if mapping.owned {
-                                None
-                            } else {
-                                mapping.owner.clone()
-                            },
-                            offset: 0,
-                            shared: !mapping.owned,
-                        },
-                    )
-                })
-            })
+    /// Let user mode write to a resident page whose VMA allows it, copying a
+    /// private page that is still shared.
+    fn make_writable(&mut self, page: u64) -> Result<(), VfsError> {
+        let (_, vma) = self.vma(page).ok_or(VfsError::Fault)?;
+        let prot = vma.prot;
+        let private = vma.backing.is_private();
+        let (_, leaf, entry) = self
+            .leaves(page, page + PAGE_SIZE)
+            .next()
             .ok_or(VfsError::Fault)?;
-        if fixed.is_none()
-            && !self.range_in_use(old_end, old + new_size)
-            && Self::valid_range(old, new_size as usize)
-        {
-            let (start, template) = &tail_template;
-            let offset = template.offset + (old_end - *start);
-            self.map_lazy(
-                old_end,
-                old + new_size - old_end,
-                template.prot,
-                template.max_prot,
-                template.file.clone(),
-                offset,
-                template.shared,
-            )?;
-            return Ok(old);
+        if pte::writable(entry) || prot & PROT_WRITE == 0 {
+            return Ok(());
         }
-        if fixed.is_none() && !may_move {
-            return Err(VfsError::NoMemory);
-        }
-        let target = match fixed {
-            Some(target) => target,
-            None => self.find_free(0, new_size)?,
-        };
-        let moved_len = old_size.min(new_size);
-        let pages: Vec<u64> = self
-            .mapped_frames
-            .range(old..old + moved_len)
-            .map(|(&page, _)| page)
-            .collect();
-        for &page in &pages {
-            let leaf = self.leaf(page, false).map_err(|_| VfsError::Fault)?;
-            // SAFETY: the leaf belongs to this exclusively locked address space.
-            unsafe { leaf.write_volatile(0) };
-        }
-        if !pages.is_empty() {
-            arch::tlb_shootdown_root(self.root_phys, old, (moved_len / PAGE_SIZE) as usize);
-        }
-        for page in pages {
-            let mapping = self.mapped_frames.remove(&page).unwrap();
-            let destination = target + (page - old);
-            self.install_mapping(destination, mapping)
-                .map_err(|_| VfsError::NoMemory)?;
-        }
-        let moved_regions: Vec<(u64, LazyRegion)> = self
-            .lazy
-            .range(..old + moved_len)
-            .filter(|(_, region)| region.end > old)
-            .map(|(&key, region)| (key, region.clone()))
-            .collect();
-        self.lazy_carve(old, old_end);
-        for (key, region) in moved_regions {
-            let start = key.max(old);
-            let end = region.end.min(old + moved_len);
-            if end <= start {
-                continue;
-            }
-            let mut copy = region;
-            copy.offset += start - key;
-            copy.end = target + (end - old);
-            self.lazy.insert(target + (start - old), copy);
-        }
-        if moved_len < old_size {
-            self.unmap(old + moved_len, old_size - moved_len)?;
-        }
-        if new_size > old_size {
-            let (start, template) = &tail_template;
-            let offset = template.offset + (old_end - *start);
-            self.map_lazy(
-                target + old_size,
-                new_size - old_size,
-                template.prot,
-                template.max_prot,
-                template.file.clone(),
-                offset,
-                template.shared,
-            )?;
-        }
-        Ok(target)
-    }
-
-    /// Whether a shared file mapping already exists for `(file, range)`; used by
-    /// `mremap(old_size = 0)`, which duplicates a shared mapping.
-    pub fn duplicate_shared(
-        &mut self,
-        old: u64,
-        new_size: u64,
-        fixed: Option<u64>,
-    ) -> Result<u64, VfsError> {
-        self.check_unsealed(old, old.saturating_add(PAGE_SIZE))?;
-        let (file, offset, prot, max_prot) = if let Some((start, region)) = self.lazy_region(old) {
-            if !region.shared {
-                return Err(VfsError::InvalidArgument);
-            }
-            (
-                region.file.clone().ok_or(VfsError::InvalidArgument)?,
-                region.offset + (old - start),
-                region.prot,
-                region.max_prot,
-            )
-        } else {
-            return Err(VfsError::InvalidArgument);
-        };
-        let target = match fixed {
-            Some(target) => {
-                self.unmap(target, new_size)?;
-                target
-            }
-            None => self.find_free(0, new_size)?,
-        };
-        self.map_lazy(target, new_size, prot, max_prot, Some(file), offset, true)?;
-        Ok(target)
-    }
-
-    fn cow_break_inner(&mut self, address: u64) -> Result<bool, VfsError> {
-        let page = address & !4095;
-        let Some(mapping) = self.mapped_frames.get(&page) else {
-            return Err(VfsError::Fault);
-        };
-        if !mapping.cow || mapping.prot & PROT_WRITE == 0 {
-            return Ok(false);
-        }
-        let old = mapping.physical;
-        let prot = mapping.prot;
-        let references = pmm::refcount(old).map_err(|_| VfsError::IoError)?;
-        let leaf = self.leaf(page, false).map_err(|_| VfsError::Fault)?;
-        if references == 1 {
-            // The other sharers exited; reuse the frame and restore write.
-            // SAFETY: the leaf is present and owned by this address space.
-            unsafe { leaf.write_volatile(user_leaf(old, prot)) };
-            if let Some(mapping) = self.mapped_frames.get_mut(&page) {
-                mapping.cow = false;
-            }
-            arch::flush_page(page);
-            return Ok(true);
+        let old = pte::physical(entry);
+        if !private || pmm::refcount(old) == Ok(1) {
+            // Everyone else let go of the frame. Other CPUs may keep the
+            // read-only translation: their writes fault and find this entry.
+            // SAFETY: a leaf of this locked address space.
+            unsafe { leaf.write_volatile(pte::with_prot(entry, prot)) };
+            arch::flush_spurious_fault(page);
+            return Ok(());
         }
         let fresh = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
-        // SAFETY: both frames are exclusively referenced for the duration of
-        // the copy; the old frame stays readable until the PTE is replaced.
+        // SAFETY: `fresh` is ours alone, and the entry keeps `old` alive. No
+        // CPU can write to it, as all its users map it read-only.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 pmm::phys_to_virt(old) as *const u8,
                 pmm::phys_to_virt(fresh) as *mut u8,
                 PAGE_SIZE as usize,
             );
+            // Remove the old page everywhere before the new one can be written
+            // (Linux `ptep_clear_flush`), or another thread could go on
+            // reading the old contents.
+            leaf.write_volatile(0);
         }
-        if pmm::release(old, 1).is_err() {
-            let _ = pmm::free(fresh, 1);
-            return Err(VfsError::IoError);
-        }
-        // SAFETY: as above; the new frame is now owned by this mapping.
-        unsafe { leaf.write_volatile(user_leaf(fresh, prot)) };
-        if let Some(mapping) = self.mapped_frames.get_mut(&page) {
-            mapping.physical = fresh;
-            mapping.kernel = pmm::phys_to_virt(fresh) as u64;
-            mapping.owned = true;
-            mapping.cow = false;
-        }
-        arch::flush_page(page);
-        Ok(true)
+        self.context.flush(page, 1);
+        // SAFETY: as above.
+        unsafe { leaf.write_volatile(pte::new(fresh, prot, true, false)) };
+        arch::publish_user_page(page);
+        let _ = pmm::release(old, 1);
+        Ok(())
     }
 
+    /// Prepare kernel writes to the range: copy shared private pages, and
+    /// supply anonymous ones that were never touched.
     fn ensure_writable(&mut self, address: u64, length: usize) -> Result<(), VfsError> {
         if length == 0 {
             return Ok(());
         }
         let end = address.checked_add(length as u64).ok_or(VfsError::Fault)?;
-        let mut page = address & !4095;
+        let mut page = address & !(PAGE_SIZE - 1);
         while page < end {
-            self.cow_break(page)?;
+            if self.entry(page) != 0 {
+                self.make_writable(page)?;
+            } else if let Some((_, vma)) = self.vma(page)
+                && matches!(vma.backing, Backing::Anonymous)
+                && vma.prot & PROT_WRITE != 0
+            {
+                let prot = vma.prot;
+                self.install_zeroed(page, prot)?;
+            }
             page += PAGE_SIZE;
         }
         Ok(())
     }
 
-    /// First page in `[address, address + length)` that is not yet resident.
+    /// First page of the range that is not yet resident.
     pub fn first_absent(&self, address: u64, length: usize) -> Option<u64> {
         if length == 0 {
             return None;
         }
         let end = address.saturating_add(length as u64);
-        let mut page = address & !4095;
-        while page < end {
-            if !self.mapped_frames.contains_key(&page) {
-                return Some(page);
+        let mut expected = address & !(PAGE_SIZE - 1);
+        for (page, _, _) in self.leaves(expected, end) {
+            if page != expected {
+                break;
             }
-            page += PAGE_SIZE;
+            expected += PAGE_SIZE;
         }
-        None
+        (expected < end).then_some(expected)
     }
 
+    // ---- activation -----------------------------------------------------
+
     pub fn root_physical(&self) -> u64 {
-        self.root_phys
+        self.context.root()
     }
 
     /// Activate this address space on the current CPU.
     pub fn activate(&self) {
-        Self::activate_root(self.root_phys);
+        self.context.activate();
     }
 
     /// Activate `space` without taking its lock. The context switch path must
-    /// not wait for a lock whose holder may need this CPU to make progress, and
-    /// the root table never changes after the space is created.
+    /// not wait for a lock whose holder may need this CPU to make progress.
     pub fn activate_shared(space: &Mutex<Self>) {
-        // SAFETY: `root_phys` is immutable after construction, the pointer comes
-        // from a live lock, and no reference to the protected value is formed.
-        let root = unsafe { core::ptr::addr_of!((*space.as_ptr()).root_phys).read() };
-        Self::activate_root(root);
+        // SAFETY: `context` never changes after construction, and only the
+        // pointer in it is read, so no reference to the locked value is formed.
+        // The caller's `space` keeps what it points to alive.
+        let context =
+            unsafe { Arc::as_ptr(&*core::ptr::addr_of!((*space.as_ptr()).context)).as_ref() };
+        context.expect("Arc is never null").activate();
     }
 
-    fn activate_root(root: u64) {
-        // Linux switch_mm: switching between threads of one process (or back
-        // to the process after a kernel thread that kept its root) must not
-        // reload the root, which flushes every non-global TLB entry. Changes
-        // to a live space are flushed by tlb_shootdown, never by this reload.
-        #[cfg(target_arch = "x86_64")]
-        {
-            if arch::page_root() != root {
-                arch::set_page_root_tracked(root);
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            // On AArch64, user addresses (lower half) are translated via TTBR0_EL1
-            unsafe {
-                let mut tcr: u64;
-                core::arch::asm!("mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack));
-                let t1sz = (tcr >> 16) & 0x3f;
-                tcr &=
-                    !(0x3f | (1 << 7) | (0b11 << 8) | (0b11 << 10) | (0b11 << 12) | (0b11 << 14));
-                tcr |= t1sz | (0b01 << 8) | (0b01 << 10) | (0b11 << 12);
-                core::arch::asm!(
-                    "dsb ishst",
-                    "msr tcr_el1, {tcr}",
-                    "msr ttbr0_el1, {root}",
-                    "isb",
-                    "tlbi vmalle1is",
-                    "dsb ish",
-                    "isb",
-                    tcr = in(reg) tcr,
-                    root = in(reg) root,
-                    options(nostack)
-                );
-            }
-        }
-        #[cfg(target_arch = "riscv64")]
-        {
-            if arch::page_root() != root {
-                arch::set_page_root(root);
-            }
-        }
-    }
-
-    /// Restore the kernel-only page root on the current CPU.
+    /// Give up the user half of the current CPU's address space for good,
+    /// because the current task lets go of its own.
     pub fn deactivate() {
-        if let Some(_kernel_root) = vmm::root() {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if arch::page_root() != _kernel_root {
-                    arch::set_page_root_tracked(_kernel_root);
-                }
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                unsafe {
-                    core::arch::asm!(
-                        "dsb ishst",
-                        "msr ttbr0_el1, {zero}",
-                        "isb",
-                        "tlbi vmalle1is",
-                        "dsb ish",
-                        "isb",
-                        zero = in(reg) 0u64,
-                        options(nostack)
-                    );
-                }
-            }
-            #[cfg(target_arch = "riscv64")]
-            {
-                if arch::page_root() != _kernel_root {
-                    arch::set_page_root(_kernel_root);
-                }
-            }
-        }
+        arch::leave();
+    }
+
+    /// Stop using the user half while a kernel thread runs.
+    pub fn enter_lazy() {
+        arch::enter_lazy();
     }
 
     /// Maximum exclusive user address. Upper-half kernel tables are never walked.
     pub fn user_limit() -> u64 {
         1u64 << (arch::paging_geometry().virtual_bits - 1)
     }
+
+    pub fn valid_range(address: u64, length: usize) -> bool {
+        address >= PAGE_SIZE
+            && address
+                .checked_add(length as u64)
+                .is_some_and(|end| end <= Self::user_limit())
+    }
+
+    // ---- mapping --------------------------------------------------------
 
     /// Fixed read+execute signal-return trampoline virtual address mapped on
     /// demand in the reserved guard band above `stack_top()`.
@@ -765,7 +857,7 @@ impl UserAddressSpace {
         static TRAMP_INIT: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
 
         let va = Self::sigtramp_address();
-        if self.mapped_frames.contains_key(&va) {
+        if self.vma(va).is_some() {
             return Ok(va);
         }
         let mut phys = TRAMP_PHYS.load(Ordering::Acquire);
@@ -808,118 +900,122 @@ impl UserAddressSpace {
                 phys = frame;
             }
         }
-        self.install(va, phys, PROT_READ | PROT_EXEC, false, None)
+        self.map_pinned_ro(va, phys, PROT_READ | PROT_EXEC)
             .map_err(|_| VfsError::NoMemory)?;
-        if let Some(mapping) = self.mapped_frames.get_mut(&va) {
-            mapping.max_prot = PROT_READ | PROT_EXEC;
-        }
         Ok(va)
     }
 
-    pub fn valid_range(address: u64, length: usize) -> bool {
-        address >= PAGE_SIZE
-            && address
-                .checked_add(length as u64)
-                .is_some_and(|end| end <= Self::user_limit())
-    }
-
-    fn leaf(&mut self, address: u64, create: bool) -> Result<*mut u64, &'static str> {
-        if address % PAGE_SIZE != 0 || !Self::valid_range(address, PAGE_SIZE as usize) {
-            return Err("invalid user page address");
-        }
-        let mut table = self.root_phys;
-        for level in (1..arch::paging_geometry().levels).rev() {
-            let index = ((address >> (12 + level * 9)) & 511) as usize;
-            // SAFETY: table is an owned page-table frame, index is within 512 entries.
-            let ptr = unsafe { (pmm::phys_to_virt(table) as *mut u64).add(index) };
-            let value = unsafe { ptr.read_volatile() };
-            if arch::pte_present(value) {
-                if !arch::pte_is_table(value, level) {
-                    return Err("unexpected user huge page");
-                }
-                table = arch::pte_phys(value);
-            } else if create {
-                let frame = pmm::alloc(1).ok_or("out of memory for page table")?;
-                // SAFETY: newly allocated frame, not yet published to hardware.
-                unsafe { core::ptr::write_bytes(pmm::phys_to_virt(frame) as *mut u8, 0, 4096) };
-                self.allocated_tables.push(frame);
-                unsafe { ptr.write_volatile(make_user_table_entry(frame)) };
-                table = frame;
-            } else {
-                return Err("missing user page table");
-            }
-        }
-        // SAFETY: final table has 512 entries; address was validated above.
-        Ok(unsafe { (pmm::phys_to_virt(table) as *mut u64).add(((address >> 12) & 511) as usize) })
-    }
-
-    /// Takes ownership of `physical` only on success. Never overwrites a mapping.
-    pub fn map_page(
+    /// Reserve a range whose pages appear on first access. The range must be
+    /// free. Shared mappings need a file, which supplies the pages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_lazy(
         &mut self,
         address: u64,
-        physical: u64,
-        writable: bool,
-        executable: bool,
-    ) -> Result<(), &'static str> {
-        self.install(
+        length: u64,
+        prot: u32,
+        max_prot: u32,
+        file: Option<Arc<dyn Inode>>,
+        offset: u64,
+        shared: bool,
+    ) -> Result<(), VfsError> {
+        if !address.is_multiple_of(PAGE_SIZE) || !length.is_multiple_of(PAGE_SIZE) || length == 0 {
+            return Err(VfsError::InvalidArgument);
+        }
+        if !Self::valid_range(address, length as usize) {
+            return Err(VfsError::NoMemory);
+        }
+        let backing = match file {
+            None if shared => return Err(VfsError::InvalidArgument),
+            None => Backing::Anonymous,
+            Some(file) if shared => Backing::Shared { file, offset },
+            Some(file) => Backing::Private { file, offset },
+        };
+        self.check_map_growth(1)?;
+        self.insert_vma(
             address,
-            physical,
-            PROT_READ
-                | if writable { PROT_WRITE } else { 0 }
-                | if executable { PROT_EXEC } else { 0 },
-            true,
-            None,
-        )
+            Vma {
+                end: address + length,
+                prot: prot & PROT_ALL,
+                max_prot,
+                backing,
+            },
+        );
+        Ok(())
     }
 
-    fn install(
+    /// Map zeroed private pages that are resident at once.
+    pub fn map_zeroed(&mut self, address: u64, length: u64, prot: u32) -> Result<(), &'static str> {
+        let length = align_up(length).ok_or("mapping size overflow")?;
+        if length == 0
+            || length > MAX_MAPPING
+            || prot & !PROT_ALL != 0
+            || !address.is_multiple_of(PAGE_SIZE)
+            || !Self::valid_range(address, length as usize)
+            || self.range_in_use(address, address + length)
+        {
+            return Err("invalid or overlapping user mapping");
+        }
+        self.map_lazy(address, length, prot, PROT_ALL, None, 0, false)
+            .map_err(|_| "too many user mappings")?;
+        for page in (address..address + length).step_by(PAGE_SIZE as usize) {
+            if self.install_zeroed(page, prot).is_err() {
+                let _ = self.unmap(address, length);
+                return Err("out of memory for user data");
+            }
+        }
+        Ok(())
+    }
+
+    fn map_advance(
+        &mut self,
+        address: u64,
+        entry: u64,
+        prot: u32,
+        max_prot: u32,
+        backing: Backing,
+    ) -> Result<(), &'static str> {
+        if !address.is_multiple_of(PAGE_SIZE)
+            || !Self::valid_range(address, PAGE_SIZE as usize)
+            || !arch::paging_geometry().valid_physical(pte::physical(entry))
+            || prot & !PROT_ALL != 0
+            || self.vma(address).is_some()
+        {
+            return Err("invalid or overlapping mapping");
+        }
+        self.install(address, entry)
+            .map_err(|_| "out of memory for page table")?;
+        self.insert_vma(
+            address,
+            Vma {
+                end: address + PAGE_SIZE,
+                prot,
+                max_prot,
+                backing,
+            },
+        );
+        Ok(())
+    }
+
+    /// Map a permanent kernel-owned page (such as `[vvar]` or `[vdso]`).
+    /// `mprotect` can never grant more than `prot`.
+    pub fn map_pinned_ro(
         &mut self,
         address: u64,
         physical: u64,
         prot: u32,
-        owned: bool,
-        owner: Option<Arc<dyn Inode>>,
     ) -> Result<(), &'static str> {
-        let mapping = Mapping {
-            physical,
-            kernel: pmm::phys_to_virt(physical) as u64,
-            uncached: false,
+        self.map_advance(
+            address,
+            pte::new(physical, prot, false, false),
             prot,
-            max_prot: 7,
-            owned,
-            cow: false,
-            owner,
-        };
-        self.install_mapping(address, mapping)
+            prot,
+            Backing::Special,
+        )
     }
 
-    fn install_mapping(&mut self, address: u64, mapping: Mapping) -> Result<(), &'static str> {
-        if mapping.physical % PAGE_SIZE != 0
-            || !arch::paging_geometry().valid_physical(mapping.physical)
-            || mapping.prot & !7 != 0
-            || self.mapped_frames.contains_key(&address)
-        {
-            return Err("invalid or overlapping mapping");
-        }
-        let leaf = self.leaf(address, true)?;
-        let pte_prot = if mapping.cow {
-            mapping.prot & !PROT_WRITE
-        } else {
-            mapping.prot
-        };
-        let value = if mapping.uncached {
-            external_leaf(mapping.physical, pte_prot, true)
-        } else {
-            user_leaf(mapping.physical, pte_prot)
-        };
-        // SAFETY: exclusively owned leaf; frame is retained in mapped_frames.
-        unsafe { leaf.write_volatile(value) };
-        self.mapped_frames.insert(address, mapping);
-        arch::flush_page(address);
-        Ok(())
-    }
-
-    /// Retain the backing inode until all corresponding user pages are unmapped.
+    /// Map a page that `owner` keeps alive for as long as it is mapped: either
+    /// into a free page, or as the answer to a fault on a shared mapping of
+    /// `owner`.
     pub fn map_external(
         &mut self,
         address: u64,
@@ -927,19 +1023,27 @@ impl UserAddressSpace {
         prot: u32,
         owner: Arc<dyn Inode>,
     ) -> Result<(), &'static str> {
-        self.install(address, physical, prot, false, Some(owner))
+        if let Some((_, vma)) = self.vma(address) {
+            return match &vma.backing {
+                Backing::Shared { file, .. } if same_inode(file, &owner) => {
+                    let entry = pte::new(physical, vma.prot, false, false);
+                    self.install(address & !(PAGE_SIZE - 1), entry)
+                        .map_err(|_| "cannot install shared page")
+                }
+                _ => Err("overlapping mapping"),
+            };
+        }
+        self.map_advance(
+            address,
+            pte::new(physical, prot, false, false),
+            prot,
+            PROT_ALL,
+            Backing::Device { owner, alias: None },
+        )
     }
 
-    /// Whether this exact page is resident; used by shared fault handlers.
-    pub fn page_present(&self, page: u64) -> bool {
-        self.mapped_frames.contains_key(&page)
-    }
-
-    /// Protection of the region covering `page`, if it is still reserved.
-    pub fn lazy_prot(&self, page: u64) -> Option<u32> {
-        self.lazy_region(page).map(|(_, region)| region.prot)
-    }
-
+    /// Like `map_external` into a free page, for memory outside RAM that the
+    /// kernel reaches at `kernel`, or not at all if that is zero.
     pub fn map_external_at(
         &mut self,
         address: u64,
@@ -949,89 +1053,408 @@ impl UserAddressSpace {
         owner: Arc<dyn Inode>,
         uncached: bool,
     ) -> Result<(), &'static str> {
-        self.install(address, physical, prot, false, Some(owner))?;
-        let mapping = self.mapped_frames.get_mut(&address).unwrap();
-        mapping.kernel = kernel;
-        mapping.uncached = uncached;
-        let leaf = self.leaf(address, false)?;
-        let value = external_leaf(physical, prot, uncached);
-        unsafe { leaf.write_volatile(value) };
-        arch::flush_page(address);
-        Ok(())
+        self.map_advance(
+            address,
+            pte::new(physical, prot, false, uncached),
+            prot,
+            PROT_ALL,
+            Backing::Device {
+                owner,
+                alias: Some(kernel),
+            },
+        )
+    }
+
+    /// Answer a fault on a shared mapping with a page of `file`, whose
+    /// reference to `frame` the mapping takes over unless this fails.
+    pub fn map_shared_page(
+        &mut self,
+        address: u64,
+        frame: u64,
+        file: &Arc<dyn Inode>,
+        offset: u64,
+    ) -> Result<(), VfsError> {
+        let page = address & !(PAGE_SIZE - 1);
+        let entry = match self.vma(page) {
+            Some((start, vma)) => match &vma.backing {
+                Backing::Shared {
+                    file: current,
+                    offset: base,
+                } if same_inode(current, file) && base.wrapping_add(page - start) == offset => {
+                    pte::new(frame, vma.prot, true, false)
+                }
+                _ => return Err(VfsError::Fault),
+            },
+            None => return Err(VfsError::Fault),
+        };
+        self.install(page, entry)
+    }
+
+    /// Whether this exact page is resident; used by shared fault handlers.
+    pub fn page_present(&self, page: u64) -> bool {
+        self.entry(page) != 0
     }
 
     pub fn contains(&self, address: u64) -> bool {
-        let page = address & !4095;
-        self.mapped_frames.contains_key(&page) || self.lazy_region(page).is_some()
+        self.vma(address).is_some()
     }
 
+    /// Whether every page of the range is mapped, resident or not.
+    pub fn range_mapped(&self, address: u64, length: u64) -> bool {
+        let end = address.saturating_add(length);
+        let mut cursor = address;
+        while cursor < end {
+            match self.vma(cursor) {
+                Some((_, vma)) => cursor = vma.end,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether any page of the range is mapped, resident or not.
+    pub fn range_in_use(&self, start: u64, end: u64) -> bool {
+        self.vmas
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, vma)| vma.end > start)
+    }
+
+    /// Lowest free range of `length` bytes at or above `hint`.
     pub fn find_free(&self, hint: u64, length: u64) -> Result<u64, VfsError> {
         let length = align_up(length).ok_or(VfsError::InvalidArgument)?;
         if length == 0 || length > MAX_MAPPING {
             return Err(VfsError::NoSpace);
         }
-        let mut address = align_up(hint.max(0x4000_0000)).ok_or(VfsError::NoSpace)?;
-        loop {
-            let end = address.checked_add(length).ok_or(VfsError::NoSpace)?;
-            if !Self::valid_range(address, length as usize) {
-                return Err(VfsError::NoSpace);
+        let mut address = align_up(hint.max(MMAP_BASE)).ok_or(VfsError::NoSpace)?;
+        address = address.max(self.packed_end);
+        if let Some((_, vma)) = self.vma(address) {
+            address = vma.end;
+        }
+        for (&start, vma) in self.vmas.range(address..) {
+            if start - address >= length {
+                break;
             }
-            // Jump past whichever object overlaps the candidate range.
-            let mut next = None;
-            if let Some((_, region)) = self
-                .lazy
-                .range(..end)
-                .next_back()
-                .filter(|(_, region)| region.end > address)
-            {
-                next = Some(region.end);
-            }
-            if let Some(mut page) = self
-                .mapped_frames
-                .range(address..end)
-                .next_back()
-                .map(|(&p, _)| p)
-            {
-                page += PAGE_SIZE;
-                next = Some(next.map_or(page, |value: u64| value.max(page)));
-            }
-            match next {
-                Some(value) => address = value,
-                None => return Ok(address),
-            }
+            address = vma.end;
+        }
+        if Self::valid_range(address, length as usize) {
+            Ok(address)
+        } else {
+            Err(VfsError::NoSpace)
         }
     }
 
-    pub fn map_zeroed(&mut self, address: u64, length: u64, prot: u32) -> Result<(), &'static str> {
-        let length = align_up(length).ok_or("mapping size overflow")?;
-        if length == 0
-            || length > MAX_MAPPING
-            || prot & !7 != 0
-            || address & 4095 != 0
-            || !Self::valid_range(address, length as usize)
-            || self.range_in_use(address, address + length)
-        {
-            return Err("invalid or overlapping user mapping");
+    pub fn unmap(&mut self, address: u64, length: u64) -> Result<(), VfsError> {
+        let length = align_up(length).ok_or(VfsError::InvalidArgument)?;
+        if !address.is_multiple_of(PAGE_SIZE) || !Self::valid_range(address, length as usize) {
+            return Err(VfsError::InvalidArgument);
         }
-        let mut done = 0;
-        while done < length {
-            let Some(frame) = pmm::alloc(1) else {
-                let _ = self.unmap(address, done);
-                return Err("out of memory for user data");
-            };
-            // SAFETY: unpublished fresh frame, exactly one page.
-            unsafe { core::ptr::write_bytes(pmm::phys_to_virt(frame) as *mut u8, 0, 4096) };
-            if let Err(e) = self.install(address + done, frame, prot, true, None) {
-                let _ = pmm::free(frame, 1);
-                let _ = self.unmap(address, done);
-                return Err(e);
+        let end = address + length;
+        self.check_unsealed(address, end)?;
+        if let Some((start, vma)) = self.vma(address) {
+            if start == address && vma.end == end {
+                // Undoing one whole mapping is by far the most common case.
+                let vma = self.vmas.remove(&address);
+                if self.packed_end > address {
+                    self.packed_end = address.max(MMAP_BASE);
+                }
+                self.zap(address, end);
+                drop(vma);
+                return Ok(());
             }
-            done += PAGE_SIZE;
+            if start < address && end < vma.end {
+                self.check_map_growth(1)?;
+            }
+        }
+        let taken = self.take_vmas(address, end);
+        if !taken.is_empty() {
+            self.zap(address, end);
+        }
+        drop(taken);
+        Ok(())
+    }
+
+    /// `MADV_DONTNEED`: drop private pages so the next touch reads zero, or the
+    /// file again for private file mappings. Shared pages stay mapped.
+    pub fn discard_private(&mut self, address: u64, length: u64) -> Result<(), VfsError> {
+        let end = address + length;
+        let private: Vec<(u64, u64)> = self
+            .overlapping(address, end)
+            .filter(|(_, vma)| vma.backing.is_private())
+            .map(|(start, vma)| (start.max(address), vma.end.min(end)))
+            .collect();
+        for (start, end) in private {
+            self.zap(start, end);
         }
         Ok(())
     }
 
-    /// Validate the entire range before copying; the caller holds the space lock.
+    /// Withdraw permissions that `mprotect` could otherwise grant.
+    pub fn restrict_permissions(
+        &mut self,
+        address: u64,
+        length: u64,
+        maximum: u32,
+    ) -> Result<(), VfsError> {
+        let end = address
+            .checked_add(length)
+            .ok_or(VfsError::InvalidArgument)?;
+        if self
+            .overlapping(address, end)
+            .any(|(_, vma)| vma.max_prot & !maximum != 0)
+        {
+            self.check_map_growth(self.splits(address, end))?;
+            self.update_vmas(address, end, |vma| vma.max_prot &= maximum);
+        }
+        Ok(())
+    }
+
+    pub fn protect(&mut self, address: u64, length: u64, prot: u32) -> Result<(), VfsError> {
+        let length = align_up(length).ok_or(VfsError::InvalidArgument)?;
+        if !address.is_multiple_of(PAGE_SIZE)
+            || length == 0
+            || prot & !PROT_ALL != 0
+            || !Self::valid_range(address, length as usize)
+        {
+            return Err(VfsError::InvalidArgument);
+        }
+        let end = address + length;
+        self.check_unsealed(address, end)?;
+        if !self.range_mapped(address, length) {
+            return Err(VfsError::NoMemory);
+        }
+        let (mut same, mut revoked) = (true, false);
+        for (_, vma) in self.overlapping(address, end) {
+            if prot & !vma.max_prot != 0 {
+                return Err(VfsError::PermissionDenied);
+            }
+            same &= vma.prot == prot;
+            revoked |= vma.prot & !prot != 0;
+        }
+        if same {
+            return Ok(());
+        }
+        self.check_map_growth(self.splits(address, end))?;
+        self.update_vmas(address, end, |vma| vma.prot = prot);
+        let mut changed = false;
+        for (start, vma) in self.overlapping(address, end) {
+            for (_, leaf, entry) in self.leaves(start.max(address), vma.end.min(end)) {
+                let new = pte::with_prot(entry, effective_prot(vma, entry, true));
+                // SAFETY: a leaf of this locked address space.
+                unsafe { leaf.write_volatile(new) };
+                changed = true;
+            }
+        }
+        // A CPU with a translation that allows too little faults and retries;
+        // only one that allows too much has to go.
+        if changed && revoked {
+            self.context.flush(address, (length / PAGE_SIZE) as usize);
+        }
+        Ok(())
+    }
+
+    pub fn resize_brk(&mut self, requested: u64) -> u64 {
+        if requested < self.brk_base || requested >= Self::user_limit() {
+            return self.brk;
+        }
+        let Some(new_end) = align_up(requested) else {
+            return self.brk;
+        };
+        let old_end = align_up(self.brk).expect("brk below the user limit");
+        if new_end > old_end {
+            if self.range_in_use(old_end, new_end)
+                || self
+                    .map_lazy(
+                        old_end,
+                        new_end - old_end,
+                        PROT_READ | PROT_WRITE,
+                        PROT_ALL,
+                        None,
+                        0,
+                        false,
+                    )
+                    .is_err()
+            {
+                return self.brk;
+            }
+        } else if new_end < old_end && self.unmap(new_end, old_end - new_end).is_err() {
+            return self.brk;
+        }
+        self.brk = requested;
+        self.brk
+    }
+
+    /// Move or resize a mapping (`mremap`). Returns the resulting address.
+    ///
+    /// Resident pages move with their page-table entries, so nothing is copied.
+    pub fn remap(
+        &mut self,
+        old: u64,
+        old_size: u64,
+        new_size: u64,
+        may_move: bool,
+        fixed: Option<u64>,
+    ) -> Result<u64, VfsError> {
+        let old_end = old.checked_add(old_size).ok_or(VfsError::Fault)?;
+        self.check_unsealed(old, old_end)?;
+        if !self.range_mapped(old, old_size) {
+            return Err(VfsError::Fault);
+        }
+        if let Some(target) = fixed {
+            if !target.is_multiple_of(PAGE_SIZE) || !Self::valid_range(target, new_size as usize) {
+                return Err(VfsError::InvalidArgument);
+            }
+            if target < old_end && old < target + new_size {
+                return Err(VfsError::InvalidArgument);
+            }
+            self.unmap(target, new_size)?;
+        } else if new_size <= old_size {
+            if new_size < old_size {
+                self.unmap(old + new_size, old_size - new_size)?;
+            }
+            return Ok(old);
+        }
+        // What follows the old end if the mapping grows.
+        let tail = (new_size > old_size)
+            .then(|| {
+                let (start, vma) = self.vma(old_end - 1).ok_or(VfsError::Fault)?;
+                if matches!(vma.backing, Backing::Device { .. } | Backing::Special) {
+                    // Linux VM_DONTEXPAND: there are no further pages.
+                    return Err(VfsError::Fault);
+                }
+                Ok(Vma {
+                    end: 0,
+                    backing: vma.backing.advanced(old_end - start),
+                    ..vma.clone()
+                })
+            })
+            .transpose()?;
+        if fixed.is_none() {
+            let end = old.checked_add(new_size).ok_or(VfsError::NoMemory)?;
+            if Self::valid_range(old, new_size as usize)
+                && !self.range_in_use(old_end, end)
+                && let Some(tail) = &tail
+            {
+                self.check_map_growth(1)?;
+                self.insert_vma(
+                    old_end,
+                    Vma {
+                        end,
+                        ..tail.clone()
+                    },
+                );
+                return Ok(old);
+            }
+            if !may_move {
+                return Err(VfsError::NoMemory);
+            }
+        }
+        let target = match fixed {
+            Some(target) => target,
+            None => self
+                .find_free(0, new_size)
+                .map_err(|_| VfsError::NoMemory)?,
+        };
+        self.check_map_growth(self.splits(old, old_end) + 1)?;
+        if new_size < old_size {
+            self.unmap(old + new_size, old_size - new_size)?;
+        }
+        let moved_end = old + old_size.min(new_size);
+        // Create the tables first, so that running out of memory changes
+        // nothing.
+        for (page, _, _) in self.leaves(old, moved_end) {
+            self.leaf(target + (page - old))?;
+        }
+        let mut moved = false;
+        for (page, leaf, entry) in self.leaves(old, moved_end) {
+            let destination = self.leaf(target + (page - old))?;
+            // SAFETY: leaves of this locked address space; the target range
+            // is unmapped, so its entry is empty.
+            unsafe {
+                leaf.write_volatile(0);
+                destination.write_volatile(entry);
+            }
+            arch::publish_user_page(target + (page - old));
+            moved = true;
+        }
+        if moved {
+            self.context
+                .flush(old, ((moved_end - old) / PAGE_SIZE) as usize);
+        }
+        for (start, mut vma) in self.take_vmas(old, moved_end) {
+            vma.end = target + (vma.end - old);
+            self.insert_vma(target + (start - old), vma);
+        }
+        if let Some(tail) = tail {
+            self.insert_vma(
+                target + old_size,
+                Vma {
+                    end: target + new_size,
+                    ..tail
+                },
+            );
+        }
+        Ok(target)
+    }
+
+    /// `mremap(old_size = 0)`, which maps the pages of a shared mapping a
+    /// second time.
+    pub fn duplicate_shared(
+        &mut self,
+        old: u64,
+        new_size: u64,
+        fixed: Option<u64>,
+    ) -> Result<u64, VfsError> {
+        self.check_unsealed(old, old.saturating_add(PAGE_SIZE))?;
+        let (start, vma) = self.vma(old).ok_or(VfsError::InvalidArgument)?;
+        if !matches!(vma.backing, Backing::Shared { .. }) {
+            return Err(VfsError::InvalidArgument);
+        }
+        let mut copy = Vma {
+            backing: vma.backing.advanced(old - start),
+            ..vma.clone()
+        };
+        let target = match fixed {
+            Some(target) => {
+                self.unmap(target, new_size)?;
+                target
+            }
+            None => self.find_free(0, new_size)?,
+        };
+        self.check_map_growth(1)?;
+        copy.end = target + new_size;
+        self.insert_vma(target, copy);
+        Ok(target)
+    }
+
+    // ---- kernel access --------------------------------------------------
+
+    /// Kernel address of a resident page.
+    fn kernel_page(&self, page: u64) -> Result<*mut u8, VfsError> {
+        let (start, vma) = self.vma(page).ok_or(VfsError::Fault)?;
+        let entry = self.entry(page);
+        if entry == 0 {
+            return Err(VfsError::Fault);
+        }
+        vma.kernel_address(start, page, entry)
+            .ok_or(VfsError::Fault)
+    }
+
+    /// Read a NUL-terminated string from a single resident page slice starting
+    /// at `address`, returning `Ok(Some(len))` if NUL was found within the chunk
+    /// or `Ok(None)` if the caller should continue on the next page.
+    pub(super) fn read_cstr_page(
+        &self,
+        address: u64,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, VfsError> {
+        let offset = (address % PAGE_SIZE) as usize;
+        let count = (PAGE_SIZE as usize - offset).min(dst.len());
+        self.read_bytes(address, &mut dst[..count])?;
+        Ok(dst[..count].iter().position(|&byte| byte == 0))
+    }
+
+    /// Check that the range is resident and allows the access.
     pub fn validate(&self, address: u64, length: usize, write: bool) -> Result<(), VfsError> {
         if length == 0 {
             return Ok(());
@@ -1039,16 +1462,18 @@ impl UserAddressSpace {
         if !Self::valid_range(address, length) {
             return Err(VfsError::Fault);
         }
+        let needed = if write { PROT_WRITE } else { PROT_READ };
         let end = address + length as u64;
-        let mut page = address & !4095;
-        while page < end {
-            let m = self.mapped_frames.get(&page).ok_or(VfsError::Fault)?;
-            if m.prot & if write { PROT_WRITE } else { PROT_READ } == 0 {
-                return Err(VfsError::Fault);
-            }
-            page += PAGE_SIZE;
+        if self.range_mapped(address, length as u64)
+            && self
+                .overlapping(address, end)
+                .all(|(_, vma)| vma.prot & needed != 0)
+            && self.first_absent(address, length).is_none()
+        {
+            Ok(())
+        } else {
+            Err(VfsError::Fault)
         }
-        Ok(())
     }
 
     pub fn read_bytes(&self, address: u64, dst: &mut [u8]) -> Result<(), VfsError> {
@@ -1057,6 +1482,9 @@ impl UserAddressSpace {
     }
 
     pub fn write_bytes(&mut self, address: u64, src: &[u8]) -> Result<(), VfsError> {
+        if !Self::valid_range(address, src.len()) && !src.is_empty() {
+            return Err(VfsError::Fault);
+        }
         self.ensure_writable(address, src.len())?;
         self.validate(address, src.len(), true)?;
         self.copy_pages(address, src.as_ptr() as *mut u8, src.len(), true)
@@ -1074,18 +1502,18 @@ impl UserAddressSpace {
         if address & 3 != 0 {
             return Err(VfsError::InvalidArgument);
         }
+        if !Self::valid_range(address, 4) {
+            return Err(VfsError::Fault);
+        }
         self.ensure_writable(address, 4)?;
         self.validate(address, 4, true)?;
-        let m = self
-            .mapped_frames
-            .get(&(address & !4095))
-            .ok_or(VfsError::Fault)?;
-        // SAFETY: the frame is retained by this locked address space, the
-        // address is 4-byte aligned so the word lies inside one page, and
+        let page = self.kernel_page(address & !(PAGE_SIZE - 1))?;
+        // SAFETY: the frame stays mapped while this address space is locked,
+        // the address is 4-byte aligned so the word lies inside one page, and
         // user threads only ever touch it through atomic-compatible accesses.
         let word = unsafe {
             core::sync::atomic::AtomicU32::from_ptr(
-                (m.kernel as *mut u8).add(address as usize & 4095) as *mut u32,
+                page.add((address % PAGE_SIZE) as usize) as *mut u32
             )
         };
         let mut old = word.load(core::sync::atomic::Ordering::Relaxed);
@@ -1102,12 +1530,32 @@ impl UserAddressSpace {
         }
     }
 
-    /// Loader-only initialization through HHDM, without making RX mappings writable.
-    pub fn initialize(&self, address: u64, src: &[u8]) -> Result<(), VfsError> {
+    /// Fill in part of a new private anonymous mapping, whatever its
+    /// permissions. For the program loader.
+    pub fn initialize(&mut self, address: u64, src: &[u8]) -> Result<(), VfsError> {
         if !Self::valid_range(address, src.len()) {
             return Err(VfsError::Fault);
         }
-        self.copy_pages(address, src.as_ptr() as *mut u8, src.len(), true)
+        let end = address + src.len() as u64;
+        for page in (address & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
+            let (_, vma) = self.vma(page).ok_or(VfsError::Fault)?;
+            if !matches!(vma.backing, Backing::Anonymous) {
+                return Err(VfsError::Fault);
+            }
+            let prot = vma.prot;
+            if self.entry(page) == 0 {
+                self.install_zeroed(page, prot)?;
+            }
+        }
+        self.copy_pages(address, src.as_ptr() as *mut u8, src.len(), true)?;
+        #[cfg(not(target_arch = "x86_64"))]
+        for (_, _, entry) in self.leaves(address & !(PAGE_SIZE - 1), end) {
+            if pte::executable(entry) {
+                let kernel = pmm::phys_to_virt(pte::physical(entry)) as u64;
+                arch::sync_instruction_cache(kernel, PAGE_SIZE as usize);
+            }
+        }
+        Ok(())
     }
 
     fn copy_pages(
@@ -1119,16 +1567,13 @@ impl UserAddressSpace {
     ) -> Result<(), VfsError> {
         let mut done = 0;
         while done < length {
-            let m = self
-                .mapped_frames
-                .get(&(address & !4095))
-                .ok_or(VfsError::Fault)?;
-            let offset = address as usize & 4095;
-            let count = (4096 - offset).min(length - done);
-            // SAFETY: each physical page is retained by this locked address space;
-            // source/destination is a kernel slice and page bounds are checked.
+            let offset = (address % PAGE_SIZE) as usize;
+            let page = self.kernel_page(address - offset as u64)?;
+            let count = (PAGE_SIZE as usize - offset).min(length - done);
+            // SAFETY: the page stays mapped while this address space is
+            // locked; the other side is a kernel slice of `length` bytes.
             unsafe {
-                let page = (m.kernel as *mut u8).add(offset);
+                let page = page.add(offset);
                 if write {
                     core::ptr::copy_nonoverlapping(data.add(done), page, count);
                 } else {
@@ -1141,230 +1586,76 @@ impl UserAddressSpace {
         Ok(())
     }
 
-    pub fn unmap(&mut self, address: u64, length: u64) -> Result<(), VfsError> {
-        let length = align_up(length).ok_or(VfsError::InvalidArgument)?;
-        if address & 4095 != 0 || !Self::valid_range(address, length as usize) {
-            return Err(VfsError::InvalidArgument);
-        }
-        self.check_unsealed(address, address + length)?;
-        self.lazy_carve(address, address + length);
-        let keys: Vec<u64> = self
-            .mapped_frames
-            .range(address..address + length)
-            .map(|(&p, _)| p)
-            .collect();
-        // Clear all PTEs before shooting down, and free backing only after acknowledgements.
-        for &page in &keys {
-            if let Ok(leaf) = self.leaf(page, false) {
-                unsafe { leaf.write_volatile(0) };
-            }
-        }
-        if !keys.is_empty() {
-            arch::tlb_shootdown_root(self.root_phys, address, (length / PAGE_SIZE) as usize);
-        }
-        for page in keys {
-            if let Some(m) = self.mapped_frames.remove(&page) {
-                if m.owned {
-                    let _ = pmm::release(m.physical, 1);
-                }
-            }
-        }
-        Ok(())
-    }
+    // ---- reports --------------------------------------------------------
 
-    pub fn restrict_permissions(
-        &mut self,
-        address: u64,
-        length: u64,
-        maximum: u32,
-    ) -> Result<(), VfsError> {
-        let end = address
-            .checked_add(length)
-            .ok_or(VfsError::InvalidArgument)?;
-        for (&_, mapping) in self.mapped_frames.range_mut(address..end) {
-            mapping.max_prot &= maximum;
-        }
-        for (_, region) in self.lazy.range_mut(..end) {
-            if region.end > address {
-                region.max_prot &= maximum;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn protect(&mut self, address: u64, length: u64, prot: u32) -> Result<(), VfsError> {
-        let length = align_up(length).ok_or(VfsError::InvalidArgument)?;
-        if address & 4095 != 0
-            || length == 0
-            || prot & !7 != 0
-            || !Self::valid_range(address, length as usize)
-        {
-            return Err(VfsError::InvalidArgument);
-        }
-        let end = address + length;
-        self.check_unsealed(address, end)?;
-        let mut cursor = address;
-        while cursor < end {
-            if self.mapped_frames.contains_key(&cursor) {
-                cursor += PAGE_SIZE;
-            } else if let Some((_, region)) = self.lazy_region(cursor) {
-                cursor = region.end;
-            } else {
-                return Err(VfsError::NoMemory);
-            }
-        }
-        if self
-            .mapped_frames
-            .range(address..end)
-            .any(|(_, m)| prot & !m.max_prot != 0)
-            || self
-                .lazy
-                .range(..end)
-                .any(|(_, r)| r.end > address && prot & !r.max_prot != 0)
-        {
-            return Err(VfsError::PermissionDenied);
-        }
-        // Split reserved regions at the boundaries, then retag the middle.
-        let touched: Vec<(u64, LazyRegion)> = self
-            .lazy
-            .range(..end)
-            .filter(|(_, region)| region.end > address)
-            .map(|(&key, region)| (key, region.clone()))
-            .collect();
-        self.lazy_carve(address, end);
-        for (key, mut region) in touched {
-            let start = key.max(address);
-            let stop = region.end.min(end);
-            region.offset += start - key;
-            region.end = stop;
-            region.prot = prot;
-            self.lazy.insert(start, region);
-        }
-        let resident: Vec<u64> = self
-            .mapped_frames
-            .range(address..end)
-            .map(|(&page, _)| page)
-            .collect();
-        for page in resident {
-            let m = self.mapped_frames.get_mut(&page).unwrap();
-            m.prot = prot;
-            let pte_prot = if m.cow { prot & !PROT_WRITE } else { prot };
-            let value = external_leaf(m.physical, pte_prot, m.uncached);
-            let leaf = self.leaf(page, false).map_err(|_| VfsError::Fault)?;
-            unsafe { leaf.write_volatile(value) };
-        }
-        arch::tlb_shootdown_root(self.root_phys, address, (length / PAGE_SIZE) as usize);
-        Ok(())
-    }
-
-    pub fn resize_brk(&mut self, requested: u64) -> u64 {
-        if requested < self.brk_base || requested >= Self::user_limit() {
-            return self.brk;
-        }
-        let Some(new_end) = align_up(requested) else {
-            return self.brk;
-        };
-        let old_end = align_up(self.brk).unwrap();
-        if new_end > old_end {
-            if self
-                .map_zeroed(old_end, new_end - old_end, PROT_READ | PROT_WRITE)
-                .is_err()
-            {
-                return self.brk;
-            }
-        } else if new_end < old_end {
-            if self.unmap(new_end, old_end - new_end).is_err() {
-                return self.brk;
-            }
-        }
-        self.brk = requested;
-        self.brk
-    }
-
-    pub fn maps(&self) -> Vec<(u64, u64, u32)> {
-        let mut result: Vec<(u64, u64, u32)> = Vec::new();
-        for (&page, m) in &self.mapped_frames {
-            if self.lazy_region(page).is_some() {
+    /// Resident private memory for a core file. Never reads device mappings or
+    /// faults in untouched pages while handling a fatal signal.
+    pub(super) fn core_ranges(&self) -> Option<Vec<(u64, u64, u32)>> {
+        let mut ranges: Vec<(u64, u64, u32)> = Vec::new();
+        for (&start, vma) in &self.vmas {
+            if !vma.backing.is_private() || vma.prot & PROT_READ == 0 {
                 continue;
             }
-            if let Some(last) = result.last_mut() {
-                if last.1 == page && last.2 == m.prot {
+            for (page, _, _) in self.leaves(start, vma.end) {
+                if let Some(last) = ranges.last_mut()
+                    && last.1 == page
+                    && last.2 == vma.prot
+                {
                     last.1 += PAGE_SIZE;
                     continue;
                 }
+                if ranges.len() >= 65533 {
+                    return None;
+                }
+                ranges.try_reserve(1).ok()?;
+                ranges.push((page, page + PAGE_SIZE, vma.prot));
             }
-            result.push((page, page + PAGE_SIZE, m.prot));
         }
-        for (&start, region) in &self.lazy {
-            result.push((start, region.end, region.prot));
-        }
-        result.sort_unstable_by_key(|entry| entry.0);
-        result
+        Some(ranges)
     }
 
     /// `(start, end, prot, shared, rdev, ino)` for every mapping, as shown in
     /// `/proc/<pid>/maps`. Takes the lock itself because a filesystem's `metadata`
     /// may sleep and so has to run after it is released.
     pub fn map_entries(space: &Mutex<Self>) -> Vec<(u64, u64, u32, bool, u64, u64)> {
-        let raw = space.lock().raw_map_entries();
-        let mut result: Vec<(u64, u64, u32, bool, u64, u64)> = Vec::with_capacity(raw.len());
-        for (start, end, prot, shared, file) in raw {
-            let (rdev, ino) = file
-                .and_then(|inode| inode.metadata().ok())
-                .map_or((0, 0), |stat| (stat.rdev, stat.ino));
-            result.push((start, end, prot, shared, rdev, ino));
-        }
-        result
+        let vmas = space.lock().vmas.clone();
+        vmas.into_iter()
+            .map(|(start, vma)| {
+                let (rdev, ino) = vma
+                    .backing
+                    .inode()
+                    .and_then(|inode| inode.metadata().ok())
+                    .map_or((0, 0), |stat| (stat.rdev, stat.ino));
+                (start, vma.end, vma.prot, vma.backing.is_shared(), rdev, ino)
+            })
+            .collect()
     }
 
-    fn raw_map_entries(&self) -> Vec<(u64, u64, u32, bool, Option<Arc<dyn Inode>>)> {
-        let mut result: Vec<(u64, u64, u32, bool, Option<Arc<dyn Inode>>)> = Vec::new();
-        for (&start, region) in &self.lazy {
-            result.push((
-                start,
-                region.end,
-                region.prot,
-                region.shared,
-                region.file.clone(),
-            ));
-        }
-        for (&page, m) in &self.mapped_frames {
-            if self.lazy_region(page).is_some() {
-                continue;
-            }
-            let shared = !m.owned;
-            let same_owner = |other: &Option<Arc<dyn Inode>>| match (other, &m.owner) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            if let Some(last) = result.last_mut()
-                && last.1 == page
-                && last.2 == m.prot
-                && last.3 == shared
-                && same_owner(&last.4)
-            {
-                last.1 += PAGE_SIZE;
-                continue;
-            }
-            result.push((page, page + PAGE_SIZE, m.prot, shared, m.owner.clone()));
-        }
-        result.sort_unstable_by_key(|entry| entry.0);
-        result
-    }
-
+    /// Identity of a futex word: its physical address if other processes may
+    /// share it, else its address in this one. Never keys a private frame by
+    /// physical address, which copy-on-write may change.
     pub fn futex_key(&self, address: u64, private: bool) -> Option<(u64, u64)> {
-        if !private {
-            let m = self.mapped_frames.get(&(address & !4095))?;
-            // External pages are shared. Never key an owned COW frame by
-            // physical address, even before the first write after fork.
-            if !m.owned {
-                // Page table roots are aligned, so 1 tags shared keys.
-                return Some((1, m.physical + (address & 4095)));
-            }
+        let (_, vma) = self.vma(address)?;
+        if !private && vma.backing.is_shared() {
+            let entry = self.entry(address & !(PAGE_SIZE - 1));
+            // Page table roots are aligned, so 1 tags shared keys.
+            return (entry != 0).then(|| (1, pte::physical(entry) + address % PAGE_SIZE));
         }
-        self.contains(address).then_some((self.root_phys, address))
+        Some((self.context.root(), address))
     }
+
+    pub fn virtual_pages(&self) -> usize {
+        self.vmas
+            .iter()
+            .map(|(&start, vma)| ((vma.end - start) / PAGE_SIZE) as usize)
+            .sum()
+    }
+
+    pub fn resident_pages(&self) -> usize {
+        self.resident
+    }
+
+    // ---- mseal ----------------------------------------------------------
 
     pub fn seal(&mut self, mut start: u64, mut end: u64) -> Result<(), VfsError> {
         if !self.range_mapped(start, end - start) {
@@ -1397,157 +1688,64 @@ impl UserAddressSpace {
         Ok(())
     }
 
+    /// Sealed anonymous memory that cannot be written cannot be discarded
+    /// either, as that would change its contents.
     pub fn check_discard(&self, start: u64, end: u64) -> Result<(), VfsError> {
         for (&a, &b) in self.sealed.range(..end) {
-            let mut page = a.max(start);
-            while page < b.min(end) {
-                if let Some((_, region)) = self.lazy_region(page) {
-                    if !region.shared && region.file.is_none() && region.prot & PROT_WRITE == 0 {
-                        return Err(VfsError::NotPermitted);
-                    }
-                    page = region.end;
-                } else {
-                    if let Some(m) = self.mapped_frames.get(&page)
-                        && m.owned
-                        && m.prot & PROT_WRITE == 0
-                    {
-                        return Err(VfsError::NotPermitted);
-                    }
-                    page += PAGE_SIZE;
-                }
+            let (from, to) = (a.max(start), b.min(end));
+            if from < to
+                && self.overlapping(from, to).any(|(_, vma)| {
+                    matches!(vma.backing, Backing::Anonymous) && vma.prot & PROT_WRITE == 0
+                })
+            {
+                return Err(VfsError::NotPermitted);
             }
         }
         Ok(())
-    }
-
-    /// Reserved or resident bytes, as reported by `/proc/<pid>/statm` size.
-    pub fn virtual_pages(&self) -> usize {
-        let reserved: u64 = self
-            .lazy
-            .iter()
-            .map(|(&start, region)| (region.end - start) / PAGE_SIZE)
-            .sum();
-        reserved as usize
-            + self
-                .mapped_frames
-                .keys()
-                .filter(|&&page| self.lazy_region(page).is_none())
-                .count()
-    }
-
-    pub fn resident_pages(&self) -> usize {
-        self.mapped_frames.len()
     }
 }
 
 impl Drop for UserAddressSpace {
     fn drop(&mut self) {
         // Exec and fatal signals leave without shmdt, as does a plain exit.
-        crate::ipc::shm::release_address_space(self.root_phys);
-        // Drop one reference from privately owned frames; COW pages may
-        // still be mapped by another address space.
-        for m in self.mapped_frames.values() {
-            if m.owned {
-                let _ = pmm::release(m.physical, 1);
-            }
-        }
-        // Free intermediate page table frames
-        for &frame in &self.allocated_tables {
-            let _ = pmm::free(frame, 1);
-        }
-        // Free root page table frame
-        let _ = pmm::free(self.root_phys, 1);
+        crate::ipc::shm::release_address_space(self.context.root());
+        // From here on no CPU can reach the tables or anything they map.
+        self.context.retire();
+        // Only the user half is ours; see `new`.
+        free_table(self.context.root(), arch::paging_geometry().levels - 1, 256);
     }
+}
+
+/// Free a table, those below it and the pages they own.
+fn free_table(table: u64, level: usize, entries: usize) {
+    let pointer = pmm::phys_to_virt(table) as *const u64;
+    for index in 0..entries {
+        // SAFETY: the caller owns this table of 512 entries.
+        let entry = unsafe { pointer.add(index).read() };
+        if entry == 0 {
+            continue;
+        }
+        if level > 0 {
+            free_table(arch::pte_phys(entry), level - 1, 512);
+        } else if pte::owned(entry) {
+            let _ = pmm::release(pte::physical(entry), 1);
+        }
+    }
+    let _ = pmm::free(table, 1);
 }
 
 fn make_user_table_entry(physical: u64) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
-        // Present (bit 0) | Writable (bit 1) | User (bit 2)
-        physical | 0x07
+        // Present, Writable, User, Accessed.
+        physical | 0x27
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_arch = "x86_64"))]
     {
-        // Table descriptor: bit 0 and bit 1 set (0b11)
-        physical | 0b11
+        arch::pte_table(physical)
     }
-    #[cfg(target_arch = "riscv64")]
-    {
-        // Pointer to next-level page table: V=1 (bit 0)
-        ((physical >> 12) << 10) | 0x01
-    }
-}
-
-fn make_user_leaf_entry(physical: u64, writable: bool, executable: bool) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let mut entry = physical | 0x05; // Present (1) | User (4)
-        if writable {
-            entry |= 0x02;
-        }
-        if !executable && crate::cpuid::has(crate::cpuid::Feature::Nx) {
-            entry |= 1u64 << 63;
-        }
-        entry
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // Page descriptor: 0b11, AF=1 (bit 10), IS=0b11 (bits 9:8), AP[1]=1 for EL0 (bit 6)
-        let mut entry = physical | 0b11 | (1 << 10) | (0b11 << 8) | (1 << 6) | (1 << 53);
-        if !writable {
-            entry |= 1 << 7; // AP[2] = 1 (read-only)
-        }
-        if !executable {
-            entry |= (1 << 53) | (1 << 54); // PXN | UXN
-        }
-        entry
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        // V(1), R(2), U(16), A(64), D(128)
-        let mut entry = ((physical >> 12) << 10) | 0xc3 | 0x10;
-        if writable {
-            entry |= 0x04;
-        }
-        if executable {
-            entry |= 0x08;
-        }
-        entry
-    }
-}
-
-fn user_leaf(physical: u64, prot: u32) -> u64 {
-    if prot == 0 {
-        return 0;
-    }
-    #[allow(unused_mut)]
-    let mut value = make_user_leaf_entry(physical, prot & PROT_WRITE != 0, prot & PROT_EXEC != 0);
-    #[cfg(target_arch = "riscv64")]
-    if prot & (PROT_READ | PROT_WRITE) == 0 {
-        value &= !2;
-    }
-    value
 }
 
 pub fn align_up(value: u64) -> Option<u64> {
     value.checked_add(4095).map(|n| n & !4095)
-}
-
-fn external_leaf(physical: u64, prot: u32, uncached: bool) -> u64 {
-    let value = user_leaf(physical, prot);
-    if !uncached || prot == 0 {
-        return value;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        return value | 0x18;
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        return (value & !(7 << 2)) | (3 << 2);
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        value
-    }
 }

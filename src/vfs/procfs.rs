@@ -14,6 +14,10 @@ use crate::{
     time,
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicU32, Ordering},
+};
 const SYSTEM: &[&str] = &[
     "bootlog",
     "cpuinfo",
@@ -143,7 +147,52 @@ fn boot_id() -> String {
     *guard = Some(id.clone());
     id
 }
+
+pub(crate) struct IntControl {
+    name: &'static str,
+    value: AtomicU32,
+    min: u32,
+    max: u32,
+}
+impl IntControl {
+    const fn new(name: &'static str, value: u32, min: u32, max: u32) -> Self {
+        Self {
+            name,
+            value: AtomicU32::new(value),
+            min,
+            max,
+        }
+    }
+    pub(crate) fn get(&self) -> u32 {
+        self.value.load(Ordering::Relaxed)
+    }
+    fn set(&self, bytes: &[u8]) -> Result<usize, VfsError> {
+        let n = core::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|v| (self.min..=self.max).contains(v))
+            .ok_or(VfsError::InvalidArgument)?;
+        self.value.store(n, Ordering::Relaxed);
+        Ok(bytes.len())
+    }
+}
+pub(crate) static MAX_MAP_COUNT: IntControl =
+    IntControl::new("max_map_count", 65530, 0, i32::MAX as u32);
+pub(crate) static KEEPALIVE_TIME: IntControl =
+    IntControl::new("tcp_keepalive_time", 7200, 1, i32::MAX as u32);
+pub(crate) static SUID_DUMPABLE: IntControl = IntControl::new("suid_dumpable", 0, 0, 2);
+pub(crate) static HARDLINKS: IntControl = IntControl::new("protected_hardlinks", 0, 0, 1);
+pub(crate) static SYMLINKS: IntControl = IntControl::new("protected_symlinks", 0, 0, 1);
+pub(crate) static REGULAR: IntControl = IntControl::new("protected_regular", 0, 0, 2);
+pub(crate) static FIFOS: IntControl = IntControl::new("protected_fifos", 0, 0, 2);
+pub(crate) static CORE_PIPE_LIMIT: IntControl =
+    IntControl::new("core_pipe_limit", 0, 0, i32::MAX as u32);
+pub(crate) static CORE_USES_PID: IntControl = IntControl::new("core_uses_pid", 0, 0, 1);
+
 enum View {
+    Control(&'static IntControl),
+    IpConf(u32),
+    IpSetting(u32, usize),
     Root(u8),
     Sys,
     SysKernel,
@@ -165,6 +214,30 @@ enum View {
     Fds(TaskWeak, bool),
     File(Option<TaskWeak>, String),
     Link(Option<TaskWeak>, String),
+}
+impl View {
+    fn controls(&self) -> &'static [&'static IntControl] {
+        match self {
+            Self::SysVm => {
+                static CONTROLS: &[&IntControl] = &[&MAX_MAP_COUNT];
+                CONTROLS
+            }
+            Self::SysFs => {
+                static CONTROLS: &[&IntControl] =
+                    &[&SUID_DUMPABLE, &HARDLINKS, &SYMLINKS, &REGULAR, &FIFOS];
+                CONTROLS
+            }
+            Self::SysKernel => {
+                static CONTROLS: &[&IntControl] = &[&CORE_PIPE_LIMIT, &CORE_USES_PID];
+                CONTROLS
+            }
+            Self::SysNet(1) => {
+                static CONTROLS: &[&IntControl] = &[&KEEPALIVE_TIME];
+                CONTROLS
+            }
+            _ => &[],
+        }
+    }
 }
 struct Node {
     id: u64,
@@ -321,7 +394,15 @@ impl Node {
                                 crate::user::address_space::align_up(s.brk).unwrap_or(s.brk);
                             let exe_name = s.image.as_ref().map(|i| i.executable.as_str());
                             for (start, end, p, shared, rdev, ino) in map_entries {
-                                let label = if s.brk > s.brk_base
+                                let label = if start == crate::user::vdso::vvar_addr()
+                                    && end == start + 4096
+                                {
+                                    Some("[vvar]")
+                                } else if start == crate::user::vdso::vdso_addr()
+                                    && end == start + crate::user::vdso::vdso_size()
+                                {
+                                    Some("[vdso]")
+                                } else if s.brk > s.brk_base
                                     && start >= s.brk_base
                                     && end <= brk_end
                                 {
@@ -376,7 +457,7 @@ impl Node {
                     "limits" => crate::syscall::format_proc_limits(stats.tgid),
                     _ if name.starts_with("fdinfo/") => {
                         let fd = name[7..].parse::<usize>().map_err(|_| VfsError::NotFound)?;
-                        let entry = files.lock().get(fd).ok_or(VfsError::NotFound)?;
+                        let entry = files.read().get(fd).ok_or(VfsError::NotFound)?;
                         let mnt_id = super::find_mount(&entry.file.abs_path)
                             .map(|(m, _)| m.id)
                             .unwrap_or(0);
@@ -412,6 +493,12 @@ impl Node {
             View::UnixQueueLimit => Ok(format!(
                 "{}\n",
                 crate::ipc::unix::MAX_DGRAM_QLEN.load(core::sync::atomic::Ordering::Relaxed)
+            )
+            .into_bytes()),
+            View::Control(c) => Ok(format!("{}\n", c.get()).into_bytes()),
+            View::IpSetting(id, i) => Ok(format!(
+                "{}\n",
+                crate::net::ipv4::with_conf(*id, |c| c[*i].load(Ordering::Relaxed))?
             )
             .into_bytes()),
             View::SysNetForward(is_v6) => {
@@ -466,13 +553,13 @@ fn mount_opts(flags: u64) -> String {
 }
 
 /// Mounts of `ns` in mount order (parents before children).
-fn ordered(ns: &Arc<crate::sync::SpinLock<super::MountNamespace>>) -> Vec<super::MountEntry> {
-    let mut list = ns.lock().mounts.clone();
+fn ordered(ns: &super::SharedMountNamespace) -> Vec<Arc<super::MountEntry>> {
+    let mut list = ns.read().mounts.clone();
     list.sort_by_key(|m| (m.mount_point != "/", m.id));
     list
 }
 
-fn mounts_of(ns: &Arc<crate::sync::SpinLock<super::MountNamespace>>) -> String {
+fn mounts_of(ns: &super::SharedMountNamespace) -> String {
     let mut out = String::new();
     for m in ordered(ns) {
         out.push_str(&format!(
@@ -486,7 +573,7 @@ fn mounts_of(ns: &Arc<crate::sync::SpinLock<super::MountNamespace>>) -> String {
     out
 }
 
-fn mountinfo_of(ns: &Arc<crate::sync::SpinLock<super::MountNamespace>>) -> String {
+fn mountinfo_of(ns: &super::SharedMountNamespace) -> String {
     let list = ordered(ns);
     let mut out = String::new();
     for m in &list {
@@ -543,18 +630,14 @@ fn mounts() -> String {
 struct MountTableFile {
     id: u64,
     info: bool,
-    ns: Arc<crate::sync::SpinLock<super::MountNamespace>>,
+    ns: super::SharedMountNamespace,
     text: crate::sync::SpinLock<Vec<u8>>,
     seen: core::sync::atomic::AtomicU64,
 }
 
 impl MountTableFile {
-    fn new(
-        id: u64,
-        info: bool,
-        ns: Arc<crate::sync::SpinLock<super::MountNamespace>>,
-    ) -> Arc<Self> {
-        let event = ns.lock().event;
+    fn new(id: u64, info: bool, ns: super::SharedMountNamespace) -> Arc<Self> {
+        let event = ns.read().event;
         let file = Arc::new(Self {
             id,
             info,
@@ -585,15 +668,18 @@ impl Inode for MountTableFile {
         }
         Ok(tree::read_slice(&self.text.lock(), offset, buf))
     }
+    fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
+        sources.object(Arc::as_ptr(&self.ns));
+    }
     fn poll_read_generation(&self) -> u64 {
-        self.ns.lock().event
+        self.ns.read().event
     }
     fn poll(&self) -> u32 {
         const POLLIN: u32 = 0x001;
         const POLLPRI: u32 = 0x002;
         const POLLERR: u32 = 0x008;
         const POLLRDNORM: u32 = 0x040;
-        let event = self.ns.lock().event;
+        let event = self.ns.read().event;
         let mut res = POLLIN | POLLRDNORM;
         if self.seen.swap(event, core::sync::atomic::Ordering::AcqRel) != event {
             res |= POLLERR | POLLPRI;
@@ -709,23 +795,38 @@ fn system(name: &str) -> Result<String, VfsError> {
                     t[2] / 10_000_000
                 ));
             }
-            format!(
-                "cpu {} 0 {} {} 0 0 0 0 0 0\n{}ctxt {}\nprocesses {}\nprocs_running {}\nprocs_blocked {}\n",
+            let mut intr = crate::irq::unhandled_count();
+            let mut vectors = String::with_capacity(crate::irq::MAX_IRQS * 2);
+            for irq in 0..crate::irq::MAX_IRQS {
+                let count = crate::irq::count(irq as u32).unwrap_or_default();
+                intr += count;
+                let _ = write!(vectors, " {count}");
+            }
+            let tasks = sched::task_list();
+            let soft = crate::irq::softirq_counts();
+            let mut stat = format!(
+                "cpu {} 0 {} {} 0 0 0 0 0 0\n{cpus}intr {intr}{vectors}\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked {}\nsoftirq {}",
                 totals[0] / 10_000_000,
                 totals[1] / 10_000_000,
                 totals[2] / 10_000_000,
-                cpus,
                 sched::context_switches(),
-                sched::task_list().len() as u64 + sched::completed_count(),
-                sched::task_list()
+                time::boot_time_secs(),
+                tasks.len() as u64 + sched::completed_count(),
+                tasks
                     .iter()
                     .filter(|t| matches!(t.state, TaskState::Ready | TaskState::Running))
                     .count(),
-                sched::task_list()
+                tasks
                     .iter()
                     .filter(|t| t.state == TaskState::Blocked)
-                    .count()
-            )
+                    .count(),
+                soft.iter().sum::<u64>()
+            );
+            for count in soft {
+                let _ = write!(stat, " {count}");
+            }
+            stat.push('\n');
+            stat
         }
         "loadavg" => {
             let tasks = sched::task_list();
@@ -830,6 +931,12 @@ fn write_kernel_value(name: &str, text: &str) -> Result<(), VfsError> {
     Ok(())
 }
 
+pub(crate) fn core_pattern() -> String {
+    sys_kernel("core_pattern")
+        .unwrap_or_default()
+        .trim_end_matches('\n')
+        .into()
+}
 fn sys_kernel(name: &str) -> Result<String, VfsError> {
     if let Some(value) = KERNEL_VALUES.lock().get(name).cloned() {
         return Ok(value);
@@ -876,6 +983,7 @@ impl Inode for Node {
             | View::SysFs
             | View::SysFsInotify
             | View::SysVm
+            | View::IpConf(_)
             | View::SysNet(_) => InodeKind::Directory,
             View::Process(w) | View::NsDir(w) | View::Tasks(w) | View::Fds(w, _) => {
                 Self::task(w)?;
@@ -899,11 +1007,15 @@ impl Inode for Node {
             | View::SysFsInotifyFile(_)
             | View::SysVmFile(_)
             | View::UnixQueueLimit
+            | View::Control(_)
+            | View::IpSetting(..)
             | View::SysNetForward(_) => InodeKind::Regular,
         };
         let writable = matches!(
             &self.view,
             View::UnixQueueLimit
+                | View::Control(_)
+                | View::IpSetting(..)
                 | View::SysNetForward(_)
                 | View::SysFsInotifyFile(_)
                 | View::SysVmFile(_)
@@ -961,6 +1073,40 @@ impl Inode for Node {
     }
     fn write_at(&self, _o: u64, b: &[u8]) -> Result<usize, VfsError> {
         match &self.view {
+            View::SysKernelFile(name)
+                if name == "core_pattern"
+                    && sched::current().is_some_and(|t| {
+                        t.credentials().fsuid != 0
+                            || t.ns_proxy().user.id != sched::ns::init_user_ns().id
+                            || !t.caps().has(sched::cap::CAP_SYS_ADMIN)
+                    }) =>
+            {
+                Err(VfsError::PermissionDenied)
+            }
+            View::Control(_) | View::IpSetting(..)
+                if sched::current().is_some_and(|t| {
+                    t.credentials().fsuid != 0
+                        || t.ns_proxy().user.id != sched::ns::init_user_ns().id
+                }) =>
+            {
+                Err(VfsError::PermissionDenied)
+            }
+            View::Control(c) => c.set(b),
+            View::IpSetting(id, i) => {
+                let n = core::str::from_utf8(b)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|v| {
+                        *v <= if *i == crate::net::ipv4::RP_FILTER {
+                            2
+                        } else {
+                            1
+                        }
+                    })
+                    .ok_or(VfsError::InvalidArgument)?;
+                crate::net::ipv4::with_conf(*id, |c| c[*i].store(n, Ordering::Relaxed))?;
+                Ok(b.len())
+            }
             View::UnixQueueLimit => {
                 let n = core::str::from_utf8(b)
                     .ok()
@@ -1040,7 +1186,7 @@ impl Inode for Node {
             && let Ok(fd) = name.parse::<usize>()
         {
             let task = Self::task(w).ok()?;
-            let entry = task.files().lock().get(fd)?;
+            let entry = task.files().read().get(fd)?;
             return Some((entry.file.inode.clone(), entry.file.abs_path.clone()));
         }
         None
@@ -1075,7 +1221,7 @@ impl Inode for Node {
                         let fd = name.parse::<usize>().map_err(|_| VfsError::NotFound)?;
                         Ok(task
                             .files()
-                            .lock()
+                            .read()
                             .get(fd)
                             .ok_or(VfsError::NotFound)?
                             .file
@@ -1088,6 +1234,18 @@ impl Inode for Node {
         }
     }
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>, VfsError> {
+        if let Some((i, c)) = self
+            .view
+            .controls()
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.name == name)
+        {
+            return Ok(Self::make(
+                View::Control(c),
+                0x10000 + self.id * 16 + i as u64,
+            ));
+        }
         match &self.view {
             View::Root(_hidepid) => {
                 if name == "self" || name == "thread-self" {
@@ -1155,11 +1313,29 @@ impl Inode for Node {
                     360 + index as u64,
                 ))
             }
+            View::IpConf(id) => {
+                let i = crate::net::ipv4::CONF_NAMES
+                    .iter()
+                    .position(|&n| n == name)
+                    .ok_or(VfsError::NotFound)?;
+                Ok(Self::make(View::IpSetting(*id, i), self.id + 1 + i as u64))
+            }
             View::SysNet(depth) => match (*depth, name) {
                 (0, "unix") => Ok(Self::make(View::SysNet(5), 390)),
                 (5, "max_dgram_qlen") => Ok(Self::make(View::UnixQueueLimit, 391)),
                 (0, "ipv4") => Ok(Self::make(View::SysNet(1), 33)),
                 (0, "ipv6") => Ok(Self::make(View::SysNet(2), 34)),
+                (1, "conf") => Ok(Self::make(View::SysNet(6), 42)),
+                (6, n) => {
+                    let id = match n {
+                        "all" => 0,
+                        "default" => u32::MAX,
+                        _ => crate::net::dev::by_name(n)
+                            .ok_or(VfsError::NotFound)?
+                            .ifindex(),
+                    };
+                    Ok(Self::make(View::IpConf(id), 0x20000 + 8 * id as u64))
+                }
                 (1, "ip_forward") => Ok(Self::make(View::SysNetForward(false), 35)),
                 (2, "conf") => Ok(Self::make(View::SysNet(3), 36)),
                 (3, "all") => Ok(Self::make(View::SysNet(4), 37)),
@@ -1248,7 +1424,7 @@ impl Inode for Node {
             View::Fds(w, info) => {
                 let task = Self::task(w)?;
                 let fd = name.parse::<usize>().map_err(|_| VfsError::NotFound)?;
-                if task.files().lock().get(fd).is_none() {
+                if task.files().read().get(fd).is_none() {
                     return Err(VfsError::NotFound);
                 }
                 Ok(Self::make(
@@ -1264,7 +1440,7 @@ impl Inode for Node {
         }
     }
     fn readdir(&self) -> Result<Vec<DirEntry>, VfsError> {
-        let names: Vec<String> = match &self.view {
+        let mut names: Vec<String> = match &self.view {
             View::Root(hidepid) => {
                 let hidepid = *hidepid;
                 let mut process_ids: Vec<u64> = sched::task_list()
@@ -1310,7 +1486,15 @@ impl Inode for Node {
                 String::from("unix")
             ],
             View::SysNet(5) => alloc::vec![String::from("max_dgram_qlen")],
-            View::SysNet(1) => alloc::vec![String::from("ip_forward")],
+            View::SysNet(1) => alloc::vec![String::from("ip_forward"), String::from("conf")],
+            View::SysNet(6) => ["all".into(), "default".into()]
+                .into_iter()
+                .chain(crate::net::dev::devices().iter().map(|d| d.name()))
+                .collect(),
+            View::IpConf(_) => crate::net::ipv4::CONF_NAMES
+                .iter()
+                .map(|&n| String::from(n))
+                .collect(),
             View::SysNet(2) => alloc::vec![String::from("conf")],
             View::SysNet(3) => alloc::vec![String::from("all")],
             View::SysNet(4) => alloc::vec![String::from("forwarding")],
@@ -1339,13 +1523,14 @@ impl Inode for Node {
             }
             View::Fds(w, _) => Self::task(w)?
                 .files()
-                .lock()
+                .read()
                 .snapshot()
                 .iter()
                 .map(|(fd, _)| format!("{}", fd))
                 .collect(),
             _ => return Err(VfsError::NotADirectory),
         };
+        names.extend(self.view.controls().iter().map(|c| String::from(c.name)));
         let mut entries = alloc::vec![
             DirEntry {
                 ino: self.id,

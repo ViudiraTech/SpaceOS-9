@@ -16,8 +16,8 @@
 
 use crate::{
     mm::pmm,
-    sync::SpinLock,
-    user::UserAddressSpace,
+    sync::{Mutex, SpinLock},
+    user::{UserAddressSpace, uaccess::IoBuffer},
     vfs::{self, Inode, InodeKind, Stat, VfsError},
 };
 use alloc::{
@@ -49,6 +49,9 @@ struct MemFdState {
 }
 
 pub struct MemFd {
+    /// Serializes writes, truncation and sealing, like Linux's `i_rwsem`. Taken
+    /// before `state`, which cannot be held while user memory is accessed.
+    io: Mutex<()>,
     state: SpinLock<MemFdState>,
     allow_sealing: bool,
     self_reference: SpinLock<Weak<MemFd>>,
@@ -66,6 +69,7 @@ impl MemFd {
         }
         let allow_sealing = flags & MFD_ALLOW_SEALING != 0;
         let memfd = Arc::new(Self {
+            io: Mutex::new(()),
             state: SpinLock::new(MemFdState {
                 pages: BTreeMap::new(),
                 size: 0,
@@ -100,6 +104,7 @@ impl MemFd {
         {
             return Err(VfsError::InvalidArgument);
         }
+        let _io = self.io.lock();
         let mut state = self.state.lock();
         if state.seals & F_SEAL_SEAL != 0 {
             return Err(VfsError::NotPermitted);
@@ -125,6 +130,109 @@ impl MemFd {
         Ok(frame)
     }
 
+    /// Address of the page at `index`, created if missing. It stays valid for as
+    /// long as the inode, because only dropping that frees pages.
+    fn page(&self, index: u64) -> Result<*mut u8, VfsError> {
+        let address = |frame| pmm::phys_to_virt(frame) as *mut u8;
+        if let Some(&frame) = self.state.lock().pages.get(&index) {
+            return Ok(address(frame));
+        }
+        let fresh = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
+        // SAFETY: the frame is freshly allocated and unpublished.
+        unsafe { core::ptr::write_bytes(address(fresh), 0, PAGE_SIZE as usize) };
+        let frame = *self.state.lock().pages.entry(index).or_insert(fresh);
+        if frame != fresh {
+            // A page fault was faster.
+            let _ = pmm::release(fresh, 1);
+        }
+        Ok(address(frame))
+    }
+
+    fn read(&self, offset: u64, to: &IoBuffer<'_>, length: usize) -> Result<usize, VfsError> {
+        let mut done = 0;
+        while done < length {
+            let position = offset.saturating_add(done as u64);
+            let within = (position % PAGE_SIZE) as usize;
+            let (page, count) = {
+                let state = self.state.lock();
+                if position >= state.size {
+                    break;
+                }
+                let count = (PAGE_SIZE as usize - within)
+                    .min(length - done)
+                    .min(usize::try_from(state.size - position).unwrap_or(usize::MAX));
+                (state.pages.get(&(position / PAGE_SIZE)).copied(), count)
+            };
+            let copied = match page {
+                Some(frame) => {
+                    // SAFETY: the frame lives as long as the inode, and the
+                    // range stays within it.
+                    let source = unsafe {
+                        core::slice::from_raw_parts(
+                            (pmm::phys_to_virt(frame) as *const u8).add(within),
+                            count,
+                        )
+                    };
+                    to.copy_to(done, source)
+                }
+                None => to.clear(done, count),
+            };
+            done += copied;
+            if copied < count {
+                if done == 0 {
+                    return Err(VfsError::Fault);
+                }
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    fn write(&self, offset: u64, from: &IoBuffer<'_>, length: usize) -> Result<usize, VfsError> {
+        if length == 0 {
+            return Ok(0);
+        }
+        let _io = self.io.lock();
+        {
+            let state = self.state.lock();
+            if state.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                return Err(VfsError::NotPermitted);
+            }
+            let end = offset
+                .checked_add(length as u64)
+                .filter(|&end| end <= MAX_SIZE)
+                .ok_or(VfsError::NoSpace)?;
+            if state.seals & F_SEAL_GROW != 0 && end > state.size {
+                return Err(VfsError::NotPermitted);
+            }
+        }
+        let mut done = 0;
+        let mut result = Ok(());
+        while done < length && result.is_ok() {
+            let position = offset + done as u64;
+            let within = (position % PAGE_SIZE) as usize;
+            let count = (PAGE_SIZE as usize - within).min(length - done);
+            match self.page(position / PAGE_SIZE) {
+                Ok(page) => {
+                    // SAFETY: the page lives as long as the inode, and the
+                    // range stays within it.
+                    let copied = unsafe { from.copy_from(done, page.add(within), count) };
+                    done += copied;
+                    if copied < count {
+                        result = Err(VfsError::Fault);
+                    }
+                }
+                Err(error) => result = Err(error),
+            }
+        }
+        if done == 0 {
+            return result.map(|()| 0);
+        }
+        let mut state = self.state.lock();
+        state.size = state.size.max(offset + done as u64);
+        Ok(done)
+    }
+
     pub fn file_name(&self) -> String {
         alloc::format!("/memfd:{}", self.name)
     }
@@ -137,76 +245,34 @@ impl Inode for MemFd {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let state = self.state.lock();
-        if offset >= state.size {
-            return Ok(0);
-        }
-        let count = (state.size - offset).min(buf.len() as u64) as usize;
-        let mut done = 0;
-        while done < count {
-            let position = offset + done as u64;
-            let page = position / PAGE_SIZE;
-            let within = (position % PAGE_SIZE) as usize;
-            let chunk = (4096 - within).min(count - done);
-            if let Some(&frame) = state.pages.get(&page) {
-                // SAFETY: the frame is owned by this inode and the range stays
-                // within one page.
-                let source = unsafe {
-                    core::slice::from_raw_parts(
-                        (pmm::phys_to_virt(frame) as *const u8).add(within),
-                        chunk,
-                    )
-                };
-                buf[done..done + chunk].copy_from_slice(source);
-            } else {
-                buf[done..done + chunk].fill(0);
-            }
-            done += chunk;
-        }
-        Ok(count)
+        let length = buf.len();
+        self.read(offset, &IoBuffer::output(buf), length)
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let mut state = self.state.lock();
-        if state.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-            return Err(VfsError::NotPermitted);
-        }
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .filter(|&end| end <= MAX_SIZE)
-            .ok_or(VfsError::NoSpace)?;
-        if state.seals & F_SEAL_GROW != 0 && end > state.size {
-            return Err(VfsError::NotPermitted);
-        }
-        let mut done = 0;
-        while done < buf.len() {
-            let position = offset + done as u64;
-            let page = position / PAGE_SIZE;
-            let within = (position % PAGE_SIZE) as usize;
-            let chunk = (4096 - within).min(buf.len() - done);
-            let frame = Self::ensure_page(&mut state, page)?;
-            // SAFETY: the frame is owned by this inode and the range stays
-            // within one page.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    buf[done..].as_ptr(),
-                    (pmm::phys_to_virt(frame) as *mut u8).add(within),
-                    chunk,
-                );
-            }
-            done += chunk;
-        }
-        state.size = state.size.max(end);
-        Ok(buf.len())
+        self.write(offset, &IoBuffer::input(buf), buf.len())
+    }
+
+    fn read_iter(
+        &self,
+        offset: u64,
+        to: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        Some(self.read(offset, to, length))
+    }
+
+    fn write_iter(
+        &self,
+        offset: u64,
+        from: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        Some(self.write(offset, from, length))
     }
 
     fn truncate(&self, size: u64) -> Result<(), VfsError> {
+        let _io = self.io.lock();
         let mut state = self.state.lock();
         if size > MAX_SIZE {
             return Err(VfsError::NoSpace);
@@ -284,7 +350,7 @@ impl Inode for MemFd {
         space: &mut UserAddressSpace,
         page: u64,
         offset: u64,
-        prot: u32,
+        _prot: u32,
     ) -> Result<(), VfsError> {
         let owner: Arc<dyn Inode> = self
             .self_reference
@@ -298,9 +364,12 @@ impl Inode for MemFd {
         }
         let frame = Self::ensure_page(&mut state, offset / PAGE_SIZE)?;
         drop(state);
+        pmm::retain(frame, 1).map_err(|_| VfsError::NoMemory)?;
         space
-            .map_external(page, frame, prot, owner)
-            .map_err(|_| VfsError::NoMemory)
+            .map_shared_page(page, frame, &owner, offset)
+            .inspect_err(|_| {
+                let _ = pmm::release(frame, 1);
+            })
     }
 }
 
@@ -308,7 +377,7 @@ impl Drop for MemFd {
     fn drop(&mut self) {
         let state = self.state.lock();
         for frame in state.pages.values() {
-            let _ = pmm::free(*frame, 1);
+            let _ = pmm::release(*frame, 1);
         }
     }
 }
@@ -318,7 +387,7 @@ pub fn instance(fd: u64) -> Result<Arc<MemFd>, VfsError> {
         return Err(VfsError::BadFileDescriptor);
     }
     let inode = vfs::current_fd_table()
-        .lock()
+        .read()
         .get(fd as usize)
         .ok_or(VfsError::BadFileDescriptor)?
         .file

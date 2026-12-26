@@ -14,6 +14,7 @@ pub mod identity;
 #[cfg(feature = "modules")]
 mod kmod;
 mod linux;
+pub(crate) use linux::{core_limit, drop_limits, mark_core_helper};
 pub use linux::{
     current_nofile_limit, current_stack_limit, flock_release, format_proc_limits, inherit_limits,
     release_process_locks,
@@ -30,7 +31,7 @@ mod system;
 
 use crate::{
     kwarn, sched,
-    user::uaccess,
+    user::uaccess::{self, IoBuffer, UserPath},
     vfs::{
         self, FdEntry, VfsError,
         abi::{self, IoVec, LinuxStat, LinuxStatFs},
@@ -66,15 +67,21 @@ pub fn wait_user_exit_code(code: i32, timeout_micros: u64) -> bool {
 
 #[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
-pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::SyscallFrame) -> u64 {
+/// Returns nonzero when the frame needs IRETQ rather than SYSRETQ.
+pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) -> u64 {
     // SAFETY: the assembly entry passes its live saved-register frame.
     let frame = unsafe { &mut *frame };
-    crate::fpu::disable_current();
+    crate::arch::set_in_kernel(1);
     crate::arch::enable_interrupts();
-    let full_restore = frame.gpr.rax == SYS_RT_SIGRETURN;
-    if full_restore {
+    if frame.gpr.rax == SYS_RT_SIGRETURN {
         crate::signal::rt_sigreturn(frame);
     } else {
+        // A CPU-local frame pointer can belong to a different task after
+        // preemption. Only clone-family syscalls capture the frame on x86.
+        let cloning = matches!(frame.gpr.rax, SYS_FORK | SYS_VFORK | SYS_CLONE | SYS_CLONE3);
+        if cloning && let Some(task) = sched::current() {
+            task.set_syscall_frame(frame as *mut _ as usize);
+        }
         let result = dispatch(
             frame.gpr.rax,
             frame.gpr.rdi,
@@ -84,19 +91,15 @@ pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::SyscallFrame) -
             frame.gpr.r8,
             frame.gpr.r9,
         );
+        if cloning && let Some(task) = sched::current() {
+            task.set_syscall_frame(0);
+        }
         frame.gpr.rax = result as u64;
     }
     crate::arch::disable_interrupts();
-    crate::signal::deliver_on_syscall_return(frame);
-    if !full_restore {
-        frame.gpr.rcx = frame.rip;
-        frame.gpr.r11 = frame.flags;
-    }
-    // SAFETY: this CPU owns the task and interrupts are masked until SYSRETQ.
-    unsafe {
-        let _ = crate::fpu::enable_user();
-    }
-    u64::from(full_restore)
+    crate::signal::exit_to_user(frame);
+    crate::arch::set_in_kernel(0);
+    u64::from(!frame.sysret_ok())
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -123,7 +126,7 @@ pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) {
         frame.x[0] = result as u64;
     }
     crate::arch::disable_interrupts();
-    crate::signal::deliver_on_syscall_return(frame);
+    crate::signal::exit_to_user(frame);
     // SAFETY: this CPU owns the task and interrupts are masked until ERET.
     unsafe {
         let _ = crate::fpu::enable_user();
@@ -154,34 +157,17 @@ pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) {
         frame.a0 = result as u64;
     }
     crate::arch::disable_interrupts();
-    crate::signal::deliver_on_syscall_return(frame);
+    crate::signal::exit_to_user(frame);
     // SAFETY: this CPU owns the task and interrupts are masked until SRET.
     unsafe {
         let _ = crate::fpu::enable_user();
     }
 }
 
-/// Syscall each task is currently inside, exposed as `/proc/<pid>/syscall`
-/// (the standard way to see where a hung process is blocked).
-const CURRENT_SLOTS: usize = 1024;
-static CURRENT_NR: [core::sync::atomic::AtomicU64; CURRENT_SLOTS] =
-    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; CURRENT_SLOTS];
-static CURRENT_ARG: [[core::sync::atomic::AtomicU64; 2]; CURRENT_SLOTS] =
-    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 2] }; CURRENT_SLOTS];
-
 /// `(number, arg0, arg1)` of the syscall `tid` is executing, or `None` when it
 /// is running in user mode.
 pub fn current_syscall(tid: u64) -> Option<(u64, u64, u64)> {
-    use core::sync::atomic::Ordering::Relaxed;
-    let slot = tid as usize % CURRENT_SLOTS;
-    let nr = CURRENT_NR[slot].load(Relaxed);
-    (nr != u64::MAX).then(|| {
-        (
-            nr,
-            CURRENT_ARG[slot][0].load(Relaxed),
-            CURRENT_ARG[slot][1].load(Relaxed),
-        )
-    })
+    sched::find_task(tid).and_then(|task| task.cur_syscall())
 }
 
 /// Kernel command line syscall tracing, a debugging aid for finding which
@@ -190,6 +176,26 @@ pub fn current_syscall(tid: u64) -> Option<(u64, u64, u64)> {
 /// `syscall.trace_pid=<pid>` logs every call the process makes (strace-like).
 static TRACE_ERRNO: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
 static TRACE_PID: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
+static TRACE_ACTIVE: core::sync::atomic::AtomicI8 = core::sync::atomic::AtomicI8::new(-1);
+
+#[cold]
+fn init_trace_active() -> bool {
+    let errno = trace_setting(&TRACE_ERRNO, "syscall.trace_errno=");
+    let pid = trace_setting(&TRACE_PID, "syscall.trace_pid=");
+    let active = errno > 0 || pid > 0;
+    TRACE_ACTIVE.store(i8::from(active), Ordering::Release);
+    active
+}
+
+#[inline]
+fn trace_active() -> bool {
+    let value = TRACE_ACTIVE.load(Ordering::Relaxed);
+    if value >= 0 {
+        value != 0
+    } else {
+        init_trace_active()
+    }
+}
 
 fn trace_setting(slot: &core::sync::atomic::AtomicI64, key: &str) -> i64 {
     use core::sync::atomic::Ordering::Relaxed;
@@ -253,18 +259,26 @@ fn trace_syscall(num: u64, args: [u64; 6], result: i64) {
 }
 
 pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
-    let slot = sched::current().map_or(0, |task| task.tid() as usize % CURRENT_SLOTS);
-    CURRENT_ARG[slot][0].store(arg0, core::sync::atomic::Ordering::Relaxed);
-    CURRENT_ARG[slot][1].store(arg1, core::sync::atomic::Ordering::Relaxed);
-    CURRENT_NR[slot].store(num, core::sync::atomic::Ordering::Relaxed);
-    if let Some(result) = crate::seccomp::pre_syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5]) {
-        CURRENT_NR[slot].store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+    let tif = sched::with_current(|task| {
+        task.set_cur_syscall(num, arg0, arg1);
+        task.tif_flags()
+    })
+    .unwrap_or(0);
+    if tif & sched::task::TIF_SECCOMP != 0
+        && let Some(result) = crate::seccomp::pre_syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5])
+    {
+        sched::with_current(|task| task.clear_cur_syscall());
         return result;
     }
-    trace_enter(num);
+    let tracing = trace_active();
+    if tracing {
+        trace_enter(num);
+    }
     let result = dispatch_inner(num, arg0, arg1, arg2, arg3, arg4, arg5);
-    CURRENT_NR[slot].store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
-    trace_syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5], result);
+    sched::with_current(|task| task.clear_cur_syscall());
+    if tracing {
+        trace_syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5], result);
+    }
     // Data transfer announces itself per object. These rarer calls change
     // connection state or signals for tasks this path cannot identify.
     if matches!(
@@ -755,22 +769,19 @@ fn get_open_file(fd: i32) -> Result<FdEntry, VfsError> {
         return Err(VfsError::BadFileDescriptor);
     }
     let tbl = vfs::current_fd_table();
-    let guard = tbl.lock();
+    let guard = tbl.read();
     guard.get(fd as usize).ok_or(VfsError::BadFileDescriptor)
 }
 
 fn sys_openat(dirfd: i32, path_ptr: *const u8, flags: u32, mode: u32) -> i64 {
-    let path_str = match read_c_string(path_ptr, 512) {
+    let mut name = UserPath::new();
+    let path_str = match name.read(path_ptr as u64) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let tbl = vfs::current_fd_table();
-    let abs_path = {
-        let guard = tbl.lock();
-        match vfs::resolve_at_path(&guard, dirfd, &path_str) {
-            Ok(p) => p,
-            Err(e) => return e.to_errno(),
-        }
+    let abs_path = match vfs::resolve_at_path(dirfd, &path_str) {
+        Ok(p) => p,
+        Err(e) => return e.to_errno(),
     };
     // "." refers to the open directory itself, including an unlinked
     // directory or a mount that has not yet entered the namespace.
@@ -789,25 +800,18 @@ fn sys_openat(dirfd: i32, path_ptr: *const u8, flags: u32, mode: u32) -> i64 {
         Err(e) => return e.to_errno(),
     };
     let cloexec = (flags & abi::O_CLOEXEC) != 0;
-    let mut guard = tbl.lock();
-    match guard.alloc_fd(0, FdEntry { file, cloexec }) {
+    match vfs::fd::install(0, FdEntry { file, cloexec }) {
         Ok(fd) => fd as i64,
         Err(e) => e.to_errno(),
     }
 }
 
-fn dirfd_anchor(table: &vfs::FileDescriptorTable, dirfd: i32) -> Result<String, VfsError> {
+fn dirfd_anchor(dirfd: i32) -> Result<String, VfsError> {
     if dirfd == abi::AT_FDCWD {
         return Ok(vfs::current_cwd());
     }
-    if dirfd < 0 {
-        return Err(VfsError::BadFileDescriptor);
-    }
-    let entry = table
-        .get(dirfd as usize)
-        .ok_or(VfsError::BadFileDescriptor)?;
-    let meta = entry.file.inode.metadata()?;
-    if meta.kind != vfs::InodeKind::Directory {
+    let entry = get_open_file(dirfd)?;
+    if entry.file.kind()? != vfs::InodeKind::Directory {
         return Err(VfsError::NotADirectory);
     }
     Ok(entry.file.abs_path.clone())
@@ -827,7 +831,7 @@ fn sys_openat2(dirfd: i32, path_ptr: *const u8, how_ptr: u64, size: usize) -> i6
     let flags = u64::from_le_bytes(raw[0..8].try_into().unwrap());
     let mode = u64::from_le_bytes(raw[8..16].try_into().unwrap());
     let resolve = u64::from_le_bytes(raw[16..24].try_into().unwrap());
-    let path = match read_c_string(path_ptr, 512) {
+    let path = match read_c_string(path_ptr, uaccess::PATH_MAX) {
         Ok(path) => path,
         Err(error) => return error.to_errno(),
     };
@@ -867,13 +871,9 @@ fn sys_openat2(dirfd: i32, path_ptr: *const u8, how_ptr: u64, size: usize) -> i6
     }
     let path_op = flags & abi::O_PATH as u64 != 0;
     let nofollow = flags & abi::O_NOFOLLOW as u64 != 0;
-    let table = vfs::current_fd_table();
-    let anchor = {
-        let guard = table.lock();
-        match dirfd_anchor(&guard, dirfd) {
-            Ok(path) => path,
-            Err(error) => return error.to_errno(),
-        }
+    let anchor = match dirfd_anchor(dirfd) {
+        Ok(path) => path,
+        Err(error) => return error.to_errno(),
     };
     let opts = vfs::LookupOptions {
         root: vfs::current_root(),
@@ -918,8 +918,7 @@ fn sys_openat2(dirfd: i32, path_ptr: *const u8, how_ptr: u64, size: usize) -> i6
     };
     match result {
         Ok(file) => {
-            let mut guard = table.lock();
-            match guard.alloc_fd(
+            match vfs::fd::install(
                 0,
                 FdEntry {
                     file,
@@ -938,10 +937,8 @@ fn sys_close(fd: i32) -> i64 {
     if fd < 0 {
         return -abi::EBADF;
     }
-    let tbl = vfs::current_fd_table();
     if linux::has_record_locks() {
-        let entry = tbl.lock().get(fd as usize);
-        if let Some(entry) = entry
+        if let Ok(entry) = get_open_file(fd)
             && let Ok(meta) = entry.file.inode.metadata()
         {
             linux::release_process_locks(
@@ -950,26 +947,53 @@ fn sys_close(fd: i32) -> i64 {
             );
         }
     }
-    let res = tbl.lock().close(fd as usize);
-    match res {
+    match vfs::fd::close(fd as usize) {
         Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
 }
 
+/// Linux `MAX_RW_COUNT`: most bytes one call transfers.
+const MAX_RW_COUNT: usize = 0x7fff_f000;
 /// Bytes moved per kernel buffer. Regular files and memory devices continue
 /// past it, so large transfers do not surface as short counts.
 const IO_CHUNK: usize = 1024 * 1024;
+/// Transfers up to a page need no allocation.
+const STACK_BUFFER: usize = 4096;
 
 fn continues_past_chunk(entry: &FdEntry) -> bool {
-    entry.file.inode.metadata().is_ok_and(|meta| {
+    entry.file.kind().is_ok_and(|kind| {
         matches!(
-            meta.kind,
+            kind,
             vfs::InodeKind::Regular | vfs::InodeKind::BlockDevice | vfs::InodeKind::CharDevice
         ) && !entry.file.abs_path.starts_with("/dev/tty")
             && entry.file.abs_path != "/dev/console"
             && entry.file.abs_path != "/dev/kmsg"
     })
+}
+
+/// Run `transfer` with a zeroed buffer of `length` bytes, on the stack if it is
+/// small.
+fn with_buffer(length: usize, transfer: impl FnOnce(&mut [u8]) -> i64) -> i64 {
+    // Separate functions, so that small transfers do not clear a whole page and
+    // the frames are not merged into the caller's.
+    #[inline(never)]
+    fn small<const N: usize>(length: usize, transfer: impl FnOnce(&mut [u8]) -> i64) -> i64 {
+        let mut buffer = [0; N];
+        transfer(&mut buffer[..length])
+    }
+    if length <= 256 {
+        return small::<256>(length, transfer);
+    }
+    if length <= STACK_BUFFER {
+        return small::<STACK_BUFFER>(length, transfer);
+    }
+    let mut buffer = alloc::vec::Vec::new();
+    if buffer.try_reserve_exact(length).is_err() {
+        return -abi::ENOMEM;
+    }
+    buffer.resize(length, 0);
+    transfer(&mut buffer)
 }
 
 fn sys_read(fd: i32, buf: *mut u8, count: usize) -> i64 {
@@ -983,42 +1007,33 @@ fn sys_read(fd: i32, buf: *mut u8, count: usize) -> i64 {
     if buf.is_null() {
         return -abi::EFAULT;
     }
-    let chunk = count.min(IO_CHUNK);
-    let mut kbuf = vec![0u8; chunk];
-    let mut total = 0usize;
-    loop {
-        let want = (count - total).min(chunk);
-        if let Err(e) = uaccess::check(buf as u64 + total as u64, want, true) {
-            return if total > 0 {
-                total as i64
-            } else {
-                e.to_errno()
-            };
-        }
-        match entry.file.read(&mut kbuf[..want]) {
-            Ok(n) => {
-                if let Err(e) = uaccess::write(buf as u64 + total as u64, &kbuf[..n]) {
-                    return if total > 0 {
-                        total as i64
-                    } else {
-                        e.to_errno()
-                    };
-                }
-                total += n;
-                if n < want || total == count || !continues_past_chunk(&entry) {
-                    return total as i64;
-                }
-            }
-            Err(e) => {
-                return if total > 0 {
-                    total as i64
-                } else {
-                    e.to_errno()
-                };
-            }
-        }
+    let count = count.min(MAX_RW_COUNT);
+    if let Some(result) = entry.file.read_iter(&IoBuffer::user(buf as u64), count) {
+        return result.map_or_else(|e| e.to_errno(), |n| n as i64);
     }
+    with_buffer(count.min(IO_CHUNK), |kbuf| {
+        let mut total = 0usize;
+        loop {
+            let want = (count - total).min(kbuf.len());
+            // What was read is gone from most files, so find out first whether
+            // it can be delivered.
+            let result = uaccess::check(buf as u64 + total as u64, want, true)
+                .and_then(|()| entry.file.read(&mut kbuf[..want]))
+                .and_then(|n| uaccess::write(buf as u64 + total as u64, &kbuf[..n]).map(|()| n));
+            match result {
+                Ok(n) => {
+                    total += n;
+                    if n < want || total == count || !continues_past_chunk(&entry) {
+                        return total as i64;
+                    }
+                }
+                Err(_) if total > 0 => return total as i64,
+                Err(e) => return e.to_errno(),
+            }
+        }
+    })
 }
+
 fn sys_write(fd: i32, buf: *const u8, count: usize) -> i64 {
     let entry = match get_open_file(fd) {
         Ok(e) => e,
@@ -1030,34 +1045,28 @@ fn sys_write(fd: i32, buf: *const u8, count: usize) -> i64 {
     if buf.is_null() {
         return -abi::EFAULT;
     }
-    let chunk = count.min(IO_CHUNK);
-    let mut kbuf = vec![0u8; chunk];
-    let mut total = 0usize;
-    loop {
-        let want = (count - total).min(chunk);
-        if let Err(e) = uaccess::read(buf as u64 + total as u64, &mut kbuf[..want]) {
-            return if total > 0 {
-                total as i64
-            } else {
-                e.to_errno()
-            };
-        }
-        match entry.file.write(&kbuf[..want]) {
-            Ok(n) => {
-                total += n;
-                if n < want || total == count || !continues_past_chunk(&entry) {
-                    return total as i64;
-                }
-            }
-            Err(e) => {
-                return if total > 0 {
-                    total as i64
-                } else {
-                    e.to_errno()
-                };
-            }
-        }
+    let count = count.min(MAX_RW_COUNT);
+    if let Some(result) = entry.file.write_iter(&IoBuffer::user(buf as u64), count) {
+        return result.map_or_else(|e| e.to_errno(), |n| n as i64);
     }
+    with_buffer(count.min(IO_CHUNK), |kbuf| {
+        let mut total = 0usize;
+        loop {
+            let want = (count - total).min(kbuf.len());
+            let result = uaccess::read(buf as u64 + total as u64, &mut kbuf[..want])
+                .and_then(|()| entry.file.write(&kbuf[..want]));
+            match result {
+                Ok(n) => {
+                    total += n;
+                    if n < want || total == count || !continues_past_chunk(&entry) {
+                        return total as i64;
+                    }
+                }
+                Err(_) if total > 0 => return total as i64,
+                Err(e) => return e.to_errno(),
+            }
+        }
+    })
 }
 
 fn sys_lseek(fd: i32, offset: i64, whence: u32) -> i64 {
@@ -1085,19 +1094,19 @@ fn sys_pread64(fd: i32, buf: *mut u8, count: usize, pos: u64) -> i64 {
     if buf.is_null() {
         return -abi::EFAULT;
     }
-    if let Err(e) = uaccess::check(buf as u64, count.min(65536), true) {
-        return e.to_errno();
+    let count = count.min(MAX_RW_COUNT);
+    if let Some(result) = entry
+        .file
+        .pread_iter(pos, &IoBuffer::user(buf as u64), count)
+    {
+        return result.map_or_else(|e| e.to_errno(), |n| n as i64);
     }
-    let mut kbuf = vec![0u8; count.min(65536)];
-    match entry.file.pread(pos, &mut kbuf) {
-        Ok(n) => {
-            if let Err(e) = uaccess::write(buf as u64, &kbuf[..n]) {
-                return e.to_errno();
-            }
-            n as i64
-        }
-        Err(e) => e.to_errno(),
-    }
+    with_buffer(count.min(65536), |kbuf| {
+        uaccess::check(buf as u64, kbuf.len(), true)
+            .and_then(|()| entry.file.pread(pos, kbuf))
+            .and_then(|n| uaccess::write(buf as u64, &kbuf[..n]).map(|()| n))
+            .map_or_else(|e| e.to_errno(), |n| n as i64)
+    })
 }
 
 fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, pos: u64) -> i64 {
@@ -1114,15 +1123,18 @@ fn sys_pwrite64(fd: i32, buf: *const u8, count: usize, pos: u64) -> i64 {
     if buf.is_null() {
         return -abi::EFAULT;
     }
-    let limit = count.min(65536);
-    let mut kbuf = vec![0u8; limit];
-    if let Err(e) = uaccess::read(buf as u64, &mut kbuf) {
-        return e.to_errno();
+    let count = count.min(MAX_RW_COUNT);
+    if let Some(result) = entry
+        .file
+        .pwrite_iter(pos, &IoBuffer::user(buf as u64), count)
+    {
+        return result.map_or_else(|e| e.to_errno(), |n| n as i64);
     }
-    match entry.file.pwrite(pos, &kbuf) {
-        Ok(n) => n as i64,
-        Err(e) => e.to_errno(),
-    }
+    with_buffer(count.min(65536), |kbuf| {
+        uaccess::read(buf as u64, kbuf)
+            .and_then(|()| entry.file.pwrite(pos, kbuf))
+            .map_or_else(|e| e.to_errno(), |n| n as i64)
+    })
 }
 
 /// Read and validate a user iovec array like Linux `import_iovec()`:
@@ -1132,7 +1144,6 @@ fn read_user_iovecs(
     iov_ptr: *const IoVec,
     iovcnt: usize,
 ) -> Result<alloc::vec::Vec<(u64, usize)>, i64> {
-    const MAX_RW_COUNT: usize = 0x7fff_f000;
     if iovcnt > 1024 {
         return Err(-abi::EINVAL);
     }
@@ -1155,45 +1166,25 @@ fn read_user_iovecs(
     Ok(result)
 }
 
-// One vector is one pipe operation. In particular, an iovec boundary
-// must neither end a packet nor discard the rest of a short read.
-fn pipe_iov(
-    file: &vfs::OpenFile,
-    ptr: *const IoVec,
-    count: usize,
-    write: bool,
-) -> Result<i64, i64> {
-    let iovs = read_user_iovecs(ptr, count)?;
-    let len = iovs.iter().map(|v| v.1).sum::<usize>().min(IO_CHUNK);
-    let mut buf = vec![0; len];
-    let mut pos = 0;
-    for &(base, size) in &iovs {
-        let n = size.min(len - pos);
-        if n == 0 {
-            break;
-        }
-        if write {
-            uaccess::read(base, &mut buf[pos..pos + n])
-        } else {
-            uaccess::check(base, n, true)
-        }
-        .map_err(|e| e.to_errno())?;
-        pos += n;
+/// `readv`/`writev` on a file that takes the whole vector at once, `None` if it
+/// cannot. For a pipe this matters: the boundary between two parts must neither
+/// end a packet nor discard the rest of a short read.
+fn vector_iter(file: &vfs::OpenFile, ptr: *const IoVec, count: usize, write: bool) -> Option<i64> {
+    let parts = match read_user_iovecs(ptr, count) {
+        Ok(parts) => parts,
+        Err(errno) => return Some(errno),
+    };
+    let length = parts.iter().map(|(_, length)| length).sum::<usize>();
+    if length == 0 {
+        return None;
     }
-    if write {
-        return file.write(&buf).map(|n| n as i64).map_err(|e| e.to_errno());
-    }
-    let read = file.read(&mut buf).map_err(|e| e.to_errno())?;
-    pos = 0;
-    for (base, size) in iovs {
-        let n = size.min(read - pos);
-        if n == 0 {
-            break;
-        }
-        uaccess::write(base, &buf[pos..pos + n]).map_err(|e| e.to_errno())?;
-        pos += n;
-    }
-    Ok(read as i64)
+    let buffer = IoBuffer::vectors(&parts);
+    let result = if write {
+        file.write_iter(&buffer, length)
+    } else {
+        file.read_iter(&buffer, length)
+    };
+    result.map(|result| result.map_or_else(|e| e.to_errno(), |n| n as i64))
 }
 
 fn sys_readv(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
@@ -1210,8 +1201,8 @@ fn sys_readv(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
     if iov_ptr.is_null() {
         return -abi::EFAULT;
     }
-    if entry.file.pipe().is_some() {
-        return pipe_iov(&entry.file, iov_ptr, iovcnt, false).unwrap_or_else(|e| e);
+    if let Some(result) = vector_iter(&entry.file, iov_ptr, iovcnt, false) {
+        return result;
     }
     if entry
         .file
@@ -1286,8 +1277,8 @@ fn sys_writev(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
     if iov_ptr.is_null() {
         return -abi::EFAULT;
     }
-    if entry.file.pipe().is_some() {
-        return pipe_iov(&entry.file, iov_ptr, iovcnt, true).unwrap_or_else(|e| e);
+    if let Some(result) = vector_iter(&entry.file, iov_ptr, iovcnt, true) {
+        return result;
     }
     if entry
         .file
@@ -1408,8 +1399,7 @@ fn sys_dup(oldfd: i32) -> i64 {
         Ok(e) => e,
         Err(e) => return e.to_errno(),
     };
-    let tbl = vfs::current_fd_table();
-    let res = tbl.lock().alloc_fd(
+    let res = vfs::fd::install(
         0,
         FdEntry {
             file: entry.file,
@@ -1446,7 +1436,7 @@ fn sys_dup3(oldfd: i32, newfd: i32, flags: u32) -> i64 {
     };
     let cloexec = (flags & abi::O_CLOEXEC) != 0;
     let tbl = vfs::current_fd_table();
-    let res = tbl.lock().insert_at(
+    let res = tbl.write().insert_at(
         newfd as usize,
         FdEntry {
             file: entry.file,
@@ -1454,7 +1444,8 @@ fn sys_dup3(oldfd: i32, newfd: i32, flags: u32) -> i64 {
         },
     );
     match res {
-        Ok(fd) => fd as i64,
+        // What was there is closed after the table is unlocked.
+        Ok(_replaced) => newfd as i64,
         Err(e) => e.to_errno(),
     }
 }
@@ -1468,9 +1459,7 @@ fn sys_pipe2(pipefd_ptr: *mut i32, flags: u32) -> i64 {
     }
     let cloexec = (flags & abi::O_CLOEXEC) != 0;
     let (reader, writer) = vfs::create_pipe_pair_with_flags(flags);
-    let tbl = vfs::current_fd_table();
-    let mut guard = tbl.lock();
-    let rfd = match guard.alloc_fd(
+    let rfd = match vfs::fd::install(
         0,
         FdEntry {
             file: reader,
@@ -1480,7 +1469,7 @@ fn sys_pipe2(pipefd_ptr: *mut i32, flags: u32) -> i64 {
         Ok(fd) => fd,
         Err(e) => return e.to_errno(),
     };
-    let wfd = match guard.alloc_fd(
+    let wfd = match vfs::fd::install(
         0,
         FdEntry {
             file: writer,
@@ -1489,15 +1478,13 @@ fn sys_pipe2(pipefd_ptr: *mut i32, flags: u32) -> i64 {
     ) {
         Ok(fd) => fd,
         Err(e) => {
-            let _ = guard.close(rfd);
+            let _ = vfs::fd::close(rfd);
             return e.to_errno();
         }
     };
-    drop(guard);
     if let Err(e) = uaccess::write_value(pipefd_ptr as u64, &[rfd as i32, wfd as i32]) {
-        let mut fds = tbl.lock();
-        let _ = fds.close(rfd);
-        let _ = fds.close(wfd);
+        let _ = vfs::fd::close(rfd);
+        let _ = vfs::fd::close(wfd);
         return e.to_errno();
     }
     0
@@ -1735,7 +1722,7 @@ fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> i64 {
     match cmd {
         abi::F_DUPFD | abi::F_DUPFD_CLOEXEC => {
             let cloexec = cmd == abi::F_DUPFD_CLOEXEC;
-            let res = tbl.lock().alloc_fd(
+            let res = vfs::fd::install(
                 arg as usize,
                 FdEntry {
                     file: entry.file,
@@ -1764,7 +1751,7 @@ fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> i64 {
         }
         abi::F_SETFD => {
             let cloexec = (arg as u32 & abi::FD_CLOEXEC) != 0;
-            match tbl.lock().set_cloexec(fd as usize, cloexec) {
+            match tbl.write().set_cloexec(fd as usize, cloexec) {
                 Ok(()) => 0,
                 Err(e) => e.to_errno(),
             }
@@ -1848,6 +1835,27 @@ const FIOASYNC: u64 = 0x5452;
 const TIOCSCTTY: u64 = 0x540E;
 const TIOCNOTTY: u64 = 0x5422;
 
+// Native ifreq has a 16-byte name followed by the ifr_data pointer.
+fn ethtool(ifreq: u64) -> Result<(), vfs::VfsError> {
+    use vfs::VfsError;
+    let mut request = [0; 24];
+    uaccess::read(ifreq, &mut request)?;
+    let end = request[..15].iter().position(|&c| c == 0).unwrap_or(15);
+    let name = core::str::from_utf8(&request[..end]).map_err(|_| VfsError::NoDevice)?;
+    let dev = crate::net::dev::by_name(name).ok_or(VfsError::NoDevice)?;
+    let data = u64::from_ne_bytes(request[16..].try_into().unwrap());
+    const ETHTOOL_GDRVINFO: u32 = 3;
+    if uaccess::read_value::<u32>(data)? != ETHTOOL_GDRVINFO {
+        return Err(VfsError::MessageNotSupported);
+    }
+    let driver = dev.driver_name().ok_or(VfsError::MessageNotSupported)?;
+    let mut info = [0u8; 196]; // sizeof(struct ethtool_drvinfo)
+    info[..4].copy_from_slice(&ETHTOOL_GDRVINFO.to_ne_bytes());
+    let n = driver.len().min(31);
+    info[4..4 + n].copy_from_slice(&driver.as_bytes()[..n]);
+    uaccess::write(data, &info)
+}
+
 fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
     // Linux declares the request as `unsigned int`; musl passes its 32-bit
     // `int` request through the 64-bit syscall register, so the sign-extended
@@ -1859,6 +1867,15 @@ fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
         Err(e) => return e.to_errno(),
     };
     match cmd {
+        0x8946
+            if entry
+                .file
+                .inode
+                .metadata()
+                .is_ok_and(|m| m.kind == vfs::InodeKind::Socket) =>
+        {
+            return ethtool(arg).map_or_else(|e| e.to_errno(), |_| 0);
+        }
         // Generic descriptor ioctls, valid on every file type.
         FIONBIO => {
             let enable = match uaccess::read_value::<i32>(arg) {
@@ -1878,7 +1895,7 @@ fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
         }
         FIOCLEX | FIONCLEX => {
             let result = vfs::current_fd_table()
-                .lock()
+                .write()
                 .set_cloexec(fd as usize, cmd == FIOCLEX);
             return match result {
                 Ok(()) => 0,
@@ -2149,17 +2166,14 @@ fn sys_newfstatat(dirfd: i32, path_ptr: *const u8, stat_ptr: *mut LinuxStat, fla
             return sys_fstat(dirfd, stat_ptr);
         }
     }
-    let path_str = match read_c_string(path_ptr, 512) {
+    let mut name = UserPath::new();
+    let path_str = match name.read(path_ptr as u64) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let tbl = vfs::current_fd_table();
-    let abs_path = {
-        let guard = tbl.lock();
-        match vfs::resolve_at_path(&guard, dirfd, &path_str) {
-            Ok(p) => p,
-            Err(e) => return e.to_errno(),
-        }
+    let abs_path = match vfs::resolve_at_path(dirfd, &path_str) {
+        Ok(p) => p,
+        Err(e) => return e.to_errno(),
     };
     let follow = (flags & abi::AT_SYMLINK_NOFOLLOW) == 0;
     let (inode, _) = match vfs::lookup_abs(&abs_path, follow) {
@@ -2231,17 +2245,14 @@ fn sys_sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> i64 {
 }
 
 fn sys_mkdirat(dirfd: i32, path_ptr: *const u8, mode: u32) -> i64 {
-    let path_str = match read_c_string(path_ptr, 512) {
+    let mut name = UserPath::new();
+    let path_str = match name.read(path_ptr as u64) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let tbl = vfs::current_fd_table();
-    let abs_path = {
-        let guard = tbl.lock();
-        match vfs::resolve_at_path(&guard, dirfd, &path_str) {
-            Ok(p) => p,
-            Err(e) => return e.to_errno(),
-        }
+    let abs_path = match vfs::resolve_at_path(dirfd, &path_str) {
+        Ok(p) => p,
+        Err(e) => return e.to_errno(),
     };
     match vfs::mkdir_abs(&abs_path, mode) {
         Ok(_) => 0,
@@ -2250,17 +2261,14 @@ fn sys_mkdirat(dirfd: i32, path_ptr: *const u8, mode: u32) -> i64 {
 }
 
 fn sys_unlinkat(dirfd: i32, path_ptr: *const u8, flags: u32) -> i64 {
-    let path_str = match read_c_string(path_ptr, 512) {
+    let mut name = UserPath::new();
+    let path_str = match name.read(path_ptr as u64) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let tbl = vfs::current_fd_table();
-    let abs_path = {
-        let guard = tbl.lock();
-        match vfs::resolve_at_path(&guard, dirfd, &path_str) {
-            Ok(p) => p,
-            Err(e) => return e.to_errno(),
-        }
+    let abs_path = match vfs::resolve_at_path(dirfd, &path_str) {
+        Ok(p) => p,
+        Err(e) => return e.to_errno(),
     };
     let remove_dir = (flags & abi::AT_REMOVEDIR) != 0;
     match vfs::unlink_abs(&abs_path, remove_dir) {
@@ -2279,21 +2287,17 @@ fn sys_unlinkat(dirfd: i32, path_ptr: *const u8, flags: u32) -> i64 {
 }
 
 fn sys_symlinkat(target_ptr: *const u8, newdirfd: i32, linkpath_ptr: *const u8) -> i64 {
-    let target = match read_c_string(target_ptr, 512) {
+    let target = match read_c_string(target_ptr, uaccess::PATH_MAX) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let link_str = match read_c_string(linkpath_ptr, 512) {
+    let link_str = match read_c_string(linkpath_ptr, uaccess::PATH_MAX) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let tbl = vfs::current_fd_table();
-    let abs_link = {
-        let guard = tbl.lock();
-        match vfs::resolve_at_path(&guard, newdirfd, &link_str) {
-            Ok(p) => p,
-            Err(e) => return e.to_errno(),
-        }
+    let abs_link = match vfs::resolve_at_path(newdirfd, &link_str) {
+        Ok(p) => p,
+        Err(e) => return e.to_errno(),
     };
     match vfs::symlink_abs(&target, &abs_link) {
         Ok(_) => 0,
@@ -2308,16 +2312,15 @@ fn sys_readlinkat(dirfd: i32, path_ptr: *const u8, buf: *mut u8, bufsiz: usize) 
     if bufsiz == 0 {
         return -abi::EINVAL;
     }
-    let path_str = match read_c_string(path_ptr, 512) {
+    let mut name = UserPath::new();
+    let path_str = match name.read(path_ptr as u64) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
     let result = if path_str.is_empty() {
         get_open_file(dirfd).and_then(|entry| entry.file.inode.readlink())
     } else {
-        let table = vfs::current_fd_table();
-        let path = vfs::resolve_at_path(&table.lock(), dirfd, &path_str);
-        path.and_then(|path| vfs::readlink_abs(&path))
+        vfs::resolve_at_path(dirfd, &path_str).and_then(|path| vfs::readlink_abs(&path))
     };
     match result {
         Ok(target) => {
@@ -2338,20 +2341,17 @@ fn sys_faccessat(dirfd: i32, path_ptr: *const u8, mode: u32, flags: u32) -> i64 
     {
         return -abi::EINVAL;
     }
-    let path_str = match read_c_string(path_ptr, 512) {
+    let mut name = UserPath::new();
+    let path_str = match name.read(path_ptr as u64) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
     let meta_res = if (flags & abi::AT_EMPTY_PATH) != 0 && path_str.is_empty() {
         get_open_file(dirfd).and_then(|entry| entry.file.inode.metadata())
     } else {
-        let tbl = vfs::current_fd_table();
-        let abs_path = {
-            let guard = tbl.lock();
-            match vfs::resolve_at_path(&guard, dirfd, &path_str) {
-                Ok(p) => p,
-                Err(e) => return e.to_errno(),
-            }
+        let abs_path = match vfs::resolve_at_path(dirfd, &path_str) {
+            Ok(p) => p,
+            Err(e) => return e.to_errno(),
         };
         let follow = (flags & abi::AT_SYMLINK_NOFOLLOW) == 0;
         vfs::lookup_abs(&abs_path, follow).and_then(|(inode, _)| inode.metadata())
@@ -2422,17 +2422,14 @@ fn sys_getcwd(buf: *mut u8, size: usize) -> i64 {
 }
 
 fn sys_chdir(path_ptr: *const u8) -> i64 {
-    let path_str = match read_c_string(path_ptr, 512) {
+    let mut name = UserPath::new();
+    let path_str = match name.read(path_ptr as u64) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let tbl = vfs::current_fd_table();
-    let abs_path = {
-        let guard = tbl.lock();
-        match vfs::resolve_at_path(&guard, abi::AT_FDCWD, &path_str) {
-            Ok(p) => p,
-            Err(e) => return e.to_errno(),
-        }
+    let abs_path = match vfs::resolve_at_path(abi::AT_FDCWD, &path_str) {
+        Ok(p) => p,
+        Err(e) => return e.to_errno(),
     };
     let (inode, final_path) = match vfs::lookup_abs(&abs_path, true) {
         Ok(r) => r,
@@ -2463,17 +2460,14 @@ fn sys_statfs(path_ptr: *const u8, buf_ptr: *mut LinuxStatFs) -> i64 {
     if buf_ptr.is_null() {
         return -abi::EFAULT;
     }
-    let path_str = match read_c_string(path_ptr, 512) {
+    let mut name = UserPath::new();
+    let path_str = match name.read(path_ptr as u64) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let tbl = vfs::current_fd_table();
-    let abs_path = {
-        let guard = tbl.lock();
-        match vfs::resolve_at_path(&guard, abi::AT_FDCWD, &path_str) {
-            Ok(p) => p,
-            Err(e) => return e.to_errno(),
-        }
+    let abs_path = match vfs::resolve_at_path(abi::AT_FDCWD, &path_str) {
+        Ok(p) => p,
+        Err(e) => return e.to_errno(),
     };
     let (mount, _) = match vfs::find_mount(&abs_path) {
         Ok(m) => m,
@@ -2610,11 +2604,7 @@ fn sys_mount(
 /// Resolve a user path for mount(2)/umount2(2): relative to cwd, following
 /// every symlink (including `/proc/<pid>/fd/N` magic links).
 fn resolve_mount_path(path: &str) -> Result<String, vfs::VfsError> {
-    let abs = {
-        let table = vfs::current_fd_table();
-        let guard = table.lock();
-        vfs::resolve_at_path(&guard, abi::AT_FDCWD, path)?
-    };
+    let abs = vfs::resolve_at_path(abi::AT_FDCWD, path)?;
     let (_, resolved) = vfs::lookup_abs(&abs, true)?;
     Ok(resolved)
 }
@@ -2627,26 +2617,21 @@ fn sys_pivot_root(new_root_ptr: *const u8, put_old_ptr: *const u8) -> i64 {
     if task.credentials().euid != 0 {
         return -abi::EPERM;
     }
-    let new_root = match read_c_string(new_root_ptr, 512) {
+    let new_root = match read_c_string(new_root_ptr, uaccess::PATH_MAX) {
         Ok(path) => path,
         Err(error) => return error.to_errno(),
     };
-    let put_old = match read_c_string(put_old_ptr, 512) {
+    let put_old = match read_c_string(put_old_ptr, uaccess::PATH_MAX) {
         Ok(path) => path,
         Err(error) => return error.to_errno(),
     };
-    let table = vfs::current_fd_table();
-    let (new_root, put_old) = {
-        let guard = table.lock();
-        let new_root = match vfs::resolve_at_path(&guard, abi::AT_FDCWD, &new_root) {
-            Ok(path) => path,
-            Err(error) => return error.to_errno(),
-        };
-        let put_old = match vfs::resolve_at_path(&guard, abi::AT_FDCWD, &put_old) {
-            Ok(path) => path,
-            Err(error) => return error.to_errno(),
-        };
-        (new_root, put_old)
+    let new_root = match vfs::resolve_at_path(abi::AT_FDCWD, &new_root) {
+        Ok(path) => path,
+        Err(error) => return error.to_errno(),
+    };
+    let put_old = match vfs::resolve_at_path(abi::AT_FDCWD, &put_old) {
+        Ok(path) => path,
+        Err(error) => return error.to_errno(),
     };
     match vfs::pivot_root(&new_root, &put_old) {
         Ok(()) => 0,
@@ -2662,17 +2647,13 @@ fn sys_chroot(path_ptr: *const u8) -> i64 {
     if task.credentials().euid != 0 {
         return -abi::EPERM;
     }
-    let path = match read_c_string(path_ptr, 512) {
+    let path = match read_c_string(path_ptr, uaccess::PATH_MAX) {
         Ok(path) => path,
         Err(error) => return error.to_errno(),
     };
-    let abs_path = {
-        let table = vfs::current_fd_table();
-        let guard = table.lock();
-        match vfs::resolve_at_path(&guard, abi::AT_FDCWD, &path) {
-            Ok(path) => path,
-            Err(error) => return error.to_errno(),
-        }
+    let abs_path = match vfs::resolve_at_path(abi::AT_FDCWD, &path) {
+        Ok(path) => path,
+        Err(error) => return error.to_errno(),
     };
     let (inode, resolved) = match vfs::lookup_abs(&abs_path, true) {
         Ok(value) => value,
@@ -2693,17 +2674,13 @@ fn sys_chroot(path_ptr: *const u8) -> i64 {
 }
 
 fn sys_umount2(target_ptr: *const u8, _flags: u32) -> i64 {
-    let target = match read_c_string(target_ptr, 512) {
+    let target = match read_c_string(target_ptr, uaccess::PATH_MAX) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let table = vfs::current_fd_table();
-    let target = {
-        let guard = table.lock();
-        match vfs::resolve_at_path(&guard, abi::AT_FDCWD, &target) {
-            Ok(path) => path,
-            Err(error) => return error.to_errno(),
-        }
+    let target = match vfs::resolve_at_path(abi::AT_FDCWD, &target) {
+        Ok(path) => path,
+        Err(error) => return error.to_errno(),
     };
     let target = if _flags & vfs::abi::UMOUNT_NOFOLLOW == 0 {
         match vfs::lookup_abs(&target, true) {
@@ -2808,29 +2785,11 @@ fn sys_arch_prctl(code: u32, addr: u64) -> i64 {
             if addr >= crate::user::UserAddressSpace::user_limit() {
                 return -abi::EPERM;
             }
-            unsafe {
-                core::arch::asm!(
-                    "wrmsr",
-                    in("ecx") IA32_FS_BASE,
-                    in("eax") (addr as u32),
-                    in("edx") ((addr >> 32) as u32),
-                    options(nostack)
-                );
-            }
+            crate::arch::write_fs_base(addr);
             0
         }
         ARCH_GET_FS => {
-            let (low, high): (u32, u32);
-            unsafe {
-                core::arch::asm!(
-                    "rdmsr",
-                    in("ecx") IA32_FS_BASE,
-                    out("eax") low,
-                    out("edx") high,
-                    options(nomem, nostack)
-                );
-            }
-            let val = ((high as u64) << 32) | (low as u64);
+            let val = crate::arch::read_fs_base();
             if addr != 0 {
                 if let Err(e) = uaccess::write_value(addr, &val) {
                     return e.to_errno();

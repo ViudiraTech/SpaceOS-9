@@ -29,8 +29,9 @@ fn status(value: Result<(), VfsError>) -> i64 {
 }
 
 fn path_at(dirfd: i32, pointer: u64) -> Result<String, VfsError> {
-    let path = uaccess::string(pointer, 4096)?;
-    vfs::resolve_at_path(&vfs::current_fd_table().lock(), dirfd, &path)
+    let mut name = uaccess::UserPath::new();
+    let path = name.read(pointer)?;
+    vfs::resolve_at_path(dirfd, path)
 }
 
 // ---------------------------------------------------------------- time
@@ -431,6 +432,13 @@ pub fn prlimit64(pid: u64, resource: u32, new_limit: u64, old_limit: u64) -> i64
         return status(uaccess::write_value(old_limit, &previous));
     }
     0
+}
+
+pub(crate) fn core_limit(tgid: u64) -> u64 {
+    LIMITS.lock().get(&tgid).map_or(0, |limits| limits[4][0])
+}
+pub(crate) fn mark_core_helper(tgid: u64) {
+    LIMITS.lock().entry(tgid).or_insert_with(default_limits)[4] = [1, 1];
 }
 
 pub fn current_stack_limit() -> u64 {
@@ -1324,7 +1332,7 @@ pub fn statx(dirfd: i32, pointer: u64, flags: u32, _mask: u32, buffer: u64) -> i
             let entry = super::get_open_file(dirfd)?;
             (entry.file.inode.clone(), entry.file.abs_path.clone())
         } else {
-            let full = vfs::resolve_at_path(&vfs::current_fd_table().lock(), dirfd, &path)?;
+            let full = vfs::resolve_at_path(dirfd, &path)?;
             vfs::lookup_abs(&full, flags & abi::AT_SYMLINK_NOFOLLOW == 0)?
         };
         let mut meta = inode.metadata()?;
@@ -1384,7 +1392,8 @@ pub fn close_range(first: u32, last: u32, flags: u32) -> i64 {
         return -abi::EINVAL;
     }
     let table = vfs::current_fd_table();
-    let mut table = table.lock();
+    let mut closed = Vec::new();
+    let mut table = table.write();
     // Nothing at or above the table's high-water mark can be open.
     let end = (last as usize).saturating_add(1).min(table.len());
     for fd in first as usize..end {
@@ -1394,9 +1403,10 @@ pub fn close_range(first: u32, last: u32, flags: u32) -> i64 {
         if flags & CLOSE_RANGE_CLOEXEC != 0 {
             let _ = table.set_cloexec(fd, true);
         } else {
-            let _ = table.close(fd);
+            closed.extend(table.close(fd));
         }
     }
+    drop(table);
     0
 }
 
@@ -1447,7 +1457,7 @@ fn lookup_xattr_inode(
     follow: bool,
 ) -> Result<(alloc::sync::Arc<dyn vfs::Inode>, alloc::string::String), VfsError> {
     let path = uaccess::string(path_ptr, 4096)?;
-    let full = vfs::resolve_at_path(&vfs::current_fd_table().lock(), abi::AT_FDCWD, &path)?;
+    let full = vfs::resolve_at_path(abi::AT_FDCWD, &path)?;
     vfs::lookup_abs(&full, follow)
 }
 
@@ -1667,7 +1677,7 @@ fn select_core(
                 sources.expire_at(deadline);
             }
             let table = vfs::current_fd_table();
-            let table = table.lock();
+            let table = table.read();
             for slot in &slots {
                 if let Some(entry) = table.get(slot.fd as usize) {
                     entry.file.inode.poll_sources(&mut sources);
@@ -1682,7 +1692,7 @@ fn select_core(
         let mut ready = 0;
         for slot in &slots {
             let table = vfs::current_fd_table();
-            let events = match table.lock().get(slot.fd as usize) {
+            let events = match table.read().get(slot.fd as usize) {
                 Some(FdEntry { file, .. }) => file.inode.poll(),
                 None => return Err(VfsError::BadFileDescriptor),
             };

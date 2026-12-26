@@ -603,6 +603,12 @@ struct State {
     reuseaddr: bool,
     reuseport: bool,
     keepalive: bool,
+    keepidle: Option<u32>,
+    keepintvl: u32,
+    keepcnt: u32,
+    probes: u32,
+    last_rx_us: u64,
+    last_probe_us: u64,
     broadcast: bool,
     dontroute: bool,
     nodelay: bool,
@@ -1359,6 +1365,12 @@ impl TcpSocket {
                 reuseaddr: false,
                 reuseport: false,
                 keepalive: false,
+                keepidle: None,
+                keepintvl: 75,
+                keepcnt: 9,
+                probes: 0,
+                last_rx_us: time::uptime_micros(),
+                last_probe_us: 0,
                 broadcast: false,
                 dontroute: false,
                 nodelay: true,
@@ -1936,7 +1948,9 @@ impl TcpSocket {
                     Ok(())
                 }
                 SO_KEEPALIVE => {
-                    self.state.lock().keepalive = bool_val()?;
+                    let mut state = self.state.lock();
+                    state.keepalive = bool_val()?;
+                    state.probes = 0;
                     Ok(())
                 }
                 SO_BROADCAST => {
@@ -2056,8 +2070,20 @@ impl TcpSocket {
                     }
                     Ok(())
                 }
-                TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_QUICKACK | TCP_USER_TIMEOUT
-                | 7 => Ok(()),
+                TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT => {
+                    let v = u32_val()?;
+                    if v == 0 || v > if name == TCP_KEEPCNT { 127 } else { 32767 } {
+                        return Err(VfsError::InvalidArgument);
+                    }
+                    let mut state = self.state.lock();
+                    match name {
+                        TCP_KEEPIDLE => state.keepidle = Some(v),
+                        TCP_KEEPINTVL => state.keepintvl = v,
+                        _ => state.keepcnt = v,
+                    }
+                    Ok(())
+                }
+                TCP_QUICKACK | TCP_USER_TIMEOUT | 7 => Ok(()),
                 _ => Err(VfsError::NoProtocolOption),
             },
             _ => Err(VfsError::NoProtocolOption),
@@ -2128,6 +2154,11 @@ impl TcpSocket {
                 match name {
                     TCP_NODELAY => int(u32::from(state.nodelay)),
                     TCP_MAXSEG => int(state.mss as u32),
+                    TCP_KEEPIDLE => int(state
+                        .keepidle
+                        .unwrap_or_else(|| crate::vfs::procfs::KEEPALIVE_TIME.get())),
+                    TCP_KEEPINTVL => int(state.keepintvl),
+                    TCP_KEEPCNT => int(state.keepcnt),
                     TCP_CORK => int(u32::from(state.cork)),
                     TCP_CONGESTION => {
                         let mut out = state.cong_alg.as_str().as_bytes().to_vec();
@@ -2958,6 +2989,7 @@ fn accept_syn(
         inherited_rcvbuf,
         listener_domain,
         inherited_tx,
+        keepalive,
     ) = {
         let state = listener.state.lock();
         (
@@ -2976,6 +3008,12 @@ fn accept_syn(
             state.rcvbuf,
             listener.domain,
             state.tx.clone(),
+            (
+                state.keepalive,
+                state.keepidle,
+                state.keepintvl,
+                state.keepcnt,
+            ),
         )
     };
     {
@@ -2986,6 +3024,15 @@ fn accept_syn(
         parent_state.syn_pending += 1;
     }
     let child = TcpSocket::create_with_domain(listener_domain, true, inherited_tx);
+    {
+        let mut state = child.state.lock();
+        (
+            state.keepalive,
+            state.keepidle,
+            state.keepintvl,
+            state.keepcnt,
+        ) = keepalive;
+    }
     let filter = listener.filter.lock().clone();
     *child.filter.lock() = filter;
     let parsed = parse_options(&header.options);
@@ -3113,6 +3160,8 @@ fn on_segment(
     let mut close_after = false;
     {
         let mut state = socket.state.lock();
+        state.last_rx_us = now;
+        state.probes = 0;
         if state.status == Status::TimeWait {
             if header.has(FIN) {
                 let options = state.build_ack_options(now, false);
@@ -3319,7 +3368,22 @@ fn on_segment(
                     execute(ctx, plans);
                     return;
                 }
-                process_ack(&mut state, header, &parsed, payload.len(), now, &mut plans);
+                // A peer probes an idle connection with SEG.SEQ = RCV.NXT - 1.
+                if payload.is_empty()
+                    && header.has(ACK)
+                    && header.sequence == state.rcv_nxt.wrapping_sub(1)
+                {
+                    plans.push(Outgoing {
+                        flags: ACK,
+                        sequence: state.snd_nxt,
+                        acknowledgement: state.rcv_nxt,
+                        window: state.advertised_window(),
+                        options: state.build_ack_options(now, false),
+                        payload: Vec::new(),
+                    });
+                } else {
+                    process_ack(&mut state, header, &parsed, payload.len(), now, &mut plans);
+                }
                 if !payload.is_empty() || header.has(FIN) {
                     if header.has(SYN) {
                         let options = state.build_ack_options(now, true);
@@ -3456,6 +3520,37 @@ impl TcpSocket {
                 | Status::CloseWait
                 | Status::Closing
                 | Status::LastAck => {
+                    if state.keepalive
+                        && matches!(state.status, Status::Established | Status::CloseWait)
+                        && state.snd_una == state.snd_nxt
+                    {
+                        let (since, seconds) = if state.probes == 0 {
+                            (
+                                state.last_rx_us,
+                                state
+                                    .keepidle
+                                    .unwrap_or_else(|| crate::vfs::procfs::KEEPALIVE_TIME.get()),
+                            )
+                        } else {
+                            (state.last_probe_us, state.keepintvl)
+                        };
+                        if now.saturating_sub(since) >= u64::from(seconds) * 1_000_000 {
+                            if state.probes >= state.keepcnt {
+                                failed = Some(abi::ETIMEDOUT as i32);
+                            } else {
+                                state.probes += 1;
+                                state.last_probe_us = now;
+                                plans.push(Outgoing {
+                                    flags: ACK,
+                                    sequence: state.snd_una.wrapping_sub(1),
+                                    acknowledgement: state.rcv_nxt,
+                                    window: state.advertised_window(),
+                                    options: state.build_ack_options(now, false),
+                                    payload: Vec::new(),
+                                });
+                            }
+                        }
+                    }
                     if state.retransmit_at_us != 0 && now >= state.retransmit_at_us {
                         if state.retransmit_count >= MAX_RETRIES {
                             failed = Some(abi::ETIMEDOUT as i32);

@@ -14,7 +14,7 @@ use super::{
     handlers::*,
 };
 use x86_64::{
-    VirtAddr,
+    PrivilegeLevel,
     structures::{gdt::SegmentSelector, idt::InterruptDescriptorTable},
 };
 
@@ -29,12 +29,15 @@ pub(super) fn install(idt: &mut InterruptDescriptorTable, code: SegmentSelector)
         idt.non_maskable_interrupt
             .set_handler_fn(nmi)
             .set_code_selector(code);
+        // Linux SYSG: user mode may execute INT3 and INTO.
         idt.breakpoint
             .set_handler_fn(breakpoint)
-            .set_code_selector(code);
+            .set_code_selector(code)
+            .set_privilege_level(PrivilegeLevel::Ring3);
         idt.overflow
             .set_handler_fn(overflow)
-            .set_code_selector(code);
+            .set_code_selector(code)
+            .set_privilege_level(PrivilegeLevel::Ring3);
         idt.bound_range_exceeded
             .set_handler_fn(bound_range)
             .set_code_selector(code);
@@ -100,13 +103,6 @@ pub(super) fn install(idt: &mut InterruptDescriptorTable, code: SegmentSelector)
             235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251,
             252, 253, 254, 255
         );
-        // The timer vector uses a full-register stub so user signals can be
-        // delivered with a complete interrupted context.
-        idt[0xf0]
-            .set_handler_addr(VirtAddr::new(
-                crate::arch::spacekernel_x86_64_timer_stub as *const () as usize as u64,
-            ))
-            .set_code_selector(code);
         // SAFETY: each stack is 16-byte aligned, mapped, CPU-private and
         // owned by the corresponding table for its entire active lifetime.
         {
