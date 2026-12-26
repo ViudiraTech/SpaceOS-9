@@ -18,68 +18,68 @@ pub fn report() {
     if let Some(address) = boot::rsdp_address() {
         match acpi::Acpi::from_rsdp(address) {
             Ok(acpi) => {
-                crate::kinfo!("ACPI: RSDP revision {}", acpi.revision());
+                crate::kinfo!("acpi: RSDP revision {}", acpi.revision());
                 match acpi.madt() {
                     Ok(Some(madt)) => crate::kinfo!(
-                        "ACPI MADT: {} enabled processors, controller {:#x}",
+                        "acpi: madt: {} enabled processors, controller {:#x}",
                         madt.enabled_processor_count(),
                         madt.local_controller_address()
                     ),
-                    Ok(None) => crate::kwarn!("ACPI MADT missing"),
-                    Err(error) => crate::kwarn!("ACPI MADT rejected: {error:?}"),
+                    Ok(None) => crate::kwarn!("acpi: madt missing"),
+                    Err(error) => crate::kwarn!("acpi: madt rejected: {error:?}"),
                 }
                 match acpi.fadt() {
                     Ok(Some(fadt)) => crate::kinfo!(
-                        "ACPI FADT: SCI {} hardware_reduced={} DSDT={}",
+                        "acpi: fadt: SCI {} hardware_reduced={} DSDT={}",
                         fadt.sci_interrupt(),
                         fadt.hardware_reduced(),
                         fadt.dsdt().ok().flatten().is_some()
                     ),
-                    Ok(None) => crate::kwarn!("ACPI FADT missing"),
-                    Err(error) => crate::kwarn!("ACPI FADT rejected: {error:?}"),
+                    Ok(None) => crate::kwarn!("acpi: fadt missing"),
+                    Err(error) => crate::kwarn!("acpi: fadt rejected: {error:?}"),
                 }
                 if let Ok(Some(mcfg)) = acpi.mcfg() {
-                    crate::kinfo!("ACPI MCFG: {} PCI segments", mcfg.segments().count());
+                    crate::kinfo!("acpi: mcfg: {} PCI segments", mcfg.segments().count());
                 }
                 if let Ok(Some(srat)) = acpi.srat() {
                     crate::kinfo!(
-                        "ACPI SRAT: {} memory affinities",
+                        "acpi: srat: {} memory affinities",
                         srat.memory_affinities().count()
                     );
                 }
             }
-            Err(error) => crate::kwarn!("ACPI rejected: {error:?}"),
+            Err(error) => crate::kwarn!("acpi: rejected: {error:?}"),
         }
     }
     if let Some(address) = boot::dtb_address() {
         match fdt::Fdt::from_boot_address(address) {
             Ok(tree) => {
                 let header = tree.header();
-                crate::kinfo!("DTB: {} bytes, v{}", tree.len(), header.version);
+                crate::kinfo!("dtb: {} bytes, v{}", tree.len(), header.version);
                 if let Ok(root) = tree.root() {
                     if let Some(model) = root.property("model").and_then(|p| p.as_str()) {
-                        crate::kinfo!("DTB model: {model}");
+                        crate::kinfo!("dtb: model: {model}");
                     }
                     if let Some(compat) = root.property("compatible").and_then(|p| p.as_str()) {
-                        crate::kinfo!("DTB compatible: {compat}");
+                        crate::kinfo!("dtb: compatible: {compat}");
                     }
                 }
                 let rsv_count = tree.memory_reservations().count();
                 if rsv_count > 0 {
-                    crate::kinfo!("DTB: {rsv_count} reserved memory regions");
+                    crate::kinfo!("dtb: {rsv_count} reserved memory regions");
                 }
                 if let Some(chosen) = tree.chosen() {
                     if let Some(stdout) = chosen.stdout_path() {
-                        crate::kinfo!("DTB chosen stdout: {stdout}");
+                        crate::kinfo!("dtb: chosen stdout: {stdout}");
                     }
                     if let Some(bootargs) = chosen.bootargs()
                         && !bootargs.is_empty()
                     {
-                        crate::kinfo!("DTB chosen bootargs: {bootargs}");
+                        crate::kinfo!("dtb: chosen bootargs: {bootargs}");
                     }
                 }
             }
-            Err(error) => crate::kwarn!("DTB rejected: {error:?}"),
+            Err(error) => crate::kwarn!("dtb: rejected: {error:?}"),
         }
     }
 }

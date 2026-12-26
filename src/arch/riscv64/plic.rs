@@ -126,7 +126,7 @@ pub fn init_bsp() -> Result<(), IrqError> {
     }
     init_cpu(boot::cpu_hardware_id(boot::bsp_cpu_index()).ok_or(IrqError::Invalid)? as usize)?;
     crate::kinfo!(
-        "PLIC: initialized at phys {:#x}, context={}",
+        "plic: initialized at phys {:#x}, context={}",
         reg.address,
         current_context()?
     );

@@ -1879,7 +1879,7 @@ fn init_module_root() {
     let _ = mount_fs("tmpfs", "/tmp", Arc::new(ramfs::RamFs::new()));
     let _ = mount_fs("tmpfs", "/run", Arc::new(ramfs::RamFs::new()));
     kinfo!(
-        "VFS: FAT32 rootfs module mounted on / ({} filesystems mounted)",
+        "vfs: FAT32 rootfs module mounted on / ({} filesystems mounted)",
         list_mounts().len()
     );
 }
@@ -1894,13 +1894,13 @@ fn init_disk_root() -> bool {
     };
     let name = source.strip_prefix("/dev/").unwrap_or(source);
     let Some((index, device)) = block::find_device(name) else {
-        kwarn!("VFS: root device {} not found", source);
+        kwarn!("vfs: root device {} not found", source);
         return false;
     };
     let filesystem = match ext4_superblock(index, device) {
         Ok(filesystem) => filesystem,
         Err(error) => {
-            kwarn!("VFS: ext4 mount of {} failed: {:?}", source, error);
+            kwarn!("vfs: ext4 mount of {} failed: {:?}", source, error);
             return false;
         }
     };
@@ -1921,7 +1921,7 @@ fn init_disk_root() -> bool {
     let _ = mount_fs("devpts", "/dev/pts", Arc::new(crate::tty::pty::DevPts));
     let _ = mkdir_abs("/dev/shm", 0o1777);
     let _ = mount_fs("tmpfs", "/dev/shm", Arc::new(ramfs::RamFs::new_tmpfs()));
-    kinfo!("VFS: ext4 root {} mounted on /", source);
+    kinfo!("vfs: ext4 root {} mounted on /", source);
     true
 }
 
@@ -1971,7 +1971,7 @@ pub fn init() {
 
     // 1. Mount RamFS on `/`
     let root_fs = Arc::new(ramfs::RamFs::new());
-    mount_fs("ramfs", "/", root_fs).expect("VFS: failed to mount rootfs");
+    mount_fs("ramfs", "/", root_fs).expect("vfs: failed to mount rootfs");
 
     for dir in [
         "/dev", "/proc", "/sys", "/tmp", "/mnt", "/etc", "/var", "/home",
@@ -2022,7 +2022,7 @@ pub fn init() {
         {
             let dev_path = format!("/dev/{}", cand);
             if mount_fs(&dev_path, "/mnt", fat_fs).is_ok() {
-                kinfo!("VFS: mounted FAT32 ({}) on /mnt", dev_path);
+                kinfo!("vfs: mounted FAT32 ({}) on /mnt", dev_path);
                 mounted_fat = true;
                 break;
             }
@@ -2041,7 +2041,7 @@ pub fn init() {
     }
 
     kinfo!(
-        "VFS: initialized ({} filesystems mounted)",
+        "vfs: initialized ({} filesystems mounted)",
         list_mounts().len()
     );
 }

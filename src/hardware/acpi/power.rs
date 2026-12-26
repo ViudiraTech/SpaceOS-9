@@ -178,15 +178,15 @@ pub fn init() {
     probe_cpufreq_locked(&mut state);
 
     let Some(rsdp_addr) = crate::boot::rsdp_address() else {
-        crate::kinfo!("ACPI power: no RSDP present (cpufreq fallback active)");
+        crate::kinfo!("acpi: power: no RSDP present (cpufreq fallback active)");
         return;
     };
     let Ok(acpi) = Acpi::from_rsdp(rsdp_addr) else {
-        crate::kwarn!("ACPI power: failed to parse RSDP/XSDT");
+        crate::kwarn!("acpi: power: failed to parse RSDP/XSDT");
         return;
     };
     let Ok(Some(fadt)) = acpi.fadt() else {
-        crate::kwarn!("ACPI power: FADT not found");
+        crate::kwarn!("acpi: power: FADT not found");
         return;
     };
 
@@ -230,13 +230,13 @@ pub fn init() {
     match fadt.dsdt() {
         Ok(Some(dsdt)) => {
             if let Err(err) = ns.load_table(dsdt) {
-                crate::kwarn!("ACPI power: DSDT parse stopped early: {err:?}");
+                crate::kwarn!("acpi: power: DSDT parse stopped early: {err:?}");
             } else {
                 loaded_tables += 1;
             }
         }
-        Ok(None) => crate::kwarn!("ACPI power: FADT has no DSDT"),
-        Err(err) => crate::kwarn!("ACPI power: DSDT rejected: {err:?}"),
+        Ok(None) => crate::kwarn!("acpi: power: FADT has no DSDT"),
+        Err(err) => crate::kwarn!("acpi: power: DSDT rejected: {err:?}"),
     }
     for ssdt in acpi.ssdts() {
         if ns.load_table(ssdt).is_ok() {
@@ -292,7 +292,7 @@ pub fn init() {
     state.namespace = Some(ns);
 
     crate::kinfo!(
-        "ACPI power: {} AML table(s), {} objects, S5={:?}, S3={:?}, PRT={}, devices={}, bat={}, ac={}, backlight={}, pstates={}, cstates={}, cpufreq={}..{} kHz (hwp={} turbo={})",
+        "acpi: power: {} AML table(s), {} objects, S5={:?}, S3={:?}, PRT={}, devices={}, bat={}, ac={}, backlight={}, pstates={}, cstates={}, cpufreq={}..{} kHz (hwp={} turbo={})",
         loaded_tables,
         obj_count,
         state.s5_typ,

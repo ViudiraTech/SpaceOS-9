@@ -313,7 +313,7 @@ pub fn run() {
     );
     let record = printk::read(sequence).expect("printk record missing");
     assert_eq!(record.sequence, sequence);
-    verbose_log(format_args!("PMM/VMM/SLAB/TTY/IRQ/FDT self-test passed"));
+    verbose_log(format_args!("self-test: pmm/vmm/slab/tty/irq/fdt passed"));
 }
 
 /// Verify an actual interrupt entry/return while the FP gate is closed. This

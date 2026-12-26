@@ -376,7 +376,7 @@ fn init_port(abar_virt: usize, port_idx: usize, disk_index: usize) -> Option<Arc
     let sig = unsafe { ((port_mmio + PORT_SIG) as *const u32).read_volatile() };
     if sig == SATA_SIG_ATAPI {
         kinfo!(
-            "AHCI: port {} SATAPI optical drive detected (sig={:#010x})",
+            "ahci: port {} SATAPI optical drive detected (sig={:#010x})",
             port_idx,
             sig
         );
@@ -446,7 +446,7 @@ fn init_port(abar_virt: usize, port_idx: usize, disk_index: usize) -> Option<Arc
         .exec_command(ATA_CMD_IDENTIFY, 0, 1, false, SECTOR_SIZE)
         .is_err()
     {
-        kwarn!("AHCI: port {} IDENTIFY DEVICE failed", port_idx);
+        kwarn!("ahci: port {} IDENTIFY DEVICE failed", port_idx);
         return None;
     }
 
@@ -485,7 +485,7 @@ fn init_port(abar_virt: usize, port_idx: usize, disk_index: usize) -> Option<Arc
     let letter = (b'a' + (disk_index as u8)) as char;
     let name = format!("sd{}", letter);
     kinfo!(
-        "AHCI: port {} -> {} '{}' ({} MiB, {} sectors)",
+        "ahci: port {} -> {} '{}' ({} MiB, {} sectors)",
         port_idx,
         name,
         model,
@@ -535,7 +535,7 @@ pub fn init() -> Vec<Arc<dyn BlockDevice>> {
         }
 
         let Ok(abar_virt_u64) = vmm::map_device_range(abar_phys, 0x2000) else {
-            kwarn!("AHCI: failed to map ABAR at {:#x}", abar_phys);
+            kwarn!("ahci: failed to map ABAR at {:#x}", abar_phys);
             continue;
         };
         let abar_virt = abar_virt_u64 as usize;
@@ -562,7 +562,7 @@ pub fn init() -> Vec<Arc<dyn BlockDevice>> {
             let pi = ((abar_virt + HBA_PI) as *const u32).read_volatile();
 
             kinfo!(
-                "AHCI: controller {} {:04x}:{:04x} ABAR={:#x} version={}.{:02x} slots={} ports_mask={:#x}",
+                "ahci: controller {} {:04x}:{:04x} ABAR={:#x} version={}.{:02x} slots={} ports_mask={:#x}",
                 dev.address,
                 dev.vendor_id,
                 dev.device_id,

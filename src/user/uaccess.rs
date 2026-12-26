@@ -696,7 +696,7 @@ fn report_atomic_access(location: &core::panic::Location<'_>) {
     use core::sync::atomic::{AtomicU32, Ordering};
     static REPORTS: AtomicU32 = AtomicU32::new(0);
     if REPORTS.fetch_add(1, Ordering::Relaxed) < 32 {
-        crate::kwarn!("BUG: user access with interrupts masked at {location}");
+        crate::kwarn!("bug: user access with interrupts masked at {location}");
     }
 }
 

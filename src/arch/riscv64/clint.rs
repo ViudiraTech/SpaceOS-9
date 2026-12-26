@@ -112,7 +112,7 @@ pub fn init_bsp() -> Result<(), IrqError> {
     }
 
     crate::kinfo!(
-        "CLINT/Timer: initialized (STIE/SSIE enabled, freq={} Hz)",
+        "clint: timer initialized (STIE/SSIE enabled, freq={} Hz)",
         freq
     );
     Ok(())

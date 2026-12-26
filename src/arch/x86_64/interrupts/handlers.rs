@@ -241,7 +241,7 @@ extern "C" fn do_page_fault(frame: &mut TrapFrame, code: u64) {
 }
 
 pub(super) extern "x86-interrupt" fn nmi(frame: InterruptStackFrame) {
-    printk::emergency(format_args!("NMI frame={frame:#?}"));
+    printk::emergency(format_args!("nmi: frame={frame:#?}"));
 }
 
 exception_with_code!(double_fault, u64, do_double_fault, !);

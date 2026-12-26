@@ -408,7 +408,7 @@ fn run_remote(wanted: impl Fn(&CpuTlb) -> bool, request: Request) {
         if !warned && crate::time::uptime_micros().saturating_sub(start) > 1_000_000 {
             warned = true;
             crate::kwarn!(
-                "TLB shootdown {:#x}+{} pages: waiting for CPUs {:x?}",
+                "tlb: shootdown {:#x}+{} pages: waiting for CPUs {:x?}",
                 request.address,
                 request.pages,
                 PENDING.each_ref().map(|word| word.load(Ordering::Relaxed)),

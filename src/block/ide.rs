@@ -539,7 +539,7 @@ fn probe_drive(
         if lba1 != 0 || lba2 != 0 {
             if (lba1 == 0x14 && lba2 == 0xEB) || (lba1 == 0x69 && lba2 == 0x96) {
                 kinfo!(
-                    "IDE: ATAPI optical device detected on port {:#x} drive {}",
+                    "ide: ATAPI optical device detected on port {:#x} drive {}",
                     ch.cmd_base,
                     drive
                 );
@@ -597,7 +597,7 @@ fn probe_drive(
         let letter = (b'a' + (disk_index as u8)) as char;
         let name = format!("hd{}", letter);
         kinfo!(
-            "IDE: {} '{}' ({} MiB, {} sectors, LBA48={}, DMA={})",
+            "ide: {} '{}' ({} MiB, {} sectors, LBA48={}, DMA={})",
             name,
             model,
             (total_blocks * SECTOR_SIZE as u64) / (1024 * 1024),
@@ -687,7 +687,7 @@ pub fn init() -> Vec<Arc<dyn BlockDevice>> {
             };
 
             kinfo!(
-                "IDE: PCI controller {} {:04x}:{:04x} (pri={:#x}/{:#x}, sec={:#x}/{:#x}, bm={:#x})",
+                "ide: PCI controller {} {:04x}:{:04x} (pri={:#x}/{:#x}, sec={:#x}/{:#x}, bm={:#x})",
                 dev.address,
                 dev.vendor_id,
                 dev.device_id,
@@ -708,7 +708,7 @@ pub fn init() -> Vec<Arc<dyn BlockDevice>> {
                 let dma_page_phys = pmm::alloc(2).unwrap_or(0);
                 if dma_page_phys == 0 {
                     kwarn!(
-                        "IDE: failed to allocate DMA bounce page for channel {}",
+                        "ide: failed to allocate DMA bounce page for channel {}",
                         ch_idx
                     );
                 } else {

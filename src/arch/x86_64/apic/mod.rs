@@ -61,7 +61,7 @@ pub fn init_bsp() -> Result<(), IrqError> {
         }
     }
     crate::kinfo!(
-        "APIC: {} id={} IOAPICs={}",
+        "apic: {} id={} IOAPICs={}",
         if local::is_x2apic() {
             "x2APIC"
         } else {

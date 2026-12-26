@@ -165,7 +165,7 @@ pub fn fixup_page_fault(frame: &mut TrapFrame, address: u64, access: PageFaultEr
             // The access fails, as in Linux's faulthandler_disabled(), but
             // outside a pagefault_disable section that is a kernel bug.
             crate::kwarn!(
-                "BUG: user page fault with interrupts masked, rip={rip:#x} address={address:#x}"
+                "bug: user page fault with interrupts masked, rip={rip:#x} address={address:#x}"
             );
         }
     }

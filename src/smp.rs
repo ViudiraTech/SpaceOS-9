@@ -55,7 +55,7 @@ pub fn start() {
         core::hint::spin_loop();
     }
     sched::build_domains();
-    crate::kinfo!("SMP: {}/{} CPUs online", online_count(), boot::cpu_count());
+    crate::kinfo!("smp: {}/{} CPUs online", online_count(), boot::cpu_count());
 }
 
 unsafe extern "C" fn ap_entry(info: &limine::mp::MpInfo) -> ! {
@@ -73,17 +73,17 @@ unsafe extern "C" fn ap_entry(info: &limine::mp::MpInfo) -> ! {
     let local = unsafe { cpuid::detect_current(cpu) }.expect("AP identity required");
     let required = cpuid::info().expect("BSP capabilities required").features;
     if !cpuid::compatible(&local, required) {
-        crate::kerror!("AP {} rejected: CPU capabilities/address widths", cpu);
+        crate::kerror!("smp: ap {} rejected: CPU capabilities/address widths", cpu);
         park_failed(cpu);
     }
     // SAFETY: local IRQs/preemption are masked; no task owns this AP's registers.
     if let Err(error) = unsafe { fpu::init_current_cpu(&local) } {
-        crate::kerror!("AP {} FPU initialization failed: {:?}", cpu, error);
+        crate::kerror!("smp: ap {} FPU initialization failed: {:?}", cpu, error);
         park_failed(cpu);
     }
     if let Err(error) = arch::init_scheduler_cpu(cpu) {
         crate::kerror!(
-            "AP {} interrupt/timer initialization failed: {:?}",
+            "smp: ap {} interrupt/timer initialization failed: {:?}",
             cpu,
             error
         );
@@ -92,7 +92,7 @@ unsafe extern "C" fn ap_entry(info: &limine::mp::MpInfo) -> ! {
     *CPU_INFO[cpu].lock() = Some(local);
     sched::activate_cpu(cpu);
     crate::kinfo!(
-        "AP {}: id={:#x} exception/FPU/timer ready",
+        "smp: ap {}: id={:#x} exception/FPU/timer ready",
         cpu,
         local.hardware_id
     );

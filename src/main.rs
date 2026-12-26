@@ -87,11 +87,11 @@ pub extern "C" fn kmain() -> ! {
     random::init();
     tty::init();
     tty::boot_step_done(tty::BootStep::Console);
-    kinfo!("SpaceKernel: Limine entry");
+    kinfo!("boot: Limine entry");
     kinfo!("{}", spk::banner());
     let cpu = cpuid::info().expect("CPU discovery required");
     kinfo!(
-        "CPU: {:?} {} {} id={:#x} PA={:?} VA={:?}",
+        "cpu: {:?} {} {} id={:#x} PA={:?} VA={:?}",
         cpu.architecture,
         cpu.vendor.as_str(),
         cpu.model.as_str(),
@@ -99,7 +99,7 @@ pub extern "C" fn kmain() -> ! {
         cpu.physical_bits,
         cpu.virtual_bits
     );
-    kinfo!("FPU: {:?}", fpu::config());
+    kinfo!("fpu: {:?}", fpu::config());
     kinfo!(
         "paging: {} levels, {} virtual bits",
         arch::paging_geometry().levels,
@@ -121,16 +121,16 @@ pub extern "C" fn kmain() -> ! {
         kwarn!("invalid console= argument ignored");
     }
     kinfo!(
-        "HHDM={:#x} kernel={:#x} phys={:#x}",
+        "boot: hhdm={:#x} kernel={:#x} phys={:#x}",
         info.hhdm,
         info.kernel_virtual,
         info.kernel_physical
     );
     let stats = mm::pmm::stats();
-    kinfo!("PMM: {} free / {} frames", stats.free, stats.frames);
-    kinfo!("VMM root={:#x}", mm::vmm::root().unwrap());
+    kinfo!("pmm: {} free / {} frames", stats.free, stats.frames);
+    kinfo!("vmm: root={:#x}", mm::vmm::root().unwrap());
     kinfo!(
-        "RSDP={:?} DTB={:?}",
+        "boot: rsdp={:?} dtb={:?}",
         boot::rsdp_address(),
         boot::dtb_address()
     );
@@ -140,7 +140,7 @@ pub extern "C" fn kmain() -> ! {
     let interrupt_ready = match arch::apic::init_bsp() {
         Ok(()) => true,
         Err(error) => {
-            kwarn!("APIC unavailable: {error:?}");
+            kwarn!("apic: unavailable: {error:?}");
             false
         }
     };
@@ -148,7 +148,7 @@ pub extern "C" fn kmain() -> ! {
     let interrupt_ready = match arch::gic::init_bsp() {
         Ok(()) => true,
         Err(error) => {
-            kwarn!("GIC unavailable: {error:?}");
+            kwarn!("gic: unavailable: {error:?}");
             false
         }
     };
@@ -159,7 +159,7 @@ pub extern "C" fn kmain() -> ! {
             true
         }
         Err(error) => {
-            kwarn!("PLIC unavailable: {error:?}");
+            kwarn!("plic: unavailable: {error:?}");
             false
         }
     };
@@ -173,13 +173,13 @@ pub extern "C" fn kmain() -> ! {
         Ok(count) => {
             tty::boot_step_done(tty::BootStep::Pci);
             kinfo!(
-                "PCI: discovered {} functions in {} ECAM windows",
+                "pci: discovered {} functions in {} ECAM windows",
                 count,
                 pci::segments().len()
             );
             for device in pci::devices() {
                 kinfo!(
-                    "PCI {} {:04x}:{:04x} class {:02x}:{:02x}:{:02x}",
+                    "pci: {} {:04x}:{:04x} class {:02x}:{:02x}:{:02x}",
                     device.address,
                     device.vendor_id,
                     device.device_id,
@@ -191,7 +191,7 @@ pub extern "C" fn kmain() -> ! {
         }
         Err(error) => {
             tty::boot_step_fail(tty::BootStep::Pci);
-            kwarn!("PCI discovery unavailable: {error:?}");
+            kwarn!("pci: discovery unavailable: {error:?}");
         }
     }
 
@@ -235,7 +235,7 @@ pub extern "C" fn kmain() -> ! {
     self_test::run_early();
     step(BootStep::Scheduler, &mut || sched::init(boot::cpu_count()));
     step(BootStep::Cpus, &mut || smp::start());
-    kinfo!("Scheduler: per-CPU EEVDF ready");
+    kinfo!("sched: per-CPU EEVDF ready");
     step(BootStep::Services, &mut || vfs::start_services());
     tty::start_splash();
     #[cfg(feature = "modules")]

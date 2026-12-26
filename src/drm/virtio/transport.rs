@@ -515,7 +515,7 @@ impl Transport {
         let quiesced = rd8(self.common + 20) == 0;
         if !quiesced {
             crate::kwarn!(
-                "VirtIO GPU reset at {} did not quiesce; quarantining in-flight DMA buffers",
+                "virtio-gpu: reset at {} did not quiesce; quarantining in-flight DMA buffers",
                 self.address
             );
         }

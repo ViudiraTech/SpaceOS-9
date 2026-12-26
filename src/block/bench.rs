@@ -172,7 +172,7 @@ pub fn run_all() -> Vec<DriverBenchResult> {
     for (dev_id, dev) in devices().iter().enumerate() {
         if let Some(res) = benchmark_device(dev_id, dev) {
             kinfo!(
-                "bench [{} / {}]: 4K SeqRead={} KiB/s ({} IOPS, {} us) | 4K SeqWrite={} KiB/s ({} IOPS, {} us) | 512B Read={} IOPS ({} us) | 512B Write={} IOPS ({} us) | CacheRead={} KiB/s | Flush={} us",
+                "bench: {}/{}: 4K SeqRead={} KiB/s ({} IOPS, {} us) | 4K SeqWrite={} KiB/s ({} IOPS, {} us) | 512B Read={} IOPS ({} us) | 512B Write={} IOPS ({} us) | CacheRead={} KiB/s | Flush={} us",
                 res.name,
                 res.kind,
                 res.seq_read_kib_s,

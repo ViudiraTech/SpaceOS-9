@@ -123,7 +123,7 @@ pub fn init_bsp() -> Result<(), IrqError> {
     let max = (((read32(dist, 4) & 0x1f) + 1) * 32).min(MAX_INTID);
     MAX_SPI.store(max as usize, Ordering::Relaxed);
     VERSION.store(version, Ordering::Release);
-    crate::kinfo!("GICv{}: {} interrupt IDs", version, max);
+    crate::kinfo!("gic: v{}: {} interrupt IDs", version, max);
     Ok(())
 }
 

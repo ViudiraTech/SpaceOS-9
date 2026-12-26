@@ -107,7 +107,7 @@ pub fn vermagic() -> String {
 pub fn init() {
     sysfs::install();
     kinfo!(
-        "Modules: ABI {} vermagic '{}', {} exported symbols",
+        "module: ABI {} vermagic '{}', {} exported symbols",
         ABI_VERSION,
         vermagic(),
         api::EXPORTS.len()

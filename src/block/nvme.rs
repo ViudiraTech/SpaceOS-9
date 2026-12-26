@@ -361,7 +361,7 @@ impl Queue {
                 && completion.cid >> 6 == ring.serial[tag];
             if !expected {
                 kwarn!(
-                    "NVMe: invalid id {:#x} completed on queue {}",
+                    "nvme: invalid id {:#x} completed on queue {}",
                     completion.cid,
                     self.qid
                 );
@@ -572,7 +572,7 @@ impl Controller {
             .execute(&self.registers, epoch, 1, &|_, _| command)
             .map_err(|failure| {
                 kwarn!(
-                    "NVMe: admin command {:#x} failed: {:?}",
+                    "nvme: admin command {:#x} failed: {:?}",
                     command.cdw0 & 0xFF,
                     failure
                 );
@@ -651,7 +651,7 @@ impl Controller {
         if self.epoch.load(Ordering::Acquire) != epoch {
             return;
         }
-        kwarn!("NVMe: {} timed out, resetting", self.address);
+        kwarn!("nvme: {} timed out, resetting", self.address);
         self.resetting.store(true, Ordering::Release);
         let stopped = self.stop().is_ok();
         if !stopped && let Ok(mut config) = pci::config_for(self.address) {
@@ -673,7 +673,7 @@ impl Controller {
                 .try_for_each(|queue| self.create_queue(next, queue))
         };
         if !stopped || restart().is_err() {
-            kwarn!("NVMe: {} is dead", self.address);
+            kwarn!("nvme: {} is dead", self.address);
             self.dead.store(true, Ordering::Release);
         }
         self.epoch.store(next, Ordering::Release);
@@ -715,7 +715,7 @@ impl Controller {
                 }
                 Err(Failure::Status(status)) => {
                     kwarn!(
-                        "NVMe: {} queue {} status {:#x}",
+                        "nvme: {} queue {} status {:#x}",
                         self.address,
                         queue.qid,
                         status
@@ -1043,7 +1043,7 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
         return None;
     }
     let Ok(mmio) = vmm::map_device_range(bar0_phys, BAR0_MAP_SIZE) else {
-        kwarn!("NVMe: failed to map BAR0 at {:#x}", bar0_phys);
+        kwarn!("nvme: failed to map BAR0 at {:#x}", bar0_phys);
         return None;
     };
     let mut registers = Registers {
@@ -1054,7 +1054,7 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
     let cap = u64::from(registers.read(REG_CAP)) | u64::from(registers.read(REG_CAP + 4)) << 32;
     registers.doorbell_stride = 4 << (cap >> 32 & 0xF);
     if cap >> 48 & 0xF != 0 {
-        kwarn!("NVMe: controller requires minimum page size > 4 KiB");
+        kwarn!("nvme: controller requires minimum page size > 4 KiB");
         return None;
     }
     let depth = QUEUE_DEPTH.min((cap & 0xFFFF) as usize + 1).max(2) as u16;
@@ -1079,7 +1079,7 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
     // No pin interrupts: completions are polled until MSI-X is set up.
     registers.write(REG_INTMS, u32::MAX);
     if let Err(error) = controller.stop().and_then(|()| controller.start()) {
-        kwarn!("NVMe: {} does not start: {:?}", dev.address, error);
+        kwarn!("nvme: {} does not start: {:?}", dev.address, error);
         return None;
     }
 
@@ -1125,7 +1125,7 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
     }
 
     kinfo!(
-        "NVMe: nvme{} {} {:04x}:{:04x} '{}' serial='{}' version={}.{}.{} namespaces={} queues={} irq={}",
+        "nvme: nvme{} {} {:04x}:{:04x} '{}' serial='{}' version={}.{}.{} namespaces={} queues={} irq={}",
         ctrl_index,
         dev.address,
         dev.vendor_id,
@@ -1153,13 +1153,13 @@ fn init_controller(dev: &pci::DeviceInfo, ctrl_index: usize) -> Option<Vec<Arc<d
         let format = usize::from(identity[26] & 0x0F);
         let shift = identity[128 + format * 4 + 2];
         if !(9..=12).contains(&shift) {
-            kwarn!("NVMe: namespace {} has unsupported block size", nsid);
+            kwarn!("nvme: namespace {} has unsupported block size", nsid);
             continue;
         }
         let block_size = 1usize << shift;
         let name = format!("nvme{}n{}", ctrl_index, nsid);
         kinfo!(
-            "NVMe: namespace {} ({} MiB, {} blocks @ {} B)",
+            "nvme: namespace {} ({} MiB, {} blocks @ {} B)",
             name,
             (total_blocks * block_size as u64) / (1024 * 1024),
             total_blocks,

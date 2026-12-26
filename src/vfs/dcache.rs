@@ -510,5 +510,5 @@ pub fn self_test() {
         .and_then(|value| value.parse::<u64>().ok())
         .expect("dentry-state number");
     assert!(first_field > 0, "dentry cache reported empty");
-    kinfo!("VFS dentry/inode cache self-test passed");
+    kinfo!("vfs: dentry/inode cache self-test passed");
 }

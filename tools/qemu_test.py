@@ -183,7 +183,7 @@ def main():
     output = bytearray()
     deadline = time.monotonic() + args.timeout
     if args.online_cpus is not None:
-        args.require.append(f"SMP: {args.online_cpus}/{args.online_cpus} CPUs online")
+        args.require.append(f"smp: {args.online_cpus}/{args.online_cpus} CPUs online")
     result = {
         "arch": arch,
         "gpu": args.gpu or "none",

@@ -1326,7 +1326,7 @@ pub fn init() {
     let transport = match Transport::new(pci) {
         Ok(t) => t,
         Err(e) => {
-            crate::kwarn!("VirtIO GPU transport unavailable: {:?}", e);
+            crate::kwarn!("virtio-gpu: transport unavailable: {:?}", e);
             return;
         }
     };
@@ -1411,14 +1411,14 @@ pub fn init() {
     })();
     match result {
         Ok(()) => crate::kinfo!(
-            "DRM: VirtIO GPU online, {} outputs, {} capsets, features={:#x}",
+            "drm: VirtIO GPU online, {} outputs, {} capsets, features={:#x}",
             gpu.outputs.lock().len(),
             gpu.capsets.lock().len(),
             gpu.transport.features
         ),
         Err(e) => {
             gpu.transport.fail();
-            crate::kwarn!("DRM: GPU initialization failed: {:?}", e);
+            crate::kwarn!("drm: GPU initialization failed: {:?}", e);
         }
     }
 }
