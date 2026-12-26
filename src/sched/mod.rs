@@ -1169,8 +1169,8 @@ pub(crate) fn finish_switch() {
                 let init = init_pid();
                 if init != 0 && stats.tgid == init {
                     // Linux panics rather than leaving a namespace without init.
-                    crate::printk::emergency(format_args!(
-                        "PID 1 (init) exited with status {:#x}",
+                    crate::printk::fatal(format_args!(
+                        "Attempted to kill init! exitcode={:#x}",
                         stats.exit_code
                     ));
                     loop {

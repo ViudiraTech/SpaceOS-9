@@ -201,7 +201,7 @@ pub fn probe_partitions(disk: &Arc<dyn BlockDevice>) -> Vec<Arc<dyn BlockDevice>
 
         let part_name = format_partition_name(&info.name, i + 1);
         kinfo!(
-            "block: {}: MBR partition {} [LBA {}..{}, {} sectors, type {:#04x}]",
+            "block: {}: MBR partition {}, LBA {}..{}, {} sectors, type {:#04x}",
             info.name,
             part_name,
             start_lba,
@@ -289,7 +289,7 @@ fn parse_gpt(
 
             let part_name = format_partition_name(disk_name, part_idx);
             kinfo!(
-                "block: {}: GPT partition {} '{}' [LBA {}..{}, {} sectors]",
+                "block: {}: GPT partition {} '{}', LBA {}..{}, {} sectors",
                 disk_name,
                 part_name,
                 label,

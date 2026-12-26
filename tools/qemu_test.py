@@ -213,7 +213,7 @@ def main():
                     output.extend(chunk)
                     if args.stream:
                         print(chunk.decode(errors="replace"), end="", flush=True)
-                    if b"KERNEL EMERGENCY" in output:
+                    if b"Kernel panic - not syncing" in output:
                         deadline = min(deadline, time.monotonic() + 2)
                     if b"BOOT_OK" in output and all(marker.encode() in output for marker in args.require):
                         decoded = output.decode(errors="replace")

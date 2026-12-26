@@ -167,7 +167,7 @@ extern "C" fn spacekernel_riscv64_exception(original_sp: u64, original_t0: u64) 
         crate::syscall::set_last_user_exit_code(139);
         crate::sched::exit(139);
     }
-    printk::emergency(format_args!(
+    printk::fatal(format_args!(
         "riscv64 trap cause={cause:#x} EPC={epc:#x} TVAL={tval:#x} STATUS={status:#x} SP={original_sp:#x} T0={original_t0:#x}"
     ));
     loop {

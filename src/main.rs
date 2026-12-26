@@ -279,7 +279,7 @@ fn allocation_error(layout: core::alloc::Layout) -> ! {
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     arch::disable_interrupts();
-    printk::emergency(format_args!("PANIC: {info}"));
+    printk::fatal(format_args!("{info}"));
     loop {
         arch::halt();
     }

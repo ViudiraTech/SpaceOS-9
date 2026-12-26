@@ -134,7 +134,7 @@ extern "C" fn spacekernel_aarch64_exception(vector: u64, original_sp: u64) -> ! 
         crate::syscall::set_last_user_exit_code(139);
         crate::sched::exit(139);
     }
-    printk::emergency(format_args!(
+    printk::fatal(format_args!(
         "aarch64 exception vector={vector} ESR={esr:#x} ELR={elr:#x} FAR={far:#x} SPSR={spsr:#x} SP={original_sp:#x}"
     ));
     loop {

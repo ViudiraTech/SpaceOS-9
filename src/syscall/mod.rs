@@ -220,7 +220,7 @@ fn trace_enter(num: u64) {
     if let Some(task) = sched::current() {
         let stats = task.stats();
         if stats.tgid == pid as u64 {
-            crate::kinfo!("trace: [{}/{}] enter {}", stats.tgid, stats.tid, num);
+            crate::kinfo!("trace: {}/{} enter {}", stats.tgid, stats.tid, num);
         }
     }
 }

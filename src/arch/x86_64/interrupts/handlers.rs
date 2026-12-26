@@ -125,7 +125,7 @@ fn error_trap(frame: &mut TrapFrame, code: u64, vector: u64, name: &str, number:
 
 fn fatal(name: &str, frame: &TrapFrame, code: u64) -> ! {
     arch::disable_interrupts();
-    printk::emergency(format_args!("{name} code={code:#x} frame={frame:#x?}"));
+    printk::fatal(format_args!("{name} code={code:#x} frame={frame:#x?}"));
     loop {
         arch::halt();
     }
@@ -207,7 +207,7 @@ extern "C" fn do_page_fault(frame: &mut TrapFrame, code: u64) {
             return;
         }
         arch::disable_interrupts();
-        printk::emergency(format_args!(
+        printk::fatal(format_args!(
             "#PF address={address:#x} code={access:?} frame={frame:#x?}"
         ));
         loop {
@@ -251,7 +251,7 @@ extern "C" fn do_double_fault(frame: &mut TrapFrame, code: u64) -> ! {
     // stack can be identified (CR2 just below a stack's base).
     let cr2 = Cr2::read_raw();
     arch::disable_interrupts();
-    printk::emergency(format_args!(
+    printk::fatal(format_args!(
         "#DF double fault (cr2={cr2:#x}, rsp={:#x}; cr2 just below a kernel stack means it overflowed) code={code:#x} frame={frame:#x?}",
         frame.rsp
     ));
@@ -262,7 +262,7 @@ extern "C" fn do_double_fault(frame: &mut TrapFrame, code: u64) -> ! {
 
 pub(super) extern "x86-interrupt" fn machine_check(frame: InterruptStackFrame) -> ! {
     arch::disable_interrupts();
-    printk::emergency(format_args!("#MC machine check frame={frame:#?}"));
+    printk::fatal(format_args!("#MC machine check frame={frame:#?}"));
     loop {
         arch::halt();
     }

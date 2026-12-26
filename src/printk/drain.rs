@@ -59,7 +59,18 @@ pub fn emergency(arguments: fmt::Arguments<'_>) {
             Ok(())
         }
     }
-    let _ = Serial.write_str("\r\n*** KERNEL EMERGENCY *** ");
+    let now = crate::time::uptime_micros();
+    let _ = write!(
+        Serial,
+        "\r\n[{:>5}.{:06}] ",
+        now / 1_000_000,
+        now % 1_000_000
+    );
     let _ = Serial.write_fmt(arguments);
     let _ = Serial.write_str("\r\n");
+}
+
+/// An unrecoverable error; the caller halts afterwards.
+pub fn fatal(reason: fmt::Arguments<'_>) {
+    emergency(format_args!("Kernel panic - not syncing: {reason}"));
 }

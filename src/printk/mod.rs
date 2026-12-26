@@ -13,7 +13,7 @@
 mod drain;
 mod ring;
 
-pub use drain::emergency;
+pub use drain::{emergency, fatal};
 pub use ring::{Record, next_sequence, oldest_sequence, read, record, record_with_facility};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,17 +22,6 @@ pub enum Level {
     Warn,
     Info,
     Debug,
-}
-
-impl Level {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Error => "ERROR",
-            Self::Warn => "WARN",
-            Self::Info => "INFO",
-            Self::Debug => "DEBUG",
-        }
-    }
 }
 
 #[macro_export]

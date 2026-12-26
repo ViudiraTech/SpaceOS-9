@@ -109,10 +109,9 @@ pub fn record_with_facility(facility: u8, level: Level, arguments: fmt::Argument
     };
     let _ = write!(
         writer,
-        "[{sec:>5}.{mic:06}] [{label}] ",
+        "[{sec:>5}.{mic:06}] ",
         sec = now / 1_000_000,
-        mic = now % 1_000_000,
-        label = level.label()
+        mic = now % 1_000_000
     );
     item.prefix_len = writer.len;
     let _ = writer.write_fmt(arguments);
@@ -131,7 +130,7 @@ pub fn record_with_facility(facility: u8, level: Level, arguments: fmt::Argument
         core::hint::spin_loop();
     }
     let Some(mut ring) = guard else {
-        drain::emergency(format_args!("printk ring busy: {}", level.label()));
+        drain::emergency(format_args!("printk: ring busy, message dropped"));
         return;
     };
     item.sequence = ring.next;

@@ -526,7 +526,8 @@ fn cmd_dmesg() {
     let start = next.saturating_sub(128);
     for seq in start..next {
         if let Some(rec) = printk::read(seq) {
-            let msg = core::str::from_utf8(&rec.bytes[..rec.length]).unwrap_or("<utf8 err>");
+            let msg = core::str::from_utf8(&rec.bytes[rec.prefix_len..rec.length])
+                .unwrap_or("<utf8 err>");
             let sec = rec.timestamp_us / 1_000_000;
             let usec = rec.timestamp_us % 1_000_000;
             print_tty(&format!("[{:5}.{:06}] {}\n", sec, usec, msg.trim_end()));
