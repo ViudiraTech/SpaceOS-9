@@ -1,0 +1,41 @@
+#
+#       user/uxconf/Cargo.toml
+#       uxconf configuration library, uxconfd and the NetworkManager service
+#
+#       2026/12/25 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
+#
+
+[package]
+name = "uxconf"
+version = "4.0.0"
+edition = "2024"
+description = "SpaceOS-9 configuration library, uxconfd daemon and network service"
+license = "Apache-2.0"
+
+[[bin]]
+name = "uxconfd"
+path = "src/bin/uxconfd.rs"
+
+[[bin]]
+name = "uxconf-query"
+path = "src/bin/uxconf_query.rs"
+
+[[bin]]
+name = "NetworkManager"
+path = "src/bin/network_manager.rs"
+
+[[bin]]
+name = "nmcli"
+path = "src/bin/nmcli.rs"
+
+[dependencies]
+libc = "0.2"
+toml = "0.8"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

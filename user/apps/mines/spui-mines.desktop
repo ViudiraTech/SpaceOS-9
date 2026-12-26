@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Minesweeper
+Name[zh_CN]=扫雷
+Comment=Play Minesweeper with optional hints
+Comment[zh_CN]=经典扫雷，可以请求提示
+Keywords=mines;minesweeper;game;排雷;游戏;益智;
+Exec=/usr/bin/spui-mines
+TryExec=/usr/bin/spui-mines
+Icon=minesweeper
+Categories=Game;LogicGame;
+X-SpaceOS-AppId=mines
+X-SpaceOS-Order=90

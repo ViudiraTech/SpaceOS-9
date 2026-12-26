@@ -372,7 +372,7 @@ fn crypt_compute(password: &[u8], setting: &str) -> Result<String, &'static str>
     let _guard = CRYPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let result = unsafe { crypt(password_c.as_ptr(), setting_c.as_ptr()) };
     if result.is_null() {
-        return Err("crypt(3) 失败");
+        return Err("无法加密密码");
     }
     Ok(unsafe { CStr::from_ptr(result) }
         .to_string_lossy()

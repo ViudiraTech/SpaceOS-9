@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Help
+Name[zh_CN]=帮助
+Comment=Read desktop help and keyboard shortcuts
+Comment[zh_CN]=桌面使用说明和快捷键
+Keywords=help;manual;guide;doc;帮助手册;快捷键;文档;指南;
+Exec=/usr/bin/spui-help
+TryExec=/usr/bin/spui-help
+Icon=help-browser
+Categories=System;Documentation;
+X-SpaceOS-AppId=help
+X-SpaceOS-Order=100

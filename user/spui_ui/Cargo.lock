@@ -376,21 +376,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spui"
-version = "4.0.0"
-dependencies = [
- "ab_glyph_rasterizer",
- "libc",
- "png",
- "resvg",
- "spime",
- "toml",
- "ttf-parser",
- "x11rb",
- "zune-jpeg",
-]
-
-[[package]]
 name = "spui_ui"
 version = "4.0.0"
 dependencies = [
@@ -399,9 +384,9 @@ dependencies = [
  "png",
  "resvg",
  "spime",
- "spui",
  "toml",
  "ttf-parser",
+ "uxconf",
  "x11rb",
  "zune-jpeg",
 ]
@@ -535,6 +520,14 @@ dependencies = [
  "svgtypes",
  "tiny-skia-path",
  "xmlwriter",
+]
+
+[[package]]
+name = "uxconf"
+version = "4.0.0"
+dependencies = [
+ "libc",
+ "toml",
 ]
 
 [[package]]

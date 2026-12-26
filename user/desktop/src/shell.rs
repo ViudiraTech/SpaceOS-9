@@ -23,7 +23,7 @@ use crate::compositor::{
 };
 use crate::ddm::wire::PowerAction;
 use crate::desktop_entries::{
-    applications_fingerprint, discover_applications, resolve_binary, AppLaunch, ResolvedApp,
+    applications_fingerprint, discover_applications, ResolvedApp,
 };
 use crate::draw::{mix, BlurScratch, Canvas, Rect, RectRegion, Sprite};
 use crate::icons::{self, Icon};
@@ -282,7 +282,7 @@ pub struct Shell {
     hover: Hit,
     clock_tick: (i32, i32, i32),
     net_fd: Option<i32>,
-    net_status: crate::netmgr::NetStatus,
+    net_status: uxconf::net::NetStatus,
     last_net_refresh: Instant,
     last_launch: Option<(String, Instant)>,
     last_composite: Instant,
@@ -807,7 +807,7 @@ fn infer_window_icon(title: &str) -> Icon {
         Icon::Calculator
     } else if title.contains("扫雷") || lower.contains("mine") {
         Icon::Minesweeper
-    } else if title.contains("看图") || lower.contains("view") || lower.contains("image") {
+    } else if title.contains("图片") || lower.contains("view") || lower.contains("image") {
         Icon::ImageViewer
     } else if title.contains("音乐")
         || title.contains("播放器")
@@ -1263,8 +1263,8 @@ impl Shell {
         let toast_canvas =
             x.create_canvas(TOAST_WIDTH as usize, TOAST_HEIGHT as usize, theme.panel);
 
-        let net_fd = crate::netmgr::open_event_socket();
-        let net_status = crate::netmgr::query_status();
+        let net_fd = uxconf::net::open_event_socket();
+        let net_status = uxconf::net::query_status();
         let vol_persist = VolumePersistState::new(SoundSnapshot::from_config(&config));
         let comp = Compositor::new(&x, &theme);
         eprintln!(
@@ -1520,6 +1520,10 @@ impl Shell {
                 self.close_menu()?;
                 self.launch(&id);
             }
+            StartAction::LaunchAction(id, action) => {
+                self.close_menu()?;
+                self.launch_action(&id, &action);
+            }
             StartAction::Logout => {
                 self.close_menu()?;
                 // DDM owns the session. Exiting the shell tears down the
@@ -1541,7 +1545,7 @@ impl Shell {
     }
 
     fn execute_power_action(&mut self, action: PowerAction) -> Result<()> {
-        if let Err(err) = crate::apps::session_ui::send_power_request(action) {
+        if let Err(err) = crate::session::session_ui::send_power_request(action) {
             self.close_menu()?;
             let label = match action {
                 PowerAction::Reboot => "重启失败",
@@ -1996,8 +2000,7 @@ impl Shell {
             || prev.desktop_icons_visible != self.config.desktop_icons_visible
             || prev.desktop_icon_size != self.config.desktop_icon_size;
         {
-            let host = ShellConfigHost::new(&self.x, &mut self.config, &mut self.ux_client);
-            self.start_screen.on_config_changed(&host);
+            self.start_screen.invalidate_backdrop();
         }
 
         if desktop_redraw_needed {
@@ -2254,7 +2257,7 @@ impl Shell {
     }
 
     fn refresh_net_status(&mut self) -> bool {
-        let next = crate::netmgr::query_status();
+        let next = uxconf::net::query_status();
         self.last_net_refresh = Instant::now();
         let visual_changed = next.panel_label() != self.net_status.panel_label()
             || next.connected() != self.net_status.connected()
@@ -2279,10 +2282,8 @@ impl Shell {
             self.poll_uxconf()?;
 
             let mut net_dirty = false;
-            let mut net_event = false;
             if let Some(fd) = self.net_fd {
-                if crate::netmgr::drain_events(fd) {
-                    net_event = true;
+                if uxconf::net::drain_events(fd) {
                     net_dirty |= self.refresh_net_status();
                 }
             }
@@ -2343,9 +2344,8 @@ impl Shell {
                 }
                 if net_ready {
                     if let Some(fd) = self.net_fd {
-                        let _ = crate::netmgr::drain_events(fd);
+                        let _ = uxconf::net::drain_events(fd);
                     }
-                    net_event = true;
                     net_dirty |= self.refresh_net_status();
                 }
                 while let Some(event) = self.x.poll()? {
@@ -2567,11 +2567,6 @@ impl Shell {
                 }
             }
 
-            let start_net = if net_event {
-                self.start_screen.on_net_event()
-            } else {
-                false
-            };
             let ui_anim = ui::has_active_animations();
             if self.update_clock() || ui_anim || net_dirty {
                 self.draw_taskbar();
@@ -2583,8 +2578,8 @@ impl Shell {
             }
             if self.menu_open {
                 if self.config.panel_start_fullscreen {
-                    let start_tick = self.start_screen.tick(&self.config);
-                    if start_tick || start_net || ui_anim || net_dirty {
+                    let start_tick = self.start_screen.tick();
+                    if start_tick || ui_anim || net_dirty {
                         self.draw_menu();
                         self.present_menu()?;
                     }
@@ -2708,8 +2703,7 @@ impl Shell {
 
         self.reload_wallpaper(false);
         {
-            let host = ShellConfigHost::new(&self.x, &mut self.config, &mut self.ux_client);
-            self.start_screen.on_config_changed(&host);
+            self.start_screen.invalidate_backdrop();
         }
         self.draw_desktop();
         self.present_desktop()?;
@@ -3381,13 +3375,7 @@ impl Shell {
                     if self.config.panel_start_fullscreen {
                         if e.detail == 4 || e.detail == 5 {
                             let delta = if e.detail == 4 { -1 } else { 1 };
-                            if self.start_screen.on_wheel(
-                                i32::from(self.x.width),
-                                i32::from(self.x.height),
-                                x,
-                                y,
-                                delta,
-                            ) {
+                            if self.start_screen.on_wheel(y, delta) {
                                 self.draw_menu();
                                 self.present_menu()?;
                             }
@@ -3650,19 +3638,9 @@ impl Shell {
                     }
                 } else if e.event == self.menu && self.menu_open {
                     if self.config.panel_start_fullscreen {
-                        let (redraw, cursor, prev_cfg) = {
-                            let mut host = ShellConfigHost::new(
-                                &self.x,
-                                &mut self.config,
-                                &mut self.ux_client,
-                            );
-                            let (r, c) = self.start_screen.on_motion(&mut host, x, y);
-                            (r, c, host.take_changed())
-                        };
+                        let (redraw, cursor) = self.start_screen.on_motion(x, y);
                         let _ = self.x.set_cursor(self.menu, cursor);
-                        if let Some(prev) = prev_cfg {
-                            self.apply_live_config_diff(prev)?;
-                        } else if redraw {
+                        if redraw {
                             self.draw_menu();
                             self.present_menu()?;
                         }
@@ -4960,18 +4938,18 @@ impl Shell {
                         .gateway
                         .map(|g| g.to_string())
                         .unwrap_or_else(|| "无".to_string());
-                    let rx = crate::netmgr::NetStatus::format_bytes(st.rx_bytes);
-                    let tx = crate::netmgr::NetStatus::format_bytes(st.tx_bytes);
-                    let title = format!("有线网络 · {} (已连接)", st.ifname);
-                    let body = format!("{ip}/{prefix} · 网关 {gw} · ↓{rx} ↑{tx}");
+                    let rx = uxconf::net::NetStatus::format_bytes(st.rx_bytes);
+                    let tx = uxconf::net::NetStatus::format_bytes(st.tx_bytes);
+                    let title = format!("以太网 {} 已连接", st.ifname);
+                    let body = format!("{ip}/{prefix}，网关 {gw}，接收 {rx}，发送 {tx}");
                     self.show_toast(&title, &body);
                 } else {
                     let title = if st.has_device {
-                        format!("有线网络 · {}", st.ifname)
+                        format!("以太网 {}", st.ifname)
                     } else {
                         "有线网络".to_string()
                     };
-                    let body = format!("当前状态：{} · 点击配置网络", st.panel_label());
+                    let body = st.panel_label();
                     self.show_toast(&title, &body);
                 }
                 self.launch_arg("settings", "network");
@@ -5561,6 +5539,23 @@ impl Shell {
         self.launch_inner(id, Some(arg));
     }
 
+    /// Start an application through one of its desktop actions.
+    fn launch_action(&mut self, id: &str, action: &str) {
+        let exec = self
+            .apps
+            .iter()
+            .find(|app| app.id == id)
+            .and_then(|app| app.actions.iter().find(|a| a.id == action))
+            .and_then(|action| action.exec.split_first());
+        let Some((program, args)) = exec else {
+            self.launch(id);
+            return;
+        };
+        if let Err(error) = Command::new(program).args(args).spawn() {
+            self.show_toast("无法打开应用", &error.to_string());
+        }
+    }
+
     fn launch_inner(&mut self, id: &str, extra_arg: Option<&str>) {
         let now = Instant::now();
         if let Some((prev_id, ts)) = &self.last_launch {
@@ -5569,44 +5564,24 @@ impl Shell {
             }
         }
         self.last_launch = Some((id.to_string(), now));
-        let mut cmd = if let Some(app) = self.apps.iter().find(|a| a.id == id) {
-            match &app.launch {
-                AppLaunch::External { exec } => {
-                    let Some(program) = exec.first() else {
-                        return;
-                    };
-                    let mut c = Command::new(program);
-                    if exec.len() > 1 {
-                        c.args(&exec[1..]);
-                    }
-                    c
-                }
-                AppLaunch::Builtin(mode) => {
-                    let Ok(path) = std::env::current_exe() else {
-                        return;
-                    };
-                    let mut c = Command::new(path);
-                    c.arg(mode);
-                    c
-                }
-            }
-        } else if id == "browser" {
-            let Some(bin) = resolve_binary("space-browser") else {
-                return;
-            };
-            Command::new(bin)
-        } else {
-            let Ok(path) = std::env::current_exe() else {
-                return;
-            };
-            let mut c = Command::new(path);
-            c.arg(id);
-            c
+        let Some((program, args)) = self
+            .apps
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|app| app.exec.split_first())
+        else {
+            let body = format!("没有找到应用“{id}”，它可能已被卸载。");
+            self.show_toast("无法打开应用", &body);
+            return;
         };
+        let mut cmd = Command::new(program);
+        cmd.args(args);
         if let Some(arg) = extra_arg {
             cmd.arg(arg);
         }
-        let _ = cmd.spawn();
+        if let Err(error) = cmd.spawn() {
+            self.show_toast("无法打开应用", &error.to_string());
+        }
     }
 
     fn show_toast(&mut self, title: &str, body: &str) {
@@ -7231,19 +7206,15 @@ impl Shell {
             self.menu_list_viewport = Rect::default();
             self.menu_max_scroll = 0;
             self.menu_scroll_y = 0;
-            let host = ShellConfigHost::new(&self.x, &mut self.config, &mut self.ux_client);
             self.start_screen.draw(
                 &mut self.menu_canvas,
                 &mut self.text,
                 &self.theme,
-                &host,
+                &self.config,
                 &self.net_status,
                 &self.wallpaper_scaled,
-                self.windows.len(),
             );
-            let caret = self
-                .start_screen
-                .ime_spot(i32::from(self.x.width), i32::from(self.x.height));
+            let caret = self.start_screen.ime_spot();
             self.sync_menu_ime_spot(caret);
             return;
         }
@@ -7671,7 +7642,7 @@ impl Shell {
 
         self.text.draw(
             canvas,
-            "音频输出 · 主音量",
+            "音量",
             16.0,
             28.0,
             12.5,
@@ -9915,20 +9886,20 @@ mod tests {
     #[test]
     fn infer_window_icon_matches_all_apps() {
         assert_eq!(infer_window_icon("终端"), Icon::Terminal);
-        assert_eq!(infer_window_icon("文件管理器"), Icon::Files);
+        assert_eq!(infer_window_icon("文件"), Icon::Files);
         assert_eq!(infer_window_icon("文本编辑器"), Icon::Editor);
         assert_eq!(infer_window_icon("SpaceEditor 文档"), Icon::Document);
         assert_eq!(infer_window_icon("报告.docx — SpaceEditor"), Icon::Document);
         assert_eq!(infer_window_icon("系统监视器"), Icon::Monitor);
         assert_eq!(infer_window_icon("计算器"), Icon::Calculator);
         assert_eq!(infer_window_icon("扫雷"), Icon::Minesweeper);
-        assert_eq!(infer_window_icon("看图工具"), Icon::ImageViewer);
-        assert_eq!(infer_window_icon("音乐播放器"), Icon::Music);
-        assert_eq!(infer_window_icon("系统设置"), Icon::Settings);
+        assert_eq!(infer_window_icon("图片"), Icon::ImageViewer);
+        assert_eq!(infer_window_icon("音乐"), Icon::Music);
+        assert_eq!(infer_window_icon("设置"), Icon::Settings);
         assert_eq!(infer_window_icon("Space 浏览器"), Icon::Browser);
         assert_eq!(infer_window_icon("Space 商店"), Icon::Store);
         assert_eq!(infer_window_icon("管理员授权"), Icon::Shield);
-        assert_eq!(infer_window_icon("帮助手册"), Icon::Help);
+        assert_eq!(infer_window_icon("帮助"), Icon::Help);
         assert_eq!(infer_window_icon("系统通知"), Icon::Notify);
         assert_eq!(infer_window_icon("会话账户"), Icon::Login);
         assert_eq!(infer_window_icon("Unknown App"), Icon::SpaceLogo);
@@ -9936,7 +9907,7 @@ mod tests {
 
     #[test]
     fn icon_prop_name_roundtrips() {
-        for app in desktop_entries::builtin_apps() {
+        for app in desktop_entries::bundled_apps() {
             let prop = app.icon.prop_name();
             assert_eq!(Icon::from_prop_name(prop), Some(app.icon));
         }
@@ -9952,12 +9923,12 @@ mod tests {
 
     #[test]
     fn pinned_modes_resolve_cleanly() {
-        let builtins = desktop_entries::builtin_apps();
+        let bundled = desktop_entries::bundled_apps();
         assert!(PINNED_MODES.len() <= 4);
         for mode in PINNED_MODES {
             assert!(
-                builtins.iter().any(|app| app.id == mode),
-                "pinned mode {mode} must resolve cleanly in builtin_apps"
+                bundled.iter().any(|app| app.id == mode),
+                "pinned application {mode} does not exist"
             );
         }
     }

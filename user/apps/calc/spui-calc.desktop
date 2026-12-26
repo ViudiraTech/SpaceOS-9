@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+Name[zh_CN]=计算器
+Comment=Perform basic arithmetic
+Comment[zh_CN]=四则运算
+Keywords=calc;calculator;math;计算;数学;
+Exec=/usr/bin/spui-calc
+TryExec=/usr/bin/spui-calc
+Icon=accessories-calculator
+Categories=Utility;Calculator;
+X-SpaceOS-AppId=calc
+X-SpaceOS-Order=80

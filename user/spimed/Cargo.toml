@@ -20,7 +20,7 @@ path = "src/main.rs"
 [dependencies]
 spime = { path = "../spime" }
 spui_ui = { path = "../spui_ui" }
-uxconf = { package = "spui", path = "../desktop" }
+uxconf = { path = "../uxconf" }
 x11rb = { version = "0.13", default-features = false, features = ["shm", "render", "shape", "randr", "composite", "damage", "xfixes"] }
 libc = "0.2"
 

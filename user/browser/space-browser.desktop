@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Space Browser
+Name[zh_CN]=Space 浏览器
+Comment=Browse web pages
+Comment[zh_CN]=浏览网页
+Keywords=browser;web;html;internet;space;浏览器;网页;上网;
+Exec=/usr/bin/space-browser
+TryExec=/usr/bin/space-browser
+Icon=web-browser
+Categories=Network;WebBrowser;
+X-SpaceOS-AppId=browser
+X-SpaceOS-Order=45

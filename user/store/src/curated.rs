@@ -205,7 +205,7 @@ pub fn build_hero_slides(catalog: &CatalogJson) -> Vec<HeroSlide> {
     if !catalog.updates.is_empty() {
         let count = catalog.updates.len();
         slides.push(HeroSlide {
-            overline: "系统维护 · 待处理更新".into(),
+            overline: "有可用更新".into(),
             title: format!("{count} 个软件包有新版本可用"),
             subtitle: "一键完成全量事务升级，升级过程中可随时查看实时进度与日志。".into(),
             cta_label: "立即查看更新".into(),

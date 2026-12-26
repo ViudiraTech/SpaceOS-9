@@ -1,0 +1,19 @@
+#
+#       user/apps/notify/Cargo.toml
+#       Notification window
+#
+#       2026/12/25 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
+#
+
+[package]
+name = "spui-notify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Notification window"
+
+[dependencies]
+spui_ui.workspace = true
+uxconf.workspace = true
+libc.workspace = true

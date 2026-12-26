@@ -28,6 +28,7 @@ PREVIEW_SIZE = (960, 540)
 def check_bins() -> dict[str, pathlib.Path]:
     required = {
         "spui": MUSL_REL / "spui",
+        "spui-settings": MUSL_REL / "spui-settings",
         "uxconfd": MUSL_REL / "uxconfd",
         "uxconf-query": MUSL_REL / "uxconf-query",
         "space-editor": MUSL_REL / "space-editor",
@@ -733,15 +734,15 @@ def main() -> int:
         time.sleep(0.3)
 
         # Pass 1: Theme packs + SpaceEditor (raw real captures -> 3D angled layered composition)
-        p_winxp_1 = capture_raw(bins, display, env, tmp, "winxp", [str(bins["spui"]), "settings", "appearance"], "raw-winxp-1.png", 1.8)
+        p_winxp_1 = capture_raw(bins, display, env, tmp, "winxp", [str(bins["spui-settings"]), "appearance"], "raw-winxp-1.png", 1.8)
         p_winxp_2 = capture_raw(bins, display, env, tmp, "winxp", [str(bins["space-editor"]), "--demo"], "raw-winxp-2.png", 1.8)
         compose_pair("theme-winxp", p_winxp_1, p_winxp_2, None, "theme-winxp.jpg", "theme-winxp-2.jpg")
 
-        p_aqua_1 = capture_raw(bins, display, env, tmp, "aqua", [str(bins["spui"]), "settings", "appearance"], "raw-aqua-1.png", 1.8)
+        p_aqua_1 = capture_raw(bins, display, env, tmp, "aqua", [str(bins["spui-settings"]), "appearance"], "raw-aqua-1.png", 1.8)
         p_aqua_2 = capture_raw(bins, display, env, tmp, "aqua", [str(bins["space-editor"]), "--demo"], "raw-aqua-2.png", 1.8)
         compose_pair("theme-aqua", p_aqua_1, p_aqua_2, None, "theme-aqua.jpg", "theme-aqua-2.jpg")
 
-        p_amb_1 = capture_raw(bins, display, env, tmp, "ambiance", [str(bins["spui"]), "settings", "appearance"], "raw-amb-1.png", 1.8)
+        p_amb_1 = capture_raw(bins, display, env, tmp, "ambiance", [str(bins["spui-settings"]), "appearance"], "raw-amb-1.png", 1.8)
         p_amb_2 = capture_raw(bins, display, env, tmp, "ambiance", [str(bins["space-editor"]), "--demo"], "raw-amb-2.png", 1.8)
         compose_pair("theme-ambiance", p_amb_1, p_amb_2, None, "theme-ambiance.jpg", "theme-ambiance-2.jpg")
 

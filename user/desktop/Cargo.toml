@@ -1,6 +1,6 @@
 #
 #       user/desktop/Cargo.toml
-#       SPUI 4.0 desktop environment and uxconf configuration subsystem
+#       SPUI 4.0 desktop shell, compositor and DDM session screens
 #
 #       2026/11/01 By JiTianYu391
 #       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
@@ -10,44 +10,22 @@
 name = "spui"
 version = "4.0.0"
 edition = "2024"
-default-run = "spui"
-description = "SpaceOS-9 SPUI desktop environment and uxconfd daemon"
+description = "SpaceOS-9 SPUI desktop shell and display manager"
 license = "Apache-2.0"
-
-[lib]
-name = "uxconf"
-path = "src/uxconf/mod.rs"
 
 [[bin]]
 name = "spui"
 path = "src/main.rs"
 
-[[bin]]
-name = "uxconfd"
-path = "src/bin/uxconfd.rs"
-
-[[bin]]
-name = "uxconf-query"
-path = "src/bin/uxconf_query.rs"
-
-[[bin]]
-name = "NetworkManager"
-path = "src/bin/network_manager.rs"
-
-[[bin]]
-name = "nmcli"
-path = "src/bin/nmcli.rs"
-
 [dependencies]
 spime = { path = "../spime" }
+spui_ui = { path = "../spui_ui" }
+uxconf = { path = "../uxconf" }
 x11rb = { version = "0.13", default-features = false, features = ["shm", "render", "shape", "randr", "composite", "damage", "xfixes", "xinput"] }
-ttf-parser = "0.25"
-ab_glyph_rasterizer = "0.1"
-resvg = { version = "0.45", default-features = false }
-png = "0.17"
-zune-jpeg = "0.4"
 libc = "0.2"
-toml = "0.8"
+
+[dev-dependencies]
+png = "0.17"
 
 [profile.release]
 opt-level = 2

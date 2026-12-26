@@ -170,7 +170,7 @@ export SPK_REPO_KEY
 export SPK_REPO_PUBLIC
 export SPK_SECURITY
 
-.PHONY: bench desktop desktop-iso desktop-spui desktop-store desktop-askpass desktop-spime desktop-browser musl-sysroot desktop-rootfs desktop-run release-try all all-packages kernel modules iso rootfs-image busybox run debug test test-single test-modules test-host test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi linux-uapi check fmt menuconfig defconfig olddefconfig deps limine clean help packages repo image p5-isos
+.PHONY: bench desktop desktop-iso desktop-spui desktop-uxconf desktop-apps desktop-store desktop-askpass desktop-spime desktop-browser musl-sysroot desktop-rootfs desktop-run release-try all all-packages kernel modules iso rootfs-image busybox run debug test test-single test-modules test-host test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi linux-uapi check fmt menuconfig defconfig olddefconfig deps limine clean help packages repo image p5-isos
 all: release-try
 
 # Packaging needs the musl target, BusyBox/musl sources and a CA bundle.
@@ -307,8 +307,15 @@ DESKTOP_GPU ?= virtio-gpu-gl-pci,xres=1280,yres=800
 desktop-iso:
 	$(MAKE) iso CMDLINE="$(DESKTOP_CMDLINE)" WITH_ROOTFS=0
 
-desktop-spui:
+# The shell, the configuration services and the applications are separate programs.
+desktop-spui: desktop-uxconf desktop-apps
 	cd /tmp && RUSTUP_TOOLCHAIN=nightly-2026-05-24 cargo build --manifest-path "$(CURDIR)/user/desktop/Cargo.toml" --target x86_64-unknown-linux-musl --target-dir "$(CURDIR)/target" --release
+
+desktop-uxconf:
+	cd /tmp && RUSTUP_TOOLCHAIN=nightly-2026-05-24 cargo build --manifest-path "$(CURDIR)/user/uxconf/Cargo.toml" --target x86_64-unknown-linux-musl --target-dir "$(CURDIR)/target" --release
+
+desktop-apps:
+	cd /tmp && RUSTUP_TOOLCHAIN=nightly-2026-05-24 cargo build --manifest-path "$(CURDIR)/user/apps/Cargo.toml" --target x86_64-unknown-linux-musl --target-dir "$(CURDIR)/target" --release --workspace
 
 # The input method is its own package too; the image ships no spimed.
 desktop-spime:

@@ -326,7 +326,7 @@ fn run_spk_json_cmd(args: &[&str]) -> Result<String, String> {
     let out = cmd
         .args(args)
         .output()
-        .map_err(|e| format!("无法启动 spk（{spk}）：{e}"))?;
+        .map_err(|e| format!("无法启动 {spk}：{e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if out.status.success() {
@@ -357,7 +357,7 @@ pub fn extract_spk_error(stdout: &str, stderr: &str, code: Option<i32>) -> Strin
     if !trimmed_out.is_empty() {
         return trimmed_out.to_string();
     }
-    format!("spk 执行失败（退出码 {}）", code.unwrap_or(-1))
+    format!("spk 执行失败，退出码 {}", code.unwrap_or(-1))
 }
 
 fn load_full_snapshot(mode: CatalogSyncMode) -> Result<FullSnapshot, String> {
@@ -718,7 +718,7 @@ fn ensure_privilege_for_job(
         match Command::new(sudo)
             .args(["-A", "-v"])
             .env("SUDO_ASKPASS", askpass_path)
-            .env("SPUI_AUTH_TITLE", format!("Space 商店 · {}", job.title))
+            .env("SPUI_AUTH_TITLE", format!("Space 商店：{}", job.title))
             .env("SPUI_AUTH_CMD", &cmd_preview)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -986,15 +986,15 @@ fn run_single_tx(
                                 if kind == "write" {
                                     job.phase = "write".into();
                                     job.phase_msg = if rate_bps > 0 {
-                                        format!("正在写入文件 ({percent}%)")
+                                        format!("正在写入文件，{percent}%")
                                     } else {
-                                        format!("正在写入文件 ({done}/{})", total.unwrap_or(done))
+                                        format!("正在写入文件，{done}/{}", total.unwrap_or(done))
                                     };
                                 } else {
                                     job.phase = "download".into();
                                     job.phase_msg = if rate_bps > 0 {
                                         format!(
-                                            "正在下载 {} · {}/s",
+                                            "正在下载 {}，{}/s",
                                             job.current_label,
                                             format_bytes(rate_bps)
                                         )

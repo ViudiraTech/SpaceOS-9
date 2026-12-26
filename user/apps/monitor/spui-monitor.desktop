@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Process and resource monitor
+Name[zh_CN]=系统监视器
+Comment=View processes, CPU usage and memory usage
+Comment[zh_CN]=查看进程、处理器和内存占用
+Keywords=monitor;taskmgr;top;htop;task;manager;性能;进程;任务管理器;
+Exec=/usr/bin/spui-monitor
+TryExec=/usr/bin/spui-monitor
+Icon=utilities-system-monitor
+Categories=System;Monitor;
+X-SpaceOS-AppId=monitor
+X-SpaceOS-Order=50

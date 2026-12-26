@@ -174,8 +174,9 @@ spui ddm --check
 ## 10. 验收
 
 ```sh
-# 主机侧单元测试（密码策略、shadow 解析、Xauthority、协议、配置）
+# 主机侧单元测试：密码策略、shadow 解析、Xauthority、协议、配置
 cargo test --manifest-path user/desktop/Cargo.toml --target x86_64-unknown-linux-musl
+cargo test --manifest-path user/uxconf/Cargo.toml --target x86_64-unknown-linux-musl
 
 # 配置检查（需要目标 rootfs 环境或 --config 指向测试配置）
 spui ddm --check

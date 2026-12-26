@@ -1,0 +1,30 @@
+#
+#       user/apps/Cargo.toml
+#       SPUI applications, one crate and one program each
+#
+#       2026/12/25 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
+#
+
+[workspace]
+resolver = "2"
+members = ["*"]
+exclude = ["target"]
+
+[workspace.package]
+version = "4.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+spui_ui = { path = "../spui_ui" }
+uxconf = { path = "../uxconf" }
+libc = "0.2"
+x11rb = { version = "0.13", default-features = false }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

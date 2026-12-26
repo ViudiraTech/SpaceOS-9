@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Image viewer
+Name[zh_CN]=图片
+Comment=View images
+Comment[zh_CN]=查看图片
+Keywords=view;image;viewer;photo;picture;看图工具;图像;相册;
+Exec=/usr/bin/spui-view
+TryExec=/usr/bin/spui-view
+Icon=image-viewer
+Categories=Graphics;Viewer;
+X-SpaceOS-AppId=view
+X-SpaceOS-Order=70

@@ -1,0 +1,98 @@
+[Desktop Entry]
+Type=Application
+Name=System settings
+Name[zh_CN]=设置
+Comment=Configure the network, display and desktop
+Comment[zh_CN]=网络、显示、外观和系统选项
+Keywords=settings;network;ip;dhcp;ethernet;display;wallpaper;theme;系统设置;外观;网络;壁纸;分辨率;
+Exec=/usr/bin/spui-settings
+TryExec=/usr/bin/spui-settings
+Icon=preferences-system
+Categories=Settings;
+X-SpaceOS-AppId=settings
+X-SpaceOS-Order=40
+Actions=network;display;sound;appearance;fonts;desktop;windows;input;apps;datetime;logs;about;
+
+[Desktop Action network]
+Name=Network
+Name[zh_CN]=网络
+Icon=preferences-system-network
+Exec=/usr/bin/spui-settings network
+X-SpaceOS-Keywords=network;net;ip;dhcp;dns;ethernet;以太网;网关;有线;
+
+[Desktop Action display]
+Name=Display
+Name[zh_CN]=显示
+Icon=preferences-desktop-display
+Exec=/usr/bin/spui-settings display
+X-SpaceOS-Keywords=display;resolution;screen;gpu;分辨率;屏幕;缩放;显卡;
+
+[Desktop Action sound]
+Name=Sound
+Name[zh_CN]=声音
+Icon=audio-volume-high
+Exec=/usr/bin/spui-settings sound
+X-SpaceOS-Keywords=sound;audio;volume;音量;静音;音效;
+
+[Desktop Action appearance]
+Name=Appearance
+Name[zh_CN]=外观
+Icon=preferences-desktop-theme
+Exec=/usr/bin/spui-settings appearance
+X-SpaceOS-Keywords=appearance;theme;wallpaper;dark;accent;主题;壁纸;深色;浅色;强调色;背景;
+
+[Desktop Action fonts]
+Name=Fonts
+Name[zh_CN]=字体
+Icon=preferences-desktop-font
+Exec=/usr/bin/spui-settings fonts
+X-SpaceOS-Keywords=fonts;font;字号;字体大小;
+
+[Desktop Action desktop]
+Name=Desktop and Panel
+Name[zh_CN]=桌面和面板
+Icon=preferences-desktop
+Exec=/usr/bin/spui-settings desktop
+X-SpaceOS-Keywords=desktop;panel;taskbar;任务栏;开始菜单;桌面图标;
+
+[Desktop Action windows]
+Name=Windows
+Name[zh_CN]=窗口
+Icon=preferences-system-windows
+Exec=/usr/bin/spui-settings windows
+X-SpaceOS-Keywords=windows;wm;titlebar;标题栏;窗口管理;动画;
+
+[Desktop Action input]
+Name=Keyboard and Mouse
+Name[zh_CN]=键盘和鼠标
+Icon=preferences-desktop-keyboard
+Exec=/usr/bin/spui-settings input
+X-SpaceOS-Keywords=input;keyboard;mouse;输入;键盘;鼠标;指针;
+
+[Desktop Action apps]
+Name=Applications
+Name[zh_CN]=应用
+Icon=preferences-desktop-applications
+Exec=/usr/bin/spui-settings apps
+X-SpaceOS-Keywords=apps;terminal;files;editor;终端;文件;编辑器;
+
+[Desktop Action datetime]
+Name=Date and Time
+Name[zh_CN]=日期和时间
+Icon=preferences-system-time
+Exec=/usr/bin/spui-settings datetime
+X-SpaceOS-Keywords=datetime;time;clock;timezone;时钟;时区;日期;
+
+[Desktop Action logs]
+Name=Logs
+Name[zh_CN]=日志
+Icon=text-x-log
+Exec=/usr/bin/spui-settings logs
+X-SpaceOS-Keywords=logs;journal;系统日志;诊断;
+
+[Desktop Action about]
+Name=About
+Name[zh_CN]=关于
+Icon=help-about
+Exec=/usr/bin/spui-settings about
+X-SpaceOS-Keywords=about;version;system;版本;系统信息;硬件;电脑名称;

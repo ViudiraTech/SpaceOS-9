@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=File manager
+Name[zh_CN]=文件
+Comment=Manage files and folders
+Comment[zh_CN]=管理文件和文件夹
+Keywords=files;folder;directory;dolphin;目录;文件管理器;
+Exec=/usr/bin/spui-files
+TryExec=/usr/bin/spui-files
+Icon=system-file-manager
+Categories=System;FileTools;FileManager;
+X-SpaceOS-AppId=files
+X-SpaceOS-Order=10

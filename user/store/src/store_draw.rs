@@ -294,7 +294,7 @@ fn draw_topbar(
     let queue_label = if state.queue_open {
         "收起任务".to_string()
     } else if active_jobs > 0 {
-        format!("任务 · {active_jobs}")
+        format!("任务 {active_jobs}")
     } else {
         "任务".to_string()
     };
@@ -839,7 +839,7 @@ fn draw_updates(
             empty_card,
             Icon::Refresh,
             "没有待处理的软件更新",
-            "点击右上角刷新按钮或「检查更新」获取最新仓库索引。",
+            "点击右上角的刷新按钮检查更新。",
         );
         return;
     }
@@ -941,7 +941,7 @@ fn draw_updates(
                 ui_cards::draw_text_clipped(
                     text,
                     canvas,
-                    &format!("{}  ·  下载体积 {}", pres.subtitle, format_bytes(pkg.size)),
+                    &format!("{}，下载大小 {}", pres.subtitle, format_bytes(pkg.size)),
                     row.x + 70,
                     row.y + 47,
                     row.w - 230,
@@ -1062,7 +1062,7 @@ fn draw_installed(
         .sum();
     if inner_w - track.w >= 160 {
         let summary = format!(
-            "当前列表 {} 项 · 总占用 {}",
+            "{} 项，共占用 {}",
             packages.len(),
             format_bytes(total_installed_bytes)
         );
@@ -1091,7 +1091,7 @@ fn draw_installed(
             empty_card,
             Icon::Folder,
             "当前筛选下没有已安装软件包",
-            "可切换上方筛选标签，或前往「探索精选」「分类浏览」安装新软件。",
+            "换一个筛选条件，或者去安装新软件。",
         );
         return;
     }
@@ -1277,7 +1277,7 @@ fn draw_installed(
 
                         let size_bytes = pkg.installed_size.unwrap_or(pkg.size);
                         let subtitle = if size_bytes > 0 {
-                            format!("{}  ·  占用 {}", pres.subtitle, format_bytes(size_bytes))
+                            format!("{}，占用 {}", pres.subtitle, format_bytes(size_bytes))
                         } else {
                             pres.subtitle.clone()
                         };
@@ -2021,7 +2021,7 @@ fn draw_detail(
                     ui_cards::draw_text(
                         text,
                         canvas,
-                        "尚未读取文件列表（仅已安装的软件包提供）。",
+                        "安装后才能查看文件列表。",
                         body.x,
                         y + 16,
                         12.5,
@@ -2280,7 +2280,7 @@ fn draw_maintenance(
                 trust_rect,
                 &state_ref.trust_path,
                 if trust_focus { &state_ref.preedit } else { "" },
-                "公钥文件或目录路径（例如 /etc/spk/trusted.d/repo.pub）",
+                "公钥路径，例如 /etc/spk/trusted.d/repo.pub",
                 trust_focus,
                 None,
             );
@@ -2824,7 +2824,7 @@ fn draw_auth(
         theme,
         Rect::new(card.x + 68, card.y + 10, card.w - 88, 60),
         "需要管理员授权",
-        &format!("任务 #{} · {}", auth.job_id, auth.title),
+        &format!("任务 {}：{}", auth.job_id, auth.title),
     );
     ui_cards::draw_text_clipped(
         text,

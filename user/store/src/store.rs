@@ -1018,8 +1018,8 @@ fn perform_action(app: &mut App, state: &mut StoreState, backend: &StoreBackend,
             );
         }
         Action::OpenAppearance => {
-            spawn_sibling("spui", &["settings", "appearance"]);
-            state.toast("正在打开系统设置的外观页…");
+            spawn_sibling("spui-settings", &["appearance"]);
+            state.toast("正在打开外观设置");
             app.needs_redraw = true;
         }
         Action::ToggleQueue => {

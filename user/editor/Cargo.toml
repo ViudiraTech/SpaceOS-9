@@ -23,7 +23,7 @@ path = "src/main.rs"
 
 [dependencies]
 spui_ui = { path = "../spui_ui" }
-uxconf = { package = "spui", path = "../desktop" }
+uxconf = { path = "../uxconf" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 crc32fast = "1"
 roxmltree = "0.20"

@@ -33,10 +33,10 @@ use crate::draw::Rect;
 use crate::theme::Theme;
 use crate::vortex::VortexAssets;
 use crate::x11::X;
+use spui_ui::gpu::*;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -47,23 +47,12 @@ use x11rb::protocol::xinput::{self, ConnectionExt as XInputExt};
 
 // ---- Linux DRM / KMS / VIRTGPU ioctl numbers (x86_64 UAPI) ----
 
-const IOC_WRITE: u64 = 1;
-const IOC_READ: u64 = 2;
-const IOC_RW: u64 = IOC_READ | IOC_WRITE;
-
-const fn drm_ioc(dir: u64, nr: u64, size: u64) -> libc::Ioctl {
-    ((dir << 30) | (size << 16) | ((b'd' as u64) << 8) | nr) as u32 as libc::Ioctl
-}
-
-const DRM_IOCTL_VERSION: libc::Ioctl = drm_ioc(IOC_RW, 0x00, 64);
 const DRM_IOCTL_GEM_CLOSE: libc::Ioctl = drm_ioc(IOC_WRITE, 0x09, 8);
 const DRM_IOCTL_VIRTGPU_MAP: libc::Ioctl = drm_ioc(IOC_RW, 0x41, 16);
 const DRM_IOCTL_VIRTGPU_EXECBUFFER: libc::Ioctl = drm_ioc(IOC_RW, 0x42, 64);
-const DRM_IOCTL_VIRTGPU_GETPARAM: libc::Ioctl = drm_ioc(IOC_RW, 0x43, 16);
 const DRM_IOCTL_VIRTGPU_RESOURCE_CREATE: libc::Ioctl = drm_ioc(IOC_RW, 0x44, 56);
 const DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST: libc::Ioctl = drm_ioc(IOC_RW, 0x47, 44);
 const DRM_IOCTL_VIRTGPU_WAIT: libc::Ioctl = drm_ioc(IOC_RW, 0x48, 8);
-const DRM_IOCTL_VIRTGPU_GET_CAPS: libc::Ioctl = drm_ioc(IOC_RW, 0x49, 24);
 const DRM_IOCTL_VIRTGPU_CONTEXT_INIT: libc::Ioctl = drm_ioc(IOC_RW, 0x4b, 16);
 
 const DRM_IOCTL_MODE_GETRESOURCES: libc::Ioctl = drm_ioc(IOC_RW, 0xa0, 64);
@@ -79,13 +68,8 @@ const DRM_IOCTL_MODE_ADDFB2: libc::Ioctl = drm_ioc(IOC_RW, 0xb8, 104);
 const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
 const CURSOR_SIZE: u32 = 64;
 
-const VIRTGPU_PARAM_3D_FEATURES: u64 = 1;
-const VIRTGPU_PARAM_RESOURCE_BLOB: u64 = 3;
 const VIRTGPU_PARAM_CONTEXT_INIT: u64 = 6;
-const VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS: u64 = 7;
 
-const VIRTGPU_CAPSET_VIRGL: u32 = 1;
-const VIRTGPU_CAPSET_VIRGL2: u32 = 2;
 
 // ---- VirGL protocol constants (virgl_protocol.h / virgl_hw.h / p_defines.h) ----
 
@@ -507,22 +491,6 @@ END
 
 #[repr(C)]
 #[derive(Default)]
-struct DrmVersion {
-    major: i32,
-    minor: i32,
-    patchlevel: i32,
-    _pad: u32,
-    name_len: u64,
-    name: u64,
-    date_len: u64,
-    date: u64,
-    desc_len: u64,
-    desc: u64,
-}
-const _: () = assert!(std::mem::size_of::<DrmVersion>() == 64);
-
-#[repr(C)]
-#[derive(Default)]
 struct DrmGemClose {
     handle: u32,
     pad: u32,
@@ -684,25 +652,6 @@ const _: () = assert!(std::mem::size_of::<DrmModePageFlip>() == 24);
 
 #[repr(C)]
 #[derive(Default)]
-struct VirtgpuGetParam {
-    param: u64,
-    value: u64,
-}
-const _: () = assert!(std::mem::size_of::<VirtgpuGetParam>() == 16);
-
-#[repr(C)]
-#[derive(Default)]
-struct VirtgpuGetCaps {
-    cap_set_id: u32,
-    cap_set_ver: u32,
-    addr: u64,
-    size: u32,
-    pad: u32,
-}
-const _: () = assert!(std::mem::size_of::<VirtgpuGetCaps>() == 24);
-
-#[repr(C)]
-#[derive(Default)]
 struct VirtgpuContextSetParam {
     param: u64,
     value: u64,
@@ -789,285 +738,12 @@ struct VirtgpuWait {
 }
 const _: () = assert!(std::mem::size_of::<VirtgpuWait>() == 8);
 
-// ---- Public status descriptor (consumed by Settings -> Display and Shell) ----
+// ---- Public status descriptor (consumed by the shell) ----
 
 static IS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_active() -> bool {
     IS_ACTIVE.load(Ordering::Acquire)
-}
-
-#[derive(Clone, Debug)]
-pub struct Gpu3dInfo {
-    pub active: bool,
-    pub hw_capable: bool,
-    pub driver: String,
-    pub backend: String,
-    pub renderer: String,
-    pub gl_version: String,
-    pub max_tex_size: u32,
-    pub aero_mode: String,
-    pub features: String,
-}
-
-impl Default for Gpu3dInfo {
-    fn default() -> Self {
-        Self {
-            active: false,
-            hw_capable: false,
-            driver: "未检测到".to_string(),
-            backend: "软件光栅化 (CPU)".to_string(),
-            renderer: "CPU 2D 合成器".to_string(),
-            gl_version: "无".to_string(),
-            max_tex_size: 0,
-            aero_mode: "标准模式 (CPU)".to_string(),
-            features: "2D 盒式模糊 · CPU 透视投影".to_string(),
-        }
-    }
-}
-
-// ---- Low-level ioctl helpers ----
-
-fn ioctl_raw<T>(fd: i32, req: libc::Ioctl, arg: &mut T) -> std::io::Result<()> {
-    // SAFETY: `arg` matches the Linux DRM/KMS/VIRTGPU UAPI struct layout for `req`.
-    let rc = unsafe { libc::ioctl(fd, req, arg as *mut T) };
-    if rc < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn query_driver_name(fd: i32) -> Option<String> {
-    let mut name_buf = [0u8; 64];
-    let mut ver = DrmVersion {
-        name_len: name_buf.len() as u64,
-        name: name_buf.as_mut_ptr() as u64,
-        ..Default::default()
-    };
-    ioctl_raw(fd, DRM_IOCTL_VERSION, &mut ver).ok()?;
-    let len = (ver.name_len as usize).min(name_buf.len());
-    let s = std::str::from_utf8(&name_buf[..len])
-        .ok()?
-        .trim_end_matches('\0');
-    if s.is_empty() {
-        None
-    } else {
-        Some(s.to_string())
-    }
-}
-
-fn query_virtgpu_param(fd: i32, param: u64) -> Option<u64> {
-    let mut val = 0u64;
-    let mut req = VirtgpuGetParam {
-        param,
-        value: &mut val as *mut u64 as u64,
-    };
-    ioctl_raw(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &mut req).ok()?;
-    Some(val)
-}
-
-#[derive(Default)]
-struct VirglCapsSummary {
-    capset_id: u32,
-    max_version: u32,
-    glsl_level: u32,
-    max_tex_2d: u32,
-    renderer: String,
-}
-
-fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    if off + 4 > buf.len() {
-        return 0;
-    }
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-fn query_virgl_caps(fd: i32, capset_mask: u64) -> Option<VirglCapsSummary> {
-    let capset_id = if capset_mask & (1u64 << VIRTGPU_CAPSET_VIRGL2) != 0 {
-        VIRTGPU_CAPSET_VIRGL2
-    } else if capset_mask & (1u64 << VIRTGPU_CAPSET_VIRGL) != 0 {
-        VIRTGPU_CAPSET_VIRGL
-    } else {
-        return None;
-    };
-    let mut buf = vec![0u8; 1408];
-    let mut req = VirtgpuGetCaps {
-        cap_set_id: capset_id,
-        cap_set_ver: if capset_id == VIRTGPU_CAPSET_VIRGL2 {
-            2
-        } else {
-            1
-        },
-        addr: buf.as_mut_ptr() as u64,
-        size: buf.len() as u32,
-        pad: 0,
-    };
-    if ioctl_raw(fd, DRM_IOCTL_VIRTGPU_GET_CAPS, &mut req).is_err() {
-        req.cap_set_ver = 1;
-        req.size = 308;
-        ioctl_raw(fd, DRM_IOCTL_VIRTGPU_GET_CAPS, &mut req).ok()?;
-    }
-    let max_version = read_u32_le(&buf, 0);
-    let glsl_level = read_u32_le(&buf, 264);
-    let max_tex_2d = if capset_id == VIRTGPU_CAPSET_VIRGL2 {
-        read_u32_le(&buf, 484)
-    } else {
-        0
-    };
-    let renderer = if capset_id == VIRTGPU_CAPSET_VIRGL2 && buf.len() >= 696 + 64 {
-        let raw = &buf[696..696 + 64];
-        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-        String::from_utf8_lossy(&raw[..end]).trim().to_string()
-    } else {
-        String::new()
-    };
-    Some(VirglCapsSummary {
-        capset_id,
-        max_version,
-        glsl_level,
-        max_tex_2d,
-        renderer,
-    })
-}
-
-fn format_gl_version(_capset_ver: u32, glsl_level: u32) -> String {
-    let gl = match glsl_level {
-        460.. => "OpenGL 4.6",
-        450..=459 => "OpenGL 4.5",
-        440..=449 => "OpenGL 4.4",
-        430..=439 => "OpenGL 4.3",
-        420..=429 => "OpenGL 4.2",
-        410..=419 => "OpenGL 4.1",
-        400..=409 => "OpenGL 4.0",
-        330..=399 => "OpenGL 3.3",
-        150..=329 => "OpenGL 3.2",
-        140..=149 => "OpenGL 3.1",
-        130..=139 => "OpenGL 3.0",
-        1..=129 => "OpenGL 2.1",
-        0 => "OpenGL (VirGL)",
-    };
-    if glsl_level > 0 {
-        format!("{gl} · GLSL {glsl_level}")
-    } else {
-        gl.to_string()
-    }
-}
-
-fn status_file_path() -> String {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() && Path::new(&dir).is_dir() {
-            return format!("{dir}/spui-gpu3d.status");
-        }
-    }
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    format!("/tmp/spui-gpu3d-{uid}.status")
-}
-
-fn write_runtime_status(active: bool, avg_ms: Option<f32>) {
-    let body = if active {
-        if let Some(ms) = avg_ms {
-            format!("active=1\nmode=direct_scanout\nframe_ms={ms:.2}\n")
-        } else {
-            "active=1\nmode=direct_scanout\n".to_string()
-        }
-    } else {
-        "active=0\nmode=cpu\n".to_string()
-    };
-    let _ = std::fs::write(status_file_path(), body);
-}
-
-fn read_runtime_status() -> (bool, Option<String>) {
-    let Ok(text) = std::fs::read_to_string(status_file_path()) else {
-        return (false, None);
-    };
-    let active = text.lines().any(|l| l.trim() == "active=1");
-    let ms = text
-        .lines()
-        .find_map(|l| l.strip_prefix("frame_ms="))
-        .map(|s| s.trim().to_string());
-    (active, ms)
-}
-
-/// Probe current DRM / VirGL 3D hardware acceleration state (fast, non-invasive).
-pub fn probe_status() -> Gpu3dInfo {
-    let mut info = Gpu3dInfo::default();
-    let render_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/dri/renderD128")
-        .or_else(|_| {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/dri/card0")
-        });
-    let Ok(file) = render_file else {
-        if Path::new("/dev/dri/card0").exists() {
-            info.driver = "drm/simpledrm".to_string();
-            info.backend = "2D 帧缓冲 (无 3D 渲染节点)".to_string();
-        }
-        return info;
-    };
-    let fd = file.as_raw_fd();
-    let driver = query_driver_name(fd).unwrap_or_else(|| "drm".to_string());
-    info.driver = driver.clone();
-
-    if driver != "virtio_gpu" {
-        info.backend = format!("{driver} (2D / 软件渲染)");
-        return info;
-    }
-
-    let has_3d = query_virtgpu_param(fd, VIRTGPU_PARAM_3D_FEATURES).unwrap_or(0) != 0;
-    let capsets = query_virtgpu_param(fd, VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS).unwrap_or(0);
-    let has_virgl =
-        (capsets & ((1u64 << VIRTGPU_CAPSET_VIRGL) | (1u64 << VIRTGPU_CAPSET_VIRGL2))) != 0;
-
-    if !has_3d || !has_virgl {
-        info.backend = "VirtIO-GPU 2D (未开启 VirGL 3D)".to_string();
-        info.renderer = "CPU 2D 合成器".to_string();
-        info.aero_mode = "标准模式 (CPU 软件合成)".to_string();
-        return info;
-    }
-
-    let caps = query_virgl_caps(fd, capsets).unwrap_or_default();
-    info.hw_capable = true;
-    let (rt_active, rt_ms) = read_runtime_status();
-    info.active = IS_ACTIVE.load(Ordering::Acquire) || rt_active;
-    let cap_tag = if caps.capset_id == VIRTGPU_CAPSET_VIRGL2 {
-        "VirGL2"
-    } else {
-        "VirGL"
-    };
-    let blob_tag = if query_virtgpu_param(fd, VIRTGPU_PARAM_RESOURCE_BLOB).unwrap_or(0) != 0 {
-        " + Blob"
-    } else {
-        ""
-    };
-    info.backend = if info.active {
-        format!("VirtIO-GPU {cap_tag}{blob_tag} (DRM 直通扫描输出)")
-    } else {
-        format!("VirtIO-GPU {cap_tag}{blob_tag} (3D 硬件就绪)")
-    };
-    info.renderer = if !caps.renderer.is_empty() {
-        caps.renderer
-    } else {
-        format!("VirtIO-GPU {cap_tag} 宿主 GPU")
-    };
-    info.gl_version = format_gl_version(caps.max_version, caps.glsl_level);
-    info.max_tex_size = caps.max_tex_2d;
-    if info.active {
-        info.aero_mode = "满血版 Aero (3D 零回读直通合成)".to_string();
-        info.features = if let Some(ms) = rt_ms {
-            format!("Dual-Kawase 模糊 · 零回读直通 · ~{ms}ms/帧")
-        } else {
-            "Dual-Kawase 模糊 · 零回读翻页 · 硬件 Flip 3D".to_string()
-        };
-    } else {
-        info.aero_mode = "硬件就绪 · 当前回退 CPU 合成".to_string();
-    }
-    info
 }
 
 /// Quick read-only check whether VirGL 3D is present on this VM before requesting a DRM lease.
@@ -3718,16 +3394,13 @@ fn wait_bo_raw(fd: i32, handle: u32) -> std::io::Result<()> {
 
 /// CLI diagnostic entry point (`spui gpu-probe`).
 pub fn run_probe_cli() -> Result<(), Box<dyn std::error::Error>> {
-    let info = probe_status();
+    let info = probe();
     println!("driver={}", info.driver);
     println!("hw_capable={}", if info.hw_capable { 1 } else { 0 });
     println!("active={}", if info.active { 1 } else { 0 });
-    println!("backend={}", info.backend);
     println!("renderer={}", info.renderer);
     println!("gl_version={}", info.gl_version);
     println!("max_tex_size={}", info.max_tex_size);
-    println!("aero_mode={}", info.aero_mode);
-    println!("features={}", info.features);
 
     // Quick shader compile & Dual-Kawase smoke check on renderD128 (zero readback needed).
     if info.hw_capable {

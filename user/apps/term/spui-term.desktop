@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal emulator
+Name[zh_CN]=终端
+Comment=Run shell commands
+Comment[zh_CN]=运行命令
+Keywords=term;terminal;shell;sh;bash;console;命令行;
+Exec=/usr/bin/spui-term
+TryExec=/usr/bin/spui-term
+Icon=utilities-terminal
+Categories=System;TerminalEmulator;
+X-SpaceOS-AppId=term
+X-SpaceOS-Order=20

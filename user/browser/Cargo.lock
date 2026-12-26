@@ -655,9 +655,9 @@ dependencies = [
  "png",
  "resvg",
  "rustls",
- "spui",
  "spui_ui",
  "url",
+ "uxconf",
  "webpki-roots",
  "x11rb",
  "zune-jpeg",
@@ -671,21 +671,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spui"
-version = "4.0.0"
-dependencies = [
- "ab_glyph_rasterizer",
- "libc",
- "png",
- "resvg",
- "spime",
- "toml",
- "ttf-parser",
- "x11rb",
- "zune-jpeg",
-]
-
-[[package]]
 name = "spui_ui"
 version = "4.0.0"
 dependencies = [
@@ -694,9 +679,9 @@ dependencies = [
  "png",
  "resvg",
  "spime",
- "spui",
  "toml",
  "ttf-parser",
+ "uxconf",
  "x11rb",
  "zune-jpeg",
 ]
@@ -899,6 +884,14 @@ name = "utf8_iter"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
+
+[[package]]
+name = "uxconf"
+version = "4.0.0"
+dependencies = [
+ "libc",
+ "toml",
+]
 
 [[package]]
 name = "wasi"

@@ -1523,11 +1523,14 @@ EndSection
 
     spui = ROOT / "target" / "x86_64-unknown-linux-musl" / os.environ.get("SPUI_PROFILE", "release")
     if spui.is_dir():
+        # One program per crate in user/apps, named after its directory.
+        programs = {f"spui-{crate.parent.name}" for crate in (ROOT / "user/apps").glob("*/Cargo.toml")}
+        programs |= {"spui", "space-browser", "uxconfd", "uxconf-query", "NetworkManager", "nmcli"}
         for path in sorted(spui.iterdir()):
-            if path.is_file() and os.access(path, os.X_OK) and path.name in (
-                "spui", "space-browser", "uxconfd", "uxconf-query", "NetworkManager", "nmcli"
-            ):
+            if path.is_file() and os.access(path, os.X_OK) and path.name in programs:
                 install_binary(path, f"/usr/bin/{path.name}")
+        for entry in sorted([*(ROOT / "user/apps").glob("*/*.desktop"), *(ROOT / "user/browser").glob("*.desktop")]):
+            install_binary(entry, f"/usr/share/applications/{entry.name}", 0o644)
         if (STAGE / "usr/bin/spui").exists():
             # spimed and spui-askpass ship as their own packages; remove any
             # legacy symlinks baked into older images.

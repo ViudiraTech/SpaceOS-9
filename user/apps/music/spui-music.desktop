@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Music player
+Name[zh_CN]=音乐
+Comment=Play local music
+Comment[zh_CN]=播放本地音乐
+Keywords=music;mp3;audio;player;media;音乐播放器;音频;歌曲;
+Exec=/usr/bin/spui-music
+TryExec=/usr/bin/spui-music
+Icon=multimedia-player
+Categories=AudioVideo;Audio;
+X-SpaceOS-AppId=music
+X-SpaceOS-Order=60

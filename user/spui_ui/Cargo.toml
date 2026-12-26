@@ -15,7 +15,7 @@ license = "Apache-2.0"
 
 [dependencies]
 spime = { path = "../spime" }
-uxconf = { package = "spui", path = "../desktop" }
+uxconf = { path = "../uxconf" }
 x11rb = { version = "0.13", default-features = false, features = ["shm", "render", "shape", "randr", "composite", "damage", "xfixes"] }
 toml = "0.8"
 ttf-parser = "0.25"

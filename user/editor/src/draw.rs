@@ -1102,7 +1102,7 @@ fn draw_font_dropdown_menu(
 
     text.draw(
         canvas,
-        "字体角色 (uxconfd 通道)",
+        "字体用途",
         (menu.x + 12) as f32,
         (menu.y + 20) as f32,
         10.5,
@@ -1150,7 +1150,7 @@ fn draw_font_dropdown_menu(
 
     // Row 0: System default ("")
     let def_label = match state.default_scanned_family_for_role(state.doc.active_style.font) {
-        Some(name) => format!("系统默认 ({name})"),
+        Some(name) => format!("系统默认，{name}"),
         None => "系统默认".to_string(),
     };
     let def_row = Rect::new(menu.x + 6, iy, menu.w - 12, 26);
@@ -1282,9 +1282,9 @@ fn draw_modal(
             let dlg = Rect::new(content.x + (content.w - 560) / 2, content.y + (content.h - 420) / 2, 560, 420);
             ui::popup_surface(canvas, theme, dlg, 10);
             let title = match m.kind {
-                ModalKind::OpenFile => "打开文档 (.docx / .md / .html / .txt)",
+                ModalKind::OpenFile => "打开文档",
                 ModalKind::SaveAs => "保存 / 导出文档",
-                ModalKind::InsertImage => "插入本地图片 (.png / .jpg)",
+                ModalKind::InsertImage => "插入图片",
                 _ => "",
             };
             text.draw(canvas, title, (dlg.x + 20) as f32, (dlg.y + 30) as f32, 15.0, theme.text, Face::Bold);

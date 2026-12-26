@@ -8,23 +8,21 @@
  *
  */
 
+//! Everything an SPUI program needs to open a window and draw into it. The
+//! desktop shell and each application link this crate; none of them depend on
+//! one another.
+
 #![allow(dead_code)]
 
-#[path = "../../desktop/src/app.rs"]
 pub mod app;
-#[path = "../../desktop/src/draw.rs"]
 pub mod draw;
-#[path = "../../desktop/src/fonts.rs"]
 pub mod fonts;
-#[path = "../../desktop/src/icons.rs"]
+pub mod gpu;
 pub mod icons;
-#[path = "../../desktop/src/text.rs"]
+pub mod launch;
+pub mod sound;
 pub mod text;
-#[path = "../../desktop/src/theme.rs"]
 pub mod theme;
-#[path = "../../desktop/src/ui.rs"]
 pub mod ui;
-#[path = "../../desktop/src/vortex.rs"]
 pub mod vortex;
-#[path = "../../desktop/src/x11.rs"]
 pub mod x11;

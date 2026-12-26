@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Text editor
+Name[zh_CN]=文本编辑器
+Comment=Edit plain text files
+Comment[zh_CN]=编辑文本文件
+Keywords=edit;editor;text;notepad;kwrite;记事本;
+Exec=/usr/bin/spui-edit
+TryExec=/usr/bin/spui-edit
+Icon=accessories-text-editor
+Categories=Utility;TextEditor;
+X-SpaceOS-AppId=edit
+X-SpaceOS-Order=30

@@ -14,7 +14,7 @@
 //! OOBE wizard connect over `/run/ddm/greeter.sock`; `SO_PEERCRED` limits that
 //! socket to the dedicated `ddm` account.
 
-use crate::apps::power_splash::shutdown_log_path;
+use crate::session::power_splash::shutdown_log_path;
 use crate::ddm::accounts::{self, AccountSpec, SystemSettings};
 use crate::ddm::auth::{self, AuthError, UserRecord};
 use crate::ddm::config::{Config, DEFAULT_CONFIG};

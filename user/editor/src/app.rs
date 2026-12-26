@@ -122,7 +122,7 @@ impl ModalState {
         let mut out = Vec::new();
         if let Some(parent) = self.dir.parent() {
             out.push(FileEntryItem {
-                name: "..（上级目录）".into(),
+                name: "上级文件夹".into(),
                 path: parent.to_path_buf(),
                 is_dir: true,
             });
@@ -349,18 +349,18 @@ impl EditorState {
                 Err(e) => {
                     let mut d = Document::empty();
                     d.path = Some(path.clone());
-                    (d, format!("新建文档 ({e})"))
+                    (d, format!("新建文档，{e}"))
                 }
             }
         } else if options.demo {
             (
                 Document::demo_document(),
-                "已载入 SpaceOS-9 示例文档 (.docx / 图表 / 表格)".into(),
+                "已打开示例文档".into(),
             )
         } else {
             (
                 Document::empty(),
-                "就绪 · 新建 A4 文档（Ctrl+S 保存 .docx，Ctrl+B/I/U 格式）".into(),
+                "新建文档".into(),
             )
         };
 
@@ -1185,9 +1185,9 @@ fn apply_uxconf_font_for_role(
     state.focused = FocusedField::Canvas;
     let shown = state.active_font_display_name();
     state.status = if family.is_empty() {
-        format!("已恢复默认字体：{shown} (uxconfd font:{prop})")
+        format!("已恢复默认字体 {shown}")
     } else {
-        format!("已切换字体：{shown} (uxconfd font:{prop})")
+        format!("已改用 {shown}")
     };
 }
 
@@ -1351,7 +1351,7 @@ pub fn perform_action(app: &mut App, state: &mut EditorState, action: Action) {
             state.invalidate_layout();
             state.focused = FocusedField::Canvas;
             let shown = state.active_font_display_name();
-            state.status = format!("字体角色切换为 {} ({shown})", role.label());
+            state.status = format!("{}字体：{shown}", role.label());
         }
         Action::SelectSystemFont(family) => {
             let role = state.doc.active_style.font;
@@ -1435,7 +1435,7 @@ pub fn perform_action(app: &mut App, state: &mut EditorState, action: Action) {
             state.invalidate_layout();
             state.ensure_caret_visible(&mut app.text);
             state.focused = FocusedField::Canvas;
-            state.status = format!("已插入 {r}×{c} 表格（Tab 切换单元格）");
+            state.status = format!("已插入 {r}×{c} 表格，按 Tab 键切换单元格");
         }
         Action::TableAddRow => {
             if state.doc.table_add_row() {

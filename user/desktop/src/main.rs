@@ -1,37 +1,29 @@
 /*
  *
  *       user/desktop/src/main.rs
- *       SPUI 4.0 multi-call entry point
+ *       SPUI 4.0 desktop shell and display manager entry point
  *
  *       2026/10/30 By JiTianYu391
  *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 
-//! One binary hosts the shell and every SPUI application. The first argument
-//! selects the mode (`shell`, `term`, `files`, `edit`, `settings`, `login`,
-//! `notify`); the shell launches new modes as separate X clients.
+//! Hosts the shell (`shell`), the display manager (`ddm`) and the full-screen
+//! session screens the display manager starts (`greeter`, `oobe`,
+//! `power-splash`). Applications are programs of their own under `user/apps`;
+//! the shell finds them through their `.desktop` files.
 
-mod app;
-mod apps;
 mod compositor;
 mod ddm;
 mod desktop_entries;
-mod draw;
-mod fonts;
 mod gpu3d;
-mod icons;
-use uxconf::initsys;
-mod netmgr;
+mod session;
 mod shell;
-mod sound;
 mod start_screen;
-mod text;
-mod theme;
-mod ui;
-mod vortex;
-mod x11;
 mod xprobe;
+
+use spui_ui::{draw, icons, sound, text, theme, ui, vortex, x11};
+use uxconf::initsys;
 
 use std::process::ExitCode;
 
@@ -61,28 +53,13 @@ fn main() -> ExitCode {
     }
     let result = match mode {
         "shell" => shell::Shell::run(),
-        "term" => apps::term::run(arguments.get(2).map(String::as_str)),
-        "files" => apps::files::run(arguments.get(2).map(String::as_str)),
-        "edit" => apps::edit::run(arguments.get(2).map(String::as_str)),
-        "settings" => apps::settings::run(arguments.get(2).map(String::as_str)),
-        "calc" | "calculator" => apps::calc::run(),
-        "mines" | "minesweeper" => apps::mines::run(),
-        "monitor" | "taskmgr" => apps::monitor::run(),
-        "music" | "player" => apps::music::run(),
-        "view" | "image" => apps::view::run(arguments.get(2).map(String::as_str)),
-        "help" => apps::help::run(),
-        "login" => apps::login::run(),
-        "greeter" => apps::greeter::run(arguments.get(2..).unwrap_or(&[])),
-        "oobe" => apps::oobe::run(arguments.get(2..).unwrap_or(&[])),
-        "power-splash" => apps::power_splash::run(arguments.get(2..).unwrap_or(&[])),
+        "greeter" => session::greeter::run(arguments.get(2..).unwrap_or(&[])),
+        "oobe" => session::oobe::run(arguments.get(2..).unwrap_or(&[])),
+        "power-splash" => session::power_splash::run(arguments.get(2..).unwrap_or(&[])),
         "ddm" => ddm::run(arguments.get(2..).unwrap_or(&[])).map_err(|error| {
             Box::new(std::io::Error::new(std::io::ErrorKind::Other, error))
                 as Box<dyn std::error::Error>
         }),
-        "notify" => apps::notify::run(
-            arguments.get(2).map(String::as_str).unwrap_or("通知"),
-            arguments.get(3).map(String::as_str).unwrap_or(""),
-        ),
         "xprobe" => xprobe::run(arguments.get(2..).unwrap_or(&[])),
         "gpu-probe" => gpu3d::run_probe_cli(),
         "version" => {

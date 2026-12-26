@@ -14,27 +14,23 @@
 //! installation and disappear on removal.
 
 use crate::icons::Icon;
-use std::collections::{BTreeMap, BTreeSet};
+use spui_ui::launch::resolve_binary;
+use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub const SYSTEM_APPLICATIONS_DIR: &str = "/usr/share/applications";
 pub const APPS_RELOAD_STAMP: &str = "/run/spui-apps.stamp";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AppCategory {
-    System,
-    Productivity,
-    Media,
-    Games,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AppLaunch {
-    Builtin(&'static str),
-    External { exec: Vec<String> },
+/// A `[Desktop Action]`: something an application can be opened with.
+#[derive(Clone, Debug)]
+pub struct AppAction {
+    pub id: String,
+    pub name: String,
+    pub keywords: String,
+    pub icon: Option<Icon>,
+    pub exec: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -44,196 +40,12 @@ pub struct ResolvedApp {
     pub subtitle: String,
     pub keywords: String,
     pub icon: Icon,
-    pub category: AppCategory,
-    pub launch: AppLaunch,
+    /// Program path followed by its fixed arguments.
+    pub exec: Vec<String>,
+    pub actions: Vec<AppAction>,
     pub desktop_shortcut: bool,
-}
-
-struct BuiltinSpec {
-    id: &'static str,
-    name: &'static str,
-    subtitle: &'static str,
-    keywords: &'static str,
-    icon: Icon,
-    category: AppCategory,
-    external_bin: Option<&'static str>,
-}
-
-const BUILTIN_SPECS: [BuiltinSpec; 11] = [
-    BuiltinSpec {
-        id: "files",
-        name: "文件管理器",
-        subtitle: "浏览目录与系统文件",
-        keywords: "files folder directory dolphin 文件 目录",
-        icon: Icon::Files,
-        category: AppCategory::Productivity,
-        external_bin: None,
-    },
-    BuiltinSpec {
-        id: "term",
-        name: "终端",
-        subtitle: "交互式命令行会话",
-        keywords: "term terminal shell sh bash console 终端 命令行",
-        icon: Icon::Terminal,
-        category: AppCategory::System,
-        external_bin: None,
-    },
-    BuiltinSpec {
-        id: "monitor",
-        name: "系统监视器",
-        subtitle: "CPU、内存、进程性能监控与管理",
-        keywords: "monitor taskmgr top htop task manager 监视器 性能 进程 任务管理器",
-        icon: Icon::Monitor,
-        category: AppCategory::System,
-        external_bin: None,
-    },
-    BuiltinSpec {
-        id: "edit",
-        name: "文本编辑器",
-        subtitle: "查看与编辑文本文档",
-        keywords: "edit editor text notepad kwrite 文本 编辑器",
-        icon: Icon::Editor,
-        category: AppCategory::Productivity,
-        external_bin: None,
-    },
-    BuiltinSpec {
-        id: "calc",
-        name: "计算器",
-        subtitle: "标准四则运算与即时数值计算",
-        keywords: "calc calculator math 计算器 计算 数学",
-        icon: Icon::Calculator,
-        category: AppCategory::Productivity,
-        external_bin: None,
-    },
-    BuiltinSpec {
-        id: "mines",
-        name: "扫雷",
-        subtitle: "经典扫雷 · AI 约束推演与概率预测",
-        keywords: "mines minesweeper game ai 扫雷 排雷 游戏 益智",
-        icon: Icon::Minesweeper,
-        category: AppCategory::Games,
-        external_bin: None,
-    },
-    BuiltinSpec {
-        id: "view",
-        name: "看图工具",
-        subtitle: "图像浏览、缩放与壁纸设定",
-        keywords: "view image viewer photo picture 看图 图片 图像 相册",
-        icon: Icon::ImageViewer,
-        category: AppCategory::Media,
-        external_bin: None,
-    },
-    BuiltinSpec {
-        id: "music",
-        name: "音乐播放器",
-        subtitle: "播放示例 MP3 曲目",
-        keywords: "music mp3 audio player media 音乐 播放器 音频 歌曲",
-        icon: Icon::Music,
-        category: AppCategory::Media,
-        external_bin: None,
-    },
-    BuiltinSpec {
-        id: "settings",
-        name: "系统设置",
-        subtitle: "外观、网络、桌面、输入设备与系统偏好",
-        keywords:
-            "settings network ip dhcp ethernet display wallpaper theme 外观 网络 壁纸 分辨率 设置",
-        icon: Icon::Settings,
-        category: AppCategory::System,
-        external_bin: None,
-    },
-    BuiltinSpec {
-        id: "help",
-        name: "帮助手册",
-        subtitle: "SpaceOS-9 桌面使用与快捷键指南",
-        keywords: "help manual guide doc 帮助 手册 快捷键 文档 指南",
-        icon: Icon::Help,
-        category: AppCategory::System,
-        external_bin: None,
-    },
-    BuiltinSpec {
-        id: "browser",
-        name: "Space 浏览器",
-        subtitle: "网页浏览与 QuickJS 交互引擎",
-        keywords: "browser web html internet js space 浏览器 网页 上网",
-        icon: Icon::Browser,
-        category: AppCategory::Productivity,
-        external_bin: Some("space-browser"),
-    },
-];
-
-pub fn resolve_binary(program: &str) -> Option<PathBuf> {
-    let trimmed = program.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let candidate = Path::new(trimmed);
-    if candidate.is_absolute() || trimmed.contains('/') {
-        if is_executable_file(candidate) {
-            return Some(candidate.to_path_buf());
-        }
-        if candidate.is_absolute() {
-            if let Ok(root) = std::env::var("SPUI_SYSROOT") {
-                let rt = root.trim();
-                if !rt.is_empty() {
-                    let mapped =
-                        Path::new(rt.trim_end_matches('/')).join(trimmed.trim_start_matches('/'));
-                    if is_executable_file(&mapped) {
-                        return Some(mapped);
-                    }
-                }
-            }
-        }
-        return None;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(trimmed);
-            if is_executable_file(&sibling) {
-                return Some(sibling);
-            }
-        }
-    }
-    for dir in ["/usr/bin", "/bin", "/usr/local/bin"] {
-        let p = Path::new(dir).join(trimmed);
-        if is_executable_file(&p) {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-pub fn builtin_apps() -> Vec<ResolvedApp> {
-    let mut apps = Vec::new();
-    for spec in &BUILTIN_SPECS {
-        let launch = if let Some(bin) = spec.external_bin {
-            let Some(path) = resolve_binary(bin) else {
-                continue;
-            };
-            AppLaunch::External {
-                exec: vec![path.to_string_lossy().into_owned()],
-            }
-        } else {
-            AppLaunch::Builtin(spec.id)
-        };
-        apps.push(ResolvedApp {
-            id: spec.id.to_string(),
-            name: spec.name.to_string(),
-            subtitle: spec.subtitle.to_string(),
-            keywords: spec.keywords.to_string(),
-            icon: spec.icon,
-            category: spec.category,
-            launch,
-            desktop_shortcut: false,
-        });
-    }
-    apps
+    /// Position in application lists; entries without one sort last.
+    pub order: u32,
 }
 
 fn parse_exec_tokens(raw: &str) -> Vec<String> {
@@ -318,24 +130,18 @@ fn icon_from_desktop_key(raw: &str) -> Icon {
         "audio-x-generic" | "multimedia-player" | "music" => Icon::Music,
         "help-browser" | "help" => Icon::Help,
         "preferences-desktop-theme" | "preferences-desktop-theme-global" => Icon::Appearance,
+        "minesweeper" => Icon::Minesweeper,
+        "preferences-system-network" => Icon::Network,
+        "preferences-desktop-display" => Icon::Display,
+        "audio-volume-high" => Icon::Sound,
+        "preferences-desktop-font" | "text-x-log" => Icon::FileText,
+        "preferences-desktop" => Icon::Panel,
+        "preferences-system-windows" => Icon::WindowManager,
+        "preferences-desktop-keyboard" => Icon::InputDevices,
+        "preferences-system-time" => Icon::DateTime,
+        "help-about" => Icon::About,
         _ => Icon::Applications,
     }
-}
-
-fn category_from_desktop_keys(raw: &str) -> AppCategory {
-    for part in raw.split(';') {
-        match part.trim() {
-            "Game" => return AppCategory::Games,
-            "AudioVideo" | "Audio" | "Video" | "Graphics" | "Photography" => {
-                return AppCategory::Media
-            }
-            "Office" | "Development" | "Network" | "Utility" | "TextEditor" => {
-                return AppCategory::Productivity
-            }
-            _ => {}
-        }
-    }
-    AppCategory::System
 }
 
 fn parse_bool(raw: &str) -> bool {
@@ -353,34 +159,23 @@ pub fn parse_desktop_entry(
     content: &str,
     check_exec_exists: bool,
 ) -> Option<ResolvedApp> {
-    let mut in_main = false;
-    let mut seen_main = false;
-    let mut fields: BTreeMap<String, String> = BTreeMap::new();
-
+    let mut sections: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
+    let mut section = "";
     for raw_line in content.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let section = &line[1..line.len() - 1];
-            if section == "Desktop Entry" {
-                in_main = true;
-                seen_main = true;
-            } else if seen_main {
-                break;
-            } else {
-                in_main = false;
-            }
-            continue;
-        }
-        if !in_main {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            fields.insert(k.trim().to_string(), v.trim().to_string());
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name;
+        } else if let Some((k, v)) = line.split_once('=') {
+            sections
+                .entry(section)
+                .or_default()
+                .insert(k.trim().to_string(), v.trim().to_string());
         }
     }
+    let fields = sections.remove("Desktop Entry")?;
 
     if fields.get("Type").map(String::as_str) != Some("Application") {
         return None;
@@ -440,13 +235,48 @@ pub fn parse_desktop_entry(
         .get("Icon")
         .map(|s| icon_from_desktop_key(s))
         .unwrap_or(Icon::Applications);
-    let category = fields
-        .get("Categories")
-        .map(|s| category_from_desktop_keys(s))
-        .unwrap_or(AppCategory::System);
     let desktop_shortcut = fields
         .get("X-SpaceOS-DesktopShortcut")
         .is_some_and(|v| parse_bool(v));
+
+    // The settings and tile layout refer to applications by this short name,
+    // which need not match the file name.
+    let id = fields
+        .get("X-SpaceOS-AppId")
+        .filter(|s| !s.is_empty())
+        .map_or(id, String::as_str);
+    let order = fields
+        .get("X-SpaceOS-Order")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(u32::MAX);
+
+    let actions = fields
+        .get("Actions")
+        .into_iter()
+        .flat_map(|list| list.split(';'))
+        .filter(|action| !action.is_empty())
+        .filter_map(|action| {
+            let fields = sections.get(format!("Desktop Action {action}").as_str())?;
+            let mut exec = parse_exec_tokens(fields.get("Exec")?);
+            let program = exec.first_mut()?;
+            if check_exec_exists {
+                *program = resolve_binary(program)?.to_string_lossy().into_owned();
+            }
+            Some(AppAction {
+                id: action.to_string(),
+                name: fields
+                    .get("Name[zh_CN]")
+                    .or_else(|| fields.get("Name"))?
+                    .clone(),
+                keywords: fields
+                    .get("X-SpaceOS-Keywords")
+                    .map(|k| k.replace(';', " "))
+                    .unwrap_or_default(),
+                icon: fields.get("Icon").map(|icon| icon_from_desktop_key(icon)),
+                exec,
+            })
+        })
+        .collect();
 
     Some(ResolvedApp {
         id: id.to_string(),
@@ -454,9 +284,10 @@ pub fn parse_desktop_entry(
         subtitle,
         keywords,
         icon,
-        category,
-        launch: AppLaunch::External { exec },
+        exec,
+        actions,
         desktop_shortcut,
+        order,
     })
 }
 
@@ -486,8 +317,6 @@ pub fn discover_applications() -> Vec<ResolvedApp> {
 }
 
 pub fn discover_applications_in(dirs: &[PathBuf], check_exec_exists: bool) -> Vec<ResolvedApp> {
-    let mut apps = builtin_apps();
-    let existing_ids: BTreeSet<String> = apps.iter().map(|a| a.id.clone()).collect();
     let mut from_disk: BTreeMap<String, ResolvedApp> = BTreeMap::new();
 
     for dir in dirs {
@@ -505,20 +334,28 @@ pub fn discover_applications_in(dirs: &[PathBuf], check_exec_exists: bool) -> Ve
                 continue;
             };
             let id = stem.to_string();
-            if existing_ids.contains(&id) {
-                continue;
-            }
             let Ok(text) = fs::read_to_string(&path) else {
                 continue;
             };
             if let Some(app) = parse_desktop_entry(&id, &text, check_exec_exists) {
-                from_disk.insert(id, app);
+                from_disk.insert(app.id.clone(), app);
             }
         }
     }
 
-    apps.extend(from_disk.into_values());
+    let mut apps: Vec<ResolvedApp> = from_disk.into_values().collect();
+    apps.sort_by_key(|app| app.order);
     apps
+}
+
+/// The applications in this source tree, as an installed system lists them.
+#[cfg(test)]
+pub fn bundled_apps() -> Vec<ResolvedApp> {
+    let user = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut dirs = vec![user.join("browser")];
+    let entries = fs::read_dir(user.join("apps")).expect("user/apps");
+    dirs.extend(entries.flatten().map(|entry| entry.path()));
+    discover_applications_in(&dirs, false)
 }
 
 fn hash_bytes(state: &mut u64, bytes: &[u8]) {
@@ -543,14 +380,6 @@ pub fn applications_fingerprint_in(dirs: &[PathBuf], stamp_path: Option<&Path>) 
             hash_bytes(&mut hash, &raw);
         }
     }
-    hash_bytes(
-        &mut hash,
-        if resolve_binary("space-browser").is_some() {
-            b"browser:1"
-        } else {
-            b"browser:0"
-        },
-    );
     for dir in dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
@@ -605,10 +434,8 @@ X-SpaceOS-DesktopShortcut=true
         assert_eq!(app.icon, Icon::Store);
         assert!(app.desktop_shortcut);
         assert_eq!(
-            app.launch,
-            AppLaunch::External {
-                exec: vec!["/bin/sh".into()]
-            }
+            app.exec,
+            ["/bin/sh"]
         );
     }
 
@@ -688,11 +515,15 @@ X-SpaceOS-DesktopShortcut=true
     }
 
     #[test]
-    fn builtin_apps_do_not_prepopulate_store_shortcuts() {
-        let apps = builtin_apps();
-        assert!(!apps
-            .iter()
-            .any(|a| a.id == "store" || a.id == "store-check"));
+    fn bundled_apps_keep_their_short_ids_and_order() {
+        let ids: Vec<String> = bundled_apps().into_iter().map(|a| a.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "files", "term", "edit", "settings", "browser", "monitor", "music", "view",
+                "calc", "mines", "help"
+            ]
+        );
     }
 }
 
