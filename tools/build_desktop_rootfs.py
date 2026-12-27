@@ -1375,7 +1375,7 @@ def configure(arch_packages: dict[str, dict] | None = None) -> None:
         "/usr/lib/os-release",
         'NAME="SpaceOS"\n'
         'PRETTY_NAME="SpaceOS"\n'
-        'ID=spaceos\n'
+        'ID=spaceos9\n'
         'ID_LIKE=arch\n'
         'VERSION="9"\n'
         'VERSION_ID="9"\n'
