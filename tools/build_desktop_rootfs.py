@@ -1031,17 +1031,20 @@ def ensure_ddm_account() -> None:
     shadow_lines = shadow_path.read_text(encoding="utf-8").splitlines() if shadow_path.exists() else []
     gshadow_lines = gshadow_path.read_text(encoding="utf-8").splitlines() if gshadow_path.exists() else []
 
-    # Allow passwordless root on serial console for bring-up; ddm.conf keeps AllowRoot = false.
+    # Root is locked: administrators use doas. ROOTFS_OPEN_ROOT=1 leaves the
+    # password empty, for debugging over the serial port. Never publish that.
+    password = "" if os.environ.get("ROOTFS_OPEN_ROOT") == "1" else "!"
+    root_entry = f"root:{password}:0:0:99999:7:::"
     new_shadow = []
     saw_root = False
     for line in shadow_lines:
         if line.startswith("root:"):
-            new_shadow.append("root:::0:99999:7:::")
+            new_shadow.append(root_entry)
             saw_root = True
         else:
             new_shadow.append(line)
     if not saw_root:
-        new_shadow.insert(0, "root:::0:99999:7:::")
+        new_shadow.insert(0, root_entry)
     shadow_lines = new_shadow
 
     has_ddm_user = any(l.startswith("ddm:") for l in passwd_lines)
@@ -1355,8 +1358,8 @@ def configure(arch_packages: dict[str, dict] | None = None) -> None:
         write(f"/etc/uxconf/channels/{channel_name}.conf", channel_body)
 
     write("/etc/hostname", "spaceos\n")
-    machine_id = hashlib.sha256(b"spaceos-arch-systemd-machine-id").hexdigest()[:32]
-    write("/etc/machine-id", f"{machine_id}\n", 0o444)
+    # Empty: systemd makes an ID for this machine when it first starts.
+    write("/etc/machine-id", "", 0o444)
     write("/usr/bin/bootlog", "#!/bin/sh\nif [ -t 1 ]; then exec /usr/bin/less -FX /proc/bootlog; fi\nexec /usr/bin/cat /proc/bootlog\n", 0o755)
     ensure_ddm_account()
     # Extraction bypasses Arch's 20-systemd-sysusers.hook. Populate the
