@@ -2,7 +2,7 @@
 
 日期：2026-11-01。状态：随 SPUI 4.0 / SpaceOS 9 桌面镜像交付。
 
-本文说明 SpaceOS 9 的图形登录栈。目标不是做一个“能输入密码的窗口”，而是把显示管理器的特权边界、首次启动事务、账户数据库写入、X11 授权和会话生命周期都固定下来，避免继续使用 root 自动登录。
+首次启动会引导你选择语言、确认键盘和时区并创建账户。试用与登录步骤见[上手指南](GETTING_STARTED.zh-CN.md)。本文介绍图形登录、账户创建和会话管理的实现。
 
 ## 1. 交付范围
 
@@ -11,11 +11,11 @@
 | `spui ddm` | root | 启动 Xorg、生成 Xauthority、校验 shadow、创建账户、启动/回收会话、处理电源操作 |
 | `spui greeter` | `ddm`（系统账户，uid 990） | 全屏登录界面、用户/会话选择、密码输入、错误提示、电源确认 |
 | `spui oobe` | `ddm` | 首次启动向导：语言/键盘/时区、管理员账户、主机名、自动登录 |
-| `ddm.service` | root（systemg） | 启动 DDM，失败时由 systemg 重新拉起 |
-| `console.service` | root（getty） | 串口 `getty` + `login`，不再直接启动 root shell |
+| `ddm.service` | root | 启动 DDM，失败时由服务管理器重新启动 |
+| 串口登录服务 | root（getty） | 通过 `getty` 和 `login` 提供账户登录 |
 | `/usr/share/xsessions/spui.desktop` | root-owned | 告诉 DDM 用户的桌面会话命令 |
 
-`root` 的 shadow 条目在镜像中就是 `!`（锁定）。OOBE 创建的第一个人类账户加入 `wheel` 组，通过 setuid 的 `doas` 执行管理员命令；图形界面不允许 uid 0 登录，即使 `AllowRoot` 被误设为 true，DDM 也只在显式配置后才会考虑，而默认配置和发布镜像都是关闭的。
+发布镜像默认锁定 root 密码，并关闭图形 root 登录。首次设置创建的账户加入 `wheel` 组，可以通过 `doas` 授权管理员操作。
 
 ## 2. 参考的成熟实现
 
@@ -62,7 +62,7 @@
 
 ## 4. 登录流程
 
-1. systemg 启动 `uxconfd` 和 `ddm`。
+1. 发布镜像由 systemd 启动 `uxconfd.service` 和 `ddm.service`。源码构建也可选择 systemg。
 2. `ddm` 检查 `/var/lib/spaceos/oobe-complete` 与 `/etc/passwd`：
    - 没有 marker 且没有 uid ≥ 1000 的人类账户 → OOBE 模式；
    - 否则 → greeter 模式。
@@ -120,7 +120,7 @@ DDM 对 `OobeCommit` 做最终校验，然后按以下顺序落盘：
 
 ## 7. 恢复出厂设置
 
-桌面「系统设置 → 关于 → 系统维护 → 恢复出厂设置」提供管理员可通过的恢复入口。第一次点击进入 15 秒确认窗口，第二次点击才向 `uxconfd` 发送 `FACTORY_RESET` 请求。
+桌面「设置 → 关于 → 恢复出厂设置」提供恢复入口。请先备份个人文件，重启后恢复操作会删除本地账户及其主目录。第一次点击进入 15 秒确认窗口，第二次点击才向 `uxconfd` 发送 `FACTORY_RESET` 请求。
 
 `uxconfd` 以 root 运行，用 `SO_PEERCRED` 检查请求者 uid，并确认该账户属于 `wheel` 组；通过后写入 root-owned 的 `/var/lib/spaceos/factory-reset`。DDM 在下一次启动时执行恢复：
 
@@ -181,10 +181,7 @@ cargo test --manifest-path user/uxconf/Cargo.toml --target x86_64-unknown-linux-
 # 配置检查（需要目标 rootfs 环境或 --config 指向测试配置）
 spui ddm --check
 
-# 构建 release 桌面镜像
-make desktop PROFILE=release
-cp build/x86_64/release/SpaceKernel-x86_64.iso build/spacekernel-release-try.iso
-# 或一次完成 ISO 与根文件系统
+# 构建发布版的启动 ISO 与系统盘
 make release-try
 ```
 

@@ -1,10 +1,7 @@
-# theme-ambiance
+# Ambiance
 
-Declarative Ambiance theme pack for SpaceOS SPUI (`schema = 2`).
+Ambiance gives the SpaceOS-9 desktop charcoal title bars, ivory window backgrounds, orange accents and a warm wave wallpaper. It includes the lighter Radiance, green MATE and darker Ambiance Darkness variants.
 
-Features:
-- Warm charcoal titlebars and top panel (`panel_position = "top"`, `panel_size = 28`)
-- Left-side 19×19 circular amber/stone caption buttons (`button_layout = "left"`)
-- Ivory window surfaces and crisp amber-orange focus/primary accents
-- Radiance light chrome (`[accents.radiance]`), MATE green (`[accents.mate]`), and Ambiance Darkness (`[dark]`) variants
-- Warm wave 1080p wallpaper (`/usr/share/spui/wallpapers/ambiance-wave.jpg`)
+Open **Space Store** and search for `theme-ambiance`, or run `doas spk install theme-ambiance` in the SpaceOS-9 terminal. After installation, select **Ambiance** in **Settings → Appearance** (**设置 → 外观**).
+
+See [installing and updating software](../../docs/SOFTWARE.md) for help with Space Store, or [theme.toml](theme.toml) for the theme definition.

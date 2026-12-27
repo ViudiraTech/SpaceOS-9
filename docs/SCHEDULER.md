@@ -1,6 +1,6 @@
 # SMP 与调度器
 
-2026/9/30 By JiTianYu391
+调度器负责决定每个 CPU 核心接下来运行哪个任务。SpaceKernel 采用 EEVDF，在任务之间分配 CPU 时间，并在多个核心之间分配工作。
 
 ## CPU 上线
 
@@ -55,14 +55,14 @@ sched::spawn_with_affinity(work, -5, affinity)?;
 let snapshot = sched::current().unwrap().stats();
 ```
 
-当前仅提供内核线程、固定的创建时亲和性和启动时 CPU 上线。用户进程、fork/COW、信号、VFS、CPU 热插拔及跨核 TLB shootdown 尚未实现。普通任务使用 64 KiB 分配器栈和底部 canary 检查，不声称提供未映射的 guard page。
+调度器运行内核线程和用户任务，并支持更新任务的 CPU 亲和性。CPU 在启动阶段上线。有关用户进程复制和信号的资料，见[进程与信号设计](PROCESS_SIGNAL_ABI.md)。
 
 ## 统一验证
 
 ```sh
 make test-sched-model  # 同一份算法代码的宿主机测试
 make check            # 格式与三个目标的 all-features 检查
-make test-all         # 三架构 debug/release × 1/4 核，再加 GICv3、Sv48：16 个启动用例
+python3 tools/test_schedulers.py  # 三架构启动矩阵及 GICv3、Sv48 变体
 ```
 
 `make test` 要求 CPU/FPU、内存/硬件、scheduler 和 `BOOT_OK` 标记，并要求在线 CPU 数等于 QEMU 配置。每个 ELF 都做普通内核代码 FP/SIMD 指令审计。统一测试日志和 JSON 汇总在 `build/sched-tests/`。

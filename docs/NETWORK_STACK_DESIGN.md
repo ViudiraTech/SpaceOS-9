@@ -1,10 +1,10 @@
-# 网络栈设计与分阶段验收契约
+# 网络连接与网络栈设计
 
-2026/11/6 By JiTianYu391
+桌面版在 QEMU 中可通过模拟的 e1000e 网卡联网。网络服务会自动尝试获取地址，连接状态可在任务栏和「设置 → 网络」查看。虚拟机的网卡参数见[上手指南](GETTING_STARTED.zh-CN.md)。
 
-目标：按 Linux 的分层与语义自研 IPv4/IPv6 网络栈，提供 BSD socket 与完整 netlink，统一的网络设备注册接口，并让 e1000/e1000e 以可加载 `.ko` 模块形态运行。三架构共享协议栈；架构相关部分（MSI/IRQ、DMA 一致性）只出现在后端。
+SpaceKernel 的网络栈由三种内核目标架构共享，提供 IPv4、IPv6、套接字和 Linux 风格的网络管理接口。下面记录其设计和验证方式。
 
-## 选型（已确认）
+## 初期设计
 
 | 项 | 决定 |
 | --- | --- |
@@ -39,7 +39,7 @@
 
 ## 模块 API 扩展（e1000 `.ko` 所需）
 
-当前只导出 `printk/kmalloc/msleep/udelay`。需新增并保持 ABI 版本递增：
+网络驱动使用下列内核模块接口：
 
 - PCI：`spk_pci_driver_register/unregister`（vendor/device id 表 + probe/remove）、配置空间读写、`enable_device`、`set_master`、BAR 信息与 `ioremap`/`iounmap`、`readl/writel` 内存屏障语义。
 - DMA：`spk_dma_alloc_coherent/free_coherent`（返回虚拟+总线地址）、`map_single/unmap_single`、64KB 边界对齐保证。
@@ -50,7 +50,7 @@
 
 模块 ABI 版本在不兼容变化时递增，`vermagic` 保持校验。
 
-## 阶段划分与验收
+## 原始实施阶段
 
 1. **基础设施**：`SkBuff`、`NetDevice` 注册表、loopback 设备、`/sys/class/net`、统一 socket 入口，重构 `af_netlink` 核心（保持现有 UEVENT 行为与自测不变）。
 2. **L2/L3**：ARP、IPv4、ICMP echo、FIB；`NETLINK_ROUTE` 的 link/addr/route/neigh 与 dump。
@@ -61,22 +61,7 @@
 
 每阶段验收：三架构 `cargo check`、`cargo fmt --check`、`make test` 启动矩阵；QEMU 端到端用例（x86_64 先行，aarch64/riscv64 用 virtio-net 或同一 PCI 路径）；资源回收检查（卸载模块后 skb/DMA/IRQ 无泄漏）。
 
-## 已知前置条件
-
-- 目前 MSI 请求仅存在于 x86_64 的 `arch::apic`；aarch64/riscv64 需要在各自后端补 GIC ITS/ APLIC-IMSIC 或回退到线中断，阶段 4 开始前需要确认。
-- 内核尚无通用 DMA 分配接口与软中断/工作队列；阶段 1 先补这两项公共设施。
-
----
-
-## 实施状态与交接（给后续接手的 AI）
-
-更新：2026/11/7。本节记录当前已完成内容、架构决策、已知边界与标准验证命令。
-
-### 工作区纪律（必读）
-
-- **工作区里存在与网络无关的改动，提交时严禁纳入：** `src/input/mod.rs`、`src/printk/mod.rs`、`src/user/address_space.rs`、`src/user/uaccess.rs`、`src/vfs/pseudo_test.rs`、`pelican-bicycle/`。
-- **不要对整个仓库运行 `cargo fmt --all`**：内核文件单独执行 `rustfmt --edition 2024 <file>`，`user/desktop/` 下文件单独执行 `rustfmt --edition 2021 <file>`。
-- 编辑任何共享文件前先读取磁盘最新内容，避免覆盖并行改动。
+## 实施记录
 
 ### 已完成内容（阶段 1–6 全量落地 + 用户态 `NetworkManager`）
 
@@ -86,16 +71,15 @@
 | 阶段 2：L2/L3 与路由 | `src/net/{ip,fib,neigh}.rs`、`src/net/ipv4/{header,input,output,fragment,icmp,arp,raw,addr}.rs`、`src/net/netlink/route.rs` | 双栈最长前缀匹配多表 FIB（`local`/`main`）；通用 NUD 邻居状态机（ARP/NDISC 共用队列、重试与老化）；IPv4 收发、源地址选择、MTU 分片与重组、IPv4 选项校验/RR 打标/逆向回传（`ip_options_compile`/`ip_options_echo`/`ip_options_undo`）、ICMP echo/差错、`SOCK_RAW`（含 `IP_HDRINCL`、`ICMP_FILTER`）与非特权 `SOCK_DGRAM`(`IPPROTO_ICMP`) ping 套接字；`NETLINK_ROUTE` 全套 link/addr/route/neigh 增删改查、dump 与 `RTNLGRP_*` 多播 |
 | 阶段 3：传输层与 BSD Socket | `src/net/udp.rs`、`src/net/tcp/mod.rs`、`src/net/socket.rs`、`src/ipc/mod.rs` | UDP（IPv4/IPv6、校验和、未配地址时的 DHCPv4 受限广播收发、ICMP 不可达）；TCP（完整状态机、三次握手、Reno 拥塞控制、RTO/Karn、乱序重组、`shutdown`/FIN/`TIME_WAIT`）；`SOL_IP`（`IP_RETOPTS`/`IP_RECVOPTS`/`IP_RECVTTL`/`IP_RECVTOS`/`IP_PKTINFO`/`IP_OPTIONS`/`IP_MTU_DISCOVER`/`IP_ORIGDSTADDR` 等）、`SOL_IPV6`（`IPV6_RECVHOPLIMIT`/`IPV6_2292HOPLIMIT`/`IPV6_RECVPKTINFO`/`IPV6_2292PKTINFO` 等）与 `SOL_SOCKET`（`SO_TIMESTAMP*`/`SO_BINDTODEVICE`/`SO_RCVTIMEO*`/`SO_SNDTIMEO*` 等）选项及 `recvmsg` `cmsghdr` 辅助数据投递（`put_cmsg` 对齐与 `MSG_CTRUNC`）；全套 BSD socket 系统调用及 `poll`/`epoll` 唤醒 |
 | 阶段 4 & 5：模块 ABI v2 与 `e1000`/`e1000e` | `src/module/{hw,api,elf,mod}.rs`、`src/net/module_api.rs`、`modules/include/spk/{e1000_regs,e1000_core}.h`、`modules/e1000/e1000.c`、`modules/e1000e/e1000e.c` | 模块 ABI v2（PCI driver/config/BAR/MMIO、DMA、x86_64 MSI-X/MSI/INTx、自旋锁/timer/work/kthread、`spk_netdev_*`/`spk_napi_*`/`spk_skb_*`）；`e1000.ko`（82540EM `8086:100e`，8254x EERD，MSI→INTx）与 `e1000e.ko`（82574L `8086:10d3`，82574 EERD，MSI-X→MSI→INTx，PCIe Master Disable 握手）；卸载再加载与 DMA 零泄漏校验 |
-| 模块托管职责分离 | `build.rs`、`src/module/self_test.rs`、`user/systemg/systemg.c`、`tools/build_desktop_rootfs.py` | 常规/桌面镜像不内嵌任何测试 `.ko`（0 字节占位），且只要存在 `init=` 参数内核绝不自行加载模块；所有 `.ko`（`/lib/modules/*.ko`）统一由 PID 1 `systemg` 读取 `/etc/modules` 经 `finit_module(2)` 加载 |
+| 模块加载 | `user/desktop/services/spaceos-modules.service`、`user/desktop/services/load-modules` | 发布版由 systemd 在启动时读取 `/etc/modules`，加载 `/usr/lib/modules/` 下的模块。 |
 | 阶段 6：IPv6 与扩展 Netlink | `src/net/ipv6/{mod,header,addr,icmpv6,ndisc,input,output,raw}.rs`、`src/net/netlink/{genl,netfilter,sock_diag}.rs` | IPv6 收发、EUI-64 `fe80::/64` 链路本地地址自动配置、ICMPv6 Echo、NDISC（NS/NA 与被请求节点组播）；`NETLINK_GENERIC`（`nlctrl` 与 `CTRL_CMD_GETFAMILY` dump）；`NETLINK_NETFILTER`（batch begin/end 与子系统分发）；`NETLINK_SOCK_DIAG`（`SOCK_DIAG_BY_FAMILY` IPv4/IPv6 TCP/UDP 枚举） |
-| 用户态网络管理服务与桌面 UI | `user/desktop/services/NetworkManager.service`、`user/uxconf/src/net.rs`、`user/uxconf/src/bin/{network_manager,nmcli}.rs`、`user/desktop/src/shell.rs`、`user/apps/settings/src/{main,pages}.rs` | `systemg` 托管 `/usr/bin/NetworkManager` 守护进程：`NMDeviceState`（10..120）状态机、1500ms 载波防抖、非阻塞 `poll(2)` 驱动的 `NETLINK_ROUTE` 监听与 RFC 2131 DHCPv4（`Selecting`/`Requesting`/`Bound`/`Renewing` T1/`Rebinding` T2 + SLIRP 兜底）、`/etc/NetworkManager/system-connections/*.nmconnection` keyfile 与 `uxconfd` 双向持久化、`/run/NetworkManager/nm.sock` IPC、原子写 `/etc/resolv.conf`；配套 `nmcli` CLI、SPUI 任务栏状态胶囊与系统设置“网络”页面 |
+| 用户态网络管理服务与桌面 UI | `user/desktop/services/NetworkManager.service`、`user/uxconf/src/net.rs`、`user/uxconf/src/bin/{network_manager,nmcli}.rs`、`user/desktop/src/shell.rs`、`user/apps/settings/src/{main,pages}.rs` | 发布版中系统服务托管 `/usr/bin/NetworkManager`：`NMDeviceState`（10..120）状态机、1500ms 载波防抖、非阻塞 `poll(2)` 驱动的 `NETLINK_ROUTE` 监听与 RFC 2131 DHCPv4（`Selecting`/`Requesting`/`Bound`/`Renewing` T1/`Rebinding` T2 + SLIRP 兜底）、`/etc/NetworkManager/system-connections/*.nmconnection` keyfile 与 `uxconfd` 双向持久化、`/run/NetworkManager/nm.sock` IPC、原子写 `/etc/resolv.conf`；配套 `nmcli` CLI、SPUI 任务栏状态胶囊与系统设置“网络”页面 |
 
 ### 与原设计的约定及边界说明
 
 1. **`lo` 启动即 UP**：`net::init()` 初始化阶段直接拉起 `lo` 并配置 `127.0.0.1/8` 与 `::1/128`，保证早期自测与无网络管理器的精简环境可用。
-2. **模块加载权归属 `systemg`**：内核自身不在用户态启动路径中自动加载任何 `.ko`；`src/module/self_test.rs` 仅在无 `init=` 的纯内核自测（`CONFIG_BOOT_SELF_TEST=y`）中运行驱动加载/ping/卸载回归。
-3. **权限检查**：当前以 `euid == 0` 代替 `CAP_NET_ADMIN` / `CAP_NET_RAW`；非特权桌面会话（`spui` / `nmcli`）通过 `/run/NetworkManager/nm.sock` 请求 root 身份运行的 `NetworkManager.service` 执行底层 `NETLINK_ROUTE` 与 DHCPv4 操作。
-4. **跨架构中断边界（2026-12-14 更新）**：协议栈、Netlink、Socket 与模块 API 在 `x86_64`、`aarch64`、`riscv64` 三架构共享并通过 `--all-features` 编译检查；`src/module/hw.rs` 与 `src/pci/irq.rs` 现已通过标准设备树 `interrupt-map`（`of_irq_parse_pci` + PCI 桥旋转）与 GIC/PLIC 共享中断完成 AArch64 与 RISC-V 64 的 PCI INTx 接线，已在 QEMU `virt` 上实测 `e1000e.ko`（`NET_PING_OK` 含卸载重载）与 `usb.ko` 同 `virtio-gpu` 共存通过；非 x86 的 MSI/MSI-X（GIC ITS / APLIC-IMSIC）仍待后续扩展。
+2. **权限检查**：修改网络配置和使用原始套接字需要相应的网络能力。桌面设置和 `nmcli` 通过 `/run/NetworkManager/nm.sock` 请求网络服务处理连接操作。
+3. **跨架构中断边界（2026-12-14 更新）**：协议栈、Netlink、Socket 与模块 API 在 `x86_64`、`aarch64`、`riscv64` 三架构共享并通过 `--all-features` 编译检查；`src/module/hw.rs` 与 `src/pci/irq.rs` 现已通过标准设备树 `interrupt-map`（`of_irq_parse_pci` + PCI 桥旋转）与 GIC/PLIC 共享中断完成 AArch64 与 RISC-V 64 的 PCI INTx 接线，已在 QEMU `virt` 上实测 `e1000e.ko`（`NET_PING_OK` 含卸载重载）与 `usb.ko` 同 `virtio-gpu` 共存通过；非 x86 的 MSI/MSI-X（GIC ITS / APLIC-IMSIC）仍待后续扩展。
 
 ### 标准验证命令
 
@@ -111,12 +95,4 @@
    make test-single ARCH=x86_64 CONFIG_BOOT_SELF_TEST=y
    make test-single ARCH=x86_64 CONFIG_BOOT_SELF_TEST=y QEMU_NIC='user,model=e1000'
    ```
-3. **桌面镜像与 `systemg` + `NetworkManager.service` 端到端验证**：
-   ```bash
-   make desktop-spui
-   make desktop-iso
-   tools/build_userland.sh && python3 tools/build_desktop_rootfs.py
-   python3 tools/desktop_vm.py start
-   python3 tools/desktop_vm.py run "cat /proc/modules && systemctl status NetworkManager && nmcli device show eth0 && ping -c 2 10.0.2.2"
-   python3 tools/desktop_vm.py stop
-   ```
+3. **桌面网络**：运行 `make release-try` 并启动桌面虚拟机。登录后打开「设置 → 网络」查看连接，或在虚拟机终端运行 `nmcli device show eth0` 和 `ping -c 2 10.0.2.2` 检查地址和 QEMU 网关。

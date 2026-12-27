@@ -1,11 +1,14 @@
 # spk — SpaceOS-9 native package manager
 
-P3 status: target-side `spk` can install, upgrade, downgrade, reinstall and
-remove from signed local repositories, with holds/pins, multi-repository
-priority/failover, deterministic plans, `.INSTALL` scriptlets, hooks.d and
-file triggers, and a private mount-namespace script sandbox. Design:
-`docs/PACKAGE_MANAGER_PLAN.md`; privileged tools:
-`docs/SUDO_DOAS_DESIGN.md`.
+Use the [software guide](../../docs/SOFTWARE.md) for everyday commands and
+instructions for installing Space Store.
+
+The target-side `spk` supports signed local and HTTP(S) repositories, mirrors,
+package search, updates, holds, transaction previews and recovery. It also
+runs package hooks, file triggers and sandboxed install scripts. For design and
+packaging details, see the [SPK design](../../docs/PACKAGE_MANAGER_PLAN.md),
+[packaging guide](../../docs/ADDING_PACKAGES.md) and
+[administrator tools design](../../docs/SUDO_DOAS_DESIGN.md).
 
 ## Layout
 
@@ -111,6 +114,12 @@ must never auto-trust a key fetched from the repository itself.
 
 ## Target usage
 
+The release desktop already configures the default repository. Run
+`doas spk sync` to refresh it, `spk search <name>` to search and
+`doas spk upgrade --print` to review updates. The examples below use custom
+repositories for testing. Prefix system-changing commands with `doas` when
+running them from a desktop user account.
+
 ```sh
 spk install --repo /repo/x86_64 hello            # latest version
 spk install --repo /repo/x86_64 hello=0.1.0-1    # exact version
@@ -142,10 +151,9 @@ prompting; `--json` emits schema-1 JSON with `operation`, `packages`,
 errors as JSON too. Both are deterministic for identical state and repositories.
 `--json` takes precedence when combined with `--print`.
 
-Global options: `--root <dir>` (default `/`), `--noconfirm`, `--lang en|zh_CN`,
-`--json`. Local paths and `file://` repositories are supported; repository
-priority and mirror failover work for local repositories. HTTP(S), key rotation
-and anti-downgrade arrive in P4.
+Global options include `--root <dir>` (default `/`), `--lang en|zh_CN`,
+`--json`, `--offline` and `--refresh`. Repository locations can be local
+paths, `file://` URLs or HTTP(S) URLs.
 
 Exit codes follow plan §9.2: 0 OK, 1 general, 2 usage, 3 signature, 4
 dependency, 5 file conflict, 6 rolled back.
