@@ -27,3 +27,7 @@
 __pycache__/
 *.py[cod]
 .DS_Store
+
+# Local list of known bugs, and records of compiler crashes.
+/TODOS.md
+/rustc-ice-*.txt

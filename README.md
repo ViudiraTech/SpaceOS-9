@@ -1,78 +1,130 @@
 <p align="center">
-  <img src="docs/SpaceOS9.png" alt="SpaceOS-9" width="420">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.png">
+    <img src="docs/images/logo-light.png" alt="SpaceOS-9" width="128">
+  </picture>
 </p>
 
 <h1 align="center">SpaceOS-9</h1>
 
-<p align="center"><strong>面向 Linux ABI 的多架构完整操作系统</strong></p>
+<p align="center">An operating system with its own Rust kernel that runs Linux programs.</p>
 
-SpaceOS-9 是 ViudiraTech 自主研发的完整操作系统项目。目标不是构建一个只完成引导的内核样例，而是建立一套从固件引导、内存与进程管理、文件系统、设备驱动，到 Linux ABI 用户态和图形显示栈都自主可控的操作系统。
+<p align="center">
+  <a href="https://github.com/ViudiraTech/SpaceOS-9/actions/workflows/ci.yml"><img src="https://github.com/ViudiraTech/SpaceOS-9/actions/workflows/ci.yml/badge.svg?branch=develop" alt="CI"></a>
+  <a href="https://github.com/ViudiraTech/SpaceOS-9/releases/latest"><img src="https://img.shields.io/github/v/release/ViudiraTech/SpaceOS-9?color=8b5cf6" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-19b5e0" alt="Apache-2.0"></a>
+</p>
 
-## Goal
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a></p>
 
-SpaceOS-9 的长期目标：
+<p align="center">
+  <a href="#try-it">Try it</a> · <a href="#build-it">Build it</a> · <a href="#documentation">Documentation</a> · <a href="https://github.com/ViudiraTech/SpaceOS-9/releases">Download</a>
+</p>
 
-- **一套核心覆盖多种架构**：以 x86_64、AArch64、RISC-V 64 为目标架构，共享架构无关核心；x86_64 优先完成完整设备链路。
-- **保留 Linux ABI**：让 Linux 用户态程序、工具链和图形栈能够在 SpaceOS-9 上运行，而不是另造一套不兼容的用户接口。
-- **成为完整操作系统**：提供进程与线程、虚拟内存、VFS、设备模型、同步与 IPC、TTY、网络与图形等系统服务，而不仅是内核入口。
-- **建设 Linux DRM/KMS 兼容图形栈**：以 Linux DRM/KMS ioctl 语义为兼容目标，首批覆盖 VirtIO GPU 的 2D、VirGL 和 Venus 内核链路。
-- **安全与可维护性优先**：内核使用 Rust，保持 soft-float，默认不依赖硬件 FP/SIMD；资源生命周期、失败路径和并发边界必须可审计。
-- **可重复验证**：构建、启动、设备协议和用户态行为都要有可重复的测试；不使用常量、占位值或未运行的结果冒充真实能力。
+<p align="center"><img src="docs/images/desktop.jpg" alt="The SpaceOS-9 desktop with the file manager open" width="860"></p>
 
-## 系统蓝图
+SpaceOS-9 is a complete operating system: a kernel written from scratch in Rust, and on top of it a desktop, a login screen, a first-start guide and everyday applications of our own. The kernel, SpaceKernel, speaks the Linux ABI, so programs built for Linux run on it as they are.
 
-| 层次 | 目标 |
+It is made by a few students. It is young: try it in a virtual machine and keep important files somewhere else.
+
+## What it does
+
+- **Runs Linux programs unchanged.** systemd, Xorg, Bash and the rest of the base system are the stock Arch Linux binaries. SuperTux and mpv have run on it too.
+- **Three architectures.** x86_64, AArch64 and RISC-V share one kernel, and CI boots all three on every push. The desktop is for x86_64 so far.
+- **A desktop of its own.** Window manager, panel, Start menu, themes, settings, file manager, terminal, text editor, music player, image viewer, system monitor, and Minesweeper.
+- **A kernel with the parts you expect.** SMP with an EEVDF scheduler, a page cache, ext4 with journaling, IPv4 and IPv6, namespaces, seccomp, DRM/KMS graphics and ALSA sound.
+- **Loadable drivers.** VirtIO, NVMe, AHCI, USB, Intel and Realtek network cards, HD Audio and more.
+- **Crashes you can read.** If the kernel fails, the screen shows where and why, with a QR code that opens a bug report with the details filled in.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/themes.jpg" alt="Themes and accent colors"></td>
+    <td width="50%"><img src="docs/images/monitor.jpg" alt="System monitor"></td>
+  </tr>
+  <tr>
+    <td align="center">Themes and accent colors</td>
+    <td align="center">System monitor</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/minesweeper.jpg" alt="Minesweeper"></td>
+    <td width="50%"><img src="docs/images/panic.jpg" alt="When the kernel crashes"></td>
+  </tr>
+  <tr>
+    <td align="center">Minesweeper</td>
+    <td align="center">When the kernel crashes</td>
+  </tr>
+</table>
+
+## Try it
+
+You need QEMU with KVM, OVMF firmware and about 4 GB of free disk space. Download the ISO and the disk image from the [latest release](https://github.com/ViudiraTech/SpaceOS-9/releases/latest), unpack the disk image, and start it:
+
+```sh
+zstd -d SpaceOS-9-x86_64-rootfs.img.zst
+```
+
+```sh
+qemu-system-x86_64 -enable-kvm -cpu host -machine q35 -m 4G -smp 4 \
+  -bios /usr/share/ovmf/OVMF.fd -vga none \
+  -device virtio-gpu-pci,xres=1920,yres=1080 \
+  -device virtio-tablet-pci -device virtio-keyboard-pci \
+  -nic user,model=e1000e \
+  -drive file=SpaceOS-9-x86_64-rootfs.img,if=none,id=root,format=raw \
+  -device nvme,serial=SPROOT,drive=root \
+  -cdrom SpaceOS-9-x86_64.iso
+```
+
+The first start asks for a language, a user name and a password. The disk image is changed as you use the system, so keep the `.zst` file if you want to start over.
+
+## How it is put together
+
+| Directory | What is in it |
 | --- | --- |
-| 引导与固件 | Limine/UEFI 启动、ACPI 与 Device Tree 硬件描述、KASLR、三架构页表与异常入口 |
-| 内核核心 | 物理/虚拟内存管理、SLAB、SMP、EEVDF 调度、时钟与中断、同步原语、日志 |
-| 文件系统与设备 | VFS、devtmpfs、sysfs、procfs、设备注册/注销、IDE/AHCI/NVMe、TTY 与输入设备 |
-| Linux ABI | ELF/PIE/PT_INTERP 装载、进程与线程、mmap/mprotect/brk、文件与元数据系统调用、信号与 futex 演进 |
-| 图形与显示 | DRM/KMS、GEM、PRIME、syncobj、fbcon 控制台、VirtIO GPU 2D/VirGL/Venus |
-| 音频 | Linux ALSA ABI 兼容的 PCM/Control/Timer/RawMIDI/Hwdep/Jack、`/dev/snd`、`snd_*` 模块 API、dummy 自测卡、SB16/HDA 驱动模块与用户态 MP3 播放器 |
-| 构建与验证 | Kconfig、三架构 ISO、QEMU 启动矩阵、主机侧模型测试、协议/ABI 探针与资源回收检查 |
+| [`src/`](src) | The kernel: memory, scheduler, file systems, network, graphics, sound, system calls |
+| [`arch/`](arch), [`boot/`](boot) | Linker scripts and the Limine boot configuration |
+| [`modules/`](modules) | Drivers loaded at run time, in C and Rust |
+| [`user/`](user) | Desktop, login screen, applications, package manager |
+| [`packages/`](packages) | Recipes for the packages we ship |
+| [`tools/`](tools) | Image builders and tests |
 
-## 构建与运行
+## Build it
 
-构建环境需要 Rust/rustup、GNU Make、Python 3、`tar`、`sha256sum`、`xorriso`，以及目标架构的 QEMU 和 UEFI 固件。`make menuconfig`/`make defconfig` 需要 Kconfig frontends 提供的 `kconfig-mconf`/`kconfig-conf`。主机侧 ABI 探针需要 `gcc` 和系统 DRM UAPI 头文件；GPU 图形测试需要宿主提供可用的 DRM render node 和 virglrenderer。
-
-```sh
-make menuconfig  # 选择架构、profile、驱动、模块、内核命令行与 QEMU 配置
-make             # 构建启动 ISO
-make run         # 在 QEMU 中启动
-```
-
-没有本地 `.config` 时，Makefile 使用 `.config-default`；运行过 menuconfig 后，`.config` 优先。`make` 会自动安装 Rust target、获取 Cargo 依赖，并下载校验过的 Limine 发行包。产物位于 `build/<arch>/<profile>/SpaceKernel-<arch>.iso`。
-
-常用目标：
+You need rustup, GNU Make, Python 3, `xorriso`, and QEMU with UEFI firmware for the architecture you build. `make` fetches the Rust toolchain and Limine by itself.
 
 ```sh
-make check                 # rustfmt + 三架构 cargo check
-make test                  # 主机侧模型测试 + 三架构 QEMU 启动矩阵
-make test ARCH=x86_64      # 单架构启动测试
-make debug                 # QEMU 暂停在启动处，GDB 端口 1234
-make desktop PROFILE=release  # 构建 SPUI 桌面与 rootfs
-make release-try           # 生成 build/spacekernel-release-try.iso 与 rootfs
+make menuconfig    # choose architecture, drivers and options
+make               # build a bootable ISO
+make run           # start it in QEMU
+make release-try   # build the desktop ISO and disk image
+make desktop-run   # start the desktop in QEMU
 ```
 
-`make test` 的 x86_64 项使用 VirtIO GPU/Venus 设备；如果宿主机没有 `/dev/dri/renderD128`，可用 `tools/qemu_test.py --gpu 2d` 运行无 3D 的显示链路测试。
+To check a change:
 
-## 许可证
+```sh
+make check         # formatting and type checks for all architectures
+make test-host     # tests that run on your computer
+make test          # boot self-tests in QEMU
+make debug         # wait for GDB on port 1234
+```
 
-SpaceOS-9 以 [Apache License 2.0](LICENSE) 开源。欢迎 fork、修改、分发，也欢迎提交 Pull Request；提交的贡献默认按同一许可证授权（见 Apache-2.0 第 5 条）。
+## Documentation
 
-SpaceOS、SpaceOS-9、SpaceKernel、SPK 名称与 Logo 归 ViudiraTech 所有，Apache-2.0 不授予商标使用权（见第 6 条）。第三方组件（包括构建时获取的 Limine、musl、BusyBox 等，以及 `modules/xjgpu`、`packages/` 下的字体等）遵循各自许可证；本仓库不包含 Limine、musl、BusyBox 的源码或二进制。
+The design documents are written in Chinese.
 
-安全问题请通过项目维护者的私有渠道报告。
+- [Subsystem design](docs/SPACEOS9_SUBSYSTEM_DESIGN.md)
+- [SMP and the scheduler](docs/SCHEDULER.md)
+- [CPU and extended state](docs/CPU_STATE.md)
+- [Graphics](docs/DRM.md)
+- [Sound](docs/SOUND_STACK_DESIGN.md)
+- [Network](docs/NETWORK_STACK_DESIGN.md)
+- [Login screen and first start](docs/DDM_OOBE.md)
+- [Coding style](docs/CODING_STYLE.md)
 
-## 文档
+## Contributing
 
-- [子系统设计与验收契约](docs/SPACEOS9_SUBSYSTEM_DESIGN.md)
-- [DDM 显示管理器与 OOBE 首次启动](docs/DDM_OOBE.md)
-- [SMP 与调度器](docs/SCHEDULER.md)
-- [CPU 与扩展状态](docs/CPU_STATE.md)
-- [ALSA 兼容音频子系统设计](docs/SOUND_STACK_DESIGN.md)
-- [源码约定](docs/CODING_STYLE.md)
+Bug reports and pull requests are welcome, in English or Chinese. Work happens on the `develop` branch; please run `make check` and `make test-host` before you open a pull request. Report security problems to the maintainers in private.
 
----
+## License
 
-Copyright (C) 2026 ViudiraTech. Licensed under the Apache License 2.0.
+[Apache License 2.0](LICENSE). Contributions are accepted under the same license. The names SpaceOS, SpaceOS-9, SpaceKernel and SPK and the logos belong to ViudiraTech and are not covered by it. Third-party parts keep their own licenses; see [NOTICE](NOTICE).
