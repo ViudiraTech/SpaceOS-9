@@ -56,6 +56,13 @@ fn encode(info: &Signal) -> [u8; SIGNALFD_SIGINFO_SIZE] {
     bytes[0..4].copy_from_slice(&info.number.to_le_bytes());
     bytes[4..8].copy_from_slice(&0i32.to_le_bytes());
     bytes[8..12].copy_from_slice(&info.code.to_le_bytes());
+    if info.number == signal::SIGSYS && info.code == signal::SYS_SECCOMP {
+        bytes[4..8].copy_from_slice(&info.uid.to_le_bytes());
+        bytes[84..88].copy_from_slice(&info.pid.to_le_bytes());
+        bytes[88..96].copy_from_slice(&info.value.to_le_bytes());
+        bytes[96..100].copy_from_slice(&crate::seccomp::AUDIT_ARCH.to_le_bytes());
+        return bytes;
+    }
     if info.code == signal::SI_TIMER {
         bytes[24..28].copy_from_slice(&info.pid.to_le_bytes());
         bytes[32..36].copy_from_slice(&crate::sched::ns::uid_to_user(info.uid).to_le_bytes());
@@ -119,6 +126,10 @@ impl Inode for SignalFd {
             sources.object(Arc::as_ptr(&task.signals()));
             sources.object(Arc::as_ptr(&task.thread_signals()));
         }
+    }
+
+    fn poll_read_generation(&self) -> u64 {
+        sched::current().map_or(0, |task| task.signals().signal_events())
     }
 
     fn poll(&self) -> u32 {

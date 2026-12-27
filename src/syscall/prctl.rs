@@ -92,8 +92,7 @@ pub fn prctl(option: u64, argument: u64, _third: u64, _fourth: u64, _fifth: u64)
             Ok(()) => 0,
             Err(error) => error.to_errno(),
         },
-        PR_GET_SECCOMP => 0,
-        // SECCOMP_MODE_STRICT/FILTER require a seccomp subsystem.
+        PR_GET_SECCOMP => crate::seccomp::mode(),
         PR_SET_SECCOMP => crate::seccomp::legacy(argument, _third),
         PR_GET_KEEPCAPS => crate::sched::cap::prctl_get_keepcaps(),
         PR_SET_KEEPCAPS => crate::sched::cap::prctl_set_keepcaps(argument),
@@ -118,7 +117,7 @@ pub fn prctl(option: u64, argument: u64, _third: u64, _fourth: u64, _fifth: u64)
                 0
             }
         }
-        PR_GET_NO_NEW_PRIVS => write_u32(argument, u32::from(task.no_new_privs())),
+        PR_GET_NO_NEW_PRIVS if argument == 0 => i64::from(task.no_new_privs()),
         PR_GET_TID_ADDRESS => write_u64(argument, task.clear_child_tid()),
         _ => -abi::EINVAL,
     }

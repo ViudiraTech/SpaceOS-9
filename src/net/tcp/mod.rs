@@ -592,6 +592,12 @@ struct State {
 
     rcv_nxt: u32,
     rcv_buf: VecDeque<u8>,
+    /// How often there was something new to read (Linux `sk_data_ready`).
+    arrivals: u64,
+    /// A sender found the buffer full (`SOCK_NOSPACE`).
+    no_space: bool,
+    /// How often such a sender got room again (`sk_write_space`).
+    rooms: u64,
     ooo: BTreeMap<u32, Vec<u8>>,
     ooo_bytes: usize,
     rcvbuf: usize,
@@ -1355,6 +1361,9 @@ impl TcpSocket {
                 bbr: BbrState::default(),
                 rcv_nxt: 0,
                 rcv_buf: VecDeque::new(),
+                arrivals: 0,
+                no_space: false,
+                rooms: 0,
                 ooo: BTreeMap::new(),
                 ooo_bytes: 0,
                 rcvbuf: DEFAULT_RCVBUF,
@@ -1747,6 +1756,7 @@ impl TcpSocket {
                 let room = state.sndbuf.saturating_sub(state.snd_buf.len());
                 let take = room.min(data.len() - written);
                 state.snd_buf.extend(&data[written..written + take]);
+                state.no_space |= take < data.len() - written;
                 if take != 0 {
                     state.need_ack = true;
                 }
@@ -2627,6 +2637,9 @@ fn process_ack(
         let acked = source.acknowledgement.wrapping_sub(state.snd_una) as usize;
         let data_acked = acked.min(state.snd_buf.len());
         state.snd_buf.drain(..data_acked);
+        if data_acked != 0 && core::mem::take(&mut state.no_space) {
+            state.rooms += 1;
+        }
         state.snd_una = source.acknowledgement;
         state.prune_sacked();
 
@@ -2738,6 +2751,7 @@ fn drain_out_of_order(state: &mut State) {
         let room = state.rcvbuf.saturating_sub(state.rcv_buf.len());
         let take = room.min(fresh.len());
         state.rcv_buf.extend(&fresh[..take]);
+        state.arrivals += 1;
         state.rcv_nxt = state.rcv_nxt.wrapping_add(take as u32);
         if take < fresh.len() {
             let remainder = fresh[take..].to_vec();
@@ -2751,6 +2765,7 @@ fn drain_out_of_order(state: &mut State) {
     {
         state.rcv_nxt = state.rcv_nxt.wrapping_add(1);
         state.peer_fin = true;
+        state.arrivals += 1;
         state.peer_fin_seq = None;
     }
 }
@@ -2771,12 +2786,14 @@ fn queue_data(
             let room = state.rcvbuf.saturating_sub(state.rcv_buf.len());
             let take = room.min(fresh.len());
             state.rcv_buf.extend(&fresh[..take]);
+            state.arrivals += 1;
             state.rcv_nxt = state.rcv_nxt.wrapping_add(take as u32);
         }
     } else if sequence == state.rcv_nxt {
         let room = state.rcvbuf.saturating_sub(state.rcv_buf.len());
         let take = room.min(payload.len());
         state.rcv_buf.extend(&payload[..take]);
+        state.arrivals += 1;
         state.rcv_nxt = state.rcv_nxt.wrapping_add(take as u32);
         if take < payload.len() {
             let options = state.build_ack_options(now, true);
@@ -2816,6 +2833,7 @@ fn queue_data(
         if state.rcv_nxt == end {
             state.rcv_nxt = state.rcv_nxt.wrapping_add(1);
             state.peer_fin = true;
+            state.arrivals += 1;
             state.peer_fin_seq = None;
         }
     }
@@ -2856,6 +2874,7 @@ fn transition_after_fin(state: &mut State, now: u64) {
 
 fn reset_connection(state: &mut State, error: i32) {
     state.error = Some(error);
+    state.arrivals += 1;
     state.status = Status::Closed;
     state.retransmit_at_us = 0;
     state.ooo.clear();
@@ -3336,6 +3355,7 @@ fn on_segment(
                             let mut parent_state = parent.state.lock();
                             parent_state.syn_pending = parent_state.syn_pending.saturating_sub(1);
                             parent_state.pending.push_back(socket.clone());
+                            parent_state.arrivals += 1;
                             drop(parent_state);
                             parent.notify();
                         }
@@ -3717,6 +3737,14 @@ impl Inode for TcpSocket {
         sources.object(self as *const Self);
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        self.state.lock().arrivals
+    }
+
+    fn poll_write_generation(&self) -> u64 {
+        self.state.lock().rooms
+    }
+
     fn poll(&self) -> u32 {
         const POLLIN: u32 = 1;
         const POLLOUT: u32 = 4;
@@ -3749,12 +3777,19 @@ impl Inode for TcpSocket {
         events
     }
 
-    fn ioctl(&self, cmd: u64, _argument: u64) -> Result<u64, VfsError> {
-        const FIONREAD: u64 = 0x541B;
-        match cmd {
-            FIONREAD => Ok(self.state.lock().rcv_buf.len() as u64),
-            _ => Err(VfsError::InvalidArgument),
-        }
+    fn ioctl(&self, cmd: u64, argument: u64) -> Result<u64, VfsError> {
+        use super::socket::{Queue, queue_ioctl};
+        queue_ioctl(cmd, argument, |queue| {
+            let state = self.state.lock();
+            let sent = state.snd_nxt.wrapping_sub(state.snd_una) as usize;
+            Ok(match (state.status, queue) {
+                (Status::Listen, _) => return Err(VfsError::InvalidArgument),
+                (_, Queue::Received) => state.rcv_buf.len(),
+                (Status::SynSent | Status::SynRecv, _) => 0,
+                (_, Queue::Sent) => state.snd_buf.len(),
+                (_, Queue::Unsent) => state.snd_buf.len().saturating_sub(sent),
+            })
+        })
     }
 
     fn set_nonblock(&self, nonblock: bool) -> Result<(), VfsError> {

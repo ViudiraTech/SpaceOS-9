@@ -51,6 +51,32 @@ pub fn devices() {
         normalize_scoped("/jail", "/etc/passwd", &beneath).unwrap_err(),
         VfsError::CrossDevice
     );
+    let mountpoint = "/tmp/detached-dirfd";
+    mkdir_abs(mountpoint, 0o755).unwrap();
+    mount_by_type("none", mountpoint, "tmpfs").unwrap();
+    write_file("/tmp/detached-dirfd/file", b"mounted").unwrap();
+    symlink_abs("file", "/tmp/detached-dirfd/link").unwrap();
+    let directory = open_abs(mountpoint, abi::O_PATH | abi::O_DIRECTORY, 0).unwrap();
+    let dirfd = fd::install(
+        0,
+        fd::FdEntry {
+            file: directory,
+            cloexec: false,
+        },
+    )
+    .unwrap();
+    umount_with_flags(mountpoint, true).unwrap();
+    assert_eq!(
+        lookup_abs("/tmp/detached-dirfd/file", true).err(),
+        Some(VfsError::NotFound)
+    );
+    let at = resolve_at_path(dirfd as i32, "link").unwrap();
+    let file = open_abs(&at, abi::O_RDONLY, 0).unwrap();
+    let mut bytes = [0; 7];
+    assert_eq!(file.read(&mut bytes).unwrap(), bytes.len());
+    assert_eq!(&bytes, b"mounted");
+    fd::close(dirfd).unwrap();
+    unlink_abs(mountpoint, true).unwrap();
     let counter = Arc::new(AtomicU64::new(0));
     let c = counter.clone();
     let device = crate::device::register(

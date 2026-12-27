@@ -65,6 +65,7 @@ const BUDDY: u32 = 1 << 30;
 /// Address of the descriptor array and its length. Written once by `init`,
 /// before any frame is handed out.
 static FRAME_MAP: AtomicUsize = AtomicUsize::new(0);
+static MANAGED_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static FRAMES: AtomicUsize = AtomicUsize::new(0);
 /// Free frames in the pool. Changed only under its lock.
 static POOL_FREE: AtomicUsize = AtomicUsize::new(0);
@@ -341,6 +342,8 @@ pub fn init(entries: &[&Entry], hhdm: u64) {
     // map, and stay reserved. All zeroes is a valid `Frame`.
     unsafe { core::ptr::write_bytes(map as *mut Frame, 0, frames) };
     FRAME_MAP.store(map, Ordering::Relaxed);
+    let managed_frames = usable().map(|(first, end)| end - first).sum::<usize>() - map_pages;
+    MANAGED_FRAMES.store(managed_frames, Ordering::Release);
     FRAMES.store(frames, Ordering::Release);
     HHDM.store(hhdm, Ordering::Release);
     let mut pool = POOL.lock();
@@ -374,9 +377,14 @@ pub fn stats() -> Stats {
         .map(|cache| cache.count.load(Ordering::Relaxed))
         .sum();
     Stats {
-        frames: FRAMES.load(Ordering::Acquire),
+        frames: MANAGED_FRAMES.load(Ordering::Acquire),
         free: POOL_FREE.load(Ordering::Relaxed) + cached as usize,
     }
+}
+
+/// Upper bound of the physical frame descriptor array, including holes.
+pub(super) fn frame_limit() -> usize {
+    FRAMES.load(Ordering::Acquire)
 }
 
 /// Tag word of an allocated frame. The kernel heap finds the slab or the size

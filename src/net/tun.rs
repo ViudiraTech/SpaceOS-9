@@ -488,6 +488,11 @@ impl Inode for TunHandle {
         }
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        let core = self.attached.lock().clone();
+        core.map_or(0, |core| core.events.load(Ordering::Acquire))
+    }
+
     fn poll(&self) -> u32 {
         const POLLIN: u32 = 1;
         const POLLOUT: u32 = 4;

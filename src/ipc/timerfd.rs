@@ -28,6 +28,11 @@ struct TimerState {
     deadline: Option<u64>,
     interval: u64,
     ticks: u64,
+    /// It went off and nobody looked since. As on Linux only the first
+    /// expiration then counts as an event for edge-triggered epoll.
+    expired: bool,
+    /// Events of that kind so far.
+    events: u64,
 }
 
 pub struct TimerFd {
@@ -47,6 +52,8 @@ impl TimerFd {
                 deadline: None,
                 interval: 0,
                 ticks: 0,
+                expired: false,
+                events: 0,
             }),
             wait: crate::sched::WaitQueue::new(),
             nonblock: AtomicBool::new(nonblock),
@@ -83,6 +90,9 @@ impl TimerFd {
         };
         if now < deadline {
             return;
+        }
+        if !core::mem::replace(&mut state.expired, true) {
+            state.events += 1;
         }
         if state.interval != 0 {
             let count = 1 + (now - deadline) / state.interval;
@@ -134,6 +144,7 @@ impl TimerFd {
             (old_value % 1_000_000) * 1_000,
         ];
         state.ticks = 0;
+        state.expired = false;
         state.interval = interval;
         if value == 0 {
             state.deadline = None;
@@ -152,6 +163,7 @@ impl TimerFd {
         let now = self.now_micros();
         let mut state = self.state.lock();
         self.update(&mut state, now);
+        state.expired = false;
         let remaining = state
             .deadline
             .map(|deadline| deadline.saturating_sub(now))
@@ -170,6 +182,7 @@ impl TimerFd {
         self.update(&mut state, now);
         let ticks = state.ticks;
         state.ticks = 0;
+        state.expired = false;
         ticks
     }
 
@@ -221,6 +234,13 @@ impl Inode for TimerFd {
         if let Some(deadline) = self.state.lock().deadline {
             sources.expire_at(self.monotonic_deadline(deadline));
         }
+    }
+
+    fn poll_read_generation(&self) -> u64 {
+        let now = self.now_micros();
+        let mut state = self.state.lock();
+        self.update(&mut state, now);
+        state.events
     }
 
     fn poll(&self) -> u32 {

@@ -12,7 +12,9 @@
 
 mod device;
 
-pub use device::{TtyDevice, poll_serial, read, readable, receive, set_termios, termios, write};
+pub use device::{
+    TtyDevice, input_generation, poll_serial, read, readable, receive, set_termios, termios, write,
+};
 
 use super::{
     fbcon::{FbConsole, VT_COUNT},

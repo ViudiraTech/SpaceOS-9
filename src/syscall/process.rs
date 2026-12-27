@@ -829,13 +829,17 @@ fn clone_inner(
         files_shared,
         fs,
         mount_ns,
-        seccomp_filters: parent.seccomp_filters(),
+        seccomp: parent.seccomp(),
         signals,
         thread_signals,
         address_space: child_space,
     };
+    let creator = (flags & CLONE_THREAD != 0).then(|| parent.clone());
     let result = crate::sched::spawn_user(
         move || {
+            if let Some(creator) = creator {
+                crate::seccomp::settle(&creator);
+            }
             if let Some(address) = set_child_tid {
                 // Lock Mutex<UserAddressSpace> while interrupts are enabled,
                 // then publish the store and keep interrupts masked through

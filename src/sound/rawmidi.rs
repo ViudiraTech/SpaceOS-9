@@ -320,6 +320,14 @@ impl StreamState {
         self.used.load(Ordering::Acquire) == 0
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn poll_write_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     fn poll(&self) -> u32 {
         let avail = self.avail();
         let threshold = self.params.lock().avail_min;
@@ -550,6 +558,18 @@ impl Inode for RawMidiSession {
         self.nonblock.store(nonblock, Ordering::Release);
         Ok(())
     }
+    fn poll_read_generation(&self) -> u64 {
+        self.input
+            .as_ref()
+            .map_or(0, |stream| stream.poll_read_generation())
+    }
+
+    fn poll_write_generation(&self) -> u64 {
+        self.output
+            .as_ref()
+            .map_or(0, |stream| stream.poll_write_generation())
+    }
+
     fn poll(&self) -> u32 {
         let mut events = 0;
         if let Some(stream) = &self.input {

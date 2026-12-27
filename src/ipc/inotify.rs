@@ -81,6 +81,8 @@ struct State {
     watches: BTreeMap<i32, Watch>,
     next_wd: i32,
     queue: VecDeque<Event>,
+    /// Events queued ever.
+    queued: u64,
     /// The group's single overflow event sits somewhere in `queue`.
     overflow_queued: bool,
     nonblock: bool,
@@ -193,6 +195,7 @@ impl State {
         if self.queue.len() >= QUEUE_LIMIT {
             if !self.overflow_queued {
                 self.overflow_queued = true;
+                self.queued += 1;
                 self.queue.push_back(Event {
                     wd: -1,
                     mask: IN_Q_OVERFLOW,
@@ -210,6 +213,7 @@ impl State {
         {
             return;
         }
+        self.queued += 1;
         self.queue.push_back(event);
     }
 
@@ -234,6 +238,7 @@ impl Inotify {
                 watches: BTreeMap::new(),
                 next_wd: 1,
                 queue: VecDeque::new(),
+                queued: 0,
                 overflow_queued: false,
                 nonblock,
             }),
@@ -534,6 +539,10 @@ impl Inode for Inotify {
 
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
         sources.object(self as *const Self);
+    }
+
+    fn poll_read_generation(&self) -> u64 {
+        self.state.lock().queued
     }
 
     fn poll(&self) -> u32 {

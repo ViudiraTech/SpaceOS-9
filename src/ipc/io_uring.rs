@@ -1407,6 +1407,10 @@ impl Inode for IoUringInode {
         Err(VfsError::InvalidArgument)
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        self.total_completions.load(Ordering::Acquire)
+    }
+
     fn poll(&self) -> u32 {
         self.poll_readiness()
     }

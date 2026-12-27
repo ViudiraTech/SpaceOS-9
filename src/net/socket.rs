@@ -1159,3 +1159,31 @@ impl InetSocket {
         }
     }
 }
+
+/// What `queue_ioctl` asks the length of.
+pub enum Queue {
+    Received,
+    /// Sent but not acknowledged, and what has yet to be sent.
+    Sent,
+    Unsent,
+}
+
+/// `SIOCINQ` (that is, `FIONREAD`), `SIOCOUTQ` and `SIOCOUTQNSD` of a socket:
+/// they store an `int` at `argument`.
+pub fn queue_ioctl(
+    command: u64,
+    argument: u64,
+    length: impl FnOnce(Queue) -> Result<usize, VfsError>,
+) -> Result<u64, VfsError> {
+    const SIOCINQ: u64 = 0x541B;
+    const SIOCOUTQ: u64 = 0x5411;
+    const SIOCOUTQNSD: u64 = 0x894B;
+    let length = length(match command {
+        SIOCINQ => Queue::Received,
+        SIOCOUTQ => Queue::Sent,
+        SIOCOUTQNSD => Queue::Unsent,
+        _ => return Err(VfsError::NotATty),
+    })?;
+    crate::user::uaccess::write_value(argument, &(length.min(i32::MAX as usize) as i32))?;
+    Ok(0)
+}

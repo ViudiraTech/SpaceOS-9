@@ -16,6 +16,7 @@ use crate::tty::{
     line::{InputEvent, ReadError, Termios},
 };
 use crate::{arch, sync::SpinLock};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TtyDevice {
@@ -112,8 +113,16 @@ pub fn receive(device: TtyDevice, byte: u8) -> InputEvent {
     event
 }
 
+/// How often any console got input, for edge-triggered epoll.
+static INPUTS: AtomicU64 = AtomicU64::new(0);
+
+pub fn input_generation() -> u64 {
+    INPUTS.load(Ordering::Acquire)
+}
+
 fn notify_input(number: Option<usize>, active: usize) {
     use crate::ipc::pollwait::wake_object;
+    INPUTS.fetch_add(1, Ordering::AcqRel);
     wake_object(
         number
             .map_or(TtyDevice::Serial0, TtyDevice::Virtual)

@@ -232,7 +232,7 @@ pub fn virt_to_phys(address: u64) -> Option<u64> {
     let hhdm = pmm::hhdm() as u64;
     if address >= hhdm {
         let physical = address - hhdm;
-        if physical < (pmm::stats().frames * PAGE_SIZE) as u64 {
+        if physical < (pmm::frame_limit() * PAGE_SIZE) as u64 {
             return Some(physical);
         }
     }

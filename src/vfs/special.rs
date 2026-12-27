@@ -32,6 +32,10 @@ impl Attributes {
         stat
     }
 
+    pub fn mode(&self) -> u32 {
+        self.0.lock().0
+    }
+
     pub fn chmod(&self, mode: u32) -> Result<(), VfsError> {
         self.0.lock().0 = mode & 0o7777;
         Ok(())

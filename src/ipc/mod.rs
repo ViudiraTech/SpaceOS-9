@@ -34,6 +34,7 @@ use crate::{
     },
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 use message::{MSG_PEEK, MSG_WAITALL};
 
 /// Linux `MAX_RW_COUNT`: most bytes one call transfers.
@@ -44,6 +45,10 @@ const MAX_COUNTER: u64 = u64::MAX - 1;
 
 pub struct EventFd {
     counter: SpinLock<u64>,
+    /// How often it was written to and read from. For edge-triggered epoll
+    /// every write is news, even if nobody read the counter in between.
+    writes: AtomicU64,
+    reads: AtomicU64,
     /// Readers wait for a non-zero counter, writers for room to add.
     wait: sched::WaitQueue,
     semaphore: bool,
@@ -71,6 +76,7 @@ impl Inode for EventFd {
                     *counter = 0;
                     value
                 };
+                self.reads.fetch_add(1, Ordering::AcqRel);
                 drop(counter);
                 self.wait.wake_all();
                 wake_object(self as *const Self);
@@ -104,6 +110,7 @@ impl Inode for EventFd {
                 .is_some_and(|next| next <= MAX_COUNTER)
             {
                 *counter += value;
+                self.writes.fetch_add(1, Ordering::AcqRel);
                 drop(counter);
                 self.wait.wake_all();
                 wake_object(self as *const Self);
@@ -140,6 +147,14 @@ impl Inode for EventFd {
         }
         events
     }
+
+    fn poll_read_generation(&self) -> u64 {
+        self.writes.load(Ordering::Acquire)
+    }
+
+    fn poll_write_generation(&self) -> u64 {
+        self.reads.load(Ordering::Acquire)
+    }
 }
 
 pub fn eventfd2(initval: u32, flags: u32) -> i64 {
@@ -149,6 +164,8 @@ pub fn eventfd2(initval: u32, flags: u32) -> i64 {
     let nonblock = flags & O_NONBLOCK != 0;
     let inode = Arc::new(EventFd {
         counter: SpinLock::new(initval as u64),
+        writes: AtomicU64::new(0),
+        reads: AtomicU64::new(0),
         wait: sched::WaitQueue::new(),
         semaphore: flags & EFD_SEMAPHORE != 0,
         nonblock,

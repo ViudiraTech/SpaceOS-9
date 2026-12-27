@@ -163,8 +163,14 @@ struct PtyState {
     window: [u16; 4],
     /// Bytes for the master to read (slave output and echo).
     output: VecDeque<u8>,
+    /// How often output arrived for the master, or it made room for more.
+    output_arrivals: u64,
+    output_reads: u64,
     /// Bytes available to slave reads.
     input: VecDeque<u8>,
+    /// The same for input and the slave.
+    input_arrivals: u64,
+    input_reads: u64,
     /// Bytes of the line being edited in canonical mode.
     line: Vec<u8>,
     /// Buffered EOF markers, one per pending end-of-file line.
@@ -392,6 +398,7 @@ impl PtyCore {
         if was_canonical && state.termios.lflag & ICANON == 0 {
             let line = core::mem::take(&mut state.line);
             state.input.extend(line);
+            state.input_arrivals += 1;
         }
         drop(state);
         crate::ipc::pollwait::wake_object(self);
@@ -632,6 +639,14 @@ impl Inode for PtyMaster {
         sources.object(Arc::as_ptr(&self.core));
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        self.core.state.lock().output_arrivals
+    }
+
+    fn poll_write_generation(&self) -> u64 {
+        self.core.state.lock().input_reads
+    }
+
     fn poll(&self) -> u32 {
         let state = self.core.state.lock();
         let mut events = 0;
@@ -661,6 +676,7 @@ impl Inode for PtyMaster {
                     for slot in buffer[..count].iter_mut() {
                         *slot = state.output.pop_front().unwrap();
                     }
+                    state.output_reads += 1;
                     drop(state);
                     crate::ipc::wake_object(Arc::as_ptr(&self.core));
                     return Ok(count);
@@ -682,9 +698,13 @@ impl Inode for PtyMaster {
 
     fn write_at(&self, _offset: u64, buffer: &[u8]) -> Result<usize, VfsError> {
         let mut state = self.core.state.lock();
+        let before = (state.output.len(), state.input.len() + state.eof_pending);
         for &byte in buffer {
             PtyCore::input_byte(&mut state, byte);
         }
+        // Echo, and what became readable: not a line that is still edited.
+        state.output_arrivals += u64::from(state.output.len() > before.0);
+        state.input_arrivals += u64::from(state.input.len() + state.eof_pending > before.1);
         drop(state);
         crate::ipc::wake_object(Arc::as_ptr(&self.core));
         Ok(buffer.len())
@@ -778,6 +798,14 @@ impl Inode for PtySlave {
         sources.object(Arc::as_ptr(&self.core));
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        self.core.state.lock().input_arrivals
+    }
+
+    fn poll_write_generation(&self) -> u64 {
+        self.core.state.lock().output_reads
+    }
+
     fn poll(&self) -> u32 {
         let state = self.core.state.lock();
         let mut events = 0;
@@ -820,6 +848,7 @@ impl Inode for PtySlave {
                     }
                     let minimum = usize::from(state.termios.cc[VMIN]);
                     if canonical || count >= minimum.min(buffer.len()) || minimum == 0 {
+                        state.input_reads += 1;
                         drop(state);
                         crate::ipc::wake_object(Arc::as_ptr(&self.core));
                         return Ok(count);
@@ -850,6 +879,7 @@ impl Inode for PtySlave {
             return Err(VfsError::IoError);
         }
         PtyCore::output_bytes(&mut state, buffer);
+        state.output_arrivals += 1;
         drop(state);
         crate::ipc::wake_object(Arc::as_ptr(&self.core));
         Ok(buffer.len())
@@ -883,7 +913,11 @@ impl Inode for PtmxNode {
                 termios: Termios::defaults(),
                 window: [24, 80, 0, 0],
                 output: VecDeque::new(),
+                output_arrivals: 0,
+                output_reads: 0,
                 input: VecDeque::new(),
+                input_arrivals: 0,
+                input_reads: 0,
                 line: Vec::new(),
                 eof_pending: 0,
                 literal_next: false,

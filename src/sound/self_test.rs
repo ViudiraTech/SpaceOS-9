@@ -151,6 +151,13 @@ pub fn run_early() {
     assert_eq!(info.subdevices_avail, 2);
 
     let mut refine = uapi::snd_pcm_hw_params::zeroed();
+    refine.masks.fill(uapi::snd_mask::any());
+    refine.intervals.fill(uapi::snd_interval {
+        min: 0,
+        max: u32::MAX,
+        flags: 0,
+    });
+    refine.rmask = u32::MAX;
     assert!(
         pcm_ctl(&playback, uapi::SNDRV_PCM_IOCTL_HW_REFINE, &mut refine),
         "sound: HW_REFINE failed"
@@ -166,6 +173,43 @@ pub fn run_early() {
         "sound: HW_REFINE formats"
     );
 
+    assert_eq!(refine.rmask, 0);
+    refine.masks[1] = uapi::snd_mask::zeroed();
+    refine.masks[1].set(uapi::SNDRV_PCM_FORMAT_S16_LE);
+    refine.set_interval(
+        uapi::SNDRV_PCM_HW_PARAM_CHANNELS,
+        uapi::snd_interval::exact(2),
+    );
+    refine.set_interval(
+        uapi::SNDRV_PCM_HW_PARAM_RATE,
+        uapi::snd_interval::exact(48000),
+    );
+    refine.set_interval(
+        uapi::SNDRV_PCM_HW_PARAM_PERIOD_SIZE,
+        uapi::snd_interval::exact(512),
+    );
+    refine.set_interval(
+        uapi::SNDRV_PCM_HW_PARAM_BUFFER_SIZE,
+        uapi::snd_interval::exact(1536),
+    );
+    refine.rmask = u32::MAX;
+    assert!(pcm_ctl(
+        &playback,
+        uapi::SNDRV_PCM_IOCTL_HW_REFINE,
+        &mut refine
+    ));
+    assert_eq!(
+        refine
+            .interval(uapi::SNDRV_PCM_HW_PARAM_PERIODS)
+            .exact_value(),
+        Some(3)
+    );
+    assert_eq!(
+        refine
+            .interval(uapi::SNDRV_PCM_HW_PARAM_PERIOD_BYTES)
+            .exact_value(),
+        Some(2048)
+    );
     let mut params = hw_params_exact(256, 4);
     assert!(
         pcm_ctl(&playback, uapi::SNDRV_PCM_IOCTL_HW_PARAMS, &mut params),

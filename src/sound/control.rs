@@ -446,6 +446,10 @@ impl Inode for ControlSession {
         Err(VfsError::NotSupported)
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        self.card.event_sequence.load(Ordering::Acquire)
+    }
+
     fn poll(&self) -> u32 {
         let cursor = self.cursor.load(Ordering::Acquire);
         if self.card.event_sequence.load(Ordering::Acquire) > cursor {

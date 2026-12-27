@@ -727,7 +727,7 @@ fn sample_bits_range(caps: &PcmCaps) -> (u32, u32) {
 
 /// Fill a `HW_REFINE` response with the driver capabilities, intersected with
 /// the values the caller already fixed.
-fn refine(substream: &Substream, params: &mut uapi::snd_pcm_hw_params) {
+fn refine(substream: &Substream, params: &mut uapi::snd_pcm_hw_params) -> Result<(), VfsError> {
     let caps = *substream.caps.lock();
     let requested = params.rmask;
 
@@ -741,15 +741,18 @@ fn refine(substream: &Substream, params: &mut uapi::snd_pcm_hw_params) {
         (uapi::SNDRV_PCM_HW_PARAM_FORMAT, format),
         (uapi::SNDRV_PCM_HW_PARAM_SUBFORMAT, subformat),
     ] {
-        if requested != 0 && requested & (1 << param) == 0 {
+        if requested & (1 << param) == 0 {
             continue;
         }
         let current = *params.mask(param);
         let mut result = base;
-        if !current.is_empty() {
-            result.intersect(&current);
+        result.intersect(&current);
+        if result.is_empty() {
+            return Err(VfsError::InvalidArgument);
         }
-        params.set_mask(param, result);
+        if result.bits != current.bits {
+            params.set_mask(param, result);
+        }
     }
 
     let (sample_min, sample_max) = sample_bits_range(&caps);
@@ -810,18 +813,160 @@ fn refine(substream: &Substream, params: &mut uapi::snd_pcm_hw_params) {
         ),
     ];
     for (param, base) in defaults {
-        if requested != 0 && requested & (1 << param) == 0 {
+        if requested & (1 << param) == 0 {
             continue;
         }
-        let current = *params.interval(param);
-        let mut result = base;
-        // A zeroed interval is the normal HW_REFINE input and means "any".
-        if !current.is_empty() && !(current.min == 0 && current.max == 0 && current.flags == 0) {
-            result.intersect(&current);
+        let mut base = base;
+        if matches!(
+            param,
+            uapi::SNDRV_PCM_HW_PARAM_PERIOD_TIME
+                | uapi::SNDRV_PCM_HW_PARAM_BUFFER_TIME
+                | uapi::SNDRV_PCM_HW_PARAM_PERIODS
+                | uapi::SNDRV_PCM_HW_PARAM_PERIOD_BYTES
+                | uapi::SNDRV_PCM_HW_PARAM_PERIOD_SIZE
+                | uapi::SNDRV_PCM_HW_PARAM_RATE
+        ) {
+            base.flags = 0;
         }
-        params.set_interval(param, result);
+        narrow(params, param, base)?;
     }
+    if requested != 0 {
+        propagate(params)?;
+    }
+    params.rmask = 0;
     params.info = substream.info_flags;
+    params.fifo_size = 0;
+    params.msbits = params
+        .mask(uapi::SNDRV_PCM_HW_PARAM_FORMAT)
+        .single()
+        .and_then(uapi::format_bits)
+        .or_else(|| {
+            params
+                .interval(uapi::SNDRV_PCM_HW_PARAM_SAMPLE_BITS)
+                .exact_value()
+        })
+        .unwrap_or(0);
+    params.rate_num = params
+        .interval(uapi::SNDRV_PCM_HW_PARAM_RATE)
+        .exact_value()
+        .unwrap_or(0);
+    params.rate_den = u32::from(params.rate_num != 0);
+    Ok(())
+}
+
+fn narrow(
+    params: &mut uapi::snd_pcm_hw_params,
+    param: u32,
+    limit: uapi::snd_interval,
+) -> Result<bool, VfsError> {
+    let old = *params.interval(param);
+    let mut new = old;
+    new.intersect(&limit);
+    if new.is_empty() {
+        return Err(VfsError::InvalidArgument);
+    }
+    if old != new {
+        params.set_interval(param, new)
+    }
+    Ok(old != new)
+}
+
+// Bounds of (a * b) / c. A fractional result excludes its rounded endpoint,
+// preserving the difference between a time interval and an integer frame count.
+fn ratio(
+    a: uapi::snd_interval,
+    b: uapi::snd_interval,
+    c: uapi::snd_interval,
+) -> uapi::snd_interval {
+    use uapi::{INTERVAL_INTEGER as INT, INTERVAL_OPENMAX as HI, INTERVAL_OPENMIN as LO};
+    let low = u64::from(a.min) * u64::from(b.min);
+    let high = u64::from(a.max) * u64::from(b.max);
+    let upper = u64::from(c.max);
+    let lower = u64::from(c.min);
+    let mut flags = if c.min == 1 && c.max == 1 {
+        a.flags & b.flags & INT
+    } else {
+        0
+    };
+    if upper == 0 {
+        return uapi::snd_interval::empty();
+    }
+    if low % upper != 0 || (a.flags | b.flags) & LO != 0 || c.flags & HI != 0 {
+        flags |= LO
+    }
+    if lower != 0 && (high % lower != 0 || (a.flags | b.flags) & HI != 0 || c.flags & LO != 0) {
+        flags |= HI
+    }
+    let clamp = |v: u64| v.min(u32::MAX as u64) as u32;
+    uapi::snd_interval {
+        min: clamp(low / upper),
+        max: if lower == 0 {
+            u32::MAX
+        } else {
+            clamp(high.div_ceil(lower))
+        },
+        flags,
+    }
+}
+
+fn propagate(params: &mut uapi::snd_pcm_hw_params) -> Result<(), VfsError> {
+    use uapi::{
+        SNDRV_PCM_HW_PARAM_BUFFER_BYTES as BB, SNDRV_PCM_HW_PARAM_BUFFER_SIZE as BS,
+        SNDRV_PCM_HW_PARAM_BUFFER_TIME as BT, SNDRV_PCM_HW_PARAM_CHANNELS as CHANNELS,
+        SNDRV_PCM_HW_PARAM_FORMAT as FORMAT, SNDRV_PCM_HW_PARAM_FRAME_BITS as FRAME,
+        SNDRV_PCM_HW_PARAM_PERIOD_BYTES as PB, SNDRV_PCM_HW_PARAM_PERIOD_SIZE as PS,
+        SNDRV_PCM_HW_PARAM_PERIOD_TIME as PT, SNDRV_PCM_HW_PARAM_PERIODS as N,
+        SNDRV_PCM_HW_PARAM_RATE as RATE, SNDRV_PCM_HW_PARAM_SAMPLE_BITS as SAMPLE,
+        snd_interval as Interval,
+    };
+    loop {
+        let samples = *params.interval(SAMPLE);
+        let mut mask = *params.mask(FORMAT);
+        let mut min = u32::MAX;
+        let mut max = 0;
+        for f in 0..=uapi::SNDRV_PCM_FORMAT_LAST {
+            if !mask.test(f) {
+                continue;
+            }
+            if let Some(bytes) = uapi::format_bytes(f) {
+                let bits = 8 * bytes as u32;
+                if !samples.contains(bits) {
+                    mask.clear(f);
+                    continue;
+                }
+                min = min.min(bits);
+                max = max.max(bits);
+            }
+        }
+        if mask.is_empty() {
+            return Err(VfsError::InvalidArgument);
+        }
+        if mask.bits != params.mask(FORMAT).bits {
+            params.set_mask(FORMAT, mask);
+        }
+        let mut changed = narrow(params, SAMPLE, Interval::range(min, max))?;
+        // Every rule is a product relation x*y=z*k. Revisit the dependents
+        // until no mask or interval can be narrowed further.
+        for (x, y, z, k) in [
+            (SAMPLE, CHANNELS, FRAME, 1),
+            (PS, N, BS, 1),
+            (PS, FRAME, PB, 8),
+            (BS, FRAME, BB, 8),
+            (PT, RATE, PS, 1_000_000),
+            (BT, RATE, BS, 1_000_000),
+        ] {
+            let a = *params.interval(x);
+            let b = *params.interval(y);
+            let c = *params.interval(z);
+            let scale = Interval::exact(k);
+            changed |= narrow(params, z, ratio(a, b, scale))?;
+            changed |= narrow(params, x, ratio(c, scale, b))?;
+            changed |= narrow(params, y, ratio(c, scale, a))?;
+        }
+        if !changed {
+            return Ok(());
+        }
+    }
 }
 
 fn choose_mask_value(mask: &uapi::snd_mask, preferred: u32) -> Option<u32> {
@@ -1348,19 +1493,15 @@ pub(crate) fn reset_one(substream: &Arc<Substream>) -> Result<(), VfsError> {
 pub(crate) fn start_if_threshold(substream: &Arc<Substream>) {
     let (state, queued, threshold) = {
         let runtime = substream.runtime.lock();
-        let (queued, limit) = match runtime.hw {
+        let queued = match runtime.hw {
             Some(hw) if runtime.boundary != 0 => {
-                let raw_queued =
-                    (runtime.appl_ptr + runtime.boundary - runtime.hw_ptr) % runtime.boundary;
-                (raw_queued.min(hw.buffer_size), hw.buffer_size)
+                ((runtime.appl_ptr + runtime.boundary - runtime.hw_ptr) % runtime.boundary)
+                    .min(hw.buffer_size)
             }
-            _ => (0, 0),
+            _ => 0,
         };
-        let threshold = if limit != 0 {
-            runtime.sw.start_threshold.min(limit)
-        } else {
-            runtime.sw.start_threshold
-        };
+        // A threshold larger than the ring explicitly disables automatic start.
+        let threshold = runtime.sw.start_threshold;
         (runtime.state, queued, threshold)
     };
     if state == uapi::SNDRV_PCM_STATE_PREPARED
@@ -1925,7 +2066,7 @@ pub fn ioctl(
         }
         uapi::SNDRV_PCM_IOCTL_HW_REFINE => {
             let mut params = uaccess::read_value::<uapi::snd_pcm_hw_params>(arg)?;
-            refine(substream, &mut params);
+            refine(substream, &mut params)?;
             uaccess::write_value(arg, &params)?;
             Ok(0)
         }
@@ -2615,6 +2756,14 @@ impl Inode for PcmSession {
     #[cfg(feature = "sound")]
     fn sound_substream(&self) -> Option<Arc<Substream>> {
         Some(self.substream.clone())
+    }
+
+    fn poll_read_generation(&self) -> u64 {
+        self.substream.generation.load(Ordering::Acquire)
+    }
+
+    fn poll_write_generation(&self) -> u64 {
+        self.substream.generation.load(Ordering::Acquire)
     }
 
     fn poll(&self) -> u32 {

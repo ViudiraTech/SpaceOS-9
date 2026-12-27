@@ -741,6 +741,7 @@ impl UserNamespace {
         if !parent.has_ids(owner_uid, owner_gid) {
             return Err(VfsError::NotPermitted);
         }
+        let setgroups_allowed = parent.setgroups_allowed();
         NESTED_USER_NS.store(true, Ordering::Release);
         Ok(Arc::new(Self {
             id: NEXT_USER_NS_ID.fetch_add(1, Ordering::Relaxed),
@@ -751,7 +752,7 @@ impl UserNamespace {
             owner_gid,
             uid_map: SpinLock::new(None),
             gid_map: SpinLock::new(None),
-            setgroups_allowed: AtomicBool::new(true),
+            setgroups_allowed: AtomicBool::new(setgroups_allowed),
             setgroups_locked: AtomicBool::new(false),
         }))
     }
@@ -1791,6 +1792,8 @@ pub fn self_test() {
     );
 
     let nested = UserNamespace::new_child(child_user.clone(), 1005, 1005).expect("nested");
+    assert!(!nested.setgroups_allowed());
+    assert_eq!(nested.write_setgroups("allow"), Err(VfsError::NotPermitted));
     nested.write_uid_map("0 5 1\n").expect("nested uid_map");
     assert_eq!(nested.map_uid_to_host(0), Some(1005));
     let seen = |viewer: &UserNamespace| {

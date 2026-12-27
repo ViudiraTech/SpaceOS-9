@@ -54,7 +54,11 @@ enum Backing {
     /// Private copy of a file from `offset` on.
     Private { file: Arc<dyn Inode>, offset: u64 },
     /// The file's own pages, mapped on first access.
-    Shared { file: Arc<dyn Inode>, offset: u64 },
+    Shared {
+        file: Arc<dyn Inode>,
+        offset: u64,
+        _writable: Option<Arc<crate::ipc::memfd::WritableMapping>>,
+    },
     /// Pages mapped in advance that `owner` keeps alive. `alias` is where the
     /// kernel can access the start of the range: `None` for RAM, reached
     /// through the direct map, and zero for memory it cannot access.
@@ -94,10 +98,11 @@ impl Backing {
                 },
             )
             | (
-                Self::Shared { file, offset },
+                Self::Shared { file, offset, .. },
                 Self::Shared {
                     file: next_file,
                     offset: next_offset,
+                    ..
                 },
             ) => same_inode(file, next_file) && offset.wrapping_add(length) == *next_offset,
             (
@@ -664,7 +669,7 @@ impl UserAddressSpace {
                 file: file.clone(),
                 offset: offset.wrapping_add(page - start),
             }),
-            Backing::Shared { file, offset } => Ok(FaultWork::MapShared {
+            Backing::Shared { file, offset, .. } => Ok(FaultWork::MapShared {
                 file: file.clone(),
                 page,
                 offset: offset.wrapping_add(page - start),
@@ -917,7 +922,7 @@ impl UserAddressSpace {
         address: u64,
         length: u64,
         prot: u32,
-        max_prot: u32,
+        mut max_prot: u32,
         file: Option<Arc<dyn Inode>>,
         offset: u64,
         shared: bool,
@@ -931,7 +936,18 @@ impl UserAddressSpace {
         let backing = match file {
             None if shared => return Err(VfsError::InvalidArgument),
             None => Backing::Anonymous,
-            Some(file) if shared => Backing::Shared { file, offset },
+            Some(file) if shared => {
+                let writable = (&*file as &dyn core::any::Any)
+                    .downcast_ref::<crate::ipc::memfd::MemFd>()
+                    .map(|memfd| memfd.shared_mapping(prot, &mut max_prot))
+                    .transpose()?
+                    .flatten();
+                Backing::Shared {
+                    file,
+                    offset,
+                    _writable: writable,
+                }
+            }
             Some(file) => Backing::Private { file, offset },
         };
         self.check_map_growth(1)?;
@@ -1084,6 +1100,7 @@ impl UserAddressSpace {
                 Backing::Shared {
                     file: current,
                     offset: base,
+                    ..
                 } if same_inode(current, file) && base.wrapping_add(page - start) == offset => {
                     pte::new(frame, vma.prot, true, false)
                 }

@@ -136,6 +136,12 @@ impl Inode for MinorNode {
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
         self.session.poll_sources(sources);
     }
+    fn poll_read_generation(&self) -> u64 {
+        self.session.poll_read_generation()
+    }
+    fn poll_write_generation(&self) -> u64 {
+        self.session.poll_write_generation()
+    }
     fn mmap(
         &self,
         space: &mut crate::user::UserAddressSpace,

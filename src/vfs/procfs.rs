@@ -358,11 +358,7 @@ impl Node {
                             .join(" ");
                         let caps_str = task.caps().format_proc_status();
                         let nnp = u8::from(task.no_new_privs());
-                        let seccomp = if task.seccomp_filters().is_empty() {
-                            0
-                        } else {
-                            2
-                        };
+                        let seccomp = task.seccomp();
                         // Linux fs/proc/array.c task_sig(): thread-private and
                         // shared pending sets, the blocked mask, and the
                         // ignored/caught dispositions as 16-digit hex masks.
@@ -385,7 +381,7 @@ impl Node {
                             let _ = writeln!(ids, "{key}:\t{}", self.pid_ns.numbers(active, id));
                         }
                         format!(
-                            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\n{ids}VmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n{}NoNewPrivs:\t{}\nSeccomp:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
+                            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\n{ids}VmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n{}NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
                             taskname,
                             state,
                             self.pid_ns.nr(stats.tgid),
@@ -410,7 +406,8 @@ impl Node {
                             sig_caught,
                             caps_str,
                             nnp,
-                            seccomp,
+                            seccomp.mode(),
+                            seccomp.filters(),
                             stats.voluntary_switches,
                             stats.involuntary_switches
                         )

@@ -912,6 +912,10 @@ impl Inode for UdpSocket {
         sources.object(self as *const Self);
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        self.events.load(Ordering::Acquire)
+    }
+
     fn poll(&self) -> u32 {
         const POLLIN: u32 = 1;
         const POLLOUT: u32 = 4;
@@ -927,17 +931,17 @@ impl Inode for UdpSocket {
         events
     }
 
-    fn ioctl(&self, cmd: u64, _argument: u64) -> Result<u64, VfsError> {
-        const FIONREAD: u64 = 0x541B;
-        match cmd {
-            FIONREAD => Ok(self
-                .state
-                .lock()
-                .queue
-                .front()
-                .map_or(0, |datagram| datagram.payload.len()) as u64),
-            _ => Err(VfsError::InvalidArgument),
-        }
+    fn ioctl(&self, cmd: u64, argument: u64) -> Result<u64, VfsError> {
+        // Only the next packet counts. Sent ones are gone at once.
+        super::socket::queue_ioctl(cmd, argument, |queue| {
+            let state = self.state.lock();
+            Ok(match queue {
+                super::socket::Queue::Received => {
+                    state.queue.front().map_or(0, |next| next.payload.len())
+                }
+                super::socket::Queue::Sent | super::socket::Queue::Unsent => 0,
+            })
+        })
     }
 
     fn set_nonblock(&self, nonblock: bool) -> Result<(), VfsError> {

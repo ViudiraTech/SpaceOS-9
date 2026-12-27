@@ -36,7 +36,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const DRM_MAJOR: u64 = 226;
 /// Events a file may have queued before new ones are dropped (Linux limits
@@ -93,6 +93,7 @@ impl Inode for Node {
             handles: SpinLock::new(gem::Handles::new()),
             syncobjs: SpinLock::new(syncobj::Table::new()),
             events: SpinLock::new(VecDeque::new()),
+            queued: AtomicU64::new(0),
             wait: WaitQueue::new(),
             atomic: AtomicBool::new(false),
             universal_planes: AtomicBool::new(false),
@@ -230,6 +231,8 @@ pub struct File {
     handles: SpinLock<gem::Handles>,
     syncobjs: SpinLock<syncobj::Table>,
     events: SpinLock<VecDeque<Vec<u8>>>,
+    /// Events queued ever.
+    queued: AtomicU64,
     wait: WaitQueue,
     atomic: AtomicBool,
     universal_planes: AtomicBool,
@@ -252,6 +255,7 @@ pub fn deliver(device: &Device, file: u64, event: &[u8]) {
                 return;
             }
             events.push_back(event.to_vec());
+            target.queued.fetch_add(1, Ordering::AcqRel);
         }
         target.wait.wake_all();
         crate::ipc::wake_object(Arc::as_ptr(&target));
@@ -349,6 +353,7 @@ impl File {
                 return Err(VfsError::NoSpace);
             }
             events.push_back(bytes.to_vec());
+            self.queued.fetch_add(1, Ordering::AcqRel);
         }
         self.wait.wake_all();
         crate::ipc::wake_object(self as *const Self);
@@ -436,6 +441,7 @@ impl File {
             handles: SpinLock::new(gem::Handles::new()),
             syncobjs: SpinLock::new(syncobj::Table::new()),
             events: SpinLock::new(VecDeque::new()),
+            queued: AtomicU64::new(0),
             wait: WaitQueue::new(),
             atomic: AtomicBool::new(false),
             universal_planes: AtomicBool::new(false),
@@ -936,6 +942,10 @@ impl Inode for File {
         if self.driver_file().is_some_and(|d| d.needs_tick()) {
             sources.tick();
         }
+    }
+
+    fn poll_read_generation(&self) -> u64 {
+        self.queued.load(Ordering::Acquire)
     }
 
     fn poll(&self) -> u32 {

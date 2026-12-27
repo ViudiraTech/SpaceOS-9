@@ -78,6 +78,8 @@ pub const MINSIGSTKSZ: u64 = 2048;
 
 pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
+/// `si_code` of the SIGSYS from a seccomp filter.
+pub const SYS_SECCOMP: i32 = 1;
 pub const SI_TIMER: i32 = -2;
 pub const SI_TKILL: i32 = -6;
 
@@ -145,6 +147,23 @@ impl Signal {
             uid: 0,
             value: addr,
         }
+    }
+
+    /// A call that a seccomp filter refused: its number, the address after it
+    /// and the 16 bits of data that the filter returned.
+    fn seccomp(syscall: u32, ip: u64, data: u32) -> Self {
+        Self {
+            number: SIGSYS,
+            code: SYS_SECCOMP,
+            timer_seq: 0,
+            pid: syscall,
+            uid: data,
+            value: ip,
+        }
+    }
+
+    fn is_seccomp(&self) -> bool {
+        self.number == SIGSYS && self.code == SYS_SECCOMP
     }
 
     /// POSIX interval timer expiration (`si_code = SI_TIMER`). On 64-bit Linux
@@ -875,7 +894,13 @@ fn write_siginfo(bytes: &mut [u8], signal: &Signal) {
     put_u32(bytes, 0, signal.number);
     put_u32(bytes, 4, 0);
     put_u32(bytes, 8, signal.code as u32);
-    if signal.code == SI_TIMER {
+    if signal.is_seccomp() {
+        // `_sigsys`: address, number and architecture.
+        put_u32(bytes, 4, signal.uid);
+        put_u64(bytes, 16, signal.value);
+        put_u32(bytes, 24, signal.pid);
+        put_u32(bytes, 28, crate::seccomp::AUDIT_ARCH);
+    } else if signal.code == SI_TIMER {
         put_u32(bytes, 16, signal.pid);
         put_u32(bytes, 20, sched::ns::uid_to_user(signal.uid));
         put_u64(bytes, 24, signal.value);
@@ -2314,6 +2339,23 @@ pub fn prepare_exec(task: &sched::TaskRef) -> Result<(), VfsError> {
         state.stop_signal = 0;
     }
     Ok(())
+}
+
+/// `force_sig_seccomp`: hand a refused system call to the program's handler. If
+/// that is blocked or missing, the program ends.
+pub fn force_seccomp(task: &sched::TaskRef, syscall: u32, ip: u64, data: u32) {
+    let bit = signal_bit(SIGSYS);
+    let blocked = {
+        let thread = task.thread_signals();
+        let mut state = thread.lock();
+        let blocked = state.blocked & bit != 0;
+        state.blocked &= !bit;
+        blocked
+    };
+    if blocked || task.signals().action(SIGSYS).handler == SIG_IGN {
+        task.signals().set_action(SIGSYS, SigAction::default());
+    }
+    send_to_thread(task, Signal::seccomp(syscall, ip, data));
 }
 
 /// Kernel-internal delivery of a fatal signal (e.g. a non-COW user fault).

@@ -95,6 +95,12 @@ impl Inode for DeviceNode {
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
         self.session.poll_sources(sources);
     }
+    fn poll_read_generation(&self) -> u64 {
+        self.session.poll_read_generation()
+    }
+    fn poll_write_generation(&self) -> u64 {
+        self.session.poll_write_generation()
+    }
     fn poll(&self) -> u32 {
         if self.check().is_err() {
             8 | 16

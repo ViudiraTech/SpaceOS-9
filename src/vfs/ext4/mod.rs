@@ -2685,10 +2685,16 @@ impl State {
     /// Free an unlinked inode: data, extent tree, record and bitmap bit. The page
     /// cache must have let go of its data before.
     fn destroy_inode(&mut self, ino: u32) -> Result<(), VfsError> {
+        self.orphan_remove(ino)?;
+        self.free_unlinked_inode(ino)
+    }
+
+    /// Release an inode after it is off the orphan list, or whose creation
+    /// failed before any directory entry or orphan link was published.
+    fn free_unlinked_inode(&mut self, ino: u32) -> Result<(), VfsError> {
         let raw = self.inode_raw(ino)?.to_vec();
         let mode = le16(&raw, 0);
         let directory = mode & S_IFMT == S_IFDIR;
-        self.orphan_remove(ino)?;
         let uses_blocks = le32(&raw, 0x20) & FL_EXTENTS != 0;
         if uses_blocks {
             self.extent_truncate(ino, 0)?;
@@ -3980,6 +3986,7 @@ impl Ext4Inode {
         kind: InodeKind,
         permissions: u32,
         rdev: Option<u64>,
+        target: Option<&str>,
     ) -> Result<Arc<dyn Inode>, VfsError> {
         self.as_directory()?;
         Self::name_ok(name)?;
@@ -3992,27 +3999,36 @@ impl Ext4Inode {
         }
         state.ensure_dir_linear(self.ino)?;
         let ino = state.new_inode(self.ino, kind, permissions)?;
-        if let Some(rdev) = rdev {
-            let major = crate::vfs::abi::major(rdev);
-            let minor = crate::vfs::abi::minor(rdev);
-            let encoded = ((minor & 0xFF) | (major << 8) | ((minor & !0xFF) << 12)) as u32;
-            put32(
-                &mut state.inode_mut(ino)?.raw,
-                INODE_BLOCK_OFFSET + 4,
-                encoded,
-            );
+        let result = (|| {
+            if let Some(rdev) = rdev {
+                let major = crate::vfs::abi::major(rdev);
+                let minor = crate::vfs::abi::minor(rdev);
+                let encoded = ((minor & 0xFF) | (major << 8) | ((minor & !0xFF) << 12)) as u32;
+                put32(
+                    &mut state.inode_mut(ino)?.raw,
+                    INODE_BLOCK_OFFSET + 4,
+                    encoded,
+                );
+            }
+            if kind == InodeKind::Directory {
+                state.set_links(ino, 2)?;
+                state.init_directory(ino, self.ino)?;
+            } else {
+                state.set_links(ino, 1)?;
+            }
+            if let Some(target) = target {
+                state.init_symlink(ino, target)?;
+            }
+            state.inode_changed(ino)?;
+            state.dir_add(self.ino, name, ino, file_type_of(kind))
+        })();
+        if let Err(error) = result {
+            state.set_links(ino, 0)?;
+            state.free_unlinked_inode(ino)?;
+            return Err(error);
         }
         if kind == InodeKind::Directory {
-            state.set_links(ino, 2)?;
-            state.init_directory(ino, self.ino)?;
             state.dir_links_inc(self.ino)?;
-        } else {
-            state.set_links(ino, 1)?;
-        }
-        state.inode_changed(ino)?;
-        if let Err(error) = state.dir_add(self.ino, name, ino, file_type_of(kind)) {
-            state.abandon_new_inode(ino, kind, self.ino)?;
-            return Err(error);
         }
         state.touch_dir(self.ino)?;
         state.operation_end()?;
@@ -4023,28 +4039,18 @@ impl Ext4Inode {
 }
 
 impl State {
-    /// Undo `new_inode` after the parent entry could not be added.
-    fn abandon_new_inode(
-        &mut self,
-        ino: u32,
-        kind: InodeKind,
-        parent: u32,
-    ) -> Result<(), VfsError> {
-        if self.inode_raw(ino)?.len() >= 0x24 && le32(self.inode_raw(ino)?, 0x20) & FL_EXTENTS != 0
-        {
-            self.extent_truncate(ino, 0)?;
+    fn init_symlink(&mut self, ino: u32, target: &str) -> Result<(), VfsError> {
+        if target.len() > FAST_SYMLINK_MAX {
+            self.write_file(ino, 0, target.as_bytes())?;
+        } else {
+            let memory = self.inode_mut(ino)?;
+            let flags = le32(&memory.raw, 0x20) & !FL_EXTENTS;
+            put32(&mut memory.raw, 0x20, flags);
+            let field = &mut memory.raw[INODE_BLOCK_OFFSET..INODE_BLOCK_OFFSET + INODE_BLOCK_LEN];
+            field.fill(0);
+            field[..target.len()].copy_from_slice(target.as_bytes());
+            Self::set_inode_size(&mut memory.raw, target.len() as u64);
         }
-        let directory = kind == InodeKind::Directory;
-        if directory {
-            self.dir_links_dec(parent)?;
-            self.inode_changed(parent)?;
-        }
-        let memory = self.inode_mut(ino)?;
-        put16(&mut memory.raw, 0x1A, 0);
-        put32(&mut memory.raw, 0x14, now_seconds() as u32);
-        self.inode_store(ino)?;
-        self.free_inode_bit(ino, directory)?;
-        self.inodes.remove(&ino);
         Ok(())
     }
 
@@ -4241,14 +4247,14 @@ impl Inode for Ext4Inode {
     fn create(&self, name: &str, kind: InodeKind, mode: u32) -> Result<Arc<dyn Inode>, VfsError> {
         match kind {
             InodeKind::Regular | InodeKind::Fifo | InodeKind::Socket => {
-                self.create_node(name, kind, mode, None)
+                self.create_node(name, kind, mode, None, None)
             }
             _ => Err(VfsError::NotSupported),
         }
     }
 
     fn mkdir(&self, name: &str, mode: u32) -> Result<Arc<dyn Inode>, VfsError> {
-        self.create_node(name, InodeKind::Directory, mode, None)
+        self.create_node(name, InodeKind::Directory, mode, None, None)
     }
 
     fn mknod_device(
@@ -4258,30 +4264,14 @@ impl Inode for Ext4Inode {
         mode: u32,
         rdev: u64,
     ) -> Result<Arc<dyn Inode>, VfsError> {
-        self.create_node(name, kind, mode, Some(rdev))
+        self.create_node(name, kind, mode, Some(rdev), None)
     }
 
     fn symlink(&self, name: &str, target: &str) -> Result<Arc<dyn Inode>, VfsError> {
         if target.is_empty() || target.len() >= self.fs.geometry.block_size {
             return Err(VfsError::NameTooLong);
         }
-        let created = self.create_node(name, InodeKind::Symlink, 0o777, None)?;
-        let ino = created.metadata()?.ino as u32;
-        let mut state = self.fs.begin()?;
-        if target.len() <= FAST_SYMLINK_MAX {
-            let memory = state.inode_mut(ino)?;
-            let flags = le32(&memory.raw, 0x20) & !FL_EXTENTS;
-            put32(&mut memory.raw, 0x20, flags);
-            let field = &mut memory.raw[INODE_BLOCK_OFFSET..INODE_BLOCK_OFFSET + INODE_BLOCK_LEN];
-            field.fill(0);
-            field[..target.len()].copy_from_slice(target.as_bytes());
-            State::set_inode_size(&mut memory.raw, target.len() as u64);
-            state.inode_changed(ino)?;
-        } else {
-            state.write_file(ino, 0, target.as_bytes())?;
-        }
-        state.operation_end()?;
-        Ok(created)
+        self.create_node(name, InodeKind::Symlink, 0o777, None, Some(target))
     }
 
     fn readlink(&self) -> Result<String, VfsError> {
@@ -5054,6 +5044,33 @@ pub fn test_htree_and_xattr() {
     hdir.rename("gamma", &sub, "gamma2", false)
         .expect("rename in converted dir");
     assert!(sub.lookup("gamma2").is_ok());
+
+    // Force the first data allocation to fail while inode slots remain free.
+    let (free_blocks, free_inodes) = {
+        let mut state = fs.state.lock();
+        let saved = (state.free_blocks, state.free_inodes);
+        state.free_blocks = 0;
+        saved
+    };
+    let long_link = "a".repeat(FAST_SYMLINK_MAX + 1);
+    assert_eq!(
+        hdir.mkdir("failed-dir", 0o755).err(),
+        Some(VfsError::NoSpace)
+    );
+    assert_eq!(
+        hdir.symlink("failed-link", &long_link).err(),
+        Some(VfsError::NoSpace)
+    );
+    assert_eq!(hdir.lookup("failed-dir").err(), Some(VfsError::NotFound));
+    assert_eq!(hdir.lookup("failed-link").err(), Some(VfsError::NotFound));
+    {
+        let mut state = fs.state.lock();
+        assert_eq!(state.free_inodes, free_inodes);
+        state.free_blocks = free_blocks;
+    }
+    let link = hdir.symlink("long-link", &long_link).expect("long symlink");
+    assert_eq!(link.readlink().unwrap(), long_link);
+    hdir.unlink("long-link").unwrap();
 
     // 3. Test xattr validation, in-inode xattrs, and external-block xattrs.
     assert_eq!(beta.setxattr("", b"v", 0), Err(VfsError::InvalidArgument));

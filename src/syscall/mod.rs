@@ -1767,6 +1767,7 @@ fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> i64 {
                 Err(e) => e.to_errno(),
             }
         }
+        abi::F_ADD_SEALS if !entry.file.can_write() => -abi::EPERM,
         abi::F_ADD_SEALS => match crate::ipc::memfd::instance(fd as u64) {
             Ok(memfd) => match memfd.add_seals(arg as u32) {
                 Ok(()) => 0,

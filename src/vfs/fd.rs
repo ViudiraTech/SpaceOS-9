@@ -308,6 +308,10 @@ impl Inode for ConsoleInode {
         sources.object(console_device(self.rdev, self.vt).input_key());
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        tty::input_generation()
+    }
+
     fn poll(&self) -> u32 {
         tty::poll_serial();
         let mut events = 0x04; // POLLOUT

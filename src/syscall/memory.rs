@@ -115,7 +115,18 @@ pub fn mmap(hint: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         if let Some(memfd) = anonymous_shared {
             crate::vfs::Inode::mmap(memfd.as_ref(), &mut space, address, length, 0, prot)?;
         } else if let Some(file) = file {
-            if shared {
+            if shared && (&*file.inode as &dyn core::any::Any).is::<crate::ipc::memfd::MemFd>() {
+                let max_prot = if file.can_write() { 7 } else { 5 };
+                space.map_lazy(
+                    address,
+                    length,
+                    prot,
+                    max_prot,
+                    Some(file.inode.clone()),
+                    offset,
+                    true,
+                )?;
+            } else if shared {
                 file.inode.mmap(&mut space, address, length, offset, prot)?;
                 if !file.can_write() {
                     space.restrict_permissions(address, length, 5)?;

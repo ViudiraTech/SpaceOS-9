@@ -43,7 +43,10 @@ pub const EPOLL_CTL_ADD: u32 = 1;
 pub const EPOLL_CTL_DEL: u32 = 2;
 pub const EPOLL_CTL_MOD: u32 = 3;
 
-const EPOLL_EVENT_SIZE: usize = 12;
+/// `struct epoll_event` is packed on x86-64 only.
+pub const EPOLL_EVENT_SIZE: usize = if cfg!(target_arch = "x86_64") { 12 } else { 16 };
+/// Where its `data` starts.
+pub const EPOLL_EVENT_DATA: usize = EPOLL_EVENT_SIZE - 8;
 const MAX_WAIT_EVENTS: usize = 1024;
 const MAX_NESTING: usize = 4;
 
@@ -271,7 +274,12 @@ impl EpollInstance {
         interest.last_write_generation = writes;
         interest.last_ready = ready;
         interest.last_read_generation = generation;
-        interest.pending_edges
+        // An edge reports everything that is ready, not only what is new.
+        if interest.pending_edges != 0 {
+            ready
+        } else {
+            0
+        }
     }
 
     pub fn wait(&self, events_pointer: u64, maxevents: u32, timeout_ms: i64) -> i64 {
@@ -349,8 +357,10 @@ impl EpollInstance {
             if interest.events & EPOLLONESHOT != 0 {
                 interest.enabled = false;
             }
-            output.extend_from_slice(&report.to_le_bytes());
-            output.extend_from_slice(&interest.data.to_le_bytes());
+            let mut record = [0; EPOLL_EVENT_SIZE];
+            record[..4].copy_from_slice(&report.to_le_bytes());
+            record[EPOLL_EVENT_DATA..].copy_from_slice(&interest.data.to_le_bytes());
+            output.extend_from_slice(&record);
             if output.len() >= limit * EPOLL_EVENT_SIZE {
                 interests.next = index + 1;
                 break;
@@ -401,7 +411,7 @@ fn read_event(pointer: u64) -> Result<(u32, u64), VfsError> {
     let mut bytes = [0; EPOLL_EVENT_SIZE];
     uaccess::read(pointer, &mut bytes)?;
     let events = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let data = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
+    let data = u64::from_le_bytes(bytes[EPOLL_EVENT_DATA..].try_into().unwrap());
     Ok((events, data))
 }
 
@@ -420,6 +430,19 @@ impl Inode for EpollInstance {
 
     fn poll_sources(&self, sources: &mut PollSources) {
         self.gather_sources(sources);
+    }
+
+    /// Whatever is news for one of the files is news for this one.
+    fn poll_read_generation(&self) -> u64 {
+        self.interests
+            .lock()
+            .list
+            .iter()
+            .filter(|interest| interest.enabled)
+            .fold(0u64, |sum, interest| {
+                sum.wrapping_add(interest.inode.poll_read_generation())
+                    .wrapping_add(interest.inode.poll_write_generation())
+            })
     }
 
     fn poll(&self) -> u32 {

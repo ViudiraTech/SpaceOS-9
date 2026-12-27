@@ -362,7 +362,7 @@ impl snd_mask {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct snd_interval {
     pub min: u32,
     pub max: u32,
@@ -443,8 +443,28 @@ impl snd_interval {
         } else if self.max == other.max {
             self.flags |= other.flags & INTERVAL_OPENMAX;
         }
-        if self.min > self.max {
+        self.flags |= other.flags & INTERVAL_INTEGER;
+        if self.flags & INTERVAL_INTEGER != 0 {
+            if self.flags & INTERVAL_OPENMIN != 0 {
+                if self.min == u32::MAX {
+                    self.flags |= INTERVAL_EMPTY;
+                }
+                self.min = self.min.saturating_add(1);
+            }
+            if self.flags & INTERVAL_OPENMAX != 0 {
+                if self.max == 0 {
+                    self.flags |= INTERVAL_EMPTY;
+                }
+                self.max = self.max.saturating_sub(1);
+            }
+            self.flags &= !(INTERVAL_OPENMIN | INTERVAL_OPENMAX);
+        }
+        if self.min > self.max
+            || (self.min == self.max && self.flags & (INTERVAL_OPENMIN | INTERVAL_OPENMAX) != 0)
+        {
             self.flags |= INTERVAL_EMPTY;
+        } else if self.min == self.max {
+            self.flags |= INTERVAL_INTEGER;
         }
     }
 }

@@ -456,6 +456,9 @@ impl TaskRef {
         }
     }
 
+    pub(crate) fn try_lock(&self) -> Option<crate::sync::Guard<'_, Task>> {
+        self.0.try_lock()
+    }
     pub(crate) fn lock(&self) -> crate::sync::Guard<'_, Task> {
         self.0.lock()
     }
@@ -612,13 +615,17 @@ impl TaskRef {
     pub fn set_mount_namespace(&self, ns: crate::vfs::SharedMountNamespace) {
         self.lock().mount_ns = ns;
     }
-    pub fn seccomp_filters(&self) -> Vec<Arc<crate::seccomp::Filter>> {
-        self.lock().seccomp_filters.clone()
+    pub fn seccomp(&self) -> crate::seccomp::Seccomp {
+        self.lock().seccomp.clone()
     }
-    pub fn add_seccomp_filter(&self, filter: Arc<crate::seccomp::Filter>) {
-        let mut task = self.lock();
-        task.seccomp_filters.push(filter);
-        task.tif_flags.fetch_or(TIF_SECCOMP, Ordering::Release);
+    pub fn set_seccomp(&self, seccomp: crate::seccomp::Seccomp) {
+        let old = {
+            let mut task = self.lock();
+            task.tif_flags.fetch_or(TIF_SECCOMP, Ordering::Release);
+            core::mem::replace(&mut task.seccomp, seccomp)
+        };
+        // The last reference to a chain frees it, which takes a while.
+        drop(old);
     }
     pub fn signals(&self) -> Arc<SignalState> {
         self.lock().signals.clone()
@@ -886,7 +893,7 @@ pub(crate) struct Task {
     pub(crate) fd_table: crate::vfs::SharedFdTable,
     pub(crate) fs: Arc<SpinLock<FsContext>>,
     pub(crate) mount_ns: crate::vfs::SharedMountNamespace,
-    pub(crate) seccomp_filters: Vec<Arc<crate::seccomp::Filter>>,
+    pub(crate) seccomp: crate::seccomp::Seccomp,
     pub(crate) signals: Arc<SignalState>,
     pub(crate) thread_signals: Arc<SpinLock<ThreadSignals>>,
 }
@@ -1115,7 +1122,7 @@ impl Task {
             }),
             fs: crate::vfs::kernel_fs(),
             mount_ns: crate::vfs::init_mount_namespace(),
-            seccomp_filters: Vec::new(),
+            seccomp: crate::seccomp::Seccomp::Disabled,
             signals: Arc::new(SignalState::new()),
             thread_signals: Arc::new(SpinLock::new(ThreadSignals::new())),
         })));
@@ -1151,7 +1158,7 @@ impl Task {
         let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
         let start_ns = crate::time::uptime_micros().saturating_mul(1000);
         spec.cgroup.register_tgid(spec.tgid);
-        let init_tif = if spec.seccomp_filters.is_empty() {
+        let init_tif = if spec.seccomp.mode() == 0 {
             0
         } else {
             TIF_SECCOMP
@@ -1222,7 +1229,7 @@ impl Task {
             fd_table: spec.fd_table,
             fs: spec.fs,
             mount_ns: spec.mount_ns,
-            seccomp_filters: spec.seccomp_filters,
+            seccomp: spec.seccomp,
             signals: spec.signals,
             thread_signals: spec.thread_signals,
         })));
@@ -1256,7 +1263,7 @@ pub(crate) struct UserTaskSpec {
     pub files_shared: bool,
     pub fs: Arc<SpinLock<FsContext>>,
     pub mount_ns: crate::vfs::SharedMountNamespace,
-    pub seccomp_filters: Vec<Arc<crate::seccomp::Filter>>,
+    pub seccomp: crate::seccomp::Seccomp,
     pub signals: Arc<SignalState>,
     pub thread_signals: Arc<SpinLock<ThreadSignals>>,
     pub address_space: Arc<Mutex<crate::user::UserAddressSpace>>,

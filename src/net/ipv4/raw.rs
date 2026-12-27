@@ -717,6 +717,10 @@ impl Inode for RawSocket {
         sources.object(self.inner.as_ref() as *const RawInner);
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        self.inner.events.load(Ordering::Acquire)
+    }
+
     fn poll(&self) -> u32 {
         const POLLIN: u32 = 1;
         const POLLOUT: u32 = 4;
@@ -728,19 +732,17 @@ impl Inode for RawSocket {
         events
     }
 
-    fn ioctl(&self, cmd: u64, _argument: u64) -> Result<u64, VfsError> {
-        const FIONREAD: u64 = 0x541B;
-        match cmd {
-            FIONREAD => Ok(self
-                .inner
-                .state
-                .lock()
-                .queue
-                .iter()
-                .map(|d| d.packet.len())
-                .sum::<usize>() as u64),
-            _ => Err(VfsError::InvalidArgument),
-        }
+    fn ioctl(&self, cmd: u64, argument: u64) -> Result<u64, VfsError> {
+        // Only the next packet counts. Sent ones are gone at once.
+        crate::net::socket::queue_ioctl(cmd, argument, |queue| {
+            let state = self.inner.state.lock();
+            Ok(match queue {
+                crate::net::socket::Queue::Received => {
+                    state.queue.front().map_or(0, |next| next.packet.len())
+                }
+                crate::net::socket::Queue::Sent | crate::net::socket::Queue::Unsent => 0,
+            })
+        })
     }
 
     fn set_nonblock(&self, nonblock: bool) -> Result<(), VfsError> {

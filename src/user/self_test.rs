@@ -997,10 +997,11 @@ pub fn ipc_advanced() {
             )
         }
     };
-    let event_record = |events: u32, data: u64| -> [u8; 12] {
-        let mut record = [0u8; 12];
+    use crate::ipc::epoll::{EPOLL_EVENT_DATA, EPOLL_EVENT_SIZE};
+    let event_record = |events: u32, data: u64| -> [u8; EPOLL_EVENT_SIZE] {
+        let mut record = [0u8; EPOLL_EVENT_SIZE];
         record[0..4].copy_from_slice(&events.to_le_bytes());
-        record[4..12].copy_from_slice(&data.to_le_bytes());
+        record[EPOLL_EVENT_DATA..].copy_from_slice(&data.to_le_bytes());
         record
     };
 
@@ -1032,16 +1033,16 @@ pub fn ipc_advanced() {
         .unwrap();
     assert_eq!(dispatch(SYS_WRITE, efd as u64, 0x10200, 8, 0, 0, 0), 8);
     assert_eq!(epoll_wait_call(epfd, 0x10100, 8, 1000), 1);
-    let mut record = [0u8; 12];
+    let mut record = [0u8; EPOLL_EVENT_SIZE];
     scratch.lock().read_bytes(0x10100, &mut record).unwrap();
     assert_ne!(u32::from_le_bytes(record[0..4].try_into().unwrap()) & 1, 0);
     assert_eq!(
-        u64::from_le_bytes(record[4..12].try_into().unwrap()),
+        u64::from_le_bytes(record[EPOLL_EVENT_DATA..].try_into().unwrap()),
         0x1234
     );
     assert_eq!(dispatch(SYS_READ, efd as u64, 0x10210, 8, 0, 0, 0), 8);
 
-    // Edge-triggered reports only after readiness was drained and set again.
+    // Edge-triggered: once per arrival.
     let ep2 = dispatch(SYS_EPOLL_CREATE1, 0, 0, 0, 0, 0, 0);
     assert!(ep2 >= 0);
     scratch
@@ -1064,6 +1065,25 @@ pub fn ipc_advanced() {
         .lock()
         .write_bytes(0x10200, &1u64.to_le_bytes())
         .unwrap();
+    assert_eq!(dispatch(SYS_WRITE, efd as u64, 0x10200, 8, 0, 0, 0), 8);
+    assert_eq!(epoll_wait_call(ep2, 0x10100, 8, 1000), 1);
+    assert_eq!(dispatch(SYS_READ, efd as u64, 0x10210, 8, 0, 0, 0), 8);
+
+    // An arrival is news even when nobody read what came before: this is how
+    // event loops wake themselves without ever draining the eventfd. Reading
+    // part of it is not.
+    for _ in 0..3 {
+        assert_eq!(dispatch(SYS_WRITE, efd as u64, 0x10200, 8, 0, 0, 0), 8);
+        assert_eq!(epoll_wait_call(ep2, 0x10100, 8, 1000), 1);
+        assert_eq!(epoll_wait_call(ep2, 0x10100, 8, 0), 0);
+    }
+    assert_eq!(dispatch(SYS_READ, efd as u64, 0x10210, 8, 0, 0, 0), 8);
+    assert_eq!(epoll_wait_call(ep2, 0x10100, 8, 0), 0);
+    // Nor is it lost if it was drained before the next arrival but unseen.
+    for _ in 0..2 {
+        assert_eq!(dispatch(SYS_WRITE, efd as u64, 0x10200, 8, 0, 0, 0), 8);
+        assert_eq!(dispatch(SYS_READ, efd as u64, 0x10210, 8, 0, 0, 0), 8);
+    }
     assert_eq!(dispatch(SYS_WRITE, efd as u64, 0x10200, 8, 0, 0, 0), 8);
     assert_eq!(epoll_wait_call(ep2, 0x10100, 8, 1000), 1);
     assert_eq!(dispatch(SYS_READ, efd as u64, 0x10210, 8, 0, 0, 0), 8);
@@ -1097,6 +1117,33 @@ pub fn ipc_advanced() {
     assert_eq!(epoll_wait_call(ep2, 0x10100, 8, 0), 0);
     assert_eq!(dispatch(SYS_CLOSE, tx, 0, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(SYS_CLOSE, rx, 0, 0, 0, 0, 0), 0);
+
+    // FIONREAD of a datagram socket, by which the C library sizes the buffer
+    // for the second of two DNS answers.
+    let udp = dispatch(SYS_SOCKET, 2, 2, 0, 0, 0, 0) as u64;
+    let mut name = [0u8; 16];
+    name[0] = 2;
+    name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    scratch.lock().write_bytes(0x10320, &name).unwrap();
+    scratch
+        .lock()
+        .write_bytes(0x10330, &16u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(dispatch(SYS_BIND, udp, 0x10320, 16, 0, 0, 0), 0);
+    assert_eq!(dispatch(SYS_GETSOCKNAME, udp, 0x10320, 0x10330, 0, 0, 0), 0);
+    assert_eq!(dispatch(SYS_CONNECT, udp, 0x10320, 16, 0, 0, 0), 0);
+    assert_eq!(queued(udp, 0x541b), 0);
+    assert_eq!(dispatch(SYS_WRITE, udp, 0x10200, 5, 0, 0, 0), 5);
+    assert_eq!(dispatch(SYS_WRITE, udp, 0x10200, 8, 0, 0, 0), 8);
+    for _ in 0..1000 {
+        if queued(udp, 0x541b) != 0 {
+            break;
+        }
+        crate::sched::sleep_micros(1000);
+    }
+    assert_eq!(queued(udp, 0x541b), 5);
+    assert_eq!(dispatch(SYS_READ, udp, 0x10210, 8, 0, 0, 0), 5);
+    assert_eq!(dispatch(SYS_CLOSE, udp, 0, 0, 0, 0, 0), 0);
 
     // ONESHOT disables the interest until MOD re-arms it.
     let ep3 = dispatch(SYS_EPOLL_CREATE1, 0, 0, 0, 0, 0, 0);
@@ -1429,7 +1476,23 @@ pub fn ipc_advanced() {
         busy_result
     );
     assert_eq!(dispatch(SYS_FCNTL, mfd as u64, 1034, 0, 0, 0, 0), 6);
-    assert_eq!(dispatch(SYS_MUNMAP, mapped as u64, 8192, 0, 0, 0, 0), 0);
+    assert_eq!(dispatch(SYS_MUNMAP, mapped as u64, 4096, 0, 0, 0, 0), 0);
+    assert_eq!(
+        dispatch(SYS_FCNTL, mfd as u64, 1033, 8, 0, 0, 0),
+        -abi::EBUSY
+    );
+    assert_eq!(
+        dispatch(SYS_MUNMAP, mapped as u64 + 4096, 4096, 0, 0, 0, 0),
+        0
+    );
+    assert_eq!(dispatch(SYS_FCNTL, mfd as u64, 1033, 8, 0, 0, 0), 0);
+    let read_only = dispatch(SYS_MMAP, 0, 8192, 1, 1, mfd as u64, 0);
+    assert!(read_only > 0);
+    assert_eq!(
+        dispatch(SYS_MPROTECT, read_only as u64, 8192, 3, 0, 0, 0),
+        -abi::EACCES
+    );
+    assert_eq!(dispatch(SYS_MUNMAP, read_only as u64, 8192, 0, 0, 0, 0), 0);
     assert_eq!(dispatch(SYS_CLOSE, mfd as u64, 0, 0, 0, 0, 0), 0);
 
     // Without MFD_ALLOW_SEALING the file starts F_SEAL_SEAL.

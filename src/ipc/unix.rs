@@ -1274,7 +1274,8 @@ impl Inode for UnixSocket {
             events |= POLLERR;
         }
         if state.peer_gone {
-            events |= POLLHUP | POLLRDHUP;
+            // A read returns at once: with what is left, then the end.
+            events |= POLLHUP | POLLRDHUP | POLLIN;
         } else if state.peer_write_closed {
             events |= POLLRDHUP | POLLIN;
         }

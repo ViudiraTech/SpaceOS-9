@@ -1143,6 +1143,10 @@ impl Inode for NetlinkSocket {
         sources.object(self as *const Self);
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        self.events.load(core::sync::atomic::Ordering::Acquire)
+    }
+
     fn poll(&self) -> u32 {
         const POLLIN: u32 = 1;
         const POLLOUT: u32 = 4;

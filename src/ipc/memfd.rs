@@ -45,7 +45,7 @@ struct MemFdState {
     pages: BTreeMap<u64, u64>,
     size: u64,
     seals: u32,
-    writable_maps: u32,
+    writable_maps: usize,
 }
 
 pub struct MemFd {
@@ -53,7 +53,6 @@ pub struct MemFd {
     /// before `state`, which cannot be held while user memory is accessed.
     io: Mutex<()>,
     state: SpinLock<MemFdState>,
-    allow_sealing: bool,
     self_reference: SpinLock<Weak<MemFd>>,
     name: String,
     ino: u64,
@@ -77,7 +76,6 @@ impl MemFd {
                 seals: if allow_sealing { 0 } else { F_SEAL_SEAL },
                 writable_maps: 0,
             }),
-            allow_sealing,
             self_reference: SpinLock::new(Weak::new()),
             name,
             ino: vfs::tree::ino(),
@@ -92,10 +90,7 @@ impl MemFd {
         self.state.lock().seals
     }
 
-    pub fn add_seals(&self, seals: u32) -> Result<(), VfsError> {
-        if !self.allow_sealing {
-            return Err(VfsError::NotPermitted);
-        }
+    pub fn add_seals(&self, mut seals: u32) -> Result<(), VfsError> {
         if seals
             & !(F_SEAL_SEAL
                 | F_SEAL_SHRINK
@@ -112,14 +107,42 @@ impl MemFd {
         if state.seals & F_SEAL_SEAL != 0 {
             return Err(VfsError::NotPermitted);
         }
-        // Existing writable shared mappings would bypass F_SEAL_WRITE, so
-        // refuse until the address spaces are unmapped.  This kernel cannot
-        // observe unmaps, so once mapped the seal stays unavailable.
+        if seals & F_SEAL_EXEC != 0 && self.attributes.mode() & 0o111 != 0 {
+            seals |= F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+        }
+        // Linux mapping_deny_writable accounts for VM_MAYWRITE, even if the
+        // mapping has temporarily been mprotected read-only.
         if seals & F_SEAL_WRITE != 0 && state.writable_maps != 0 {
             return Err(VfsError::Busy);
         }
         state.seals |= seals;
         Ok(())
+    }
+
+    pub(crate) fn shared_mapping(
+        &self,
+        prot: u32,
+        max_prot: &mut u32,
+    ) -> Result<Option<Arc<WritableMapping>>, VfsError> {
+        use crate::user::address_space::PROT_WRITE;
+        let owner = self
+            .self_reference
+            .lock()
+            .upgrade()
+            .ok_or(VfsError::NoDevice)?;
+        let mut state = self.state.lock();
+        if state.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+            if prot & PROT_WRITE != 0 {
+                return Err(VfsError::NotPermitted);
+            }
+            *max_prot &= !PROT_WRITE;
+        }
+        if *max_prot & PROT_WRITE == 0 {
+            return Ok(None);
+        }
+        state.writable_maps += 1;
+        drop(state);
+        Ok(Some(Arc::new(WritableMapping(owner))))
     }
 
     fn ensure_page(state: &mut MemFdState, index: u64) -> Result<u64, VfsError> {
@@ -250,6 +273,10 @@ impl Inode for MemFd {
     }
 
     fn chmod(&self, mode: u32) -> Result<(), VfsError> {
+        let _io = self.io.lock();
+        if self.seals() & F_SEAL_EXEC != 0 && (mode ^ self.attributes.mode()) & 0o111 != 0 {
+            return Err(VfsError::NotPermitted);
+        }
         self.attributes.chmod(mode)
     }
     fn chown(&self, uid: u32, gid: u32) -> Result<(), VfsError> {
@@ -342,18 +369,6 @@ impl Inode for MemFd {
             .lock()
             .upgrade()
             .ok_or(VfsError::NoDevice)?;
-        let writable = prot & crate::user::address_space::PROT_WRITE != 0;
-        let mut state = self.state.lock();
-        if prot & crate::user::address_space::PROT_EXEC != 0 && state.seals & F_SEAL_EXEC != 0 {
-            return Err(VfsError::NotPermitted);
-        }
-        if writable && state.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-            return Err(VfsError::NotPermitted);
-        }
-        if writable {
-            state.writable_maps = state.writable_maps.saturating_add(1);
-        }
-        drop(state);
         space.map_lazy(address, length, prot, 7, Some(owner), offset, true)
     }
 
@@ -382,6 +397,15 @@ impl Inode for MemFd {
             .inspect_err(|_| {
                 let _ = pmm::release(frame, 1);
             })
+    }
+}
+
+/// Pin write capability until the last VMA derived from this map is gone.
+pub(crate) struct WritableMapping(Arc<MemFd>);
+
+impl Drop for WritableMapping {
+    fn drop(&mut self) {
+        self.0.state.lock().writable_maps -= 1;
     }
 }
 

@@ -222,6 +222,8 @@ struct Event {
 
 struct ClientState {
     queue: VecDeque<Event>,
+    /// Events queued ever.
+    queued: u64,
     clock: u32,
     /// True after an overrun until `SYN_DROPPED` has been queued.
     /// Per-type event masks from `EVIOCSMASK`; `None` passes everything.
@@ -407,6 +409,7 @@ impl InputDevice {
                 });
             }
             state.queue.push_back(event);
+            state.queued += 1;
             drop(state);
             client.wait.wake_all();
             crate::ipc::wake_object(Arc::as_ptr(client));
@@ -574,6 +577,7 @@ impl Inode for EvdevNode {
             id: NEXT_CLIENT.fetch_add(1, Ordering::Relaxed),
             state: SpinLock::new(ClientState {
                 queue: VecDeque::new(),
+                queued: 0,
                 clock: CLOCK_REALTIME,
                 masks: vec![None; EV_MAX + 1],
                 revoked: false,
@@ -652,6 +656,10 @@ impl Inode for EvdevFile {
 
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
         sources.object(Arc::as_ptr(&self.client));
+    }
+
+    fn poll_read_generation(&self) -> u64 {
+        self.client.state.lock().queued
     }
 
     fn poll(&self) -> u32 {

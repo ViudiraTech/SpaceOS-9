@@ -19,10 +19,10 @@ pub mod pty;
 pub mod vt;
 
 pub use console::{
-    DIRTY as GRAPHICS_DIRTY, TtyDevice, end_splash, init, install_gpu_console, log_overlay,
-    poll_serial, read, readable, receive, release_session, repaint, scrollback, session_info,
-    set_log_overlay, set_splash_mode, set_termios, splash_mode, start_splash, status, switch_to,
-    termios, write, write_boot_console, write_kernel,
+    DIRTY as GRAPHICS_DIRTY, TtyDevice, end_splash, init, input_generation, install_gpu_console,
+    log_overlay, poll_serial, read, readable, receive, release_session, repaint, scrollback,
+    session_info, set_log_overlay, set_splash_mode, set_termios, splash_mode, start_splash, status,
+    switch_to, termios, write, write_boot_console, write_kernel,
 };
 pub use fbcon::splash::{
     Step as BootStep, begin as boot_step_begin, done as boot_step_done, fail as boot_step_fail,

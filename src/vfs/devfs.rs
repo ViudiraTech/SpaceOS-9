@@ -248,6 +248,10 @@ impl Inode for KmsgSession {
         kmsg_write(buf)
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        crate::printk::next_sequence()
+    }
+
     fn poll(&self) -> u32 {
         let cur = self.cursor.load(Ordering::Acquire);
         let next = crate::printk::next_sequence();

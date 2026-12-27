@@ -739,6 +739,10 @@ impl Inode for TimerSession {
         Err(VfsError::NotSupported)
     }
 
+    fn poll_read_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     fn poll(&self) -> u32 {
         if self.queue.lock().is_empty() {
             0
