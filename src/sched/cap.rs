@@ -544,15 +544,48 @@ fn current_task() -> Result<TaskRef, i64> {
     sched::current().ok_or(-abi::ESRCH)
 }
 
-/// Check whether the current task holds capability `cap` in its effective set.
-/// Kernel boot context without a scheduled user task defaults to `true`.
+/// Linux `capable`: whether the current task holds capability `cap` over the
+/// whole system, which takes the initial user namespace. Kernel boot context
+/// without a scheduled user task defaults to `true`.
 pub fn current_capable(cap: u32) -> bool {
+    ns_capable(&super::ns::init_user_ns(), cap)
+}
+
+/// Linux `ns_capable` for the namespace that the current task is in.
+pub fn current_ns_capable(cap: u32) -> bool {
+    cap <= CAP_LAST_CAP && sched::current().is_none_or(|task| task.caps().has(cap))
+}
+
+/// Linux `ns_capable`: whether the current task holds `cap` over what belongs to
+/// the user namespace `target`. Anyone can create a user namespace and has all
+/// capabilities there, which must not reach any further.
+pub fn ns_capable(target: &super::ns::UserNamespace, cap: u32) -> bool {
     if cap > CAP_LAST_CAP {
         return false;
     }
-    match sched::current() {
-        Some(task) => task.caps().has(cap),
-        None => true,
+    let Some(task) = sched::current() else {
+        return true;
+    };
+    let (caps, euid, own) = {
+        let task = task.lock();
+        (task.caps, task.creds.euid, task.ns_proxy.user.clone())
+    };
+    let mut namespace = target;
+    loop {
+        if namespace.id == own.id {
+            return caps.has(cap);
+        }
+        if namespace.level <= own.level {
+            return false;
+        }
+        let Some(parent) = &namespace.parent else {
+            return false;
+        };
+        // The creator of a namespace has every capability in it.
+        if parent.id == own.id && namespace.owner_uid == euid {
+            return true;
+        }
+        namespace = parent;
     }
 }
 
@@ -591,10 +624,7 @@ pub fn sys_capget(header_ptr: u64, data_ptr: u64) -> i64 {
         }
     } else {
         let pid_u64 = pid as u64;
-        match sched::find_by_ltid(pid_u64)
-            .or_else(|| sched::find_tgid(pid_u64))
-            .or_else(|| sched::find_task(pid_u64))
-        {
+        match sched::find_by_ltid(pid_u64) {
             Some(task) => task,
             None => return -abi::ESRCH,
         }

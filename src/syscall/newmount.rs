@@ -15,7 +15,6 @@
 
 use super::fsops;
 use crate::{
-    sched::cap,
     sync::{Mutex, SpinLock},
     user::uaccess,
     vfs::{
@@ -74,11 +73,7 @@ fn status(value: Result<i64, VfsError>) -> i64 {
 }
 
 fn require_admin() -> Result<(), VfsError> {
-    if cap::current_capable(cap::CAP_SYS_ADMIN) {
-        Ok(())
-    } else {
-        Err(VfsError::NotPermitted)
-    }
+    vfs::may_mount()
 }
 
 fn install(

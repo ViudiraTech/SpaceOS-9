@@ -14,6 +14,7 @@
 pub mod dev;
 pub mod ether;
 pub mod fib;
+pub mod interface;
 pub mod ip;
 pub mod ipv4;
 pub mod ipv6;

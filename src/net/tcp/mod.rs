@@ -42,6 +42,7 @@ use super::{
         opt_int_or_byte, parse_timeval_us,
     },
 };
+use crate::{ipc::message, user::uaccess::IoBuffer};
 use crate::{
     random, sched,
     sync::SpinLock,
@@ -1245,7 +1246,7 @@ static TIMER_ARMED: AtomicBool = AtomicBool::new(false);
 static ESTABLISHED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 fn privileged() -> bool {
-    sched::current().is_none_or(|task| task.credentials().euid == 0)
+    sched::ns::current_net_capable(sched::cap::CAP_NET_ADMIN)
 }
 
 fn random_sequence() -> u32 {
@@ -1493,6 +1494,7 @@ impl TcpSocket {
             }
             (IpAddr::V4(v4), port)
         };
+        socket::may_bind_port(port)?;
 
         let mut state = self.state.lock();
         if state.status != Status::Closed || state.bound {
@@ -1723,18 +1725,24 @@ impl TcpSocket {
             let seen = self.events();
             let (accepted, plans) = {
                 let mut state = self.state.lock();
+                let refused = match state.status {
+                    _ if state.write_shutdown => Some(VfsError::BrokenPipe),
+                    Status::Established | Status::CloseWait => None,
+                    Status::Closed | Status::Listen | Status::SynSent | Status::SynRecv => {
+                        Some(VfsError::NotConnected)
+                    }
+                    _ => Some(VfsError::BrokenPipe),
+                };
+                // What was accepted before is reported first; an error stays
+                // for the next call.
+                if written > 0 && (refused.is_some() || state.error.is_some()) {
+                    return Ok(written);
+                }
                 if let Some(error) = state.error.take() {
                     return Err(errno_vfs(error));
                 }
-                match state.status {
-                    Status::Established | Status::CloseWait => {}
-                    Status::Closed | Status::Listen | Status::SynSent | Status::SynRecv => {
-                        return Err(VfsError::NotConnected);
-                    }
-                    _ => return Err(VfsError::BrokenPipe),
-                }
-                if state.write_shutdown {
-                    return Err(VfsError::BrokenPipe);
+                if let Some(error) = refused {
+                    return Err(error);
                 }
                 let room = state.sndbuf.saturating_sub(state.snd_buf.len());
                 let take = room.min(data.len() - written);
@@ -1877,7 +1885,6 @@ impl TcpSocket {
         }
         execute(tx_ctx(self), plans);
         self.notify();
-        crate::ipc::wake_pollers();
         Ok(())
     }
 
@@ -2005,7 +2012,7 @@ impl TcpSocket {
                     let idx = socket::bind_index(name, value)?;
                     let mut state = self.state.lock();
                     if state.tx.bound_ifindex != 0
-                        && !crate::sched::cap::current_capable(crate::sched::cap::CAP_NET_RAW)
+                        && !crate::sched::ns::current_net_capable(crate::sched::cap::CAP_NET_RAW)
                     {
                         return Err(VfsError::NotPermitted);
                     }
@@ -3188,7 +3195,7 @@ fn on_segment(
             };
             reset_connection(&mut state, error);
             drop(state);
-            crate::ipc::wake_pollers();
+            socket.notify();
             return;
         }
         let _ = local_address;
@@ -3331,7 +3338,6 @@ fn on_segment(
                             parent_state.pending.push_back(socket.clone());
                             drop(parent_state);
                             parent.notify();
-                            crate::ipc::wake_pollers();
                         }
                         state = socket.state.lock();
                     }
@@ -3421,7 +3427,7 @@ fn on_segment(
         execute(ctx, plans);
     }
     if close_after {
-        crate::ipc::wake_pollers();
+        socket.notify();
     }
     let _ = remote;
 }
@@ -3622,7 +3628,6 @@ impl TcpSocket {
         }
         if failed.is_some() {
             self.notify();
-            crate::ipc::wake_pollers();
         }
     }
 }
@@ -3660,7 +3665,6 @@ pub fn error(event: &icmp::IcmpError<'_>) {
         }
     }
     socket.notify();
-    crate::ipc::wake_pollers();
 }
 
 // ---- Socket Glue -----------------------------------------------------------
@@ -3678,6 +3682,35 @@ impl Inode for TcpSocket {
 
     fn write_at(&self, _offset: u64, buffer: &[u8]) -> Result<usize, VfsError> {
         self.send(buffer, 0)
+    }
+
+    fn read_iter(
+        &self,
+        _offset: u64,
+        to: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        let portion = message::portion(true, length);
+        Some((|| {
+            let bytes = self.receive(portion, 0)?.0;
+            let bytes = &bytes[..bytes.len().min(length)];
+            message::store(to, 0, bytes).map(|()| bytes.len())
+        })())
+    }
+
+    fn write_iter(
+        &self,
+        _offset: u64,
+        from: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        Some(message::send(
+            message::Boundary::Stream,
+            from,
+            length,
+            0,
+            |bytes, _| self.send(bytes, 0),
+        ))
     }
 
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
@@ -3790,7 +3823,6 @@ impl Drop for TcpSocket {
             parent_state.syn_pending = parent_state.syn_pending.saturating_sub(1);
         }
         let _ = pending;
-        crate::ipc::poll_kick();
     }
 }
 

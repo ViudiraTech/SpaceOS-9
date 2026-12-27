@@ -33,8 +33,7 @@ struct State {
     framebuffer_unavailable: bool,
     serial_line: LineDiscipline,
     virtual_lines: [LineDiscipline; VT_COUNT],
-    session: u64,
-    foreground_pgrp: u64,
+    jobs: [(u64, u64); VT_COUNT + 1],
 }
 
 impl State {
@@ -49,8 +48,7 @@ impl State {
             framebuffer_unavailable: false,
             serial_line: LineDiscipline::new(),
             virtual_lines: [const { LineDiscipline::new() }; VT_COUNT],
-            session: 0,
-            foreground_pgrp: 0,
+            jobs: [(0, 0); VT_COUNT + 1],
         }
     }
 }
@@ -135,46 +133,100 @@ pub fn init() {
     }
 }
 
-/// Session that owns this console, or 0 when unclaimed.
-pub fn controlling_session() -> u64 {
-    CONSOLE.lock().session
-}
-
-pub fn foreground_pgrp() -> u64 {
-    CONSOLE.lock().foreground_pgrp
-}
-
-/// Claim the console for `sid` if it has no owner yet.
-pub fn assign_session(sid: u64) -> bool {
-    let mut state = CONSOLE.lock();
-    if state.session == 0 {
-        state.session = sid;
+impl TtyDevice {
+    fn index(self, state: &State) -> usize {
+        match self {
+            Self::Serial0 => 0,
+            Self::Foreground => state.active_vt,
+            Self::Virtual(n) => n,
+        }
     }
-    state.session == sid
+    pub fn job(self) -> (u64, u64) {
+        let state = CONSOLE.lock();
+        state
+            .jobs
+            .get(self.index(&state))
+            .copied()
+            .unwrap_or_default()
+    }
+    pub fn assign(self, sid: u64, group: u64, steal: bool) -> bool {
+        let mut state = CONSOLE.lock();
+        let i = self.index(&state);
+        if sid == 0
+            || state
+                .jobs
+                .iter()
+                .enumerate()
+                .any(|(other, j)| other != i && j.0 == sid)
+        {
+            return false;
+        }
+        let Some(job) = state.jobs.get_mut(i) else {
+            return false;
+        };
+        if job.0 == sid {
+            return true;
+        }
+        if job.0 != 0 && !steal {
+            return false;
+        }
+        *job = (sid, group);
+        true
+    }
+    pub fn set_group(self, sid: u64, group: u64) -> bool {
+        let mut state = CONSOLE.lock();
+        let i = self.index(&state);
+        let Some(job) = state.jobs.get_mut(i) else {
+            return false;
+        };
+        if sid == 0 || job.0 != sid {
+            return false;
+        }
+        job.1 = group;
+        true
+    }
+    pub fn input_key(self) -> *const u8 {
+        static KEYS: [u8; VT_COUNT + 2] = [0; VT_COUNT + 2];
+        &KEYS[match self {
+            Self::Serial0 => 0,
+            Self::Foreground => VT_COUNT + 1,
+            Self::Virtual(n) => n.min(VT_COUNT),
+        }]
+    }
+    pub fn flush(self) {
+        let mut state = CONSOLE.lock();
+        match self.index(&state) {
+            0 => state.serial_line.flush(),
+            n if n <= VT_COUNT => state.virtual_lines[n - 1].flush(),
+            _ => {}
+        }
+    }
 }
 
-/// Drop the console's controlling session and foreground group when `sid`
-/// owns the console.
+pub fn session_info(sid: u64) -> Option<(u64, u64)> {
+    if sid == 0 {
+        return None;
+    }
+    CONSOLE
+        .lock()
+        .jobs
+        .iter()
+        .enumerate()
+        .find(|(_, job)| job.0 == sid)
+        .map(|(i, job)| {
+            (
+                crate::vfs::abi::makedev(4, if i == 0 { 64 } else { i as u64 }),
+                job.1,
+            )
+        })
+}
+
 pub fn release_session(sid: u64) {
-    let mut state = CONSOLE.lock();
-    if state.session == sid {
-        state.session = 0;
-        state.foreground_pgrp = 0;
+    for job in &mut CONSOLE.lock().jobs {
+        if job.0 == sid {
+            *job = (0, 0)
+        }
     }
-}
-
-/// Set the foreground process group. The caller has already checked that the
-/// group belongs to this session; the console adopts `sid` when unclaimed.
-pub fn set_foreground_pgrp(sid: u64, pgrp: u64) -> bool {
-    let mut state = CONSOLE.lock();
-    if state.session == 0 {
-        state.session = sid;
-    }
-    if state.session != sid {
-        return false;
-    }
-    state.foreground_pgrp = pgrp;
-    true
 }
 
 pub fn status() -> ConsoleStatus {

@@ -15,6 +15,7 @@ const INPUT_CAPACITY: usize = 4096;
 #[derive(Clone, Copy, Debug)]
 pub struct Termios {
     pub canonical: bool,
+    pub tostop: bool,
     pub echo: bool,
     pub signals: bool,
     pub icrnl: bool,
@@ -30,6 +31,7 @@ impl Default for Termios {
     fn default() -> Self {
         Self {
             canonical: true,
+            tostop: false,
             echo: true,
             signals: true,
             icrnl: true,

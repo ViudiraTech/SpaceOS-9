@@ -51,6 +51,7 @@ pub struct Device {
     pub directory: Arc<Directory>,
     backend: Option<Arc<dyn Inode>>,
     metadata: SpinLock<Stat>,
+    xattrs: crate::vfs::ramfs::Xattrs,
 }
 struct DeviceNode {
     device: Arc<Device>,
@@ -139,6 +140,19 @@ impl Inode for DeviceNode {
         m.uid = uid;
         m.gid = gid;
         Ok(())
+    }
+    // udev gives whoever sits at the machine access by an ACL.
+    fn getxattr(&self, name: &str) -> Result<Vec<u8>, VfsError> {
+        self.device.xattrs.get(name)
+    }
+    fn setxattr(&self, name: &str, value: &[u8], flags: u32) -> Result<(), VfsError> {
+        self.device.xattrs.set(name, value, flags)
+    }
+    fn listxattr(&self) -> Result<Vec<String>, VfsError> {
+        Ok(self.device.xattrs.list())
+    }
+    fn removexattr(&self, name: &str) -> Result<(), VfsError> {
+        self.device.xattrs.remove(name)
     }
 }
 fn init_empty() {
@@ -464,6 +478,7 @@ fn register_inner(
         directory: directory.clone(),
         backend: backend.clone(),
         metadata: SpinLock::new(meta),
+        xattrs: crate::vfs::ramfs::Xattrs::new(),
     });
     for (key, value) in attributes {
         let wrapped: Arc<dyn Inode> = Arc::new(ActiveAttr {

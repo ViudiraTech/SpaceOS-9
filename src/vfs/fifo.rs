@@ -17,26 +17,53 @@ use super::{
     abi,
     inode::{Inode, InodeKind, Stat, VfsError},
     pipe::{Pipe, PipeEndInode},
+    ramfs::Xattrs,
+    special::Attributes,
 };
-use alloc::sync::Arc;
+use alloc::{string::String, sync::Arc, vec::Vec};
 
 pub struct FifoInode {
-    pipe: Arc<Pipe>,
-    ino: u64,
+    pub(super) pipe: Arc<Pipe>,
+    pub(super) ino: u64,
+    pub(super) attributes: Arc<Attributes>,
+    xattrs: Xattrs,
 }
 
 impl FifoInode {
-    pub fn new() -> Arc<Self> {
+    pub fn new(mode: u32) -> Arc<Self> {
         Arc::new(Self {
             pipe: Pipe::new(0, 0),
             ino: super::tree::ino(),
+            attributes: Arc::new(Attributes::new(mode)),
+            xattrs: Xattrs::new(),
         })
     }
 }
 
 impl Inode for FifoInode {
     fn metadata(&self) -> Result<Stat, VfsError> {
-        Ok(Stat::simple(self.ino, InodeKind::Fifo, 0o600, 0))
+        Ok(self
+            .attributes
+            .fill(Stat::simple(self.ino, InodeKind::Fifo, 0, 0)))
+    }
+
+    fn chmod(&self, mode: u32) -> Result<(), VfsError> {
+        self.attributes.chmod(mode)
+    }
+    fn chown(&self, uid: u32, gid: u32) -> Result<(), VfsError> {
+        self.attributes.chown(uid, gid)
+    }
+    fn getxattr(&self, name: &str) -> Result<Vec<u8>, VfsError> {
+        self.xattrs.get(name)
+    }
+    fn setxattr(&self, name: &str, value: &[u8], flags: u32) -> Result<(), VfsError> {
+        self.xattrs.set(name, value, flags)
+    }
+    fn listxattr(&self) -> Result<Vec<String>, VfsError> {
+        Ok(self.xattrs.list())
+    }
+    fn removexattr(&self, name: &str) -> Result<(), VfsError> {
+        self.xattrs.remove(name)
     }
 
     fn open(&self, flags: u32) -> Result<Option<Arc<dyn Inode>>, VfsError> {
@@ -47,7 +74,7 @@ impl Inode for FifoInode {
             _ => (true, true),
         };
         let nonblock = flags & abi::O_NONBLOCK != 0;
-        PipeEndInode::open(&self.pipe, can_read, can_write, nonblock, self.ino)
+        PipeEndInode::open(self, can_read, can_write, nonblock)
             .map(|end| Some(Arc::new(end) as Arc<dyn Inode>))
     }
 }

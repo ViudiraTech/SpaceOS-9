@@ -34,6 +34,7 @@ pub mod uevent;
 
 pub use uevent::broadcast_uevent;
 
+use crate::{ipc::message, user::uaccess::IoBuffer};
 use crate::{
     sched,
     sync::SpinLock,
@@ -109,7 +110,7 @@ const MIN_BUFFER: usize = 4_608;
 /// Per-datagram bookkeeping charged on top of the payload (`skb->truesize`).
 const SKB_OVERHEAD: usize = 256;
 /// Largest message accepted by `sendmsg`.
-const MAX_SEND: usize = 1 << 20;
+pub const MAX_SEND: usize = 1 << 20;
 /// Dump chunk size (`NLMSG_GOODSIZE` scaled up for fewer wakeups).
 const DUMP_CHUNK: usize = 16 * 1024;
 
@@ -132,15 +133,13 @@ pub struct Request<'a> {
     pub payload: &'a [u8],
     /// Whole message including the header, used for error echo.
     pub raw: &'a [u8],
-    /// Sender effective uid (0 for kernel-originated requests).
-    pub euid: u32,
+    /// `netlink_capable(skb, CAP_NET_ADMIN)` of the sender.
+    pub privileged: bool,
 }
 
 impl Request<'_> {
-    /// `netlink_capable(skb, CAP_NET_ADMIN)`; root-only until real
-    /// capabilities exist.
     pub fn is_privileged(&self) -> bool {
-        self.euid == 0
+        self.privileged
     }
 
     /// Queue `message` to the requester (`nlmsg_unicast` back to the sender).
@@ -200,7 +199,7 @@ impl Default for KernelCfg {
 
 struct Proto {
     cfg: Option<KernelCfg>,
-    sockets: BTreeMap<u32, Weak<NetlinkSocket>>,
+    sockets: BTreeMap<(u64, u32), Weak<NetlinkSocket>>,
     members: Vec<Weak<NetlinkSocket>>,
 }
 
@@ -329,6 +328,7 @@ struct State {
 }
 
 pub struct NetlinkSocket {
+    net: Arc<sched::ns::NetNamespace>,
     protocol: u32,
     ino: u64,
     state: SpinLock<State>,
@@ -342,8 +342,9 @@ pub struct NetlinkSocket {
 /// `-4097` and counts down so it never collides with real pids.
 static ROVER: AtomicI32 = AtomicI32::new(-4097);
 
-fn sender_euid() -> u32 {
-    sched::current().map_or(0, |task| task.credentials().euid)
+/// Whether the current task may administer its network.
+fn may_administer(net: &sched::ns::NetNamespace) -> bool {
+    sched::cap::ns_capable(&net.user_ns, sched::cap::CAP_NET_ADMIN)
 }
 
 fn current_tgid() -> u32 {
@@ -357,6 +358,7 @@ impl NetlinkSocket {
             return Err(VfsError::ProtocolNotSupported);
         }
         Ok(Arc::new_cyclic(|me| Self {
+            net: sched::ns::current_ns_proxy().net.clone(),
             protocol,
             ino: vfs::tree::ino(),
             state: SpinLock::new(State {
@@ -399,12 +401,12 @@ impl NetlinkSocket {
             let proto = &mut table[self.protocol as usize];
             if proto
                 .sockets
-                .get(&portid)
+                .get(&(self.net.id, portid))
                 .is_some_and(|other| other.strong_count() != 0)
             {
                 return Err(VfsError::AddressInUse);
             }
-            proto.sockets.insert(portid, self.me.clone());
+            proto.sockets.insert((self.net.id, portid), self.me.clone());
         }
         let mut state = self.state.lock();
         state.portid = portid;
@@ -477,7 +479,7 @@ impl NetlinkSocket {
 
     fn may_join(&self) -> bool {
         config(self.protocol).is_some_and(|cfg| cfg.flags & NL_CFG_F_NONROOT_RECV != 0)
-            || sender_euid() == 0
+            || may_administer(&self.net)
     }
 
     /// `netlink_bind`: `address` is a `sockaddr_nl`.
@@ -537,8 +539,8 @@ impl NetlinkSocket {
             )
         };
         let cfg = config(self.protocol).ok_or(VfsError::ProtocolType)?;
-        let euid = sender_euid();
-        if dst_mask != 0 && cfg.flags & NL_CFG_F_NONROOT_SEND == 0 && euid != 0 {
+        let privileged = may_administer(&self.net);
+        if dst_mask != 0 && cfg.flags & NL_CFG_F_NONROOT_SEND == 0 && !privileged {
             return Err(VfsError::NotPermitted);
         }
         if payload.len() > MAX_SEND || payload.len() > self.state.lock().sndbuf {
@@ -550,17 +552,18 @@ impl NetlinkSocket {
         // Linux broadcasts to the lowest set group only (`ffs(nl_groups)`).
         if dst_mask != 0 {
             let group = dst_mask.trailing_zeros() + 1;
-            multicast(self.protocol, sender, sender, group, payload);
+            multicast(self.net.id, self.protocol, sender, sender, group, payload);
         }
         if dst_portid != 0 {
-            let target = lookup(self.protocol, dst_portid).ok_or(VfsError::ConnectionRefused)?;
+            let target = lookup(self.net.id, self.protocol, dst_portid)
+                .ok_or(VfsError::ConnectionRefused)?;
             enqueue(&target, sender, 0, payload.to_vec(), false)?;
             return Ok(payload.len());
         }
         if let Some(raw_input) = cfg.raw_input {
             raw_input(&me, payload);
         } else if let Some(input) = cfg.input {
-            rcv_skb(&me, payload, euid, input);
+            rcv_skb(&me, payload, privileged, input);
         } else if dst_mask == 0 {
             return Err(VfsError::ConnectionRefused);
         }
@@ -732,7 +735,7 @@ impl NetlinkSocket {
                 Ok(())
             }
             (SOL_SOCKET, SO_RCVBUFFORCE | SO_SNDBUFFORCE) => {
-                if sender_euid() != 0 {
+                if !may_administer(&self.net) {
                     return Err(VfsError::NotPermitted);
                 }
                 let size = (int()? as usize).saturating_mul(2).max(MIN_BUFFER);
@@ -850,10 +853,10 @@ impl Drop for NetlinkSocket {
             let proto = &mut table[self.protocol as usize];
             if proto
                 .sockets
-                .get(&portid)
+                .get(&(self.net.id, portid))
                 .is_some_and(|weak| weak.as_ptr() == self.me.as_ptr())
             {
-                proto.sockets.remove(&portid);
+                proto.sockets.remove(&(self.net.id, portid));
             }
             proto.members.retain(|weak| weak.strong_count() != 0);
             cfg_unbind = proto.cfg.and_then(|cfg| cfg.unbind);
@@ -898,10 +901,10 @@ pub fn encoded_source(portid: u32, groups: u32) -> [u8; 12] {
 
 // ---- Delivery -----------------------------------------------------------------
 
-fn lookup(protocol: u32, portid: u32) -> Option<Arc<NetlinkSocket>> {
+fn lookup(net: u64, protocol: u32, portid: u32) -> Option<Arc<NetlinkSocket>> {
     TABLE.lock()[protocol as usize]
         .sockets
-        .get(&portid)
+        .get(&(net, portid))
         .and_then(Weak::upgrade)
 }
 
@@ -956,7 +959,7 @@ fn enqueue(
 
 /// `netlink_unicast` from kernel code to a bound user socket.
 pub fn unicast(protocol: u32, portid: u32, payload: Vec<u8>) -> Result<(), VfsError> {
-    let target = lookup(protocol, portid).ok_or(VfsError::ConnectionRefused)?;
+    let target = lookup(1, protocol, portid).ok_or(VfsError::ConnectionRefused)?;
     enqueue(&target, 0, 0, payload, false)
 }
 
@@ -964,10 +967,17 @@ pub fn unicast(protocol: u32, portid: u32, payload: Vec<u8>) -> Result<(), VfsEr
 /// bound to `exclude_portid`. Returns how many sockets received it. A
 /// receiver whose queue is full gets `ENOBUFS` and the others are unaffected.
 pub fn broadcast(protocol: u32, exclude_portid: u32, group: u32, payload: &[u8]) -> usize {
-    multicast(protocol, exclude_portid, 0, group, payload)
+    multicast(1, protocol, exclude_portid, 0, group, payload)
 }
 
-fn multicast(protocol: u32, exclude_portid: u32, sender: u32, group: u32, payload: &[u8]) -> usize {
+fn multicast(
+    net: u64,
+    protocol: u32,
+    exclude_portid: u32,
+    sender: u32,
+    group: u32,
+    payload: &[u8],
+) -> usize {
     if group == 0 || protocol as usize >= MAX_LINKS {
         return 0;
     }
@@ -981,6 +991,9 @@ fn multicast(protocol: u32, exclude_portid: u32, sender: u32, group: u32, payloa
     };
     let mut delivered = 0;
     for socket in listeners {
+        if socket.net.id != net {
+            continue;
+        }
         {
             let state = socket.state.lock();
             if !NetlinkSocket::has_group(&state, group)
@@ -1015,7 +1028,7 @@ pub fn has_listeners(protocol: u32, group: u32) -> bool {
 
 /// `netlink_rcv_skb`: split a datagram into messages, call `handler` for each
 /// valid request, and send ACK / error replies.
-pub fn rcv_skb(socket: &Arc<NetlinkSocket>, buffer: &[u8], euid: u32, handler: Input) {
+pub fn rcv_skb(socket: &Arc<NetlinkSocket>, buffer: &[u8], privileged: bool, handler: Input) {
     let mut offset = 0;
     while let Some(header) = Header::parse(&buffer[offset..]) {
         let length = header.length as usize;
@@ -1033,7 +1046,7 @@ pub fn rcv_skb(socket: &Arc<NetlinkSocket>, buffer: &[u8], euid: u32, handler: I
                     header,
                     payload: &raw[NLMSG_HDRLEN..],
                     raw,
-                    euid,
+                    privileged,
                 },
                 &mut ext,
             )
@@ -1096,6 +1109,34 @@ impl Inode for NetlinkSocket {
 
     fn write_at(&self, _offset: u64, buffer: &[u8]) -> Result<usize, VfsError> {
         self.send(&[], buffer)
+    }
+
+    fn read_iter(
+        &self,
+        _offset: u64,
+        to: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        Some((|| {
+            let bytes = self.receive(false)?.2;
+            let bytes = &bytes[..bytes.len().min(length)];
+            message::store(to, 0, bytes).map(|()| bytes.len())
+        })())
+    }
+
+    fn write_iter(
+        &self,
+        _offset: u64,
+        from: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        Some(message::send(
+            message::Boundary::Message(MAX_SEND),
+            from,
+            length,
+            0,
+            |bytes, _| self.send(&[], bytes),
+        ))
     }
 
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {

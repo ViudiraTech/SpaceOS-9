@@ -115,8 +115,10 @@ pub fn setup(
             (13, 0),
             (14, 0),
             (15, platform),
+            (16, crate::arch::cpuid::hwcap()),
             (17, 100),
             (23, u64::from(secure)),
+            (26, crate::arch::cpuid::hwcap2()),
             (31, execfn),
         ];
         let mut random = [0; 16];

@@ -164,7 +164,7 @@ pub fn spawn_console() {
 /// or it has CAP_SYS_TTY_CONFIG.
 fn tty_permission() -> bool {
     let session = crate::sched::current().map_or(0, |task| task.stats().sid);
-    (session != 0 && crate::tty::controlling_session() == session)
+    (session != 0 && crate::tty::TtyDevice::Foreground.job().0 == session)
         || crate::sched::cap::current_capable(crate::sched::cap::CAP_SYS_TTY_CONFIG)
 }
 

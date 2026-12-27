@@ -55,9 +55,19 @@ fn frames() {
     pmm::release(shared + pmm::PAGE_SIZE, 1).unwrap();
     pmm::free(shared, 3).unwrap();
 
-    let low = pmm::alloc_below(2, 16 << 20).expect("no memory below 16 MiB");
-    assert!(low + 2 * pmm::PAGE_SIZE <= 16 << 20);
+    // Only PCs have memory at the bottom of the address space.
+    let isa = pmm::alloc_below(2, 16 << 20);
+    assert_eq!(isa.is_some(), cfg!(target_arch = "x86_64"));
+    let low = pmm::alloc_below(2, 4 << 30).expect("no memory below 4 GiB");
+    assert!(low + 2 * pmm::PAGE_SIZE <= 4 << 30);
     pmm::free(low, 2).unwrap();
+    if let Some(isa) = isa {
+        assert!(isa + 2 * pmm::PAGE_SIZE <= 16 << 20);
+        pmm::free(isa, 2).unwrap();
+    }
+    // No block is this large: the allocator takes back the CPU caches, walks
+    // all of memory and gives up. It used to do so with the pool still locked.
+    assert!(pmm::alloc(pmm::stats().frames).is_none());
     assert_eq!(settled_free_frames(), before, "PMM leaked frames");
 }
 

@@ -10,7 +10,11 @@ use super::{
 };
 use crate::{
     block, boot, cpuid, mm,
-    sched::{self, TaskState, TaskWeak},
+    sched::{
+        self, TaskState, TaskWeak,
+        ns::{gid_to_user, uid_to_user},
+    },
+    sync::Mutex,
     time,
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
@@ -49,6 +53,7 @@ const PROCESS: &[&str] = &[
     "cmdline",
     "environ",
     "maps",
+    "mem",
     "auxv",
     "cwd",
     "exe",
@@ -84,6 +89,8 @@ const SYS_FS: &[&str] = &[
     "inode-state",
     "file-max",
     "nr_open",
+    "overflowuid",
+    "overflowgid",
 ];
 const SYS_FS_INOTIFY: &[&str] = &[
     "max_user_instances",
@@ -99,6 +106,8 @@ const SYS_KERNEL: &[&str] = &[
     "pid_max",
     "threads-max",
     "ngroups_max",
+    "overflowuid",
+    "overflowgid",
     "tainted",
     "printk",
     "printk_devkmsg",
@@ -240,21 +249,46 @@ impl View {
     }
 }
 struct Node {
+    pid_ns: Arc<sched::ns::PidNamespace>,
     id: u64,
     view: View,
 }
 impl Node {
-    fn make(view: View, id: u64) -> Arc<dyn Inode> {
-        Arc::new(Self { id, view })
+    fn make(&self, view: View, id: u64) -> Arc<dyn Inode> {
+        Arc::new(Self {
+            id,
+            view,
+            pid_ns: self.pid_ns.clone(),
+        })
     }
     fn task(w: &TaskWeak) -> Result<crate::sched::TaskRef, VfsError> {
         w.upgrade().ok_or(VfsError::NotFound)
+    }
+    /// The process whose directory this is, or is in.
+    fn process(&self) -> Option<&TaskWeak> {
+        match &self.view {
+            View::Process(w) | View::NsDir(w) | View::Tasks(w) | View::Fds(w, _) => Some(w),
+            View::File(w, _) | View::Link(w, _) => w.as_ref(),
+            _ => None,
+        }
+    }
+    /// Links and memory of a process are for those who may inspect it
+    /// (Linux `proc_fd_access_allowed` and `proc_mem_open`).
+    fn check_inspect(task: &crate::sched::TaskRef) -> Result<(), VfsError> {
+        if super::permission::may_inspect(task) {
+            Ok(())
+        } else {
+            Err(VfsError::PermissionDenied)
+        }
     }
     fn bytes(&self) -> Result<Vec<u8>, VfsError> {
         sched::sync_accounting();
         match &self.view {
             View::File(Some(w), name) => {
                 let task = Self::task(w)?;
+                if matches!(name.as_str(), "maps" | "environ" | "auxv" | "syscall") {
+                    Self::check_inspect(&task)?;
+                }
                 let stats = task.stats();
                 let files = task.files();
                 // Linux `signal->nr_threads`: live threads of the thread group.
@@ -304,16 +338,22 @@ impl Node {
                     "environ" => return Ok(image.map(|i| i.environ.clone()).unwrap_or_default()),
                     "auxv" => return Ok(image.map(|i| i.auxv.clone()).unwrap_or_default()),
                     "comm" => format!("{}\n", taskname),
-                    "syscall" => match crate::syscall::current_syscall(stats.tid) {
-                        Some((nr, a0, a1)) => format!("{nr} {a0:#x} {a1:#x}\n"),
-                        None => String::from("running\n"),
-                    },
+                    "syscall" => {
+                        let [sp, pc] = task.user_position();
+                        match task.cur_syscall() {
+                            _ if stats.state == TaskState::Running => String::from("running\n"),
+                            Some((nr, [a, b, c, d, e, f])) => format!(
+                                "{nr} {a:#x} {b:#x} {c:#x} {d:#x} {e:#x} {f:#x} {sp:#x} {pc:#x}\n"
+                            ),
+                            None => format!("-1 {sp:#x} {pc:#x}\n"),
+                        }
+                    }
                     "status" => {
                         let creds = task.credentials();
                         let groups = task.groups();
                         let groups_str = groups
                             .iter()
-                            .map(|g| format!("{g}"))
+                            .map(|g| format!("{}", gid_to_user(*g)))
                             .collect::<Vec<_>>()
                             .join(" ");
                         let caps_str = task.caps().format_proc_status();
@@ -334,21 +374,31 @@ impl Node {
                         let signals = task.signals();
                         let shared_pending = signals.shared_pending_mask();
                         let (sig_ignored, sig_caught) = signals.disposition_masks();
+                        let active = &task.ns_proxy().pid;
+                        let mut ids = String::new();
+                        for (key, id) in [
+                            ("NStgid", stats.tgid),
+                            ("NSpid", stats.ltid),
+                            ("NSpgid", stats.pgid),
+                            ("NSsid", stats.sid),
+                        ] {
+                            let _ = writeln!(ids, "{key}:\t{}", self.pid_ns.numbers(active, id));
+                        }
                         format!(
-                            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n{}NoNewPrivs:\t{}\nSeccomp:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
+                            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\n{ids}VmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n{}NoNewPrivs:\t{}\nSeccomp:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
                             taskname,
                             state,
-                            stats.tgid,
-                            stats.tid,
-                            stats.ppid,
-                            creds.uid,
-                            creds.euid,
-                            creds.suid,
-                            creds.fsuid,
-                            creds.gid,
-                            creds.egid,
-                            creds.sgid,
-                            creds.fsgid,
+                            self.pid_ns.nr(stats.tgid),
+                            self.pid_ns.nr(stats.ltid),
+                            self.pid_ns.nr(stats.ppid),
+                            uid_to_user(creds.uid),
+                            uid_to_user(creds.euid),
+                            uid_to_user(creds.suid),
+                            uid_to_user(creds.fsuid),
+                            gid_to_user(creds.gid),
+                            gid_to_user(creds.egid),
+                            gid_to_user(creds.sgid),
+                            gid_to_user(creds.fsgid),
                             groups_str,
                             pages * 4,
                             pages * 4,
@@ -366,25 +416,33 @@ impl Node {
                         )
                     }
                     "statm" => format!("{} {} 0 0 0 0 0\n", pages, pages),
-                    "stat" => format!(
-                        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} {} 0 0 {} {} {} 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 {}\n",
-                        stats.tid,
-                        taskname.replace(')', "_"),
-                        state,
-                        stats.ppid,
-                        stats.pgid,
-                        stats.sid,
-                        stats.user_ns / 10_000_000,
-                        stats.system_ns / 10_000_000,
-                        20 + stats.nice,
-                        stats.nice,
-                        threads,
-                        stats.start_ns / 10_000_000,
-                        pages * 4096,
-                        pages,
-                        stats.cpu,
-                        stats.exit_code
-                    ),
+                    "stat" => {
+                        let (tty_nr, tpgid) = crate::tty::stat(stats.sid);
+                        let tpgid = if tpgid < 0 {
+                            -1
+                        } else {
+                            self.pid_ns.nr(tpgid as u64) as i32
+                        };
+                        format!(
+                            "{} ({}) {} {} {} {} {tty_nr} {tpgid} 0 0 0 0 0 {} {} 0 0 {} {} {} 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 {}\n",
+                            self.pid_ns.nr(stats.ltid),
+                            taskname.replace(')', "_"),
+                            state,
+                            self.pid_ns.nr(stats.ppid),
+                            self.pid_ns.nr(stats.pgid),
+                            self.pid_ns.nr(stats.sid),
+                            stats.user_ns / 10_000_000,
+                            stats.system_ns / 10_000_000,
+                            20 + stats.nice,
+                            stats.nice,
+                            threads,
+                            stats.start_ns / 10_000_000,
+                            pages * 4096,
+                            pages,
+                            stats.cpu,
+                            stats.exit_code
+                        )
+                    }
                     "maps" => {
                         let mut out = String::new();
                         if let Some(s) = space.as_ref() {
@@ -449,8 +507,14 @@ impl Node {
                     "mounts" => mounts_of(&task.mount_namespace()),
                     "mountinfo" => mountinfo_of(&task.mount_namespace()),
                     "cgroup" => super::cgroup::format_proc_cgroup(&task.cgroup()),
-                    "uid_map" => task.ns_proxy().user.format_uid_map(),
-                    "gid_map" => task.ns_proxy().user.format_gid_map(),
+                    "uid_map" => task
+                        .ns_proxy()
+                        .user
+                        .format_uid_map(&sched::ns::current_ns_proxy().user),
+                    "gid_map" => task
+                        .ns_proxy()
+                        .user
+                        .format_gid_map(&sched::ns::current_ns_proxy().user),
                     "setgroups" => format!("{}\n", task.ns_proxy().user.format_setgroups()),
                     "oom_score_adj" => String::from("0\n"),
                     "loginuid" | "sessionid" => String::from("4294967295\n"),
@@ -474,9 +538,22 @@ impl Node {
                             entry.file.inode.metadata()?.ino
                         );
                         let any: Arc<dyn core::any::Any + Send + Sync> = entry.file.inode.clone();
+                        if let Some(epoll) = any.downcast_ref::<crate::ipc::epoll::EpollInstance>()
+                        {
+                            epoll.fdinfo(&mut text);
+                        }
                         if let Ok(file) = any.downcast::<super::fd::PidFdInode>() {
-                            let pid = file.target_tgid().map_or(-1, |pid| pid as i64);
-                            text.push_str(&format!("Pid:\t{pid}\nNSpid:\t{pid}\n"));
+                            let pid = file
+                                .target_tgid()
+                                .map_or(-1, |pid| self.pid_ns.nr(pid) as i64);
+                            let chain = file.target().upgrade().filter(|_| pid > 0).map_or_else(
+                                || format!("{pid}"),
+                                |target| {
+                                    self.pid_ns
+                                        .numbers(&target.ns_proxy().pid, target.stats().tgid)
+                                },
+                            );
+                            text.push_str(&format!("Pid:\t{pid}\nNSpid:\t{chain}\n"));
                         }
                         text
                     }
@@ -688,6 +765,42 @@ impl Inode for MountTableFile {
     }
 }
 
+/// `/proc/<pid>/mem`: the memory that the process had when it was opened.
+/// Writing respects the protection of the mappings, as Linux does with
+/// `proc_mem.force_override=never`.
+struct MemoryFile {
+    meta: Stat,
+    space: Option<Arc<Mutex<crate::user::UserAddressSpace>>>,
+}
+
+impl MemoryFile {
+    fn outcome(&self, length: usize, done: usize) -> Result<usize, VfsError> {
+        if done == 0 && length != 0 && self.space.is_some() {
+            Err(VfsError::IoError)
+        } else {
+            Ok(done)
+        }
+    }
+}
+
+impl Inode for MemoryFile {
+    fn metadata(&self) -> Result<Stat, VfsError> {
+        Ok(self.meta)
+    }
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize, VfsError> {
+        let done = self.space.as_ref().map_or(0, |space| {
+            crate::user::uaccess::read_remote(space, offset, buffer)
+        });
+        self.outcome(buffer.len(), done)
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, VfsError> {
+        let done = self.space.as_ref().map_or(0, |space| {
+            crate::user::uaccess::write_remote(space, offset, data)
+        });
+        self.outcome(data.len(), done)
+    }
+}
+
 fn system(name: &str) -> Result<String, VfsError> {
     Ok(match name {
         "bootlog" => crate::tty::bootlog::snapshot(),
@@ -875,6 +988,10 @@ fn sys_fs(name: &str) -> Result<String, VfsError> {
         // nr_inodes nr_free_inodes preshrink nr_unused
         "inode-state" => format!("{} 0 0 0\n", stats.inodes),
         "file-max" => String::from("1048576\n"),
+        "overflowuid" | "overflowgid" => {
+            let ids = &FS_OVERFLOW_IDS[usize::from(name == "overflowgid")];
+            format!("{}\n", ids.load(Ordering::Relaxed))
+        }
         "nr_open" => format!("{}\n", super::fd::nr_open()),
         _ => return Err(VfsError::NotFound),
     })
@@ -886,6 +1003,19 @@ fn sys_fs_inotify(name: &str) -> Result<String, VfsError> {
         "max_queued_events" => String::from("16384\n"),
         _ => return Err(VfsError::NotFound),
     })
+}
+/// `fs.overflowuid` and `fs.overflowgid`, for filesystems with 16-bit IDs.
+static FS_OVERFLOW_IDS: [AtomicU32; 2] = [
+    AtomicU32::new(sched::ns::OVERFLOW_UID),
+    AtomicU32::new(sched::ns::OVERFLOW_GID),
+];
+
+fn overflow_id(text: &str) -> Result<u32, VfsError> {
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|&id| id <= 65535)
+        .ok_or(VfsError::InvalidArgument)
 }
 fn sys_vm(name: &str) -> Result<String, VfsError> {
     Ok(match name {
@@ -950,6 +1080,10 @@ fn sys_kernel(name: &str) -> Result<String, VfsError> {
         "pid_max" => String::from("4194304\n"),
         "threads-max" => String::from("65536\n"),
         "ngroups_max" => String::from("65536\n"),
+        "overflowuid" | "overflowgid" => {
+            let ids = &sched::ns::OVERFLOW_IDS[usize::from(name == "overflowgid")];
+            format!("{}\n", ids.load(Ordering::Relaxed))
+        }
         "tainted" => String::from("0\n"),
         "printk_devkmsg" => format!("{}\n", super::devfs::devkmsg_sysctl()),
         "printk" => String::from("4\t4\t1\t7\n"),
@@ -1020,22 +1154,41 @@ impl Inode for Node {
                 | View::SysFsInotifyFile(_)
                 | View::SysVmFile(_)
         ) || matches!(&self.view, View::SysKernelFile(n) if n != "unprivileged_bpf_disabled")
-            || matches!(&self.view, View::SysFsFile(n) if matches!(n.as_str(), "file-max" | "nr_open"))
-            || matches!(&self.view, View::File(Some(_), n) if matches!(n.as_str(), "oom_score_adj" | "loginuid"));
-        Ok(Stat::simple(
-            self.id,
-            kind,
-            if kind == InodeKind::Directory {
-                0o555
-            } else if kind == InodeKind::Symlink {
-                0o777
-            } else if writable {
-                0o644
-            } else {
-                0o444
+            || matches!(&self.view, View::SysFsFile(n) if matches!(n.as_str(), "file-max" | "nr_open" | "overflowuid" | "overflowgid"));
+        // Linux `tgid_base_stuff`.
+        let mode = match &self.view {
+            View::NsDir(_) => 0o511,
+            View::Fds(_, false) => 0o500,
+            View::File(Some(_), name) => match name.as_str() {
+                "environ" | "auxv" | "syscall" => 0o400,
+                "mem" => 0o600,
+                "comm" | "limits" | "oom_score_adj" | "loginuid" => 0o644,
+                _ => 0o444,
             },
-            0,
-        ))
+            _ if kind == InodeKind::Directory => 0o555,
+            _ if kind == InodeKind::Symlink => 0o777,
+            _ if writable => 0o644,
+            _ => 0o444,
+        };
+        let mut stat = Stat::simple(self.id, kind, mode, 0);
+        // `task_dump_owner`: what a program that changed its identity has open
+        // or in memory does not belong to its user.
+        if let Some(task) = self.process().and_then(|w| w.upgrade()) {
+            let task = task.lock();
+            if task.dumpable == 1 || (kind == InodeKind::Directory && mode == 0o555) {
+                (stat.uid, stat.gid) = (task.creds.euid, task.creds.egid);
+            }
+        }
+        Ok(stat)
+    }
+    fn permits_anyway(&self) -> bool {
+        // `proc_fd_permission`
+        matches!(self.view, View::Fds(..))
+            && self
+                .process()
+                .and_then(|w| w.upgrade())
+                .zip(sched::current())
+                .is_some_and(|(task, current)| task.stats().tgid == current.stats().tgid)
     }
     fn open(&self, flags: u32) -> Result<Option<Arc<dyn Inode>>, VfsError> {
         if let View::File(Some(w), name) = &self.view
@@ -1047,6 +1200,16 @@ impl Inode for Node {
                 name == "mountinfo",
                 task.mount_namespace(),
             )));
+        }
+        if let View::File(Some(w), name) = &self.view
+            && name == "mem"
+        {
+            let task = Self::task(w)?;
+            Self::check_inspect(&task)?;
+            return Ok(Some(Arc::new(MemoryFile {
+                meta: self.metadata()?,
+                space: task.address_space(),
+            })));
         }
         if (flags & 3) == super::abi::O_RDONLY
             && matches!(
@@ -1162,6 +1325,10 @@ impl Inode for Node {
                         .map_err(|_| VfsError::InvalidArgument)?;
                 } else if name == "printk_devkmsg" {
                     super::devfs::set_devkmsg_sysctl(trimmed)?;
+                } else if matches!(name.as_str(), "overflowuid" | "overflowgid") {
+                    let id = overflow_id(trimmed)?;
+                    sched::ns::OVERFLOW_IDS[usize::from(name == "overflowgid")]
+                        .store(id, Ordering::Relaxed);
                 } else {
                     write_kernel_value(name, trimmed)?;
                 }
@@ -1173,6 +1340,12 @@ impl Inode for Node {
                 super::fd::set_nr_open(value)?;
                 Ok(b.len())
             }
+            View::SysFsFile(name) if matches!(name.as_str(), "overflowuid" | "overflowgid") => {
+                let text = core::str::from_utf8(b).map_err(|_| VfsError::InvalidArgument)?;
+                FS_OVERFLOW_IDS[usize::from(name == "overflowgid")]
+                    .store(overflow_id(text)?, Ordering::Relaxed);
+                Ok(b.len())
+            }
             View::SysFsFile(name) if name == "file-max" => Ok(b.len()),
             View::SysFsInotifyFile(_) | View::SysVmFile(_) => Ok(b.len()),
             View::File(Some(_), name) if matches!(name.as_str(), "oom_score_adj" | "loginuid") => {
@@ -1181,29 +1354,38 @@ impl Inode for Node {
             _ => Err(VfsError::InvalidArgument),
         }
     }
-    fn magic_target(&self) -> Option<(Arc<dyn Inode>, String)> {
+    fn magic_target(&self) -> Result<Option<(Arc<dyn Inode>, String)>, VfsError> {
         if let View::Link(Some(w), name) = &self.view
             && let Ok(fd) = name.parse::<usize>()
         {
-            let task = Self::task(w).ok()?;
-            let entry = task.files().read().get(fd)?;
-            return Some((entry.file.inode.clone(), entry.file.abs_path.clone()));
+            let task = Self::task(w)?;
+            Self::check_inspect(&task)?;
+            let entry = task.files().read().get(fd).ok_or(VfsError::NotFound)?;
+            return Ok(Some((
+                entry.file.inode.clone(),
+                entry.file.abs_path.clone(),
+            )));
         }
-        None
+        Ok(None)
     }
     fn readlink(&self) -> Result<String, VfsError> {
         match &self.view {
             View::Link(None, name) => {
-                let tid = sched::current().ok_or(VfsError::NotFound)?.stats().tid;
-                let tgid = sched::current().ok_or(VfsError::NotFound)?.stats().tgid;
+                let stats = sched::current().ok_or(VfsError::NotFound)?.stats();
+                let tid = self.pid_ns.nr(stats.ltid);
+                let tgid = self.pid_ns.nr(stats.tgid);
+                if tgid == 0 {
+                    return Err(VfsError::NotFound);
+                }
                 Ok(if name == "self" {
                     format!("{}", tgid)
                 } else {
-                    format!("{}/task/{}", tid, tid)
+                    format!("{}/task/{}", tgid, tid)
                 })
             }
             View::Link(Some(w), name) => {
                 let task = Self::task(w)?;
+                Self::check_inspect(&task)?;
                 match name.as_str() {
                     "cwd" => Ok(task.fs().lock().cwd.clone()),
                     "root" => Ok(String::from("/")),
@@ -1241,74 +1423,68 @@ impl Inode for Node {
             .enumerate()
             .find(|(_, c)| c.name == name)
         {
-            return Ok(Self::make(
-                View::Control(c),
-                0x10000 + self.id * 16 + i as u64,
-            ));
+            return Ok(self.make(View::Control(c), 0x10000 + self.id * 16 + i as u64));
         }
         match &self.view {
             View::Root(_hidepid) => {
                 if name == "self" || name == "thread-self" {
-                    return Ok(Self::make(
+                    return Ok(self.make(
                         View::Link(None, String::from(name)),
                         if name == "self" { 20 } else { 21 },
                     ));
                 }
                 if name == "sys" {
-                    return Ok(Self::make(View::Sys, 30));
+                    return Ok(self.make(View::Sys, 30));
                 }
                 #[cfg(feature = "sound")]
                 if name == "asound" {
                     return Ok(crate::sound::procfs::root());
                 }
                 if let Some(index) = SYSTEM.iter().position(|n| *n == name) {
-                    return Ok(Self::make(
-                        View::File(None, String::from(name)),
-                        100 + index as u64,
-                    ));
+                    return Ok(self.make(View::File(None, String::from(name)), 100 + index as u64));
                 }
                 let hidepid = match &self.view {
                     View::Root(hidepid) => *hidepid,
                     _ => 0,
                 };
                 let pid = name.parse::<u64>().map_err(|_| VfsError::NotFound)?;
-                let task = sched::find_tgid(pid)
-                    .or_else(|| sched::find_task(pid))
+                let global = self.pid_ns.vpid_to_global(pid).ok_or(VfsError::NotFound)?;
+                let task = sched::find_tgid(global)
+                    .filter(|t| t.stats().user)
+                    .or_else(|| sched::find_by_ltid(global))
+                    .or_else(|| {
+                        sched::find_task(global)
+                            .filter(|task| self.pid_ns.level == 0 && !task.stats().user)
+                    })
                     .ok_or(VfsError::NotFound)?;
                 if hidepid >= 1 && !process_visible(&task) {
                     return Err(VfsError::NotFound);
                 }
-                Ok(Self::make(
-                    View::Process(task.downgrade()),
-                    0x10000 + pid * 64,
-                ))
+                Ok(self.make(View::Process(task.downgrade()), 0x10000 + pid * 64))
             }
             View::Sys => match name {
-                "kernel" => Ok(Self::make(View::SysKernel, 39)),
-                "fs" => Ok(Self::make(View::SysFs, 31)),
-                "vm" => Ok(Self::make(View::SysVm, 42)),
-                "net" => Ok(Self::make(View::SysNet(0), 32)),
+                "kernel" => Ok(self.make(View::SysKernel, 39)),
+                "fs" => Ok(self.make(View::SysFs, 31)),
+                "vm" => Ok(self.make(View::SysVm, 42)),
+                "net" => Ok(self.make(View::SysNet(0), 32)),
                 _ => Err(VfsError::NotFound),
             },
             View::SysKernel => {
                 if name == "random" {
-                    return Ok(Self::make(View::SysKernelRandom, 40));
+                    return Ok(self.make(View::SysKernelRandom, 40));
                 }
                 let index = SYS_KERNEL
                     .iter()
                     .position(|entry| *entry == name)
                     .ok_or(VfsError::NotFound)?;
-                Ok(Self::make(
-                    View::SysKernelFile(String::from(name)),
-                    320 + index as u64,
-                ))
+                Ok(self.make(View::SysKernelFile(String::from(name)), 320 + index as u64))
             }
             View::SysKernelRandom => {
                 let index = SYS_KERNEL_RANDOM
                     .iter()
                     .position(|entry| *entry == name)
                     .ok_or(VfsError::NotFound)?;
-                Ok(Self::make(
+                Ok(self.make(
                     View::SysKernelRandomFile(String::from(name)),
                     360 + index as u64,
                 ))
@@ -1318,14 +1494,14 @@ impl Inode for Node {
                     .iter()
                     .position(|&n| n == name)
                     .ok_or(VfsError::NotFound)?;
-                Ok(Self::make(View::IpSetting(*id, i), self.id + 1 + i as u64))
+                Ok(self.make(View::IpSetting(*id, i), self.id + 1 + i as u64))
             }
             View::SysNet(depth) => match (*depth, name) {
-                (0, "unix") => Ok(Self::make(View::SysNet(5), 390)),
-                (5, "max_dgram_qlen") => Ok(Self::make(View::UnixQueueLimit, 391)),
-                (0, "ipv4") => Ok(Self::make(View::SysNet(1), 33)),
-                (0, "ipv6") => Ok(Self::make(View::SysNet(2), 34)),
-                (1, "conf") => Ok(Self::make(View::SysNet(6), 42)),
+                (0, "unix") => Ok(self.make(View::SysNet(5), 390)),
+                (5, "max_dgram_qlen") => Ok(self.make(View::UnixQueueLimit, 391)),
+                (0, "ipv4") => Ok(self.make(View::SysNet(1), 33)),
+                (0, "ipv6") => Ok(self.make(View::SysNet(2), 34)),
+                (1, "conf") => Ok(self.make(View::SysNet(6), 42)),
                 (6, n) => {
                     let id = match n {
                         "all" => 0,
@@ -1334,33 +1510,30 @@ impl Inode for Node {
                             .ok_or(VfsError::NotFound)?
                             .ifindex(),
                     };
-                    Ok(Self::make(View::IpConf(id), 0x20000 + 8 * id as u64))
+                    Ok(self.make(View::IpConf(id), 0x20000 + 8 * id as u64))
                 }
-                (1, "ip_forward") => Ok(Self::make(View::SysNetForward(false), 35)),
-                (2, "conf") => Ok(Self::make(View::SysNet(3), 36)),
-                (3, "all") => Ok(Self::make(View::SysNet(4), 37)),
-                (4, "forwarding") => Ok(Self::make(View::SysNetForward(true), 38)),
+                (1, "ip_forward") => Ok(self.make(View::SysNetForward(false), 35)),
+                (2, "conf") => Ok(self.make(View::SysNet(3), 36)),
+                (3, "all") => Ok(self.make(View::SysNet(4), 37)),
+                (4, "forwarding") => Ok(self.make(View::SysNetForward(true), 38)),
                 _ => Err(VfsError::NotFound),
             },
             View::SysFs => {
                 if name == "inotify" {
-                    return Ok(Self::make(View::SysFsInotify, 41));
+                    return Ok(self.make(View::SysFsInotify, 41));
                 }
                 let index = SYS_FS
                     .iter()
                     .position(|entry| *entry == name)
                     .ok_or(VfsError::NotFound)?;
-                Ok(Self::make(
-                    View::SysFsFile(String::from(name)),
-                    300 + index as u64,
-                ))
+                Ok(self.make(View::SysFsFile(String::from(name)), 300 + index as u64))
             }
             View::SysFsInotify => {
                 let index = SYS_FS_INOTIFY
                     .iter()
                     .position(|entry| *entry == name)
                     .ok_or(VfsError::NotFound)?;
-                Ok(Self::make(
+                Ok(self.make(
                     View::SysFsInotifyFile(String::from(name)),
                     380 + index as u64,
                 ))
@@ -1370,10 +1543,7 @@ impl Inode for Node {
                     .iter()
                     .position(|entry| *entry == name)
                     .ok_or(VfsError::NotFound)?;
-                Ok(Self::make(
-                    View::SysVmFile(String::from(name)),
-                    390 + index as u64,
-                ))
+                Ok(self.make(View::SysVmFile(String::from(name)), 390 + index as u64))
             }
             View::Process(w) => {
                 let task = Self::task(w)?;
@@ -1381,13 +1551,20 @@ impl Inode for Node {
                     .iter()
                     .position(|n| *n == name)
                     .ok_or(VfsError::NotFound)?;
-                match name {
-                    "uid_map" => return Ok(sched::ns::uid_map_inode(task.ns_proxy().user.clone())),
-                    "gid_map" => return Ok(sched::ns::gid_map_inode(task.ns_proxy().user.clone())),
-                    "setgroups" => {
-                        return Ok(sched::ns::setgroups_inode(task.ns_proxy().user.clone()));
-                    }
-                    _ => {}
+                let map = match name {
+                    "uid_map" => Some(sched::ns::uid_map_inode as fn(_, _) -> _),
+                    "gid_map" => Some(sched::ns::gid_map_inode as _),
+                    "setgroups" => Some(sched::ns::setgroups_inode as _),
+                    _ => None,
+                };
+                if let Some(map) = map {
+                    let creds = task.credentials();
+                    let owner = if task.dumpable() == 1 {
+                        (creds.euid, creds.egid)
+                    } else {
+                        (0, 0)
+                    };
+                    return Ok(map(task.ns_proxy().user.clone(), owner));
                 }
                 let view = match name {
                     "cwd" | "exe" | "root" => View::Link(Some(w.clone()), String::from(name)),
@@ -1397,7 +1574,7 @@ impl Inode for Node {
                     "ns" => View::NsDir(w.clone()),
                     _ => View::File(Some(w.clone()), String::from(name)),
                 };
-                Ok(Self::make(view, 0x10000 + w.tid() * 64 + index as u64 + 1))
+                Ok(self.make(view, 0x10000 + w.tid() * 64 + index as u64 + 1))
             }
             View::NsDir(w) => {
                 let task = Self::task(w)?;
@@ -1407,14 +1584,18 @@ impl Inode for Node {
                 let task = Self::task(w)?;
                 let stats = task.stats();
                 let target_tid = name.parse::<u64>().map_err(|_| VfsError::NotFound)?;
-                if target_tid == w.tid() || target_tid == stats.tgid || target_tid == stats.ltid {
-                    return Ok(Self::make(View::Process(w.clone()), 0x10000 + w.tid() * 64));
+                let target_tid = self
+                    .pid_ns
+                    .vpid_to_global(target_tid)
+                    .ok_or(VfsError::NotFound)?;
+                if target_tid == stats.ltid {
+                    return Ok(self.make(View::Process(w.clone()), 0x10000 + w.tid() * 64));
                 }
                 if let Some(thread) = sched::tasks_in_group(stats.tgid)
                     .into_iter()
-                    .find(|t| t.stats().ltid == target_tid || t.stats().tid == target_tid)
+                    .find(|thread| thread.stats().ltid == target_tid)
                 {
-                    return Ok(Self::make(
+                    return Ok(self.make(
                         View::Process(thread.downgrade()),
                         0x10000 + thread.stats().tid * 64,
                     ));
@@ -1427,7 +1608,7 @@ impl Inode for Node {
                 if task.files().read().get(fd).is_none() {
                     return Err(VfsError::NotFound);
                 }
-                Ok(Self::make(
+                Ok(self.make(
                     if *info {
                         View::File(Some(w.clone()), format!("fdinfo/{}", fd))
                     } else {
@@ -1443,11 +1624,12 @@ impl Inode for Node {
         let mut names: Vec<String> = match &self.view {
             View::Root(hidepid) => {
                 let hidepid = *hidepid;
-                let mut process_ids: Vec<u64> = sched::task_list()
+                let mut process_ids: Vec<u64> = sched::tasks()
                     .iter()
+                    .filter(|task| hidepid < 2 || process_visible(task))
+                    .map(|task| task.stats())
                     .filter(|task| task.user)
-                    .filter(|task| hidepid < 2 || process_visible_task(task))
-                    .map(|task| task.tgid)
+                    .filter_map(|task| self.pid_ns.global_to_vpid(task.tgid))
                     .collect();
                 process_ids.sort_unstable();
                 process_ids.dedup();
@@ -1509,11 +1691,17 @@ impl Inode for Node {
             View::Tasks(w) => {
                 let task = Self::task(w)?;
                 let stats = task.stats();
-                let mut list =
-                    alloc::vec![format!("{}", if stats.user { stats.ltid } else { w.tid() })];
+                let mut list = alloc::vec![format!(
+                    "{}",
+                    if stats.user {
+                        self.pid_ns.nr(stats.ltid)
+                    } else {
+                        w.tid()
+                    }
+                )];
                 if stats.user {
                     for member in sched::tasks_in_group(stats.tgid) {
-                        let id_str = format!("{}", member.stats().ltid);
+                        let id_str = format!("{}", self.pid_ns.nr(member.stats().ltid));
                         if !list.contains(&id_str) {
                             list.push(id_str);
                         }
@@ -1558,6 +1746,7 @@ impl Inode for Node {
     }
 }
 pub struct ProcFs {
+    pid_ns: Arc<sched::ns::PidNamespace>,
     hidepid: u8,
 }
 impl Default for ProcFs {
@@ -1568,34 +1757,20 @@ impl Default for ProcFs {
 
 impl ProcFs {
     pub fn new() -> Self {
-        Self { hidepid: 0 }
+        Self::with_hidepid(0)
     }
     pub fn with_hidepid(hidepid: u8) -> Self {
         Self {
             hidepid: hidepid.min(2),
+            pid_ns: sched::ns::current_ns_proxy().pid.clone(),
         }
     }
 }
 
 fn process_visible(target: &sched::TaskRef) -> bool {
-    let Some(current) = sched::current() else {
-        return true;
-    };
-    if current.credentials().euid == 0 {
-        return true;
-    }
-    current.stats().tgid == target.stats().tgid
+    super::permission::may_inspect(target)
 }
 
-fn process_visible_task(target: &sched::TaskStats) -> bool {
-    let Some(current) = sched::current() else {
-        return true;
-    };
-    if current.credentials().euid == 0 {
-        return true;
-    }
-    current.stats().tgid == target.tgid
-}
 impl FileSystem for ProcFs {
     fn fs_type(&self) -> &'static str {
         "proc"
@@ -1604,7 +1779,11 @@ impl FileSystem for ProcFs {
         super::CacheMode::Revalidate
     }
     fn root_inode(&self) -> Arc<dyn Inode> {
-        Node::make(View::Root(self.hidepid), 1)
+        Arc::new(Node {
+            view: View::Root(self.hidepid),
+            id: 1,
+            pid_ns: self.pid_ns.clone(),
+        })
     }
     fn statfs(&self) -> Result<StatFs, VfsError> {
         Ok(StatFs {

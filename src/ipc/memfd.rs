@@ -57,6 +57,7 @@ pub struct MemFd {
     self_reference: SpinLock<Weak<MemFd>>,
     name: String,
     ino: u64,
+    attributes: vfs::special::Attributes,
 }
 
 impl MemFd {
@@ -80,6 +81,8 @@ impl MemFd {
             self_reference: SpinLock::new(Weak::new()),
             name,
             ino: vfs::tree::ino(),
+            // Linux `shmem_file_setup`: what matters is who has the file.
+            attributes: vfs::special::Attributes::new(0o777),
         });
         *memfd.self_reference.lock() = Arc::downgrade(&memfd);
         Ok((memfd, flags & MFD_CLOEXEC != 0))
@@ -241,7 +244,16 @@ impl MemFd {
 impl Inode for MemFd {
     fn metadata(&self) -> Result<Stat, VfsError> {
         let size = self.state.lock().size;
-        Ok(Stat::simple(self.ino, InodeKind::Regular, 0o600, size))
+        Ok(self
+            .attributes
+            .fill(Stat::simple(self.ino, InodeKind::Regular, 0, size)))
+    }
+
+    fn chmod(&self, mode: u32) -> Result<(), VfsError> {
+        self.attributes.chmod(mode)
+    }
+    fn chown(&self, uid: u32, gid: u32) -> Result<(), VfsError> {
+        self.attributes.chown(uid, gid)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {

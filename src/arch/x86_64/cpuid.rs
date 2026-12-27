@@ -273,3 +273,19 @@ pub fn detect(index: usize) -> CpuInfo {
     }
     info
 }
+
+/// `AT_HWCAP`: the features of CPUID leaf 1, EDX.
+pub fn hwcap() -> u64 {
+    u64::from(__cpuid_count(1, 0).edx)
+}
+
+/// `AT_HWCAP2`. Programs cannot see in CPUID whether the system lets them use
+/// `WRGSBASE` and the like.
+pub fn hwcap2() -> u64 {
+    const FSGSBASE: u64 = 1 << 1;
+    if super::scheduler::fsgsbase_enabled() {
+        FSGSBASE
+    } else {
+        0
+    }
+}

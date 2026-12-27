@@ -216,6 +216,8 @@ impl Inode for TimerFd {
     }
 
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
+        // Setting the timer moves the deadline.
+        sources.object(self as *const Self);
         if let Some(deadline) = self.state.lock().deadline {
             sources.expire_at(self.monotonic_deadline(deadline));
         }

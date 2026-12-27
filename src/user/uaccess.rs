@@ -8,7 +8,10 @@
 //! User pointers are never dereferenced. Copies hold the address-space lock and
 //! use retained HHDM pages, so unmap cannot race validation and copying.
 
-use super::{UserAddressSpace, address_space::FaultWork};
+use super::{
+    UserAddressSpace,
+    address_space::{FaultWork, PAGE_SIZE},
+};
 use crate::{
     mm::pmm,
     sched,
@@ -51,6 +54,44 @@ pub fn prefault(address: u64, length: usize, write: bool) -> Result<(), VfsError
             return Err(VfsError::Fault);
         }
     }
+}
+
+/// Do `copy` for each part of `length` bytes from `address` on that lies in one
+/// page of another process, bringing the page in first. Returns how many bytes
+/// that worked for (Linux `access_remote_vm`).
+fn remote(
+    space: &Arc<Mutex<UserAddressSpace>>,
+    address: u64,
+    length: usize,
+    write: bool,
+    mut copy: impl FnMut(&mut UserAddressSpace, u64, core::ops::Range<usize>) -> Result<(), VfsError>,
+) -> usize {
+    if !UserAddressSpace::valid_range(address, length) {
+        return 0;
+    }
+    let mut done = 0;
+    while done < length {
+        let at = address + done as u64;
+        let part = (PAGE_SIZE - at % PAGE_SIZE).min((length - done) as u64) as usize;
+        if copy(&mut space.lock(), at, done..done + part).is_ok() {
+            done += part;
+        } else if resolve_fault(space, at, write, false) != Ok(true) {
+            break;
+        }
+    }
+    done
+}
+
+pub fn read_remote(space: &Arc<Mutex<UserAddressSpace>>, address: u64, buffer: &mut [u8]) -> usize {
+    remote(space, address, buffer.len(), false, |space, at, range| {
+        space.read_bytes(at, &mut buffer[range])
+    })
+}
+
+pub fn write_remote(space: &Arc<Mutex<UserAddressSpace>>, address: u64, data: &[u8]) -> usize {
+    remote(space, address, data.len(), true, |space, at, range| {
+        space.write_bytes(at, &data[range])
+    })
 }
 
 /// Bring one page in. Returns false when no mapping permits the access.

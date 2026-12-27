@@ -28,7 +28,7 @@ fn status(value: Result<(), VfsError>) -> i64 {
     }
 }
 
-fn path_at(dirfd: i32, pointer: u64) -> Result<String, VfsError> {
+fn path_at(dirfd: i32, pointer: u64) -> Result<vfs::AtPath, VfsError> {
     let mut name = uaccess::UserPath::new();
     let path = name.read(pointer)?;
     vfs::resolve_at_path(dirfd, path)
@@ -482,14 +482,14 @@ const SCHED_BATCH: u32 = 3;
 const SCHED_IDLE: u32 = 5;
 
 pub fn sched_getscheduler(pid: u64) -> i64 {
-    if pid != 0 && sched::find_task(pid).is_none() {
+    if pid != 0 && sched::find_by_ltid(pid).is_none() {
         return -abi::ESRCH;
     }
     i64::from(SCHED_OTHER)
 }
 
 pub fn sched_setscheduler(pid: u64, policy: u32, param: u64) -> i64 {
-    if pid != 0 && sched::find_task(pid).is_none() {
+    if pid != 0 && sched::find_by_ltid(pid).is_none() {
         return -abi::ESRCH;
     }
     let priority: i32 = match uaccess::read_value(param) {
@@ -505,14 +505,14 @@ pub fn sched_setscheduler(pid: u64, policy: u32, param: u64) -> i64 {
 }
 
 pub fn sched_getparam(pid: u64, param: u64) -> i64 {
-    if pid != 0 && sched::find_task(pid).is_none() {
+    if pid != 0 && sched::find_by_ltid(pid).is_none() {
         return -abi::ESRCH;
     }
     status(uaccess::write_value(param, &0i32))
 }
 
 pub fn sched_setparam(pid: u64, param: u64) -> i64 {
-    if pid != 0 && sched::find_task(pid).is_none() {
+    if pid != 0 && sched::find_by_ltid(pid).is_none() {
         return -abi::ESRCH;
     }
     match uaccess::read_value::<i32>(param) {
@@ -539,7 +539,7 @@ pub fn sched_get_priority_max(policy: u32) -> i64 {
 }
 
 pub fn sched_rr_get_interval(pid: u64, pointer: u64) -> i64 {
-    if pid != 0 && sched::find_task(pid).is_none() {
+    if pid != 0 && sched::find_by_ltid(pid).is_none() {
         return -abi::ESRCH;
     }
     status(uaccess::write_value(pointer, &[0u64, 4_000_000u64]))
@@ -580,7 +580,7 @@ fn priority_targets(which: u32, who: u64) -> Result<Vec<sched::TaskRef>, i64> {
             let user = if who == 0 {
                 current.credentials().uid
             } else {
-                who as u32
+                sched::ns::uid_from_user(who as u32).ok_or(-abi::ESRCH)?
             };
             sched::all_tasks()
                 .into_iter()
@@ -617,10 +617,17 @@ pub fn setpriority(which: u32, who: u64, value: i32) -> i64 {
         Err(error) => return error,
     };
     let nice = value.clamp(-20, 19);
-    let current = sched::current().unwrap();
-    let root = current.credentials().euid == 0;
+    let current = sched::current().unwrap().credentials();
+    let privileged = |task: &sched::TaskRef| {
+        sched::cap::ns_capable(&task.ns_proxy().user, sched::cap::CAP_SYS_NICE)
+    };
     for task in tasks {
-        if !root && nice < task.stats().nice {
+        // `set_one_prio`: one's own tasks, and never to raise the priority.
+        let owner = task.credentials();
+        if ![owner.uid, owner.euid].contains(&current.euid) && !privileged(&task) {
+            return -abi::EPERM;
+        }
+        if nice < task.stats().nice && !privileged(&task) {
             return -abi::EACCES;
         }
         task.set_nice(nice);
@@ -674,7 +681,7 @@ fn ioprio_targets(which: i32, who: i32) -> Result<Vec<sched::TaskRef>, i64> {
             let user = if who == 0 {
                 current.credentials().uid
             } else {
-                who as u32
+                sched::ns::uid_from_user(who as u32).ok_or(-abi::ESRCH)?
             };
             sched::all_tasks()
                 .into_iter()
@@ -774,7 +781,7 @@ pub fn linkat(old_dir: i32, old_path: u64, new_dir: i32, new_path: u64, flags: u
     }
     status((|| {
         let old = if flags & AT_EMPTY_PATH != 0 && uaccess::string(old_path, 1).is_err() {
-            super::get_open_file(old_dir)?.file.abs_path.clone()
+            super::get_open_file(old_dir)?.file.abs_path.as_str().into()
         } else {
             path_at(old_dir, old_path)?
         };
@@ -783,12 +790,24 @@ pub fn linkat(old_dir: i32, old_path: u64, new_dir: i32, new_path: u64, flags: u
     })())
 }
 
-fn read_timespecs(pointer: u64) -> Result<(Option<(i64, i64)>, Option<(i64, i64)>), VfsError> {
+/// Timestamps to set, or to leave alone if `None`.
+struct Times {
+    atime: Option<(i64, i64)>,
+    mtime: Option<(i64, i64)>,
+    /// Both are the current time, which takes less permission.
+    touch: bool,
+}
+
+fn read_timespecs(pointer: u64) -> Result<Times, VfsError> {
     const UTIME_NOW: i64 = 0x3FFF_FFFF;
     const UTIME_OMIT: i64 = 0x3FFF_FFFE;
     let now = (crate::time::realtime_micros() / 1_000_000) as i64;
     if pointer == 0 {
-        return Ok((Some((now, 0)), Some((now, 0))));
+        return Ok(Times {
+            atime: Some((now, 0)),
+            mtime: Some((now, 0)),
+            touch: true,
+        });
     }
     let raw: [i64; 4] = uaccess::read_value(pointer)?;
     let decode = |seconds: i64, nanos: i64| -> Result<Option<(i64, i64)>, VfsError> {
@@ -799,7 +818,11 @@ fn read_timespecs(pointer: u64) -> Result<(Option<(i64, i64)>, Option<(i64, i64)
             _ => Err(VfsError::InvalidArgument),
         }
     };
-    Ok((decode(raw[0], raw[1])?, decode(raw[2], raw[3])?))
+    Ok(Times {
+        atime: decode(raw[0], raw[1])?,
+        mtime: decode(raw[2], raw[3])?,
+        touch: raw[1] == UTIME_NOW && raw[3] == UTIME_NOW,
+    })
 }
 
 /// Set the times and report them as `fsnotify_change()` does: both times
@@ -808,8 +831,11 @@ fn read_timespecs(pointer: u64) -> Result<(Option<(i64, i64)>, Option<(i64, i64)
 fn set_times_notify(
     inode: &alloc::sync::Arc<dyn vfs::Inode>,
     path: &str,
-    atime: Option<(i64, i64)>,
-    mtime: Option<(i64, i64)>,
+    Times {
+        atime,
+        mtime,
+        touch,
+    }: Times,
 ) -> Result<(), VfsError> {
     use crate::ipc::inotify::{IN_ACCESS, IN_ATTRIB, IN_MODIFY};
     let mask = match (atime.is_some(), mtime.is_some()) {
@@ -818,7 +844,7 @@ fn set_times_notify(
         (false, true) => IN_MODIFY,
         (false, false) => return Ok(()),
     };
-    inode.set_times(atime, mtime)?;
+    vfs::permission::set_times(&**inode, atime, mtime, touch)?;
     crate::ipc::inotify::notify_inode(path, mask, &**inode);
     Ok(())
 }
@@ -828,9 +854,9 @@ pub fn utimensat(dirfd: i32, pointer: u64, times: u64, flags: u32) -> i64 {
         return -abi::EINVAL;
     }
     status((|| {
-        let (atime, mtime) = read_timespecs(times)?;
+        let times = read_timespecs(times)?;
         // "Nothing to do, we must not even check the path."
-        if atime.is_none() && mtime.is_none() {
+        if times.atime.is_none() && times.mtime.is_none() {
             return Ok(());
         }
         let (inode, path) = if pointer == 0 {
@@ -844,38 +870,46 @@ pub fn utimensat(dirfd: i32, pointer: u64, times: u64, flags: u32) -> i64 {
                 flags & abi::AT_SYMLINK_NOFOLLOW == 0,
             )?
         };
-        set_times_notify(&inode, &path, atime, mtime)
+        set_times_notify(&inode, &path, times)
     })())
 }
 
 pub fn futimesat(dirfd: i32, pointer: u64, times: u64) -> i64 {
     status((|| {
-        let (atime, mtime) = if times == 0 {
+        let times = if times == 0 {
             read_timespecs(0)?
         } else {
             let raw: [i64; 4] = uaccess::read_value(times)?;
             if raw[1] >= 1_000_000 || raw[3] >= 1_000_000 {
                 return Err(VfsError::InvalidArgument);
             }
-            (Some((raw[0], raw[1] * 1000)), Some((raw[2], raw[3] * 1000)))
+            Times {
+                atime: Some((raw[0], raw[1] * 1000)),
+                mtime: Some((raw[2], raw[3] * 1000)),
+                touch: false,
+            }
         };
         let path = path_at(dirfd, pointer)?;
         let (inode, resolved) = vfs::lookup_abs(&path, true)?;
-        set_times_notify(&inode, &resolved, atime, mtime)
+        set_times_notify(&inode, &resolved, times)
     })())
 }
 
 pub fn utime(pointer: u64, times: u64) -> i64 {
     status((|| {
-        let (atime, mtime) = if times == 0 {
+        let times = if times == 0 {
             read_timespecs(0)?
         } else {
             let raw: [i64; 2] = uaccess::read_value(times)?;
-            (Some((raw[0], 0)), Some((raw[1], 0)))
+            Times {
+                atime: Some((raw[0], 0)),
+                mtime: Some((raw[1], 0)),
+                touch: false,
+            }
         };
         let path = path_at(abi::AT_FDCWD, pointer)?;
         let (inode, resolved) = vfs::lookup_abs(&path, true)?;
-        set_times_notify(&inode, &resolved, atime, mtime)
+        set_times_notify(&inode, &resolved, times)
     })())
 }
 
@@ -885,6 +919,7 @@ pub fn fchdir(fd: i32) -> i64 {
         if entry.file.inode.metadata()?.kind != InodeKind::Directory {
             return Err(VfsError::NotADirectory);
         }
+        vfs::permission::permission(&*entry.file.inode, vfs::permission::MAY_EXEC)?;
         vfs::set_current_cwd(entry.file.abs_path.clone());
         Ok(())
     })())
@@ -904,6 +939,12 @@ pub fn truncate(pointer: u64, length: u64) -> i64 {
             InodeKind::Regular => {}
             _ => return Err(VfsError::InvalidArgument),
         }
+        if vfs::path_read_only(&resolved) {
+            return Err(VfsError::ReadOnlyFs);
+        }
+        vfs::permission::permission(&*inode, vfs::permission::MAY_WRITE)?;
+        let _writer = vfs::WriteAccess::new(&inode)?;
+        vfs::permission::remove_privileges(&*inode, &core::sync::atomic::AtomicU64::new(0))?;
         inode.truncate(length)?;
         crate::ipc::inotify::notify(&resolved, crate::ipc::inotify::IN_MODIFY);
         Ok(())
@@ -1201,7 +1242,7 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, length: i64) -> i64 {
             .checked_add(length as u64)
             .ok_or(VfsError::NoSpace)?;
         if end > meta.size && mode & FALLOC_FL_KEEP_SIZE == 0 {
-            entry.file.inode.truncate(end)?;
+            entry.file.truncate(end)?;
         }
         // vfs_fallocate(): fsnotify_modify() on success.
         entry.file.fsnotify(crate::ipc::inotify::IN_MODIFY);
@@ -1362,8 +1403,8 @@ pub fn statx(dirfd: i32, pointer: u64, flags: u32, _mask: u32, buffer: u64) -> i
         };
         raw[8..16].copy_from_slice(&attrs.to_le_bytes());
         raw[16..20].copy_from_slice(&meta.nlink.max(1).to_le_bytes());
-        raw[20..24].copy_from_slice(&meta.uid.to_le_bytes());
-        raw[24..28].copy_from_slice(&meta.gid.to_le_bytes());
+        raw[20..24].copy_from_slice(&sched::ns::uid_to_user(meta.uid).to_le_bytes());
+        raw[24..28].copy_from_slice(&sched::ns::gid_to_user(meta.gid).to_le_bytes());
         raw[28..30].copy_from_slice(&(stat.st_mode as u16).to_le_bytes());
         raw[32..40].copy_from_slice(&meta.ino.to_le_bytes());
         raw[40..48].copy_from_slice(&meta.size.to_le_bytes());
@@ -1483,7 +1524,7 @@ fn setxattr_on_inode(
     } else {
         uaccess::read_vec(value_ptr, size as usize, 65536)?
     };
-    inode.setxattr(&name, &value, flags)?;
+    vfs::permission::setxattr(&**inode, &name, &value, flags)?;
     xattr_changed(inode, path);
     Ok(())
 }
@@ -1498,7 +1539,7 @@ fn getxattr_on_inode(
     if name.is_empty() {
         return Err(VfsError::InvalidArgument);
     }
-    let value = inode.getxattr(&name)?;
+    let value = vfs::permission::getxattr(&**inode, &name)?;
     if size == 0 {
         return Ok(value.len());
     }
@@ -1514,7 +1555,7 @@ fn listxattr_on_inode(
     list_ptr: u64,
     size: u64,
 ) -> Result<usize, VfsError> {
-    let names = inode.listxattr()?;
+    let names = vfs::permission::listxattr(&**inode)?;
     let mut flat = alloc::vec::Vec::new();
     for name in names {
         flat.extend_from_slice(name.as_bytes());
@@ -1539,7 +1580,7 @@ fn removexattr_on_inode(
     if name.is_empty() {
         return Err(VfsError::InvalidArgument);
     }
-    inode.removexattr(&name)?;
+    vfs::permission::removexattr(&**inode, &name)?;
     xattr_changed(inode, path);
     Ok(())
 }
@@ -1833,7 +1874,7 @@ pub fn get_robust_list(pid: u64, head: u64, length: u64) -> i64 {
     let task = if pid == 0 {
         sched::current()
     } else {
-        sched::find_task(pid)
+        sched::find_by_ltid(pid)
     };
     let Some(task) = task else {
         return -abi::ESRCH;

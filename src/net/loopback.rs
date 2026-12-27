@@ -37,6 +37,18 @@ impl NetDeviceOps for Loopback {
 /// `net::init` brings it up so local traffic works without a userland
 /// network manager.
 pub fn create() -> Result<Arc<NetDevice>, VfsError> {
+    let dev = allocate()?;
+    register_netdev(&dev)?;
+    Ok(dev)
+}
+
+pub(super) fn isolated() -> Arc<NetDevice> {
+    let dev = allocate().expect("invalid static loopback configuration");
+    dev.register_private_loopback();
+    dev
+}
+
+fn allocate() -> Result<Arc<NetDevice>, VfsError> {
     let config = NetDeviceConfig {
         name: String::from("lo"),
         dev_type: ARPHRD_LOOPBACK,
@@ -48,7 +60,5 @@ pub fn create() -> Result<Arc<NetDevice>, VfsError> {
         flags: IFF_LOOPBACK,
         tx_queue_len: 0,
     };
-    let dev = NetDevice::new(config, Arc::new(Loopback))?;
-    register_netdev(&dev)?;
-    Ok(dev)
+    NetDevice::new(config, Arc::new(Loopback))
 }

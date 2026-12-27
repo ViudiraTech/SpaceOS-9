@@ -230,9 +230,10 @@ impl Inode for KmsgSession {
                 return Err(VfsError::WouldBlock);
             }
 
-            let mut sources = crate::ipc::pollwait::PollSources::new();
-            sources.tick();
-            wait.arm(&sources);
+            if crate::signal::pending_for_current() {
+                return Err(VfsError::Interrupted);
+            }
+            wait.arm_with(crate::printk::poll_sources);
             wait.sleep();
         }
     }
@@ -258,7 +259,7 @@ impl Inode for KmsgSession {
     }
 
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
-        sources.tick();
+        crate::printk::poll_sources(sources);
     }
 
     fn seek(&self, offset: i64, whence: u32) -> Result<u64, VfsError> {

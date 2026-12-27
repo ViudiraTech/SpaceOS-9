@@ -22,12 +22,15 @@ impl Drop for PipeSlot {
     }
 }
 
-pub(crate) fn dump(task: &sched::TaskRef, signal: u32) {
+pub(crate) fn dump(task: &sched::TaskRef, signal: u32, regs: Option<&crate::signal::UserRegs>) {
     let mode = task.dumpable();
     if mode == 0 {
         return;
     }
     let stats = task.stats();
+    // Capture thread-local registers on the crashing CPU, before handing
+    // the stream to a kernel worker with its own register state.
+    let status = regs.map(|regs| prstatus(task, signal, regs));
     let limit = crate::syscall::core_limit(stats.tgid);
     let pattern = procfs::core_pattern();
     let expand = |word: &str| {
@@ -103,7 +106,7 @@ pub(crate) fn dump(task: &sched::TaskRef, signal: u32) {
         if sched::spawn(
             move || {
                 let _slot = slot;
-                if pipe(&target, signal, &argv, max != 0).is_none() {
+                if pipe(&target, signal, status.as_deref(), &argv, max != 0).is_none() {
                     crate::kwarn!("core: pipe delivery failed for pid {}", stats.tgid);
                 }
                 notify.complete();
@@ -132,20 +135,26 @@ pub(crate) fn dump(task: &sched::TaskRef, signal: u32) {
             abi::O_CREAT | abi::O_EXCL | abi::O_NOFOLLOW | abi::O_WRONLY,
             0o600,
         ) {
-            if write_core(task, signal, &file, limit).is_none() {
+            if write_core(task, signal, status.as_deref(), &file, limit).is_none() {
                 crate::kwarn!("core: file delivery failed for pid {}", stats.tgid);
             }
         }
     }
 }
 
-fn pipe(task: &sched::TaskRef, signal: u32, argv: &[String], wait: bool) -> Option<()> {
+fn pipe(
+    task: &sched::TaskRef,
+    signal: u32,
+    status: Option<&[u8]>,
+    argv: &[String],
+    wait: bool,
+) -> Option<()> {
     let resolved = exec::resolve(&argv[0], argv).ok()?;
-    if resolved.meta.uid != 0 || resolved.meta.mode & 0o022 != 0 {
+    if resolved.program.meta.uid != 0 || resolved.program.meta.mode & 0o022 != 0 {
         return None;
     }
     let mut space = UserAddressSpace::new().ok()?;
-    let loaded = elf::load_elf(&mut space, &resolved.data).ok()?;
+    let loaded = elf::load_elf(&mut space, elf::Image::File(&resolved.program)).ok()?;
     let args: Vec<_> = resolved.argv.iter().map(String::as_str).collect();
     let sp = stack::setup(&mut space, &loaded, &argv[0], &args, &[], true).ok()?;
     let (reader, writer) = vfs::create_pipe_pair();
@@ -176,7 +185,7 @@ fn pipe(task: &sched::TaskRef, signal: u32, argv: &[String], wait: bool) -> Opti
         )
         .ok()?;
     process::spawn_image(space, loaded, sp, &argv[0], files, true).ok()?;
-    write_core(task, signal, &writer, u64::MAX)?;
+    write_core(task, signal, status, &writer, u64::MAX)?;
     drop(writer);
     while wait && closed.strong_count() != 0 {
         sched::sleep_micros(1000);
@@ -204,9 +213,18 @@ fn note(bytes: &mut Vec<u8>, kind: u32, data: &[u8]) {
     bytes.resize(bytes.len().next_multiple_of(4), 0);
 }
 
-fn write_core(task: &sched::TaskRef, signal: u32, file: &OpenFile, limit: u64) -> Option<()> {
+fn write_core(
+    task: &sched::TaskRef,
+    signal: u32,
+    status: Option<&[u8]>,
+    file: &OpenFile,
+    limit: u64,
+) -> Option<()> {
     let space = task.address_space()?;
     let mut notes = Vec::new();
+    if let Some(status) = status {
+        note(&mut notes, 1, status);
+    }
     let mut info = [0; 128];
     info[..4].copy_from_slice(&signal.to_le_bytes());
     note(&mut notes, 0x53494749, &info); // NT_SIGINFO
@@ -288,4 +306,107 @@ fn write_core(task: &sched::TaskRef, signal: u32, file: &OpenFile, limit: u64) -
         }
     }
     Some(())
+}
+
+// Linux elf_prstatus_common occupies 112 bytes on all three LP64 targets.
+// The register order is the architecture's ptrace ABI, not our trap frame.
+fn prstatus(task: &sched::TaskRef, signal: u32, r: &crate::signal::UserRegs) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    let words = [
+        r.r15,
+        r.r14,
+        r.r13,
+        r.r12,
+        r.rbp,
+        r.rbx,
+        r.r11,
+        r.r10,
+        r.r9,
+        r.r8,
+        r.rax,
+        r.rcx,
+        r.rdx,
+        r.rsi,
+        r.rdi,
+        u64::MAX,
+        r.rip,
+        0x23,
+        r.flags,
+        r.rsp,
+        0x1b,
+        crate::arch::read_fs_base(),
+        crate::arch::read_user_gs_base(),
+        0,
+        0,
+        0,
+        0,
+    ];
+    #[cfg(target_arch = "aarch64")]
+    let words = {
+        let mut words = [0u64; 34];
+        words[..31].copy_from_slice(&r.x);
+        words[31..].copy_from_slice(&[r.sp, r.pc, r.pstate]);
+        words
+    };
+    #[cfg(target_arch = "riscv64")]
+    let words = {
+        let f = &r.frame;
+        [
+            f.sepc, f.ra, f.sp, f.gp, f.tp, f.t0, f.t1, f.t2, f.s0, f.s1, f.a0, f.a1, f.a2, f.a3,
+            f.a4, f.a5, f.a6, f.a7, f.s2, f.s3, f.s4, f.s5, f.s6, f.s7, f.s8, f.s9, f.s10, f.s11,
+            f.t3, f.t4, f.t5, f.t6,
+        ]
+    };
+    let stats = task.stats();
+    let mut bytes = vec![0u8; 112];
+    bytes[..4].copy_from_slice(&signal.to_le_bytes());
+    bytes[12..14].copy_from_slice(&(signal as u16).to_le_bytes());
+    {
+        let thread = task.thread_signals();
+        let state = thread.lock();
+        bytes[16..24].copy_from_slice(&state.pending_mask().to_le_bytes());
+        bytes[24..32].copy_from_slice(&state.blocked.to_le_bytes());
+    }
+    for (slot, id) in bytes[32..48]
+        .chunks_exact_mut(4)
+        .zip([stats.ltid, stats.ppid, stats.pgid, stats.sid])
+    {
+        slot.copy_from_slice(&(id as u32).to_le_bytes());
+    }
+    for (slot, ns) in bytes[48..80]
+        .chunks_exact_mut(16)
+        .zip([stats.user_ns, stats.system_ns])
+    {
+        slot[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+        slot[8..].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
+    }
+    for word in words {
+        bytes.extend_from_slice(&word.to_le_bytes())
+    }
+    bytes.extend_from_slice(&[0; 8]); // pr_fpvalid and alignment
+    bytes
+}
+
+#[cfg(feature = "boot-self-test")]
+pub(crate) fn test_status() {
+    let task = sched::current().unwrap();
+    let mut regs = crate::signal::UserRegs::default();
+    #[cfg(target_arch = "x86_64")]
+    let pc = {
+        regs.rip = 0x1234;
+        16
+    };
+    #[cfg(target_arch = "aarch64")]
+    let pc = {
+        regs.pc = 0x1234;
+        32
+    };
+    #[cfg(target_arch = "riscv64")]
+    let pc = {
+        regs.frame.sepc = 0x1234;
+        0
+    };
+    let bytes = prstatus(&task, 11, &regs);
+    assert_eq!(&bytes[112 + pc * 8..120 + pc * 8], &0x1234u64.to_le_bytes());
+    assert_eq!(&bytes[32..36], &(task.stats().ltid as u32).to_le_bytes());
 }

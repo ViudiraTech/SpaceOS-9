@@ -19,7 +19,10 @@ use alloc::sync::Arc;
 
 pub unsafe fn install_tls(tp: u64) {
     #[cfg(target_arch = "x86_64")]
-    crate::arch::write_fs_base(tp);
+    {
+        crate::arch::write_fs_base(tp);
+        crate::arch::write_user_gs_base(0);
+    }
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("msr tpidr_el0, {}", in(reg) tp, options(nostack));
@@ -46,7 +49,7 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
         }
     };
     let mut space = UserAddressSpace::new()?;
-    let loaded = elf::load_elf(&mut space, &resolved.data)?;
+    let loaded = elf::load_elf(&mut space, elf::Image::File(&resolved.program))?;
     let args: alloc::vec::Vec<&str> = resolved.argv.iter().map(|s| s.as_str()).collect();
     let user_sp = stack::setup(&mut space, &loaded, path, &args, &[], false)?;
     if sched::alloc_pid() != 1 {
@@ -65,6 +68,8 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
         sid: 1,
         exit_signal: crate::signal::SIGCHLD,
         clear_child_tid: 0,
+        nice: 0,
+        io_context: None,
         creds: sched::Credentials::default(),
         groups: alloc::vec::Vec::new(),
         comm: sched::comm_from_path(path),
@@ -112,7 +117,7 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
 
 pub fn spawn_user_elf(data: &[u8], name: &str) -> Result<u64, &'static str> {
     let mut space = UserAddressSpace::new()?;
-    let loaded = elf::load_elf(&mut space, data)?;
+    let loaded = elf::load_elf(&mut space, elf::Image::Memory(data))?;
     let user_sp = stack::setup_user_stack(&mut space, &loaded, name)?;
     spawn_image(
         space,
@@ -147,6 +152,8 @@ pub(super) fn spawn_image(
         sid: pid,
         exit_signal: crate::signal::SIGCHLD,
         clear_child_tid: 0,
+        nice: 0,
+        io_context: None,
         creds: sched::Credentials::default(),
         groups: alloc::vec::Vec::new(),
         comm: sched::comm_from_path(name),

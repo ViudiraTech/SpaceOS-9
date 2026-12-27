@@ -58,13 +58,13 @@ fn encode(info: &Signal) -> [u8; SIGNALFD_SIGINFO_SIZE] {
     bytes[8..12].copy_from_slice(&info.code.to_le_bytes());
     if info.code == signal::SI_TIMER {
         bytes[24..28].copy_from_slice(&info.pid.to_le_bytes());
-        bytes[32..36].copy_from_slice(&info.uid.to_le_bytes());
+        bytes[32..36].copy_from_slice(&crate::sched::ns::uid_to_user(info.uid).to_le_bytes());
         bytes[44..48].copy_from_slice(&(info.value as u32).to_le_bytes());
         bytes[48..56].copy_from_slice(&info.value.to_le_bytes());
         return bytes;
     }
     bytes[12..16].copy_from_slice(&info.pid.to_le_bytes());
-    bytes[16..20].copy_from_slice(&info.uid.to_le_bytes());
+    bytes[16..20].copy_from_slice(&crate::sched::ns::uid_to_user(info.uid).to_le_bytes());
     if info.number == signal::SIGCHLD {
         bytes[40..44].copy_from_slice(&(info.value as u32 as i32).to_le_bytes());
     } else {
@@ -113,8 +113,12 @@ impl Inode for SignalFd {
         Err(VfsError::InvalidArgument)
     }
 
-    fn poll_sources(&self, _sources: &mut crate::ipc::pollwait::PollSources) {
-        // Queueing a signal kicks every waiter.
+    fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
+        // What counts are the signals of whoever polls.
+        if let Some(task) = crate::sched::current() {
+            sources.object(Arc::as_ptr(&task.signals()));
+            sources.object(Arc::as_ptr(&task.thread_signals()));
+        }
     }
 
     fn poll(&self) -> u32 {

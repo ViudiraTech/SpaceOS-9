@@ -23,6 +23,7 @@ use crate::{
     user::uaccess,
     vfs::{self, abi},
 };
+use sched::ns::{gid_from_user, gid_to_user, uid_from_user, uid_to_user};
 
 pub const NGROUPS_MAX: usize = 65536;
 const INVALID_ID: u32 = u32::MAX;
@@ -48,8 +49,17 @@ fn with_creds(cap: u32, mut update: impl FnMut(&mut Credentials, bool) -> Result
         return error;
     }
     if cap == CAP_SETUID {
+        // Root is whoever has UID 0 in the caller's namespace.
+        let root = uid_to_user;
         cap::apply_uid_change(
-            &mut caps, old.euid, old.uid, old.suid, creds.euid, creds.uid, creds.suid, false,
+            &mut caps,
+            root(old.euid),
+            root(old.uid),
+            root(old.suid),
+            root(creds.euid),
+            root(creds.uid),
+            root(creds.suid),
+            false,
         );
         task.set_caps(caps);
     }
@@ -74,36 +84,38 @@ pub fn fs_ids() -> (u32, u32) {
 
 #[inline]
 pub fn getuid() -> i64 {
-    sched::with_current(|task| task.uid() as i64).unwrap_or(0)
+    sched::with_current(|task| task.uid()).map_or(0, |id| i64::from(uid_to_user(id)))
 }
 
 #[inline]
 pub fn geteuid() -> i64 {
-    sched::with_current(|task| task.euid() as i64).unwrap_or(0)
+    sched::with_current(|task| task.euid()).map_or(0, |id| i64::from(uid_to_user(id)))
 }
 
 #[inline]
 pub fn getgid() -> i64 {
-    sched::with_current(|task| task.gid() as i64).unwrap_or(0)
+    sched::with_current(|task| task.gid()).map_or(0, |id| i64::from(gid_to_user(id)))
 }
 
 #[inline]
 pub fn getegid() -> i64 {
-    sched::with_current(|task| task.egid() as i64).unwrap_or(0)
+    sched::with_current(|task| task.egid()).map_or(0, |id| i64::from(gid_to_user(id)))
 }
 
-fn valid_id(id: u32) -> Result<(), i64> {
+/// An ID argument that -1 leaves out: the host's ID, or -1. `EINVAL` if the
+/// caller's user namespace has no such ID.
+fn optional(id: u32, map: fn(u32) -> Option<u32>) -> Result<u32, i64> {
     if id == INVALID_ID {
-        Err(-abi::EINVAL)
+        Ok(INVALID_ID)
     } else {
-        Ok(())
+        map(id).ok_or(-abi::EINVAL)
     }
 }
 
 pub fn setuid(uid: u32) -> i64 {
-    if let Err(error) = valid_id(uid) {
-        return error;
-    }
+    let Some(uid) = uid_from_user(uid) else {
+        return -abi::EINVAL;
+    };
     with_creds(CAP_SETUID, |creds, privileged| {
         if privileged {
             creds.uid = uid;
@@ -122,9 +134,9 @@ pub fn setuid(uid: u32) -> i64 {
 }
 
 pub fn setgid(gid: u32) -> i64 {
-    if let Err(error) = valid_id(gid) {
-        return error;
-    }
+    let Some(gid) = gid_from_user(gid) else {
+        return -abi::EINVAL;
+    };
     with_creds(CAP_SETGID, |creds, privileged| {
         // Linux grants setgid privilege from CAP_SETGID, not from the
         // effective group itself. A setuid-root sudo therefore may setgid
@@ -146,11 +158,10 @@ pub fn setgid(gid: u32) -> i64 {
 }
 
 pub fn setreuid(ruid: u32, euid: u32) -> i64 {
-    if (ruid != INVALID_ID && valid_id(ruid).is_err())
-        || (euid != INVALID_ID && valid_id(euid).is_err())
-    {
-        return -abi::EINVAL;
-    }
+    let (ruid, euid) = match (optional(ruid, uid_from_user), optional(euid, uid_from_user)) {
+        (Ok(real), Ok(effective)) => (real, effective),
+        _ => return -abi::EINVAL,
+    };
     with_creds(CAP_SETUID, |creds, privileged| {
         let old_uid = creds.uid;
         let new_ruid = if ruid == INVALID_ID { old_uid } else { ruid };
@@ -188,11 +199,10 @@ pub fn setreuid(ruid: u32, euid: u32) -> i64 {
 }
 
 pub fn setregid(rgid: u32, egid: u32) -> i64 {
-    if (rgid != INVALID_ID && valid_id(rgid).is_err())
-        || (egid != INVALID_ID && valid_id(egid).is_err())
-    {
-        return -abi::EINVAL;
-    }
+    let (rgid, egid) = match (optional(rgid, gid_from_user), optional(egid, gid_from_user)) {
+        (Ok(real), Ok(effective)) => (real, effective),
+        _ => return -abi::EINVAL,
+    };
     with_creds(CAP_SETGID, |creds, privileged| {
         let old_gid = creds.gid;
         let new_rgid = if rgid == INVALID_ID { old_gid } else { rgid };
@@ -230,11 +240,14 @@ pub fn setregid(rgid: u32, egid: u32) -> i64 {
 }
 
 pub fn setresuid(ruid: u32, euid: u32, suid: u32) -> i64 {
-    for id in [ruid, euid, suid] {
-        if id != INVALID_ID && valid_id(id).is_err() {
-            return -abi::EINVAL;
-        }
-    }
+    let (ruid, euid, suid) = match (
+        optional(ruid, uid_from_user),
+        optional(euid, uid_from_user),
+        optional(suid, uid_from_user),
+    ) {
+        (Ok(real), Ok(effective), Ok(saved)) => (real, effective, saved),
+        _ => return -abi::EINVAL,
+    };
     with_creds(CAP_SETUID, |creds, privileged| {
         for id in [ruid, euid, suid] {
             if id != INVALID_ID
@@ -261,11 +274,14 @@ pub fn setresuid(ruid: u32, euid: u32, suid: u32) -> i64 {
 }
 
 pub fn setresgid(rgid: u32, egid: u32, sgid: u32) -> i64 {
-    for id in [rgid, egid, sgid] {
-        if id != INVALID_ID && valid_id(id).is_err() {
-            return -abi::EINVAL;
-        }
-    }
+    let (rgid, egid, sgid) = match (
+        optional(rgid, gid_from_user),
+        optional(egid, gid_from_user),
+        optional(sgid, gid_from_user),
+    ) {
+        (Ok(real), Ok(effective), Ok(saved)) => (real, effective, saved),
+        _ => return -abi::EINVAL,
+    };
     with_creds(CAP_SETGID, |creds, privileged| {
         for id in [rgid, egid, sgid] {
             if id != INVALID_ID
@@ -304,7 +320,8 @@ pub fn getresuid(ruid: u64, euid: u64, suid: u64) -> i64 {
     match current() {
         Ok(task) => {
             let creds = task.credentials();
-            write_ids(ruid, euid, suid, creds.uid, creds.euid, creds.suid)
+            let [real, effective, saved] = [creds.uid, creds.euid, creds.suid].map(uid_to_user);
+            write_ids(ruid, euid, suid, real, effective, saved)
         }
         Err(error) => error,
     }
@@ -314,22 +331,25 @@ pub fn getresgid(rgid: u64, egid: u64, sgid: u64) -> i64 {
     match current() {
         Ok(task) => {
             let creds = task.credentials();
-            write_ids(rgid, egid, sgid, creds.gid, creds.egid, creds.sgid)
+            let [real, effective, saved] = [creds.gid, creds.egid, creds.sgid].map(gid_to_user);
+            write_ids(rgid, egid, sgid, real, effective, saved)
         }
         Err(error) => error,
     }
 }
 
 pub fn setfsuid(uid: u32) -> i64 {
-    if uid == INVALID_ID {
-        return -abi::EINVAL;
-    }
     let task = match current() {
         Ok(task) => task,
         Err(_) => return 0,
     };
     let mut creds = task.credentials();
     let old = creds.fsuid;
+    // No error is ever reported, only what the ID was.
+    let previous = i64::from(uid_to_user(old));
+    let Some(uid) = uid_from_user(uid) else {
+        return previous;
+    };
     let mut caps = task.caps();
     if caps.has(CAP_SETUID)
         || uid == creds.uid
@@ -338,23 +358,23 @@ pub fn setfsuid(uid: u32) -> i64 {
         || uid == creds.fsuid
     {
         creds.fsuid = uid;
-        cap::apply_fsuid_change(&mut caps, old, uid);
+        cap::apply_fsuid_change(&mut caps, uid_to_user(old), uid_to_user(uid));
         task.set_caps(caps);
         task.set_credentials(creds);
     }
-    old as i64
+    previous
 }
 
 pub fn setfsgid(gid: u32) -> i64 {
-    if gid == INVALID_ID {
-        return -abi::EINVAL;
-    }
     let task = match current() {
         Ok(task) => task,
         Err(_) => return 0,
     };
     let mut creds = task.credentials();
-    let old = creds.fsgid;
+    let previous = i64::from(gid_to_user(creds.fsgid));
+    let Some(gid) = gid_from_user(gid) else {
+        return previous;
+    };
     if task.caps().has(CAP_SETGID)
         || gid == creds.gid
         || gid == creds.egid
@@ -364,7 +384,7 @@ pub fn setfsgid(gid: u32) -> i64 {
         creds.fsgid = gid;
         task.set_credentials(creds);
     }
-    old as i64
+    previous
 }
 
 pub fn getgroups(size: u32, list: u64) -> i64 {
@@ -380,7 +400,7 @@ pub fn getgroups(size: u32, list: u64) -> i64 {
         return -abi::EINVAL;
     }
     for (index, group) in groups.iter().enumerate() {
-        if let Err(error) = uaccess::write_value(list + index as u64 * 4, group) {
+        if let Err(error) = uaccess::write_value(list + index as u64 * 4, &gid_to_user(*group)) {
             return error.to_errno();
         }
     }
@@ -392,7 +412,7 @@ pub fn setgroups(size: u32, list: u64) -> i64 {
         Ok(task) => task,
         Err(error) => return error,
     };
-    if !task.caps().has(CAP_SETGID) {
+    if !task.caps().has(CAP_SETGID) || !task.ns_proxy().user.may_setgroups() {
         return -abi::EPERM;
     }
     let count = size as usize;
@@ -405,7 +425,11 @@ pub fn setgroups(size: u32, list: u64) -> i64 {
     };
     let mut groups = Vec::with_capacity(count);
     for chunk in bytes.chunks_exact(4) {
-        groups.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        let group = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        match gid_from_user(group) {
+            Some(group) => groups.push(group),
+            None => return -abi::EINVAL,
+        }
     }
     task.set_groups(groups);
     0
@@ -426,7 +450,7 @@ pub fn sched_getaffinity(pid: u64, size: u32, mask: u64) -> i64 {
             Err(error) => return error,
         }
     } else {
-        match sched::find_task(pid) {
+        match sched::find_by_ltid(pid) {
             Some(task) => task,
             None => return -abi::ESRCH,
         }
@@ -460,7 +484,7 @@ pub fn sched_setaffinity(pid: u64, size: u32, mask: u64) -> i64 {
             Err(error) => return error,
         }
     } else {
-        match sched::find_task(pid) {
+        match sched::find_by_ltid(pid) {
             Some(task) => task,
             None => return -abi::ESRCH,
         }

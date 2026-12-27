@@ -130,3 +130,23 @@ pub fn detect(index: usize) -> CpuInfo {
     info.features.insert(Feature::Nx);
     info
 }
+
+/// `AT_HWCAP`: one bit per single-letter extension.
+pub fn hwcap() -> u64 {
+    [
+        (b'i', Feature::RiscvI),
+        (b'm', Feature::RiscvM),
+        (b'a', Feature::RiscvA),
+        (b'c', Feature::RiscvC),
+        (b'f', Feature::RiscvF),
+        (b'd', Feature::RiscvD),
+    ]
+    .into_iter()
+    .filter(|&(_, feature)| crate::cpuid::has(feature))
+    .map(|(letter, _)| 1 << (letter - b'a'))
+    .sum()
+}
+
+pub fn hwcap2() -> u64 {
+    0
+}

@@ -24,6 +24,7 @@ use super::{
     abi,
     fd::OpenFile,
     inode::{Inode, InodeKind, Stat, VfsError},
+    special::Attributes,
 };
 use crate::{
     mm::pmm,
@@ -560,17 +561,18 @@ pub struct PipeEndInode {
     direct: AtomicBool,
     nonblock: AtomicBool,
     ino: u64,
+    attributes: Arc<Attributes>,
 }
 
 impl PipeEndInode {
     /// Open an end of a FIFO. ENXIO if a nonblocking writer finds no reader.
     pub(crate) fn open(
-        pipe: &Arc<Pipe>,
+        fifo: &super::FifoInode,
         can_read: bool,
         can_write: bool,
         nonblock: bool,
-        ino: u64,
     ) -> Result<Self, VfsError> {
+        let pipe = &fifo.pipe;
         {
             let mut ring = pipe.ring.lock();
             if can_write && !can_read && nonblock && ring.readers == 0 {
@@ -585,7 +587,8 @@ impl PipeEndInode {
             can_write,
             direct: AtomicBool::new(false),
             nonblock: AtomicBool::new(nonblock),
-            ino,
+            ino: fifo.ino,
+            attributes: fifo.attributes.clone(),
         })
     }
 
@@ -805,7 +808,16 @@ impl PipeEndInode {
 impl Inode for PipeEndInode {
     fn metadata(&self) -> Result<Stat, VfsError> {
         let len = self.pipe.ring.lock().bytes as u64;
-        Ok(Stat::simple(self.ino, InodeKind::Fifo, 0o600, len))
+        Ok(self
+            .attributes
+            .fill(Stat::simple(self.ino, InodeKind::Fifo, 0, len)))
+    }
+
+    fn chmod(&self, mode: u32) -> Result<(), VfsError> {
+        self.attributes.chmod(mode)
+    }
+    fn chown(&self, uid: u32, gid: u32) -> Result<(), VfsError> {
+        self.attributes.chown(uid, gid)
     }
 
     fn read_iter(
@@ -925,6 +937,7 @@ pub fn create_pipe_pair_with_flags(extra_flags: u32) -> (Arc<OpenFile>, Arc<Open
     let nonblock = status_flags != 0;
     let pipe = Pipe::new(1, 1);
     let ino = super::tree::ino();
+    let attributes = Arc::new(Attributes::new(0o600));
     let end = |can_read: bool, direct: bool| -> Arc<dyn Inode> {
         Arc::new(PipeEndInode {
             pipe: pipe.clone(),
@@ -933,6 +946,7 @@ pub fn create_pipe_pair_with_flags(extra_flags: u32) -> (Arc<OpenFile>, Arc<Open
             nonblock: AtomicBool::new(nonblock),
             direct: AtomicBool::new(direct),
             ino,
+            attributes: attributes.clone(),
         })
     };
     let direct = extra_flags & abi::O_DIRECT;

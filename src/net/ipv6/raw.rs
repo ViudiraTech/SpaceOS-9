@@ -28,6 +28,7 @@ use super::{
     header::{Ip6Meta, Tx6Template},
     icmpv6, output,
 };
+use crate::{ipc::message, user::uaccess::IoBuffer};
 use crate::{
     sched,
     sync::SpinLock,
@@ -159,7 +160,7 @@ static DELIVERED: AtomicU64 = AtomicU64::new(0);
 static NEXT_PING6_IDENT: AtomicU16 = AtomicU16::new(1);
 
 fn privileged() -> bool {
-    sched::current().is_none_or(|task| task.credentials().euid == 0)
+    sched::ns::current_net_capable(sched::cap::CAP_NET_RAW)
 }
 
 fn alloc_ping6_ident() -> u16 {
@@ -964,6 +965,35 @@ impl Inode for Raw6Socket {
         self.send_to(buffer, None, false)
     }
 
+    fn read_iter(
+        &self,
+        _offset: u64,
+        to: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        let portion = message::portion(false, length);
+        Some((|| {
+            let bytes = self.receive(portion, false)?.0;
+            let bytes = &bytes[..bytes.len().min(length)];
+            message::store(to, 0, bytes).map(|()| bytes.len())
+        })())
+    }
+
+    fn write_iter(
+        &self,
+        _offset: u64,
+        from: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        Some(message::send(
+            message::Boundary::Message(0xffff),
+            from,
+            length,
+            0,
+            |bytes, _| self.send_to(bytes, None, false),
+        ))
+    }
+
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
         sources.object(self.inner.as_ref() as *const Raw6Inner);
     }
@@ -1002,7 +1032,6 @@ impl Inode for Raw6Socket {
 impl Drop for Raw6Socket {
     fn drop(&mut self) {
         SOCKETS.lock().retain(|weak| weak.strong_count() != 0);
-        crate::ipc::poll_kick();
     }
 }
 

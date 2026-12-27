@@ -306,23 +306,26 @@ fn stats_legacy(stats: &StatsSnapshot) -> Vec<u8> {
     out
 }
 
-fn find_device(payload: &[u8]) -> Option<Arc<NetDevice>> {
+fn find_device(request: &Request<'_>) -> Option<Arc<NetDevice>> {
+    let payload = request.payload;
     let index = i32_at(payload, 4).unwrap_or(0);
     if index > 0
-        && let Some(device) = dev::by_index(index as u32)
+        && let Some(device) = request.socket.net.link(index as u32)
     {
         return Some(device);
     }
     let attributes = payload.get(16..).unwrap_or_default();
     if let Some(name) = Attrs::find(attributes, IFLA_IFNAME) {
-        return name.string().and_then(dev::by_name);
+        return name
+            .string()
+            .and_then(|name| request.socket.net.named(name));
     }
     None
 }
 
 fn link_get(request: &Request<'_>, dump: bool) -> Result<(), i32> {
     if dump || request.header.flags & super::msg::NLM_F_DUMP != 0 {
-        let devices = dev::devices();
+        let devices = request.socket.net.links();
         let seq = request.header.seq;
         let portid = request.socket.portid();
         let mut next = 0usize;
@@ -347,7 +350,7 @@ fn link_get(request: &Request<'_>, dump: bool) -> Result<(), i32> {
             .map_err(|error| error)?;
         return Err(SKIP_ACK);
     }
-    let device = find_device(request.payload).ok_or(-(abi::ENODEV as i32))?;
+    let device = find_device(request).ok_or(-(abi::ENODEV as i32))?;
     let message = link_message(
         &device,
         RTM_NEWLINK,
@@ -362,13 +365,17 @@ fn link_get(request: &Request<'_>, dump: bool) -> Result<(), i32> {
 
 fn link_set(request: &Request<'_>) -> Result<(), i32> {
     need_privilege(request)?;
-    let device = find_device(request.payload).ok_or(-(abi::ENODEV as i32))?;
+    let device = find_device(request).ok_or(-(abi::ENODEV as i32))?;
     let flags = u32_at(request.payload, 8).unwrap_or(0);
     let change = u32_at(request.payload, 12).unwrap_or(0);
     let attributes = request.payload.get(16..).unwrap_or_default();
     let _rtnl = dev::rtnl_lock();
     if change != 0 {
-        dev::change_flags_locked(&device, flags).map_err(errno)?;
+        request
+            .socket
+            .net
+            .change_flags(&device, (device.flags() & !change) | (flags & change))
+            .map_err(errno)?;
     }
     if let Some(mtu) = Attrs::find(attributes, IFLA_MTU).and_then(|attr| attr.u32()) {
         dev::change_mtu_locked(&device, mtu).map_err(errno)?;
@@ -387,6 +394,9 @@ fn link_set(request: &Request<'_>) -> Result<(), i32> {
         let _ = alias;
     }
     if let Some(master) = Attrs::find(attributes, IFLA_MASTER).and_then(|attr| attr.u32()) {
+        if !request.socket.net.is_init() {
+            return Err(-(abi::EOPNOTSUPP as i32));
+        }
         if master == 0 {
             crate::net::veth::bridge_del_port(device.ifindex()).map_err(errno)?;
         } else {
@@ -398,7 +408,7 @@ fn link_set(request: &Request<'_>) -> Result<(), i32> {
 
 fn link_new(request: &Request<'_>) -> Result<(), i32> {
     need_privilege(request)?;
-    if find_device(request.payload).is_some() {
+    if find_device(request).is_some() {
         if request.header.flags & (NLM_F_CREATE | NLM_F_EXCL) == (NLM_F_CREATE | NLM_F_EXCL) {
             return Err(-(abi::EEXIST as i32));
         }
@@ -414,6 +424,9 @@ fn link_new(request: &Request<'_>) -> Result<(), i32> {
         .ok_or(-(abi::EINVAL as i32))?;
     let ifname = Attrs::find(attributes, IFLA_IFNAME).and_then(|attr| attr.string());
 
+    if !request.socket.net.is_init() {
+        return Err(-(abi::EOPNOTSUPP as i32));
+    }
     let created = match kind {
         "veth" => {
             let name_a = ifname.unwrap_or("veth%d");
@@ -459,7 +472,10 @@ fn link_new(request: &Request<'_>) -> Result<(), i32> {
 
 fn link_delete(request: &Request<'_>) -> Result<(), i32> {
     need_privilege(request)?;
-    let device = find_device(request.payload).ok_or(-(abi::ENODEV as i32))?;
+    let device = find_device(request).ok_or(-(abi::ENODEV as i32))?;
+    if !request.socket.net.is_init() {
+        return Err(-(abi::EOPNOTSUPP as i32));
+    }
     crate::net::veth::delete_link(&device).map_err(errno)?;
     Ok(())
 }
@@ -540,7 +556,7 @@ fn address_get(request: &Request<'_>, dump: bool) -> Result<(), i32> {
         let portid = request.socket.portid();
         let mut messages: Vec<Vec<u8>> = Vec::new();
         if family == AF_UNSPEC || family == 2 {
-            for entry in addr::snapshot() {
+            for entry in request.socket.net.addresses() {
                 if filter_index == 0 || entry.ifindex == filter_index {
                     messages.push(address_message(
                         &entry,
@@ -553,7 +569,7 @@ fn address_get(request: &Request<'_>, dump: bool) -> Result<(), i32> {
             }
         }
         if family == AF_UNSPEC || family == 10 {
-            for entry in addr6::snapshot() {
+            for entry in request.socket.net.addresses6() {
                 if filter_index == 0 || entry.ifindex == filter_index {
                     messages.push(address6_message(
                         &entry,
@@ -589,9 +605,17 @@ fn address_get(request: &Request<'_>, dump: bool) -> Result<(), i32> {
     let payload_bytes = match address {
         IpAddr::V4(address) => {
             let entry = if index != 0 {
-                addr::get(index, address)
+                request
+                    .socket
+                    .net
+                    .addresses()
+                    .into_iter()
+                    .find(|a| a.ifindex == index && a.address == address)
             } else {
-                addr::snapshot()
+                request
+                    .socket
+                    .net
+                    .addresses()
                     .into_iter()
                     .find(|entry| entry.address == address)
             }
@@ -600,9 +624,17 @@ fn address_get(request: &Request<'_>, dump: bool) -> Result<(), i32> {
         }
         IpAddr::V6(address) => {
             let entry = if index != 0 {
-                addr6::get(index, address)
+                request
+                    .socket
+                    .net
+                    .addresses6()
+                    .into_iter()
+                    .find(|a| a.ifindex == index && a.address == address)
             } else {
-                addr6::snapshot()
+                request
+                    .socket
+                    .net
+                    .addresses6()
                     .into_iter()
                     .find(|entry| entry.address == address)
             }
@@ -643,7 +675,10 @@ fn address_add(request: &Request<'_>) -> Result<(), i32> {
             flags: flags | addr::IFA_F_PERMANENT,
         };
         let _rtnl = dev::rtnl_lock();
-        addr6::add(entry).map_err(errno)?;
+        request.socket.net.add_v6(entry).map_err(errno)?;
+        if !request.socket.net.is_init() {
+            return Ok(());
+        }
         if let Some(device) = dev::by_index(ifindex) {
             ndisc::announce(&device, local);
         }
@@ -682,7 +717,10 @@ fn address_add(request: &Request<'_>) -> Result<(), i32> {
         label: label.unwrap_or_default(),
     };
     let _rtnl = dev::rtnl_lock();
-    addr::add(entry).map_err(errno)?;
+    request.socket.net.add_v4(entry).map_err(errno)?;
+    if !request.socket.net.is_init() {
+        return Ok(());
+    }
     if let Some(device) = dev::by_index(ifindex) {
         if device.dev_type == dev::ARPHRD_ETHER {
             arp::announce(&device, local);
@@ -706,7 +744,11 @@ fn address_delete(request: &Request<'_>) -> Result<(), i32> {
             return Err(-(abi::EINVAL as i32));
         };
         let _rtnl = dev::rtnl_lock();
-        addr6::delete(ifindex, local, Some(prefixlen)).map_err(errno)?;
+        request
+            .socket
+            .net
+            .del_v6(ifindex, local, prefixlen)
+            .map_err(errno)?;
         return Ok(());
     }
     let prefixlen = request.payload.get(1).copied().unwrap_or(32);
@@ -716,7 +758,11 @@ fn address_delete(request: &Request<'_>) -> Result<(), i32> {
         .map(|raw| Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]))
         .ok_or(-(abi::EINVAL as i32))?;
     let _rtnl = dev::rtnl_lock();
-    addr::delete(ifindex, local, Some(prefixlen)).map_err(errno)?;
+    request
+        .socket
+        .net
+        .del_v4(ifindex, local, prefixlen)
+        .map_err(errno)?;
     Ok(())
 }
 
@@ -1113,6 +1159,15 @@ fn neighbor_delete(request: &Request<'_>) -> Result<(), i32> {
 // ---- Dispatch ----------------------------------------------------------------
 
 fn input(request: &Request<'_>, _ext: &mut super::msg::ExtAck) -> Result<(), i32> {
+    // Global route and neighbour tables belong to init_net.
+    if !request.socket.net.is_init()
+        && matches!(
+            request.header.kind,
+            RTM_GETROUTE | RTM_NEWROUTE | RTM_DELROUTE | RTM_GETNEIGH | RTM_NEWNEIGH | RTM_DELNEIGH
+        )
+    {
+        return Err(-(abi::EOPNOTSUPP as i32));
+    }
     match request.header.kind {
         RTM_GETLINK => link_get(request, false),
         RTM_SETLINK => link_set(request),

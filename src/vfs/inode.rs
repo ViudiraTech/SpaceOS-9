@@ -44,6 +44,8 @@ pub enum VfsError {
     NoSuchDeviceOrAddress,
     TimedOut,
     ExecFormat,
+    /// ETXTBSY: the file is being executed, or is open for writing.
+    TextBusy,
     AddressInUse,
     AddressNotAvailable,
     NotASocket,
@@ -55,6 +57,7 @@ pub enum VfsError {
     ProtocolNotSupported,
     AddressFamilyNotSupported,
     Interrupted,
+    RestartSys,
     MessageTooLong,
     TooManyReferences,
     NoProtocolOption,
@@ -110,6 +113,7 @@ impl VfsError {
             Self::NoSuchDeviceOrAddress => -6,
             Self::TimedOut => -110,
             Self::ExecFormat => -8,
+            Self::TextBusy => -26,
             Self::AddressInUse => -abi::EADDRINUSE,
             Self::AddressNotAvailable => -abi::EADDRNOTAVAIL,
             Self::NotASocket => -abi::ENOTSOCK,
@@ -121,6 +125,7 @@ impl VfsError {
             Self::ProtocolType => -abi::EPROTOTYPE,
             Self::AddressFamilyNotSupported => -abi::EAFNOSUPPORT,
             Self::Interrupted => -abi::EINTR,
+            Self::RestartSys => -crate::signal::ERESTARTSYS,
             Self::MessageTooLong => -abi::EMSGSIZE,
             Self::TooManyReferences => -abi::ETOOMANYREFS,
             Self::NoProtocolOption => -abi::ENOPROTOOPT,
@@ -226,6 +231,12 @@ pub trait Inode: Send + Sync + core::any::Any {
         Ok(None)
     }
 
+    /// Whether the current task may access the file in spite of its mode, as a
+    /// process may its own `/proc/<pid>/fd`.
+    fn permits_anyway(&self) -> bool {
+        false
+    }
+
     fn deactivate(&self) -> Result<(), VfsError> {
         Ok(())
     }
@@ -239,8 +250,11 @@ pub trait Inode: Send + Sync + core::any::Any {
 
     /// For Linux magic symlinks such as `/proc/<pid>/fd/<N>`, return the
     /// underlying open-file inode and path without re-walking the filesystem.
-    fn magic_target(&self) -> Option<(alloc::sync::Arc<dyn Inode>, alloc::string::String)> {
-        None
+    /// Fails if the caller may not know what the link points to.
+    fn magic_target(
+        &self,
+    ) -> Result<Option<(alloc::sync::Arc<dyn Inode>, alloc::string::String)>, VfsError> {
+        Ok(None)
     }
 
     /// True for a bare character/block special file stored by a filesystem

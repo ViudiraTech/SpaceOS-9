@@ -193,11 +193,7 @@ fn netlink_create(kind: u32, protocol: u32, nonblock: bool) -> Result<Arc<OpenFi
 
 /// Wrap any socket inode in an `OpenFile` with the canonical flags.
 pub fn socket_file(inode: Arc<dyn Inode>, name: &str, nonblock: bool) -> Arc<OpenFile> {
-    Arc::new(OpenFile::new(
-        inode,
-        String::from(name),
-        socket_flags(nonblock),
-    ))
+    Arc::new(OpenFile::new(inode, String::from(name), socket_flags(nonblock)).in_socket_namespace())
 }
 
 pub fn socket_flags(nonblock: bool) -> u32 {
@@ -467,6 +463,19 @@ pub fn encode_timeval_us(micros: u64) -> Vec<u8> {
 
 /// SO_BINDTODEVICE resolves a name; SO_BINDTOIFINDEX accepts an integer
 /// even if the link is currently absent (Linux sock_bindtoindex_locked).
+/// `inet_port_requires_bind_service`: a well-known port is not for everyone.
+pub(super) fn may_bind_port(port: u16) -> Result<(), VfsError> {
+    const UNPRIVILEGED_START: u16 = 1024;
+    if port == 0
+        || port >= UNPRIVILEGED_START
+        || crate::sched::ns::current_net_capable(crate::sched::cap::CAP_NET_BIND_SERVICE)
+    {
+        Ok(())
+    } else {
+        Err(VfsError::PermissionDenied)
+    }
+}
+
 pub(super) fn bind_index(opt: u64, value: &[u8]) -> Result<i32, VfsError> {
     if opt == SO_BINDTOIFINDEX {
         let bytes = value.get(..4).ok_or(VfsError::InvalidArgument)?;
@@ -1058,6 +1067,15 @@ impl InetSocket {
             InetSocket::Udp(socket) => socket.send_to(data, destination, flags),
             InetSocket::Raw(socket) => socket.send_to(data, destination, flags & 0x40 != 0),
             InetSocket::Raw6(socket) => socket.send_to(data, destination, flags & 0x40 != 0),
+        }
+    }
+
+    /// Whether the socket keeps messages apart, and how long one may be.
+    pub fn boundary(&self) -> crate::ipc::message::Boundary {
+        use crate::ipc::message::Boundary;
+        match self {
+            InetSocket::Tcp(_) => Boundary::Stream,
+            _ => Boundary::Message(0xffff),
         }
     }
 

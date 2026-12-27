@@ -72,6 +72,11 @@ impl Ring {
 
 static RING: SpinLock<Ring> = SpinLock::new(Ring::new());
 
+/// Depend on new messages.
+pub fn poll_sources(sources: &mut crate::ipc::pollwait::PollSources) {
+    sources.object(&raw const RING);
+}
+
 struct Buffer<'a> {
     bytes: &'a mut [u8],
     len: usize,
@@ -138,7 +143,7 @@ pub fn record_with_facility(facility: u8, level: Level, arguments: fmt::Argument
     ring.records[slot] = item;
     ring.next = ring.next.wrapping_add(1);
     drop(ring);
-    crate::ipc::pollwait::poll_kick();
+    crate::ipc::pollwait::kick_object(&raw const RING);
     drain::mark_pending();
     drain::flush();
 }

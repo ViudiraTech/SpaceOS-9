@@ -295,6 +295,11 @@ impl NetDevice {
         }))
     }
 
+    pub(super) fn register_private_loopback(&self) {
+        self.ifindex.store(1, Ordering::Release);
+        self.reg_state
+            .store(RegState::Registered as u8, Ordering::Release);
+    }
     pub fn ifindex(&self) -> u32 {
         self.ifindex.load(Ordering::Acquire)
     }
@@ -581,6 +586,10 @@ pub fn register_notifier(notifier: Notifier) {
 }
 
 fn notify(event: NetdevEvent, dev: &Arc<NetDevice>) {
+    // Global protocol and sysfs notifiers key on the initial namespace's ifindex.
+    if dev.dev_type == ARPHRD_LOOPBACK && dev.sys.lock().is_none() {
+        return;
+    }
     let list = NOTIFIERS.lock().clone();
     for notifier in list {
         notifier(event, dev);

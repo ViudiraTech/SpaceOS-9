@@ -851,7 +851,7 @@ impl Inode for EvdevFile {
                 }
                 drop(live);
                 self.client.wait.wake_all();
-                crate::ipc::wake_pollers();
+                crate::ipc::wake_object(Arc::as_ptr(&self.client));
                 Ok(0)
             }
             0x92 | 0x93 => {

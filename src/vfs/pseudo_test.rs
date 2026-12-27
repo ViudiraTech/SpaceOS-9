@@ -130,12 +130,10 @@ pub fn devices() {
     );
     assert!(lookup_abs("/dev/rollback_dir", false).is_err());
 
-    // Verify chmod 0o000 blocks subsequent open_abs while existing open file continues
+    // Like Linux with `init_cred`, the kernel itself may open anything. What a
+    // mode means to users is up to `permission::self_test`.
     file.inode.chmod(0o000).unwrap();
-    assert_eq!(
-        open_abs("/dev/test/sub0", abi::O_RDONLY, 0).err(),
-        Some(VfsError::PermissionDenied)
-    );
+    assert!(open_abs("/dev/test/sub0", abi::O_RDONLY, 0).is_ok());
     file.inode.chmod(0o640).unwrap();
 
     let dangling_attr = lookup_abs("/sys/devices/pseudo_test/counter", true)

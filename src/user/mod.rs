@@ -51,6 +51,9 @@ pub fn run_self_test() -> Result<(), &'static str> {
     interpreter[16..18].copy_from_slice(&3u16.to_le_bytes());
     crate::vfs::write_file("/tmp/spaceos-test-interpreter", &interpreter)
         .map_err(|_| "cannot stage interpreter")?;
+    crate::vfs::lookup_abs("/tmp/spaceos-test-interpreter", true)
+        .and_then(|(inode, _)| inode.chmod(0o755))
+        .map_err(|_| "cannot make the interpreter executable")?;
     let mut main = alloc::vec![0u8;4096];
     main[..64].copy_from_slice(&test_binaries::TEST_USER_ELF[..64]);
     main[16..18].copy_from_slice(&2u16.to_le_bytes());
@@ -128,7 +131,7 @@ fn dump_user_tasks() {
         if !stats.user {
             continue;
         }
-        let syscall = crate::syscall::current_syscall(stats.tid);
+        let syscall = crate::sched::find_task(stats.tid).and_then(|task| task.cur_syscall());
         crate::kwarn!(
             "selftest task tid={} tgid={} ltid={} ppid={} state={:?} cpu={} syscall={:?}",
             stats.tid,

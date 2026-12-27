@@ -36,6 +36,7 @@ impl LineDiscipline {
         Self {
             termios: Termios {
                 canonical: true,
+                tostop: false,
                 echo: true,
                 signals: true,
                 icrnl: true,
@@ -58,6 +59,13 @@ impl LineDiscipline {
 
     pub fn termios(&self) -> Termios {
         self.termios
+    }
+
+    pub fn flush(&mut self) {
+        self.pending_len = 0;
+        self.head = 0;
+        self.ready_len = 0;
+        self.eof_pending = false;
     }
 
     pub fn readable(&self) -> bool {

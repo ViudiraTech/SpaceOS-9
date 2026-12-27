@@ -17,6 +17,7 @@
 //! channel for socket readiness yet, so a wakeup is at most one millisecond
 //! late.  No spin lock is held across a sleep.
 
+use crate::{ipc::message, user::uaccess::IoBuffer};
 use crate::{
     sched,
     sync::SpinLock,
@@ -56,6 +57,7 @@ pub const SO_TIMESTAMPNS: i32 = 35;
 pub const SO_PROTOCOL: i32 = 38;
 pub const SO_DOMAIN: i32 = 39;
 pub const SO_PEERGROUPS: i32 = 59;
+pub const SO_PEERPIDFD: i32 = 77;
 
 const STREAM_CAPACITY: usize = 64 * 1024;
 const DEFAULT_BUFFER: usize = 212_992;
@@ -175,11 +177,13 @@ pub struct Credentials {
 }
 
 impl Credentials {
+    /// `struct ucred`, with the IDs that the current task knows.
     pub fn encode(self) -> [u8; 12] {
         let mut out = [0u8; 12];
-        out[0..4].copy_from_slice(&self.pid.to_le_bytes());
-        out[4..8].copy_from_slice(&self.uid.to_le_bytes());
-        out[8..12].copy_from_slice(&self.gid.to_le_bytes());
+        let pid = sched::ns::current_ns_proxy().pid.nr(self.pid as u64) as u32;
+        out[0..4].copy_from_slice(&pid.to_le_bytes());
+        out[4..8].copy_from_slice(&sched::ns::uid_to_user(self.uid).to_le_bytes());
+        out[8..12].copy_from_slice(&sched::ns::gid_to_user(self.gid).to_le_bytes());
         out
     }
 
@@ -187,14 +191,56 @@ impl Credentials {
         if bytes.len() < 12 {
             return Err(VfsError::InvalidArgument);
         }
+        let id = |at: usize, map: fn(u32) -> Option<u32>| {
+            map(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                .ok_or(VfsError::InvalidArgument)
+        };
         Ok(Self {
-            pid: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            uid: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            gid: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            pid: sched::ns::current_ns_proxy()
+                .pid
+                .vpid_to_global(u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as u64)
+                .ok_or(VfsError::NoSuchProcess)? as u32,
+            uid: id(4, sched::ns::uid_from_user)?,
+            gid: id(8, sched::ns::gid_from_user)?,
         })
     }
 }
 
+impl Credentials {
+    /// `scm_check_creds`: whether the current task may send messages as these.
+    pub fn may_claim(&self) -> Result<(), VfsError> {
+        use sched::cap::{self, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
+        let Some(task) = sched::current() else {
+            return Ok(());
+        };
+        let own = task.credentials();
+        let allowed = (u64::from(self.pid) == task.stats().tgid
+            || cap::current_ns_capable(CAP_SYS_ADMIN))
+            && ([own.uid, own.euid, own.suid].contains(&self.uid)
+                || cap::current_ns_capable(CAP_SETUID))
+            && ([own.gid, own.egid, own.sgid].contains(&self.gid)
+                || cap::current_ns_capable(CAP_SETGID));
+        if !allowed {
+            return Err(VfsError::NotPermitted);
+        }
+        if sched::find_tgid(u64::from(self.pid)).is_none() {
+            return Err(VfsError::NoSuchProcess);
+        }
+        Ok(())
+    }
+}
+
+/// Who a message is from unless it says otherwise: the real IDs.
+pub fn sender_credentials() -> Credentials {
+    let mut credentials = current_credentials();
+    if let Some(task) = sched::current() {
+        let own = task.credentials();
+        (credentials.uid, credentials.gid) = (own.uid, own.gid);
+    }
+    credentials
+}
+
+/// Who a connection is from (`SO_PEERCRED`): the effective IDs.
 pub fn current_credentials() -> Credentials {
     sched::current().map_or(
         Credentials {
@@ -243,6 +289,7 @@ struct State {
     peer: Option<Weak<UnixSocket>>,
     peer_address: Option<UnixAddress>,
     peer_credentials: Option<Credentials>,
+    peer_process: Option<sched::TaskWeak>,
     listening: bool,
     backlog: usize,
     pending: VecDeque<Arc<UnixSocket>>,
@@ -288,6 +335,9 @@ pub struct UnixSocket {
     nonblock: AtomicBool,
     ino: u64,
     owner: Credentials,
+    owner_process: Option<sched::TaskWeak>,
+    /// Filesystem user and group of the creator.
+    inode_owner: (u32, u32),
     address: SpinLock<Option<UnixAddress>>,
 }
 
@@ -300,6 +350,7 @@ impl UnixSocket {
                 peer: None,
                 peer_address: None,
                 peer_credentials: None,
+                peer_process: None,
                 listening: false,
                 backlog: 0,
                 pending: VecDeque::new(),
@@ -325,6 +376,8 @@ impl UnixSocket {
             nonblock: AtomicBool::new(nonblock),
             ino: vfs::tree::ino(),
             owner: current_credentials(),
+            owner_process: sched::current().map(|task| task.downgrade()),
+            inode_owner: crate::syscall::identity::fs_ids(),
             address: SpinLock::new(None),
         })
     }
@@ -337,17 +390,33 @@ impl UnixSocket {
             let mut state = left.state.lock();
             state.peer = Some(Arc::downgrade(&right));
             state.peer_credentials = Some(credentials);
+            state.peer_process = right.owner_process.clone();
         }
         {
             let mut state = right.state.lock();
             state.peer = Some(Arc::downgrade(&left));
             state.peer_credentials = Some(credentials);
+            state.peer_process = left.owner_process.clone();
         }
         Ok((left, right))
     }
 
     pub fn new_socket(kind: SocketKind, nonblock: bool) -> Arc<Self> {
         Self::new(kind, nonblock)
+    }
+
+    /// Whether the socket keeps messages apart, and how long one may be.
+    pub fn boundary(&self) -> message::Boundary {
+        let state = self.state.lock();
+        match state.kind {
+            SocketKind::Stream => message::Boundary::Stream,
+            SocketKind::Dgram | SocketKind::Seqpacket => message::Boundary::Message(state.sndbuf),
+        }
+    }
+
+    /// The process at the other end.
+    pub fn peer_process(&self) -> Option<sched::TaskWeak> {
+        self.state.lock().peer_process.clone()
     }
 
     pub fn kind(&self) -> SocketKind {
@@ -492,6 +561,7 @@ impl UnixSocket {
             state.peer = Some(Arc::downgrade(target));
             state.peer_address = Some(target_address);
             state.peer_credentials = Some(target.owner);
+            state.peer_process = target.owner_process.clone();
             return Ok(());
         }
         if !target.is_listening() {
@@ -500,33 +570,40 @@ impl UnixSocket {
         if self.state.lock().peer.is_some() {
             return Err(VfsError::AlreadyConnected);
         }
-        let bound = {
+        // `unix_may_passcred`: only a socket that passes credentials gets a
+        // name of its own here.
+        let (bound, passcred) = {
             let state = self.state.lock();
-            state.bound.clone()
+            (state.bound.clone(), state.passcred)
         };
         let client_address = match bound {
             Some(address) => address,
-            None => {
+            None if passcred => {
                 let address = autobind(self)?;
                 let mut state = self.state.lock();
                 state.bound = Some(address.clone());
                 *self.address.lock() = Some(address.clone());
                 address
             }
+            None => UnixAddress::Unnamed,
         };
         let server = Self::new(kind, false);
+        // The new end goes by the name of the listener.
+        *server.address.lock() = target.address.lock().clone();
         let client_credentials = current_credentials();
         {
             let mut server_state = server.state.lock();
             server_state.peer = Some(Arc::downgrade(self));
             server_state.peer_address = Some(client_address);
             server_state.peer_credentials = Some(client_credentials);
+            server_state.peer_process = sched::current().map(|task| task.downgrade());
         }
         {
             let mut state = self.state.lock();
             state.peer = Some(Arc::downgrade(&server));
             state.peer_address = Some(target_address);
             state.peer_credentials = Some(target.owner);
+            state.peer_process = target.owner_process.clone();
         }
         let nonblock = self.nonblock.load(Ordering::Acquire);
         loop {
@@ -578,8 +655,14 @@ impl UnixSocket {
                     state
                         .peer
                         .as_ref()
-                        .and_then(Weak::upgrade)
                         .ok_or(VfsError::NotConnected)?
+                        .upgrade()
+                        // `unix_dgram_sendmsg` on what was connected once.
+                        .ok_or(if kind == SocketKind::Seqpacket {
+                            VfsError::BrokenPipe
+                        } else {
+                            VfsError::ConnectionRefused
+                        })?
                 };
                 let source = self
                     .state
@@ -587,13 +670,14 @@ impl UnixSocket {
                     .bound
                     .clone()
                     .unwrap_or(UnixAddress::Unnamed);
+                let sndbuf = self.state.lock().sndbuf;
                 target.enqueue_packet(
                     self as *const Self,
                     bytes,
                     descriptors,
-                    credentials.unwrap_or_else(current_credentials),
+                    credentials.unwrap_or_else(sender_credentials),
                     source,
-                    self.state.lock().sndbuf,
+                    sndbuf,
                     self.nonblocking(dontwait),
                 )?;
                 Ok(bytes.len())
@@ -650,7 +734,7 @@ impl UnixSocket {
                         // every message, even when the sender did not pass
                         // SCM_CREDENTIALS explicitly.
                         let credentials = if credentials.is_none() && target.passcred {
-                            Some(current_credentials())
+                            Some(sender_credentials())
                         } else {
                             credentials
                         };
@@ -695,6 +779,13 @@ impl UnixSocket {
             let seen = self.events();
             {
                 let mut state = self.state.lock();
+                if state
+                    .peer
+                    .as_ref()
+                    .is_some_and(|peer| !core::ptr::eq(peer.as_ptr(), sender))
+                {
+                    return Err(VfsError::NotPermitted);
+                }
                 if state.read_shutdown || state.peer_gone {
                     return Err(VfsError::BrokenPipe);
                 }
@@ -748,7 +839,6 @@ impl UnixSocket {
     pub fn send_to(
         self: &Arc<Self>,
         target: &Arc<UnixSocket>,
-        _target_address: UnixAddress,
         bytes: &[u8],
         descriptors: &[Arc<OpenFile>],
         credentials: Option<Credentials>,
@@ -766,13 +856,14 @@ impl UnixSocket {
             .bound
             .clone()
             .unwrap_or(UnixAddress::Unnamed);
+        let sndbuf = self.state.lock().sndbuf;
         target.enqueue_packet(
             Arc::as_ptr(self),
             bytes,
             descriptors,
-            credentials.unwrap_or_else(current_credentials),
+            credentials.unwrap_or_else(sender_credentials),
             source,
-            self.state.lock().sndbuf,
+            sndbuf,
             self.nonblocking(dontwait),
         )?;
         Ok(bytes.len())
@@ -937,9 +1028,6 @@ impl UnixSocket {
         if how > 2 {
             return Err(VfsError::InvalidArgument);
         }
-        if self.kind() == SocketKind::Dgram && !matches!(how, 0 | 1 | 2) {
-            return Err(VfsError::InvalidArgument);
-        }
         let mut state = self.state.lock();
         if how == 0 || how == 2 {
             state.read_shutdown = true;
@@ -947,7 +1035,11 @@ impl UnixSocket {
         if how == 1 || how == 2 {
             state.write_shutdown = true;
         }
-        let peer = state.peer.as_ref().and_then(Weak::upgrade);
+        let peer = if state.kind == SocketKind::Dgram {
+            None
+        } else {
+            state.peer.as_ref().and_then(Weak::upgrade)
+        };
         drop(state);
         self.notify();
         if let Some(peer) = peer {
@@ -970,11 +1062,7 @@ impl UnixSocket {
     }
 
     pub fn local_address(&self) -> UnixAddress {
-        self.state
-            .lock()
-            .bound
-            .clone()
-            .unwrap_or(UnixAddress::Unnamed)
+        self.address.lock().clone().unwrap_or(UnixAddress::Unnamed)
     }
 
     pub fn peer_credentials(&self) -> Option<Credentials> {
@@ -1118,7 +1206,9 @@ pub struct Received {
 
 impl Inode for UnixSocket {
     fn metadata(&self) -> Result<Stat, VfsError> {
-        Ok(Stat::simple(self.ino, InodeKind::Socket, 0o600, 0))
+        let mut stat = Stat::simple(self.ino, InodeKind::Socket, 0o777, 0);
+        (stat.uid, stat.gid) = self.inode_owner;
+        Ok(stat)
     }
 
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -1136,6 +1226,35 @@ impl Inode for UnixSocket {
         // because packet queues belong to the peer and stream sends look the
         // peer up through the weak link.
         self.send(buf, &[], None, false)
+    }
+
+    fn read_iter(
+        &self,
+        _offset: u64,
+        to: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        let portion = message::portion(self.kind() == SocketKind::Stream, length);
+        Some((|| {
+            let bytes = self.receive(portion, false, false)?.bytes;
+            let bytes = &bytes[..bytes.len().min(length)];
+            message::store(to, 0, bytes).map(|()| bytes.len())
+        })())
+    }
+
+    fn write_iter(
+        &self,
+        _offset: u64,
+        from: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        Some(message::send(
+            self.boundary(),
+            from,
+            length,
+            0,
+            |bytes, _| self.send(bytes, &[], None, false),
+        ))
     }
 
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
@@ -1196,8 +1315,12 @@ impl Inode for UnixSocket {
 impl Drop for UnixSocket {
     fn drop(&mut self) {
         let bound = self.state.lock().bound.clone();
+        // A datagram connect selects a destination. Closing one sender
+        // must not hang up the receiver for all other senders.
         let peer = self.state.lock().peer.clone();
-        if let Some(peer) = peer.and_then(|weak| weak.upgrade()) {
+        if self.kind() != SocketKind::Dgram
+            && let Some(peer) = peer.and_then(|weak| weak.upgrade())
+        {
             {
                 let mut state = peer.state.lock();
                 state.peer_gone = true;
@@ -1207,8 +1330,6 @@ impl Drop for UnixSocket {
             // The peer's blocked reader sees EOF, its writer EPIPE.
             peer.notify();
         }
-        // Runs on the task exit path too, where no close syscall announces it.
-        crate::ipc::poll_kick();
         if let Some(address) = bound {
             unregister(&address, self.ino);
         }
@@ -1315,6 +1436,14 @@ fn autobind(socket: &Arc<UnixSocket>) -> Result<UnixAddress, VfsError> {
 }
 
 pub fn lookup(address: &UnixAddress) -> Result<Arc<UnixSocket>, VfsError> {
+    // `unix_find_bsd`: talking to a socket takes write permission on it.
+    if let UnixAddress::Pathname(path) = address {
+        let (inode, _) = vfs::lookup_abs(path, true)?;
+        vfs::permission::permission(&*inode, vfs::permission::MAY_WRITE)?;
+        if inode.metadata()?.kind != InodeKind::Socket {
+            return Err(VfsError::ConnectionRefused);
+        }
+    }
     let socket = {
         let registry = REGISTRY.lock();
         match address {
@@ -1360,9 +1489,29 @@ pub fn is_bound_path(path: &str) -> bool {
 
 pub fn open_file(socket: Arc<UnixSocket>, flags: u32) -> Arc<OpenFile> {
     let name = format!("socket:[{}]", socket.metadata().map(|s| s.ino).unwrap_or(0));
-    Arc::new(OpenFile::new(socket, name, flags))
+    Arc::new(OpenFile::new(socket, name, flags).in_socket_namespace())
 }
 
 pub fn ino_of(socket: &UnixSocket) -> u64 {
     socket.ino
+}
+
+#[cfg(feature = "boot-self-test")]
+pub(crate) fn datagram_release_test() {
+    let receiver = UnixSocket::new(SocketKind::Dgram, true);
+    for _ in 0..2 {
+        let sender = UnixSocket::new(SocketKind::Dgram, true);
+        sender.connect(&receiver, UnixAddress::Unnamed).unwrap();
+        assert_eq!(sender.send(b"log", &[], None, true).unwrap(), 3);
+        sender.shutdown(2).unwrap();
+        drop(sender);
+        assert_eq!(receiver.receive(16, false, true).unwrap().bytes, b"log");
+        assert_eq!(receiver.poll() & (POLLHUP | POLLRDHUP), 0);
+    }
+    receiver.shutdown(0).unwrap();
+    let sender = UnixSocket::new(SocketKind::Dgram, true);
+    assert!(matches!(
+        sender.send_to(&receiver, b"log", &[], None, true),
+        Err(VfsError::BrokenPipe)
+    ));
 }

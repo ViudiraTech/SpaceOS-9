@@ -170,7 +170,7 @@ export SPK_REPO_KEY
 export SPK_REPO_PUBLIC
 export SPK_SECURITY
 
-.PHONY: bench desktop desktop-iso desktop-spui desktop-uxconf desktop-apps desktop-store desktop-askpass desktop-spime desktop-browser musl-sysroot desktop-rootfs desktop-run release-try all all-packages kernel modules iso rootfs-image busybox run debug test test-single test-modules test-host test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi linux-uapi check fmt menuconfig defconfig olddefconfig deps limine clean help packages repo image p5-isos
+.PHONY: bench desktop desktop-iso desktop-spui desktop-uxconf desktop-apps desktop-store desktop-askpass desktop-spime desktop-browser musl-sysroot desktop-rootfs desktop-run release-try all all-packages kernel modules iso rootfs-image busybox run debug test test-single test-modules test-host test-quota-tree test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi linux-uapi check fmt menuconfig defconfig olddefconfig deps limine clean help packages repo image p5-isos
 all: release-try
 
 # Packaging needs the musl target, BusyBox/musl sources and a CA bundle.
@@ -414,7 +414,12 @@ test-nouveau-abi: $(LINUX_UAPI_DIR)/.installed
 bench:
 	python3 tools/bench.py --arch $(ARCH) --cpus $(CPUS)
 
-test-host: test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi
+test-quota-tree:
+	mkdir -p build
+	rustc --edition=2024 --test tools/quota_tree_test.rs -o build/quota-tree-test
+	build/quota-tree-test
+
+test-host: test-quota-tree test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi
 
 test-single: iso
 	python3 tools/check_no_simd.py $(ARCH) $(KERNEL)

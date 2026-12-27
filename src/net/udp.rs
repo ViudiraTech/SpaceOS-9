@@ -31,6 +31,7 @@ use super::{
         parse_timeval_us,
     },
 };
+use crate::{ipc::message, user::uaccess::IoBuffer};
 use crate::{
     sched,
     sync::SpinLock,
@@ -105,7 +106,7 @@ static IN_DATAGRAMS: AtomicU64 = AtomicU64::new(0);
 static OUT_DATAGRAMS: AtomicU64 = AtomicU64::new(0);
 
 fn privileged() -> bool {
-    sched::current().is_none_or(|task| task.credentials().euid == 0)
+    sched::ns::current_net_capable(sched::cap::CAP_NET_ADMIN)
 }
 
 impl UdpSocket {
@@ -190,6 +191,7 @@ impl UdpSocket {
         if !local.is_unspecified() && !output::is_local(local) && !freebind && !privileged() {
             return Err(VfsError::AddressNotAvailable);
         }
+        socket::may_bind_port(port)?;
         let mut state = self.state.lock();
         if state.bound {
             return Err(VfsError::InvalidArgument);
@@ -472,7 +474,9 @@ impl UdpSocket {
                         let idx = socket::bind_index(name, value)?;
                         let mut state = self.state.lock();
                         if state.tx.bound_ifindex != 0
-                            && !crate::sched::cap::current_capable(crate::sched::cap::CAP_NET_RAW)
+                            && !crate::sched::ns::current_net_capable(
+                                crate::sched::cap::CAP_NET_RAW,
+                            )
                         {
                             return Err(VfsError::NotPermitted);
                         }
@@ -875,6 +879,35 @@ impl Inode for UdpSocket {
         self.send_to(buffer, None, 0)
     }
 
+    fn read_iter(
+        &self,
+        _offset: u64,
+        to: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        let portion = message::portion(false, length);
+        Some((|| {
+            let bytes = self.receive(portion, 0)?.0;
+            let bytes = &bytes[..bytes.len().min(length)];
+            message::store(to, 0, bytes).map(|()| bytes.len())
+        })())
+    }
+
+    fn write_iter(
+        &self,
+        _offset: u64,
+        from: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        Some(message::send(
+            message::Boundary::Message(0xffff),
+            from,
+            length,
+            0,
+            |bytes, _| self.send_to(bytes, None, 0),
+        ))
+    }
+
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
         sources.object(self as *const Self);
     }
@@ -923,7 +956,6 @@ impl Drop for UdpSocket {
                 binding.socket.strong_count() != 0
             }
         });
-        crate::ipc::poll_kick();
     }
 }
 

@@ -4,11 +4,16 @@
  *       2026/10/24 By JiTianYu391
  *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
+//! As in Linux `load_elf_binary`, a program is not read when it starts: its
+//! segments become private mappings of the file, whose pages arrive on first
+//! use and are shared with every other process that runs it.
 use super::{
-    address_space::UserAddressSpace,
-    elf_format::{self, PT_LOAD, Plan, Segment},
+    address_space::{PAGE_SIZE, UserAddressSpace, align_up},
+    elf_format::{self, PT_LOAD, Plan, Segment, Source},
+    exec::Program,
 };
-use alloc::vec::Vec;
+use crate::vfs::{Inode, VfsError};
+use alloc::{sync::Arc, vec, vec::Vec};
 #[cfg(target_arch = "x86_64")]
 pub(super) const MACHINE: u16 = 62;
 #[cfg(target_arch = "aarch64")]
@@ -26,72 +31,158 @@ pub struct LoadedElf {
     pub tls_tp: u64,
     pub relro: Option<(u64, u64)>,
 }
+/// An executable to map.
+#[derive(Clone, Copy)]
+pub enum Image<'a> {
+    /// Built into the kernel, so that its pages have to be copied.
+    Memory(&'a [u8]),
+    File(&'a Program),
+}
+impl Image<'_> {
+    fn inode(&self) -> Option<Arc<dyn Inode>> {
+        match self {
+            Self::Memory(_) => None,
+            Self::File(program) => Some(program.inode.clone()),
+        }
+    }
+}
+impl Source for Image<'_> {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Memory(data) => data.len() as u64,
+            Self::File(program) => program.meta.size,
+        }
+    }
+    fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<(), &'static str> {
+        match self {
+            Self::Memory(data) => {
+                let bytes = usize::try_from(offset)
+                    .ok()
+                    .and_then(|start| data.get(start..start.checked_add(buffer.len())?))
+                    .ok_or("truncated ELF")?;
+                buffer.copy_from_slice(bytes);
+                Ok(())
+            }
+            Self::File(program) => match program.read(offset, buffer) {
+                Ok(length) if length == buffer.len() => Ok(()),
+                Ok(_) => Err("truncated ELF"),
+                Err(_) => Err("ELF read failed"),
+            },
+        }
+    }
+}
+fn page_down(address: u64) -> u64 {
+    address & !(PAGE_SIZE - 1)
+}
+/// Copy `length` bytes of the image from `offset` to `address`.
+fn copy_in(
+    space: &mut UserAddressSpace,
+    image: Image,
+    offset: u64,
+    address: u64,
+    length: u64,
+) -> Result<(), &'static str> {
+    let mut chunk = vec![0; length.min(64 * 1024) as usize];
+    let mut done = 0;
+    while done < length {
+        let part = &mut chunk[..(length - done).min(64 * 1024) as usize];
+        image.read(offset + done, part)?;
+        space
+            .initialize(address + done, part)
+            .map_err(|_| "ELF initialization failed")?;
+        done += part.len() as u64;
+    }
+    Ok(())
+}
+/// Map the image and return where its program headers are. `mapped` receives
+/// every range that was mapped, also on failure.
 fn map_plan(
     space: &mut UserAddressSpace,
-    data: &[u8],
+    image: Image,
     plan: &Plan,
-    allocated: &mut Vec<u64>,
+    mapped: &mut Vec<(u64, u64)>,
 ) -> Result<u64, &'static str> {
-    // Reserve runs of contiguous pages with equal protection. Pages appear as
-    // file contents are copied in; the rest of .bss waits for its first use.
-    let mut run: Option<(u64, u64, u32)> = None;
-    for (&address, &prot) in &plan.pages {
-        match &mut run {
-            Some((start, end, run_prot)) if *end == address && *run_prot == prot => {
-                let _ = start;
-                *end += 4096;
+    let file = image.inode();
+    for range in &plan.ranges {
+        let covers = |s: &&Segment| {
+            s.kind == PT_LOAD
+                && s.memsz != 0
+                && s.address < range.end
+                && range.start < s.address + s.memsz
+        };
+        let mut covering = plan.segments.iter().filter(covers);
+        // A page that two segments share needs bytes of both, so it cannot be
+        // a page of the file.
+        let only = covering.next().filter(|_| covering.next().is_none());
+        let file_end = match (only, &file) {
+            // The page where the file contents end and .bss begins is copied
+            // too: the rest of it has to be zero (Linux `padzero`).
+            (Some(s), Some(_)) if s.filesz != 0 && s.memsz > s.filesz => {
+                page_down(s.address + s.filesz).clamp(range.start, range.end)
             }
-            _ => {
-                if let Some((start, end, run_prot)) = run.take() {
-                    reserve(space, start, end - start, run_prot)?;
-                }
-                run = Some((address, address + 4096, prot));
-            }
+            (Some(s), Some(_)) if s.filesz != 0 => range.end,
+            _ => range.start,
+        };
+        if let Some((s, file)) = only.zip(file.clone())
+            && file_end != range.start
+        {
+            let offset = page_down(s.offset) + (range.start - page_down(s.address));
+            let length = file_end - range.start;
+            reserve(space, range.start, length, range.prot, Some((file, offset)))?;
+            mapped.push((range.start, file_end));
         }
-        allocated.push(address);
-    }
-    if let Some((start, end, run_prot)) = run {
-        reserve(space, start, end - start, run_prot)?;
-    }
-    for s in &plan.segments {
-        if s.kind == PT_LOAD && s.filesz != 0 {
-            space
-                .initialize(
-                    s.address,
-                    &data[s.offset as usize..(s.offset + s.filesz) as usize],
-                )
-                .map_err(|_| "ELF initialization failed")?;
+        if file_end == range.end {
+            continue;
+        }
+        // Pages appear as contents are copied in; the rest of .bss waits for
+        // its first use.
+        reserve(space, file_end, range.end - file_end, range.prot, None)?;
+        mapped.push((file_end, range.end));
+        for s in plan.segments.iter().filter(covers) {
+            let start = s.address.max(file_end);
+            let end = (s.address + s.filesz).min(range.end);
+            if start < end {
+                copy_in(
+                    space,
+                    image,
+                    s.offset + (start - s.address),
+                    start,
+                    end - start,
+                )?;
+            }
         }
     }
     if let Some(phdr) = plan.phdr {
         return Ok(phdr);
     }
-    let size = plan.phnum as u64 * 56;
+    let size = plan.headers.len() as u64;
     let address = space
         .find_free(0x6000_0000, size)
         .map_err(|_| "no room for PHDR")?;
-    let length = super::address_space::align_up(size).ok_or("PHDR size overflow")?;
+    let length = align_up(size).ok_or("PHDR size overflow")?;
     space.map_zeroed(address, length, 1)?;
-    allocated.extend((address..address + length).step_by(4096));
+    mapped.push((address, address + length));
     space
-        .initialize(address, &data[plan.phoff..plan.phoff + size as usize])
+        .initialize(address, &plan.headers)
         .map_err(|_| "PHDR initialization failed")?;
     Ok(address)
 }
-/// Map untouched zero pages into a free range.
+/// Map a free range to pages of a file, or to zero pages.
 fn reserve(
     space: &mut UserAddressSpace,
     address: u64,
     length: u64,
     prot: u32,
+    file: Option<(Arc<dyn Inode>, u64)>,
 ) -> Result<(), &'static str> {
     if !UserAddressSpace::valid_range(address, length as usize)
         || space.range_in_use(address, address + length)
     {
         return Err("invalid or overlapping user mapping");
     }
+    let (file, offset) = file.map_or((None, 0), |(file, offset)| (Some(file), offset));
     space
-        .map_lazy(address, length, prot, 7, None, 0, false)
+        .map_lazy(address, length, prot, 7, file, offset, false)
         .map_err(|_| "too many user mappings")
 }
 fn bias(base: u64) -> u64 {
@@ -102,40 +193,78 @@ fn bias(base: u64) -> u64 {
         base
     }
 }
-pub fn load_elf(space: &mut UserAddressSpace, data: &[u8]) -> Result<LoadedElf, &'static str> {
+/// Why an image could not be loaded.
+#[derive(Debug)]
+pub enum LoadError {
+    /// The file system or the policy refused the interpreter.
+    Interpreter(VfsError),
+    Format(&'static str),
+}
+impl From<&'static str> for LoadError {
+    fn from(reason: &'static str) -> Self {
+        Self::Format(reason)
+    }
+}
+impl From<LoadError> for VfsError {
+    fn from(error: LoadError) -> Self {
+        match error {
+            LoadError::Interpreter(error) => error,
+            LoadError::Format(_) => Self::ExecFormat,
+        }
+    }
+}
+impl From<LoadError> for &'static str {
+    fn from(error: LoadError) -> Self {
+        match error {
+            LoadError::Interpreter(_) => "ELF interpreter unavailable",
+            LoadError::Format(reason) => reason,
+        }
+    }
+}
+pub fn load_elf(space: &mut UserAddressSpace, image: Image) -> Result<LoadedElf, LoadError> {
     let main = elf_format::parse(
-        data,
+        &image,
         MACHINE,
         bias(0x1000_0000),
         UserAddressSpace::user_limit(),
     )?;
-    // Parse both images before publishing a single page.
+    // Parse both images before publishing a single page. `ld.so` cannot be
+    // written to while it is being mapped; the program itself, for as long as
+    // it runs.
     let interpreter = if let Some(path) = &main.interpreter {
-        let bytes = crate::vfs::read_file(path).map_err(|_| "ELF interpreter unavailable")?;
+        let program = Program::open(path).map_err(LoadError::Interpreter)?;
         let plan = elf_format::parse(
-            &bytes,
+            &Image::File(&program),
             MACHINE,
             bias(UserAddressSpace::user_limit() / 2),
             UserAddressSpace::user_limit(),
         )?;
         if plan.interpreter.is_some() {
-            return Err("recursive ELF interpreter");
+            return Err("recursive ELF interpreter".into());
         }
-        if plan.pages.keys().any(|p| main.pages.contains_key(p)) {
-            return Err("interpreter overlaps executable");
+        if plan.ranges.iter().any(|theirs| {
+            main.ranges
+                .iter()
+                .any(|ours| ours.start < theirs.end && theirs.start < ours.end)
+        }) {
+            return Err("interpreter overlaps executable".into());
         }
-        Some((bytes, plan))
+        Some((program, plan))
     } else {
         None
     };
-    if main.pages.keys().any(|&p| space.contains(p)) {
-        return Err("ELF overlaps existing mapping");
+    if main
+        .ranges
+        .iter()
+        .any(|range| space.range_in_use(range.start, range.end))
+    {
+        return Err("ELF overlaps existing mapping".into());
     }
-    let mut allocated = Vec::new();
-    let result = (|| {
-        let phdr = map_plan(space, data, &main, &mut allocated)?;
-        let (initial_pc, interpreter_base) = if let Some((bytes, plan)) = &interpreter {
-            map_plan(space, bytes, plan, &mut allocated)?;
+    let mut mapped = Vec::new();
+    let result = (|| -> Result<LoadedElf, &'static str> {
+        let phdr = map_plan(space, image, &main, &mut mapped)?;
+        let (initial_pc, interpreter_base) = if let Some((program, plan)) = &interpreter {
+            map_plan(space, Image::File(program), plan, &mut mapped)?;
             (plan.entry, plan.bias)
         } else {
             (main.entry, 0)
@@ -156,27 +285,20 @@ pub fn load_elf(space: &mut UserAddressSpace, data: &[u8]) -> Result<LoadedElf, 
                     & !(align - 1);
                 let total = tls_memsz
                     .checked_add(tcb_size)
-                    .and_then(super::address_space::align_up)
+                    .and_then(align_up)
                     .ok_or("TLS size overflow")?;
                 let base = space
                     .find_free(0x5000_0000, total)
                     .map_err(|_| "no room for TLS")?;
                 space.map_zeroed(base, total, 3)?;
-                allocated.extend((base..base + total).step_by(4096));
+                mapped.push((base, base + total));
                 #[cfg(target_arch = "x86_64")]
                 let (data_start, tp) = (base + tls_memsz - tls.memsz, base + tls_memsz);
                 #[cfg(target_arch = "aarch64")]
                 let (data_start, tp) = (base + tcb_size, base);
                 #[cfg(target_arch = "riscv64")]
                 let (data_start, tp) = (base + tcb_size, base + tcb_size);
-                if tls.filesz != 0 {
-                    space
-                        .initialize(
-                            data_start,
-                            &data[tls.offset as usize..(tls.offset + tls.filesz) as usize],
-                        )
-                        .map_err(|_| "TLS initialization failed")?;
-                }
+                copy_in(space, image, tls.offset, data_start, tls.filesz)?;
                 #[cfg(target_arch = "x86_64")]
                 space
                     .initialize(tp, &tp.to_le_bytes())
@@ -196,12 +318,16 @@ pub fn load_elf(space: &mut UserAddressSpace, data: &[u8]) -> Result<LoadedElf, 
         })
     })();
     if result.is_err() {
-        for page in allocated {
-            let _ = space.unmap(page, 4096);
+        for (start, end) in mapped {
+            let _ = space.unmap(start, end - start);
         }
     } else {
-        space.brk_base = main.end;
-        space.brk = main.end;
+        let (_, end) = main.span();
+        space.brk_base = end;
+        space.brk = end;
+        if let Image::File(program) = image {
+            space.executable_file = Some(program.busy.clone());
+        }
     }
-    result
+    Ok(result?)
 }

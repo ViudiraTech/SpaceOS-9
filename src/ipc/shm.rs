@@ -281,10 +281,10 @@ fn encode_ds(segment: &Segment, shmid: i32) -> [u8; 112] {
         raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     };
     put32(0, segment.key as u32);
-    put32(4, segment.uid);
-    put32(8, segment.gid);
-    put32(12, segment.cuid);
-    put32(16, segment.cgid);
+    put32(4, crate::sched::ns::uid_to_user(segment.uid));
+    put32(8, crate::sched::ns::gid_to_user(segment.gid));
+    put32(12, crate::sched::ns::uid_to_user(segment.cuid));
+    put32(16, crate::sched::ns::gid_to_user(segment.cgid));
     let mode = segment.mode | if segment.removed { SHM_DEST } else { 0 };
     put32(20, u32::from(mode));
     put32(24, u32::from(segment.sequence));
@@ -366,6 +366,12 @@ pub fn shmctl(shmid: i32, command: u32, buffer: u64) -> i64 {
                     Err(error) => return error.to_errno(),
                 };
                 (raw[1], raw[2], raw[5])
+            };
+            let (Some(uid), Some(gid)) = (
+                crate::sched::ns::uid_from_user(uid),
+                crate::sched::ns::gid_from_user(gid),
+            ) else {
+                return -abi::EINVAL;
             };
             let mut registry = REGISTRY.lock();
             let Some(segment) = registry.segments.get_mut(&shmid) else {

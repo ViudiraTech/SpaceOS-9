@@ -15,7 +15,10 @@
 use crate::{
     sync::SpinLock,
     user::uaccess,
-    vfs::{DirEntry, FileSystem, Inode, InodeKind, Stat, StatFs, VfsError, abi::makedev},
+    vfs::{
+        DirEntry, FileSystem, Inode, InodeKind, Stat, StatFs, VfsError, abi::makedev,
+        special::Attributes,
+    },
 };
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -179,8 +182,14 @@ struct PtyState {
 
 pub struct PtyCore {
     index: u32,
+    /// Of the slave, which belongs to whoever opened the master.
+    attributes: Attributes,
     state: SpinLock<PtyState>,
 }
+
+/// Group `tty`, as systemd mounts devpts with `gid=5,mode=620`: its programs
+/// may write to terminals of others.
+const TTY_GID: u32 = 5;
 
 static PTYS: SpinLock<BTreeMap<u32, Weak<PtyCore>>> = SpinLock::new(BTreeMap::new());
 static NEXT_INDEX: AtomicU32 = AtomicU32::new(0);
@@ -193,7 +202,19 @@ fn current_ids() -> (u64, u64, u64) {
     })
 }
 
+pub(crate) fn session_info(sid: u64) -> Option<(u64, u64)> {
+    let core = controlling::lookup(sid)?;
+    let state = core.state.lock();
+    (sid != 0 && state.session == sid)
+        .then_some((makedev(PTS_MAJOR, u64::from(core.index)), state.foreground))
+}
+
 impl PtyCore {
+    fn job(&self) -> (u64, u64) {
+        let state = self.state.lock();
+        (state.session, state.foreground)
+    }
+
     fn signal_foreground(state: &PtyState, number: u32) {
         if state.foreground != 0 {
             crate::signal::send_to_pgrp(state.foreground, number);
@@ -372,6 +393,8 @@ impl PtyCore {
             let line = core::mem::take(&mut state.line);
             state.input.extend(line);
         }
+        drop(state);
+        crate::ipc::pollwait::wake_object(self);
     }
 
     /// ioctls valid from both ends of the pair.
@@ -381,6 +404,12 @@ impl PtyCore {
         arg: u64,
         slave: bool,
     ) -> Result<u64, VfsError> {
+        if matches!(
+            command,
+            TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 | TCFLSH | TCXONC | TCSBRK
+        ) {
+            super::tty_check_change(self.job(), false)?;
+        }
         match command {
             TCGETS => {
                 let raw = self.state.lock().termios.encode();
@@ -466,26 +495,26 @@ impl PtyCore {
                 if slave && state.session != session {
                     return Err(VfsError::NotATty);
                 }
-                let foreground = state.foreground as i32;
+                let foreground = state.foreground;
                 drop(state);
+                let foreground = crate::sched::ns::current_ns_proxy().pid.nr(foreground) as i32;
                 uaccess::write_value(arg, &foreground)?;
                 Ok(0)
             }
             TIOCSPGRP => {
-                let group: i32 = uaccess::read_value(arg)?;
-                if group < 0 {
-                    return Err(VfsError::InvalidArgument);
-                }
-                let (_, _, session) = current_ids();
+                let job = self.job();
+                let group = super::tiocspgrp(job, arg)?;
+                let session = job.0;
                 let mut state = self.state.lock();
                 if state.session != session {
                     return Err(VfsError::NotATty);
                 }
-                state.foreground = group as u64;
+                state.foreground = group;
                 Ok(0)
             }
             TIOCGSID => {
-                let session = self.state.lock().session as i32;
+                let session = self.state.lock().session;
+                let session = crate::sched::ns::current_ns_proxy().pid.nr(session) as i32;
                 if session == 0 {
                     return Err(VfsError::NotATty);
                 }
@@ -583,7 +612,7 @@ impl Drop for PtyMaster {
         }
         PTYS.lock().remove(&self.core.index);
         LIVE.fetch_sub(1, Ordering::Relaxed);
-        crate::ipc::wake_pollers();
+        crate::ipc::wake_object(Arc::as_ptr(&self.core));
     }
 }
 
@@ -711,55 +740,38 @@ impl Drop for PtySlave {
         let mut state = self.core.state.lock();
         state.slaves = state.slaves.saturating_sub(1);
         drop(state);
-        crate::ipc::wake_pollers();
+        crate::ipc::wake_object(Arc::as_ptr(&self.core));
     }
 }
 
 impl PtySlave {
     /// Background-group read and write rules from POSIX job control.
     fn job_control_check(&self, reading: bool) -> Result<(), VfsError> {
-        let Some(task) = crate::sched::current() else {
-            return Ok(());
-        };
-        let stats = task.stats();
-        let state = self.core.state.lock();
-        if state.session != stats.sid || state.foreground == 0 || state.foreground == stats.pgid {
+        if !reading && self.core.state.lock().termios.lflag & TOSTOP == 0 {
             return Ok(());
         }
-        if !reading && state.termios.lflag & TOSTOP == 0 {
-            return Ok(());
-        }
-        drop(state);
-        let signal = if reading {
-            crate::signal::SIGTTIN
-        } else {
-            crate::signal::SIGTTOU
-        };
-        if crate::signal::signal_ignored(&task, signal) {
-            return if reading {
-                Err(VfsError::IoError)
-            } else {
-                Ok(())
-            };
-        }
-        if crate::signal::pgrp_orphaned(stats.pgid, stats.sid) {
-            return Err(VfsError::IoError);
-        }
-        crate::signal::send_to_pgrp(stats.pgid, signal);
-        Err(VfsError::Interrupted)
+        super::tty_check_change(self.core.job(), reading)
     }
 }
 
 impl Inode for PtySlave {
     fn metadata(&self) -> Result<Stat, VfsError> {
-        let mut stat = Stat::simple(
+        let mut stat = self.core.attributes.fill(Stat::simple(
             0x7000_0000 + u64::from(self.core.index),
             InodeKind::CharDevice,
-            0o620,
             0,
-        );
+            0,
+        ));
         stat.rdev = makedev(PTS_MAJOR, u64::from(self.core.index));
         Ok(stat)
+    }
+
+    fn chmod(&self, mode: u32) -> Result<(), VfsError> {
+        self.core.attributes.chmod(mode)
+    }
+
+    fn chown(&self, uid: u32, gid: u32) -> Result<(), VfsError> {
+        self.core.attributes.chown(uid, gid)
     }
 
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
@@ -866,6 +878,7 @@ impl Inode for PtmxNode {
         let index = NEXT_INDEX.fetch_add(1, Ordering::Relaxed);
         let core = Arc::new(PtyCore {
             index,
+            attributes: Attributes::owned_by(0o620, crate::syscall::identity::fs_ids().0, TTY_GID),
             state: SpinLock::new(PtyState {
                 termios: Termios::defaults(),
                 window: [24, 80, 0, 0],
@@ -899,14 +912,22 @@ struct PtsNode {
 
 impl Inode for PtsNode {
     fn metadata(&self) -> Result<Stat, VfsError> {
-        let mut stat = Stat::simple(
+        let mut stat = self.core.attributes.fill(Stat::simple(
             0x7000_0000 + u64::from(self.core.index),
             InodeKind::CharDevice,
-            0o620,
             0,
-        );
+            0,
+        ));
         stat.rdev = makedev(PTS_MAJOR, u64::from(self.core.index));
         Ok(stat)
+    }
+
+    fn chmod(&self, mode: u32) -> Result<(), VfsError> {
+        self.core.attributes.chmod(mode)
+    }
+
+    fn chown(&self, uid: u32, gid: u32) -> Result<(), VfsError> {
+        self.core.attributes.chown(uid, gid)
     }
 
     fn open(&self, flags: u32) -> Result<Option<Arc<dyn Inode>>, VfsError> {
@@ -931,7 +952,7 @@ impl Inode for PtsNode {
             && pid == session
             && state.session == 0
             && controlling::lookup(session).is_none()
-            && crate::tty::controlling_session() != session
+            && super::session_info(session).is_none()
         {
             state.session = session;
             state.foreground = group;

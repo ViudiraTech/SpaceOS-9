@@ -817,7 +817,7 @@ fn prog_load(attr: &Attr, uattr: u64) -> Result<i64, Errno> {
 
 // ---- bpffs ----------------------------------------------------------------
 
-fn obj_path(attr: &Attr) -> Result<String, Errno> {
+fn obj_path(attr: &Attr) -> Result<vfs::AtPath, Errno> {
     let file_flags = attr.u32(12);
     let path_fd = if file_flags & BPF_F_PATH_FD != 0 {
         attr.i32(16)

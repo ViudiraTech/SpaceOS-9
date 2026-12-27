@@ -13,6 +13,7 @@
 //! ProcFS (`/proc`), and FAT32 (`/mnt`).
 
 pub mod abi;
+pub mod acl;
 pub mod autofs;
 pub mod cgroup;
 pub mod dcache;
@@ -26,6 +27,7 @@ pub mod fuse;
 pub mod inode;
 pub mod overlay;
 pub mod path;
+pub mod permission;
 pub mod pipe;
 pub mod procfs;
 #[cfg(feature = "boot-self-test")]
@@ -41,7 +43,10 @@ pub use fd::{FdEntry, FileDescriptorTable, OpenFile, SharedFdTable};
 pub use fifo::FifoInode;
 pub use inode::{CacheMode, DirEntry, FileSystem, Inode, InodeKind, Stat, StatFs, VfsError};
 pub use path::{normalize_path, split_parent_name};
+pub use permission::{DenyWrite, WriteAccess};
 pub use pipe::{create_pipe_pair, create_pipe_pair_with_flags};
+
+use permission::{Birth, MAY_EXEC, MAY_READ, MAY_WRITE, Subject};
 
 use crate::{
     block, kinfo, kwarn, sched,
@@ -192,6 +197,11 @@ impl Drop for Superblock {
 pub struct MountNamespace {
     pub id: u64,
     pub mounts: Vec<Arc<MountEntry>>,
+    // A pivot onto the same directory stacks the old root over the new
+    // tree until the covering mount is detached.
+    covered_roots: Vec<Vec<Arc<MountEntry>>>,
+    /// Who may change the mounts.
+    pub user_ns: Arc<sched::ns::UserNamespace>,
     /// Bumped on every change to the mount tree (Linux `mnt_namespace.event`);
     /// `/proc/<pid>/mountinfo` reports POLLERR|POLLPRI when it moves.
     pub event: u64,
@@ -303,6 +313,8 @@ pub fn init_mount_namespace() -> SharedMountNamespace {
     let ns = Arc::new(RwLock::new(MountNamespace {
         id: NEXT_MOUNT_NS_ID.fetch_add(1, Ordering::Relaxed),
         mounts: Vec::new(),
+        covered_roots: Vec::new(),
+        user_ns: sched::ns::init_user_ns(),
         event: 0,
     }));
     *guard = Some(ns.clone());
@@ -313,14 +325,31 @@ pub fn current_mount_namespace() -> SharedMountNamespace {
     sched::current_mount_namespace().unwrap_or_else(init_mount_namespace)
 }
 
-pub fn copy_mount_namespace(source: &SharedMountNamespace) -> SharedMountNamespace {
-    let mounts = source.read().mounts.clone();
+pub fn copy_mount_namespace(
+    source: &SharedMountNamespace,
+    user_ns: Arc<sched::ns::UserNamespace>,
+) -> SharedMountNamespace {
+    let source = source.read();
+    let mounts = source.mounts.clone();
     Arc::new(RwLock::new(MountNamespace {
         id: NEXT_MOUNT_NS_ID.fetch_add(1, Ordering::Relaxed),
         mounts,
+        covered_roots: source.covered_roots.clone(),
+        user_ns,
         event: 0,
     }))
 }
+
+/// Linux `may_mount`: whether the current task may change its mounts.
+pub fn may_mount() -> Result<(), VfsError> {
+    let user_ns = current_mount_namespace().read().user_ns.clone();
+    if sched::cap::ns_capable(&user_ns, sched::cap::CAP_SYS_ADMIN) {
+        Ok(())
+    } else {
+        Err(VfsError::NotPermitted)
+    }
+}
+
 static KERNEL_FD_TABLE: SpinLock<Option<SharedFdTable>> = SpinLock::new(None);
 
 /// Return the current task's file descriptor table, or the kernel fallback table.
@@ -456,6 +485,25 @@ pub const FS_TYPES: &[&str] = &[
 /// Instantiate (or, for single-superblock types, look up) the superblock of
 /// `fstype` from a source and a comma-separated option string.
 pub fn create_fs(source: &str, fstype: &str, data: &str) -> Result<Arc<dyn FileSystem>, VfsError> {
+    // Linux `FS_USERNS_MOUNT`: other types, which read a device or change
+    // something global, take privileges over the whole system.
+    let harmless = matches!(
+        fstype,
+        "ramfs"
+            | "tmpfs"
+            | "devpts"
+            | "proc"
+            | "procfs"
+            | "sysfs"
+            | "cgroup"
+            | "cgroup2"
+            | "overlay"
+            | "fuse"
+            | "bpf"
+    );
+    if !harmless && !sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN) {
+        return Err(VfsError::NotPermitted);
+    }
     let fs: Arc<dyn FileSystem> = match fstype {
         "ramfs" => Arc::new(ramfs::RamFs::new()),
         "tmpfs" => Arc::new(ramfs::RamFs::mount_tmpfs(data)?),
@@ -766,63 +814,111 @@ pub fn path_read_only(path: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Basic Linux pivot_root(2): move the process root to an existing mount.
-/// The sandbox uses chroot after private bind mounts; pivot_root is kept for
-/// ABI completeness and validates the Linux preconditions.
+/// Rebase a path within a moved mount tree, respecting component boundaries.
+fn rebase(path: &str, from: &str, to: &str) -> String {
+    let suffix = path
+        .strip_prefix(from)
+        .unwrap_or(path)
+        .trim_start_matches('/');
+    if suffix.is_empty() {
+        String::from(to)
+    } else {
+        normalize_path(to, suffix)
+    }
+}
+
+/// Move the new mount to the namespace root and attach the old tree at
+/// put_old. Keep the two trees separate for pivot_root(".", ".").
 pub fn pivot_root(new_root: &str, put_old: &str) -> Result<(), VfsError> {
-    let old_root = current_root();
-    let new_root = normalize_rooted(new_root, &old_root);
-    let put_old = normalize_rooted(put_old, &old_root);
-    let (inode, _) = lookup_abs(&new_root, true)?;
-    if inode.metadata()?.kind != InodeKind::Directory {
+    let (new_inode, new) = lookup_abs(new_root, true)?;
+    if new_inode.metadata()?.kind != InodeKind::Directory {
         return Err(VfsError::NotADirectory);
     }
-    let (old_inode, _) = lookup_abs(&put_old, true)?;
+    let (old_inode, put) = lookup_abs(put_old, true)?;
     if old_inode.metadata()?.kind != InodeKind::Directory {
         return Err(VfsError::NotADirectory);
     }
-    if !path_is_under(&put_old, &new_root) || put_old == new_root {
-        return Err(VfsError::InvalidArgument);
-    }
+    may_mount()?;
+    let root = current_root();
+    let new = normalize_path("/", &new);
+    let put = normalize_path("/", &put);
+    let destination = rebase(&put, &new, &root);
     change_mounts(|ns| {
-        if !ns.mounts.iter().any(|mount| mount.mount_point == new_root) {
-            return Err(VfsError::InvalidArgument);
-        }
-        let Some(old_mount_id) = ns
+        let containing = |path: &str| {
+            ns.mounts
+                .iter()
+                .find(|m| path_is_under(path, &m.mount_point))
+                .ok_or(VfsError::InvalidArgument)
+        };
+        let current = containing(&root)?;
+        let next = containing(&new)?;
+        let below = containing(&put)?;
+        let parent = ns
             .mounts
             .iter()
-            .find(|mount| mount.mount_point == old_root)
-            .map(|mount| mount.id)
-        else {
+            .find(|m| m.mount_point != new && path_is_under(&new, &m.mount_point))
+            .ok_or(VfsError::InvalidArgument)?;
+        if (below.flags | parent.flags) & abi::MS_SHARED != 0 {
             return Err(VfsError::InvalidArgument);
-        };
-        let old_prefix = if old_root == "/" {
-            String::from("/")
-        } else {
-            format!("{old_root}/")
-        };
-        for mount in &mut ns.mounts {
-            if mount.id == old_mount_id {
-                Arc::make_mut(mount).mount_point = put_old.clone();
-            } else if path_is_under(&mount.mount_point, &new_root) {
-                // Mounts under the new root keep their namespace-visible paths.
-            } else if path_is_under(&mount.mount_point, &old_root) {
-                let relative = mount
-                    .mount_point
-                    .strip_prefix(&old_prefix)
-                    .unwrap_or(mount.mount_point.trim_start_matches('/'));
-                let point = normalize_path(&put_old, relative);
-                Arc::make_mut(mount).mount_point = point;
+        }
+        if current.id == next.id || current.id == below.id {
+            return Err(VfsError::Busy);
+        }
+        if current.mount_point != root
+            || next.mount_point != new
+            || !path_is_under(&put, &new)
+            || !path_is_under(&new, &root)
+        {
+            return Err(VfsError::InvalidArgument);
+        }
+        let mut fresh = Vec::new();
+        let mut old = Vec::new();
+        for mut m in core::mem::take(&mut ns.mounts) {
+            if path_is_under(&m.mount_point, &new) {
+                Arc::make_mut(&mut m).mount_point = rebase(&m.mount_point, &new, &root);
+                fresh.push(m);
+            } else {
+                if path_is_under(&m.mount_point, &root) {
+                    Arc::make_mut(&mut m).mount_point = rebase(&m.mount_point, &root, &destination);
+                }
+                old.push(m);
             }
         }
-        ns.mounts
-            .sort_by(|a, b| b.mount_point.len().cmp(&a.mount_point.len()));
+        if new == put {
+            ns.covered_roots.push(fresh)
+        } else {
+            old.extend(fresh)
+        }
+        old.sort_by_key(|m| core::cmp::Reverse(m.mount_point.len()));
+        ns.mounts = old;
         Ok(())
     })?;
-    let fs = current_fs();
-    let mut fs = fs.lock();
-    fs.root = new_root.clone();
-    fs.cwd = new_root;
+    let namespace = current_mount_namespace();
+    let mut contexts = alloc::vec![current_fs()];
+    for task in sched::tasks() {
+        if Arc::ptr_eq(&namespace, &task.mount_namespace()) {
+            let context = task.fs();
+            if !contexts.iter().any(|other| Arc::ptr_eq(other, &context)) {
+                contexts.push(context)
+            }
+        }
+    }
+    for context in contexts {
+        let mut fs = context.lock();
+        let moved = |path: &str| {
+            if path == root {
+                root.clone()
+            } else if path_is_under(path, &new) {
+                rebase(path, &new, &root)
+            } else if path_is_under(path, &root) {
+                rebase(path, &root, &destination)
+            } else {
+                String::from(path)
+            }
+        };
+        fs.root = moved(&fs.root);
+        fs.cwd = moved(&fs.cwd);
+    }
     Ok(())
 }
 
@@ -836,7 +932,15 @@ pub fn umount(target: &str) -> Result<(), VfsError> {
 pub fn umount_with_flags(target: &str, detach: bool) -> Result<(), VfsError> {
     let mp = normalize_path("/", target);
     if mp == "/" {
-        return Err(VfsError::Busy);
+        let removed = change_mounts(|ns| {
+            if !detach && ns.mounts.len() > 1 {
+                return Err(VfsError::Busy);
+            }
+            let tree = ns.covered_roots.pop().ok_or(VfsError::Busy)?;
+            Ok(core::mem::replace(&mut ns.mounts, tree))
+        })?;
+        drop(removed);
+        return Ok(());
     }
     let prefix = format!("{mp}/");
     let removed = change_mounts(|ns| {
@@ -886,16 +990,104 @@ pub fn find_mount(abs_path: &str) -> Result<(Arc<MountEntry>, &str), VfsError> {
     Err(VfsError::NotFound)
 }
 
+/// An absolute path, and the directory from which it is walked: that of the
+/// working directory or `dirfd` for a relative pathname. What leads to that
+/// directory was settled when it was opened, and need not be accessible any
+/// more.
+#[derive(Clone)]
+pub struct AtPath {
+    path: String,
+    origin: Option<String>,
+    detached: Option<Arc<MountEntry>>,
+}
+
+impl From<&str> for AtPath {
+    fn from(path: &str) -> Self {
+        Self {
+            path: String::from(path),
+            origin: None,
+            detached: None,
+        }
+    }
+}
+
+impl AtPath {
+    /// Another path that is walked from the same place.
+    pub fn with<'a>(&'a self, path: &'a str) -> PathRef<'a> {
+        PathRef::from(self).with(path)
+    }
+}
+
+impl core::ops::Deref for AtPath {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.path
+    }
+}
+
+/// Borrowed form of [`AtPath`]. A plain string is walked from the root.
+#[derive(Clone, Copy)]
+pub struct PathRef<'a> {
+    path: &'a str,
+    origin: Option<&'a str>,
+    detached: Option<&'a Arc<MountEntry>>,
+}
+
+impl<'a> From<&'a AtPath> for PathRef<'a> {
+    fn from(at: &'a AtPath) -> Self {
+        Self {
+            path: &at.path,
+            origin: at.origin.as_deref(),
+            detached: at.detached.as_ref(),
+        }
+    }
+}
+
+impl<'a> From<&'a str> for PathRef<'a> {
+    fn from(path: &'a str) -> Self {
+        Self {
+            path,
+            origin: None,
+            detached: None,
+        }
+    }
+}
+
+impl<'a> From<&'a String> for PathRef<'a> {
+    fn from(path: &'a String) -> Self {
+        Self::from(path.as_str())
+    }
+}
+
+impl<'a> PathRef<'a> {
+    /// Another path that is walked from the same place.
+    fn with<'b>(&self, path: &'b str) -> PathRef<'b>
+    where
+        'a: 'b,
+    {
+        PathRef {
+            path,
+            origin: self.origin,
+            detached: self.detached,
+        }
+    }
+}
+
 /// Resolve `dirfd` and user `path` into a normalized absolute path.
-pub fn resolve_at_path(dirfd: i32, user_path: &str) -> Result<String, VfsError> {
-    let mut resolved = resolve_at_path_lexical(dirfd, user_path)?;
+pub fn resolve_at_path(dirfd: i32, user_path: &str) -> Result<AtPath, VfsError> {
+    let (mut resolved, origin, detached) = resolve_at_path_lexical(dirfd, user_path)?;
     // POSIX/Linux: a pathname that ends in '/' (or "/.") names a directory
     // and its last component is followed even by lstat(2), readlink(2) or
     // O_NOFOLLOW. Keep the slash so `lookup_abs_opts` can apply that rule.
     if trailing_slash(user_path) && !resolved.ends_with('/') {
         resolved.push('/');
     }
-    Ok(resolved)
+    Ok(AtPath {
+        path: resolved,
+        origin,
+        detached,
+    })
 }
 
 /// Whether a user pathname requires a directory: it ends in '/', "/." or is
@@ -904,13 +1096,16 @@ pub fn trailing_slash(user_path: &str) -> bool {
     user_path.ends_with('/') || user_path.ends_with("/.") || user_path == "."
 }
 
-fn resolve_at_path_lexical(dirfd: i32, user_path: &str) -> Result<String, VfsError> {
+fn resolve_at_path_lexical(
+    dirfd: i32,
+    user_path: &str,
+) -> Result<(String, Option<String>, Option<Arc<MountEntry>>), VfsError> {
     if user_path.is_empty() {
         return Err(VfsError::NotFound);
     }
     let root = current_root();
     if user_path.starts_with('/') {
-        return Ok(normalize_rooted(user_path, &root));
+        return Ok((normalize_rooted(user_path, &root), None, None));
     }
     if dirfd == abi::AT_FDCWD {
         let scoped = LookupOptions {
@@ -919,7 +1114,9 @@ fn resolve_at_path_lexical(dirfd: i32, user_path: &str) -> Result<String, VfsErr
             in_root: true,
             ..LookupOptions::default()
         };
-        return normalize_scoped(&current_cwd(), user_path, &scoped);
+        let cwd = current_cwd();
+        let resolved = normalize_scoped(&cwd, user_path, &scoped)?;
+        return Ok((resolved, Some(cwd), None));
     }
     if dirfd < 0 {
         return Err(VfsError::BadFileDescriptor);
@@ -932,13 +1129,26 @@ fn resolve_at_path_lexical(dirfd: i32, user_path: &str) -> Result<String, VfsErr
     if file.kind()? != InodeKind::Directory {
         return Err(VfsError::NotADirectory);
     }
+    let mut origin = file.abs_path.clone();
+    let mut detached = None;
+    if let Some(saved) = &file.mount {
+        let ns = current_mount_namespace();
+        let ns = ns.read();
+        if let Some(mount) = ns.mounts.iter().find(|mount| mount.id == saved.id) {
+            origin = rebase(&origin, &saved.mount_point, &mount.mount_point);
+        } else {
+            detached = Some(saved.clone());
+        }
+    }
+    let floor = detached.as_ref().map_or(&root, |m| &m.mount_point).clone();
     let scoped = LookupOptions {
-        root: root.clone(),
-        anchor: Some(root),
+        root: floor.clone(),
+        anchor: Some(floor),
         in_root: true,
         ..LookupOptions::default()
     };
-    normalize_scoped(&file.abs_path, user_path, &scoped)
+    let resolved = normalize_scoped(&origin, user_path, &scoped)?;
+    Ok((resolved, Some(origin), detached))
 }
 
 /// Path-resolution policy used by `openat(2)`, `openat2(2)` and the security
@@ -956,6 +1166,8 @@ pub struct LookupOptions {
     pub beneath: bool,
     pub xdev_start: Option<u64>,
     pub allow_final_symlink: bool,
+    /// Check permissions with the real instead of the filesystem IDs.
+    pub real_ids: bool,
 }
 
 impl Default for LookupOptions {
@@ -971,6 +1183,7 @@ impl Default for LookupOptions {
             beneath: false,
             xdev_start: None,
             allow_final_symlink: false,
+            real_ids: false,
         }
     }
 }
@@ -1086,12 +1299,23 @@ pub fn lookup_at(
     if trailing_slash(path) && !real.ends_with('/') {
         real.push('/');
     }
-    lookup_abs_opts(&real, &scoped)
+    // An absolute path starts at the root, which is the anchor for IN_ROOT.
+    let origin = (scoped.in_root || !path.starts_with('/')).then_some(&*anchor);
+    lookup_abs_opts(
+        PathRef {
+            path: &real,
+            origin,
+            detached: None,
+        },
+        &scoped,
+    )
 }
 
 /// Look up an inode by normalized absolute path, crossing mount points and resolving symlinks.
-pub fn lookup_abs(
-    abs_path: &str,
+///
+/// Every directory on the way has to be searchable for the current task.
+pub fn lookup_abs<'a>(
+    abs_path: impl Into<PathRef<'a>>,
     follow_final_symlink: bool,
 ) -> Result<(Arc<dyn Inode>, String), VfsError> {
     lookup_abs_opts(
@@ -1105,149 +1329,253 @@ pub fn lookup_abs(
 }
 
 /// Look up an absolute path with explicit resolution policy.
-pub fn lookup_abs_opts(
-    abs_path: &str,
+pub fn lookup_abs_opts<'a>(
+    abs_path: impl Into<PathRef<'a>>,
     opts: &LookupOptions,
 ) -> Result<(Arc<dyn Inode>, String), VfsError> {
-    let norm = rooted(abs_path, &opts.root);
+    lookup_with_mount(abs_path.into(), opts).map(|(inode, path, _)| (inode, path))
+}
+
+type LocatedInode = (Arc<dyn Inode>, String, Arc<MountEntry>);
+
+fn lookup_with_mount(at: PathRef<'_>, opts: &LookupOptions) -> Result<LocatedInode, VfsError> {
+    let norm = rooted(at.path, at.detached.map_or(&opts.root, |m| &m.mount_point));
     let xdev_start = if opts.no_xdev {
         Some(opts.xdev_start.unwrap_or(find_mount(&norm)?.0.id))
     } else {
         None
     };
+    let subject = if opts.real_ids {
+        Subject::real()
+    } else {
+        Subject::current()
+    };
+    let subject = subject.filter(|subject| !subject.searches_all());
+    let walk = Walk {
+        opts,
+        subject: subject.as_ref(),
+        xdev_start,
+        detached: at.detached,
+    };
+    let origin = at.origin.unwrap_or(&opts.root);
     // A trailing slash (kept by `resolve_at_path`) follows the final symlink
     // and requires a directory, as Linux LOOKUP_FOLLOW | LOOKUP_DIRECTORY.
-    if abs_path.len() > 1 && abs_path.ends_with('/') && norm != "/" {
+    if at.path.len() > 1 && at.path.ends_with('/') && norm != "/" {
         let mut directory = opts.clone();
         directory.follow_final = true;
-        let found = lookup_abs_depth(&norm, &directory, 0, xdev_start)?;
+        let walk = Walk {
+            opts: &directory,
+            ..walk
+        };
+        let found = walk.run(&norm, origin, 0)?;
         if found.0.metadata()?.kind != InodeKind::Directory {
             return Err(VfsError::NotADirectory);
         }
         return Ok(found);
     }
-    lookup_abs_depth(&norm, opts, 0, xdev_start)
+    walk.run(&norm, origin, 0)
 }
 
-fn lookup_abs_depth(
-    abs_path: &str,
-    opts: &LookupOptions,
-    depth: usize,
-    xdev_start: Option<u64>,
-) -> Result<(Arc<dyn Inode>, String), VfsError> {
-    if depth > MAX_SYMLINK_DEPTH {
-        return Err(VfsError::TooManySymlinks);
-    }
-    let norm = rooted(abs_path, &opts.root);
-    let (mount, rel) = find_mount(&norm)?;
-    if let Some(start) = xdev_start
-        && mount.id != start
-    {
-        return Err(VfsError::CrossDevice);
-    }
-    if (mount.fs_type == "autofs" || mount.fs_type == "autofs4")
-        && (!rel.is_empty() || opts.follow_final)
-        && autofs::maybe_trigger_direct(&mount)?
-    {
-        let (re_mount, _) = find_mount(&norm)?;
-        if re_mount.id != mount.id {
-            return lookup_abs_depth(&norm, opts, depth + 1, xdev_start);
+/// Length of the path of the deepest directory that contains, or is, both
+/// paths; zero for the root.
+fn common_directory(a: &str, b: &str) -> usize {
+    let mut length = 0;
+    for (a, b) in a.split('/').zip(b.split('/')).skip(1) {
+        if a != b || a.is_empty() {
+            break;
         }
+        length += 1 + a.len();
     }
-    if rel.is_empty() {
-        let root = match &mount.root_dir {
-            Some((root, _)) => root.clone(),
-            None => mount.fs.root_inode(),
-        };
-        return Ok((root, norm.into_owned()));
+    length
+}
+
+#[derive(Clone, Copy)]
+struct Walk<'a> {
+    opts: &'a LookupOptions,
+    /// Whose permission to search directories matters, if anyone's.
+    subject: Option<&'a Subject>,
+    xdev_start: Option<u64>,
+    detached: Option<&'a Arc<MountEntry>>,
+}
+
+impl Walk<'_> {
+    fn may_search(&self, directory: &Arc<dyn Inode>) -> Result<(), VfsError> {
+        match self.subject {
+            Some(subject) => {
+                subject.check(&**directory, &directory.metadata()?, permission::MAY_EXEC)
+            }
+            None => Ok(()),
+        }
     }
 
-    // Dentries belong to the superblock, not to this mount.
-    let sb = mount.sb.id;
-    let (mut current, mut current_ino) = match &mount.root_dir {
-        Some((root, ino)) => (root.clone(), *ino),
-        None => (mount.fs.root_inode(), 0),
-    };
-    // `norm` has no empty components, so its slashes delimit the names.
-    let mut start = norm.len() - rel.len();
-    loop {
-        let end = norm[start..]
-            .find('/')
-            .map_or(norm.len(), |length| start + length);
-        let name = &norm[start..end];
-        let is_last = end == norm.len();
-        let next = if mount.root_dir.is_some() {
-            walk_cached(sb, &current, current_ino, name)?
-        } else {
-            // Procfs/sysfs/devtmpfs generate entries from live kernel state;
-            // never serve a stale namespace object from the cache.
-            let inode = current.lookup(name)?;
-            let meta = inode.metadata()?;
-            dcache::Entry {
-                inode,
-                ino: meta.ino,
-                kind: meta.kind,
-            }
+    /// Check the directories that lead from `origin` to a mount point. They
+    /// belong to other mounts, and `run` does not come by them.
+    fn may_reach(&self, mount: &MountEntry, origin: usize, depth: usize) -> Result<(), VfsError> {
+        if self.subject.is_none() || mount.mount_point.len() <= origin || mount.mount_point == "/" {
+            return Ok(());
+        }
+        let (parent, _) = split_parent_name(&mount.mount_point).ok_or(VfsError::NotFound)?;
+        let plain = LookupOptions {
+            root: self.opts.root.clone(),
+            ..LookupOptions::default()
         };
-        if next.kind == InodeKind::Symlink {
-            if opts.no_symlinks && !(is_last && !opts.follow_final && opts.allow_final_symlink) {
-                return Err(VfsError::TooManySymlinks);
+        let walk = Walk {
+            opts: &plain,
+            subject: self.subject,
+            xdev_start: None,
+            detached: None,
+        };
+        let (directory, _, _) = walk.run(&parent, &mount.mount_point[..origin], depth + 1)?;
+        self.may_search(&directory)
+    }
+
+    /// Look up `abs_path`, starting in `origin` as far as permissions go.
+    fn run(&self, abs_path: &str, origin: &str, depth: usize) -> Result<LocatedInode, VfsError> {
+        let Self {
+            opts, xdev_start, ..
+        } = *self;
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(VfsError::TooManySymlinks);
+        }
+        let norm = rooted(
+            abs_path,
+            self.detached.map_or(&opts.root, |m| &m.mount_point),
+        );
+        let (mount, rel) = if let Some(mount) = self.detached {
+            let rel = norm[mount.mount_point.len()..].trim_start_matches('/');
+            ((*mount).clone(), rel)
+        } else {
+            find_mount(&norm)?
+        };
+        if let Some(start) = xdev_start
+            && mount.id != start
+        {
+            return Err(VfsError::CrossDevice);
+        }
+        let origin = common_directory(origin, &norm);
+        if self.detached.is_none() {
+            self.may_reach(&mount, origin, depth)?;
+        }
+        if (mount.fs_type == "autofs" || mount.fs_type == "autofs4")
+            && (!rel.is_empty() || opts.follow_final)
+            && autofs::maybe_trigger_direct(&mount)?
+        {
+            let (re_mount, _) = find_mount(&norm)?;
+            if re_mount.id != mount.id {
+                return self.run(&norm, &norm[..origin], depth + 1);
             }
-            if opts.no_magiclinks && mount.fs_type == "proc" {
-                return Err(VfsError::TooManySymlinks);
+        }
+        if rel.is_empty() {
+            let root = match &mount.root_dir {
+                Some((root, _)) => root.clone(),
+                None => mount.fs.root_inode(),
+            };
+            return Ok((root, norm.into_owned(), mount));
+        }
+
+        // Dentries belong to the superblock, not to this mount.
+        let sb = mount.sb.id;
+        let (mut current, mut current_ino) = match &mount.root_dir {
+            Some((root, ino)) => (root.clone(), *ino),
+            None => (mount.fs.root_inode(), 0),
+        };
+        // `norm` has no empty components, so its slashes delimit the names.
+        let mut start = norm.len() - rel.len();
+        loop {
+            let end = norm[start..]
+                .find('/')
+                .map_or(norm.len(), |length| start + length);
+            let name = &norm[start..end];
+            let is_last = end == norm.len();
+            // `current` is the directory in front of the slash.
+            if start > origin {
+                self.may_search(&current)?;
             }
-            if is_last && !opts.follow_final {
-                return Ok((next.inode, norm.into_owned()));
-            }
-            if procfs::SYMLINKS.get() != 0
-                && let Some(task) = sched::current()
-            {
-                let owner = next.inode.metadata()?.uid;
-                if task.credentials().fsuid != owner {
-                    let dir = current.metadata()?;
-                    if dir.mode & 0o1002 == 0o1002 && dir.uid != owner {
-                        return Err(VfsError::PermissionDenied);
+            let next = if mount.root_dir.is_some() {
+                walk_cached(sb, &current, current_ino, name)?
+            } else {
+                // Procfs/sysfs/devtmpfs generate entries from live kernel state;
+                // never serve a stale namespace object from the cache.
+                let inode = current.lookup(name)?;
+                let meta = inode.metadata()?;
+                dcache::Entry {
+                    inode,
+                    ino: meta.ino,
+                    kind: meta.kind,
+                }
+            };
+            if next.kind == InodeKind::Symlink {
+                if opts.no_symlinks && !(is_last && !opts.follow_final && opts.allow_final_symlink)
+                {
+                    return Err(VfsError::TooManySymlinks);
+                }
+                if opts.no_magiclinks && mount.fs_type == "proc" {
+                    return Err(VfsError::TooManySymlinks);
+                }
+                if is_last && !opts.follow_final {
+                    return Ok((next.inode, norm.into_owned(), mount));
+                }
+                if procfs::SYMLINKS.get() != 0
+                    && let Some(task) = sched::current()
+                {
+                    let owner = next.inode.metadata()?.uid;
+                    if task.credentials().fsuid != owner {
+                        let dir = current.metadata()?;
+                        if dir.mode & 0o1002 == 0o1002 && dir.uid != owner {
+                            return Err(VfsError::PermissionDenied);
+                        }
                     }
                 }
-            }
-            let rest = if is_last { "" } else { &norm[end + 1..] };
-            if let Some((magic_inode, magic_path)) = next.inode.magic_target() {
-                if is_last {
-                    return Ok((magic_inode, magic_path));
+                let rest = if is_last { "" } else { &norm[end + 1..] };
+                if let Some((magic_inode, magic_path)) = next.inode.magic_target()? {
+                    if is_last {
+                        let target_mount = find_mount(&magic_path).map_or(mount, |(m, _)| m);
+                        return Ok((magic_inode, magic_path, target_mount));
+                    }
+                    let combined = format!("{}/{}", magic_path.trim_end_matches('/'), rest);
+                    return Walk {
+                        detached: None,
+                        ..*self
+                    }
+                    .run(&combined, &magic_path, depth + 1);
                 }
-                let combined = format!("{}/{}", magic_path.trim_end_matches('/'), rest);
-                return lookup_abs_depth(&combined, opts, depth + 1, xdev_start);
-            }
-            let target = next.inode.readlink()?;
-            let mut resolved = if target.starts_with('/') {
-                if opts.beneath {
+                let target = next.inode.readlink()?;
+                // An absolute target starts over, others go on from here.
+                let mut from = if start == 1 { "/" } else { &norm[..start - 1] };
+                let mut resolved = if target.starts_with('/') {
+                    if opts.beneath {
+                        return Err(VfsError::CrossDevice);
+                    }
+                    if opts.in_root {
+                        from = opts.anchor.as_deref().unwrap_or("/");
+                        normalize_scoped(from, &target, opts)?
+                    } else {
+                        from = &opts.root;
+                        normalize_rooted(&target, &opts.root)
+                    }
+                } else {
+                    normalize_scoped(from, &target, opts)?
+                };
+                if let Some(root) = opts.anchor.as_deref()
+                    && (opts.in_root || opts.beneath)
+                    && !path_is_under(&resolved, root)
+                {
                     return Err(VfsError::CrossDevice);
                 }
-                if opts.in_root {
-                    normalize_scoped(opts.anchor.as_deref().unwrap_or("/"), &target, opts)?
-                } else {
-                    normalize_rooted(&target, &opts.root)
+                if !rest.is_empty() {
+                    resolved = normalize_scoped(&resolved, rest, opts)?;
                 }
-            } else {
-                let parent = if start == 1 { "/" } else { &norm[..start - 1] };
-                normalize_scoped(parent, &target, opts)?
-            };
-            if let Some(root) = opts.anchor.as_deref()
-                && (opts.in_root || opts.beneath)
-                && !path_is_under(&resolved, root)
-            {
-                return Err(VfsError::CrossDevice);
+                let detached = self.detached.filter(|mount| {
+                    !target.starts_with('/') && path_is_under(&resolved, &mount.mount_point)
+                });
+                return Walk { detached, ..*self }.run(&resolved, from, depth + 1);
             }
-            if !rest.is_empty() {
-                resolved = normalize_scoped(&resolved, rest, opts)?;
+            if is_last {
+                return Ok((next.inode, norm.into_owned(), mount));
             }
-            return lookup_abs_depth(&resolved, opts, depth + 1, xdev_start);
+            (current, current_ino) = (next.inode, next.ino);
+            start = end + 1;
         }
-        if is_last {
-            return Ok((next.inode, norm.into_owned()));
-        }
-        (current, current_ino) = (next.inode, next.ino);
-        start = end + 1;
     }
 }
 
@@ -1348,7 +1676,11 @@ pub fn entry_created(
 }
 
 /// Open a file by absolute path and `O_*` flags.
-pub fn open_abs(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>, VfsError> {
+pub fn open_abs<'a>(
+    abs_path: impl Into<PathRef<'a>>,
+    flags: u32,
+    mode: u32,
+) -> Result<Arc<OpenFile>, VfsError> {
     open_abs_opts(
         abs_path,
         flags,
@@ -1367,7 +1699,55 @@ pub fn open_inode(
     final_path: String,
     flags: u32,
 ) -> Result<Arc<OpenFile>, VfsError> {
-    open_inode_inner(inode, final_path, flags, false)
+    open_inode_inner(inode, final_path, flags, Opening::Existing, None)
+}
+
+/// Open a program to execute it (Linux `do_open_execat`): it need not be
+/// readable for that.
+pub fn open_exec(path: &str) -> Result<Arc<OpenFile>, VfsError> {
+    let (inode, resolved) = lookup_abs(path, true)?;
+    if inode.metadata()?.kind != InodeKind::Regular
+        || find_mount(&resolved)?.0.flags & abi::MS_NOEXEC != 0
+    {
+        return Err(VfsError::PermissionDenied);
+    }
+    open_inode_inner(inode, resolved, abi::O_RDONLY, Opening::Program, None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    Existing,
+    /// Whoever creates a file may open it however they like.
+    Created,
+    Program,
+}
+
+/// `may_open`: what the open flags ask for.
+fn may_open(inode: &dyn Inode, meta: &Stat, flags: u32, opening: Opening) -> Result<(), VfsError> {
+    let mut want = match flags & abi::O_ACCMODE {
+        _ if opening != Opening::Existing => 0,
+        abi::O_RDONLY => MAY_READ,
+        abi::O_WRONLY => MAY_WRITE,
+        _ => MAY_READ | MAY_WRITE,
+    };
+    if opening == Opening::Existing && flags & abi::O_TRUNC != 0 {
+        want |= MAY_WRITE;
+    }
+    if opening == Opening::Program {
+        want = MAY_EXEC;
+    }
+    if meta.kind == InodeKind::Directory && want & MAY_WRITE != 0 {
+        return Err(VfsError::IsADirectory);
+    }
+    if want != 0
+        && let Some(subject) = Subject::current()
+    {
+        subject.check(inode, meta, want)?;
+    }
+    if flags & abi::O_NOATIME != 0 && !permission::owner_or_capable(meta) {
+        return Err(VfsError::NotPermitted);
+    }
+    Ok(())
 }
 
 /// Linux devcgroup_inode_permission / devcgroup_inode_mknod. Device
@@ -1387,8 +1767,10 @@ fn open_inode_inner(
     inode: Arc<dyn Inode>,
     final_path: String,
     flags: u32,
-    newly_created: bool,
+    opening: Opening,
+    mount: Option<Arc<MountEntry>>,
 ) -> Result<Arc<OpenFile>, VfsError> {
+    let mount = mount.or_else(|| find_mount(&final_path).ok().map(|(m, _)| m));
     let path_op = (flags & abi::O_PATH) != 0;
     let create = (flags & abi::O_CREAT) != 0;
     let excl = (flags & abi::O_EXCL) != 0;
@@ -1428,9 +1810,9 @@ fn open_inode_inner(
         device_permission(meta.kind, meta.rdev, access)?;
     }
     if !path_op && crate::bpf::lsm::hooks_enabled() {
-        let magic = find_mount(&final_path)
-            .ok()
-            .and_then(|(m, _)| m.fs.statfs().ok())
+        let magic = mount
+            .as_ref()
+            .and_then(|m| m.fs.statfs().ok())
             .map(|s| s.magic)
             .unwrap_or(0);
         crate::bpf::lsm::file_open(magic)?;
@@ -1438,10 +1820,19 @@ fn open_inode_inner(
     if !path_op {
         autofs::touch_path(&final_path);
     }
+    if must_dir && meta.kind != InodeKind::Directory {
+        return Err(VfsError::NotADirectory);
+    }
+    if !path_op {
+        may_open(&*inode, &meta, flags, opening)?;
+    }
     // A filesystem-stored special file opens the driver owning its rdev
     // (Linux chrdev_open/blkdev_open); MS_NODEV mounts refuse device access.
     let inode = if !path_op && inode.device_special() {
-        if find_mount(&final_path).is_ok_and(|(mount, _)| mount.flags & abi::MS_NODEV != 0) {
+        if mount
+            .as_ref()
+            .is_some_and(|mount| mount.flags & abi::MS_NODEV != 0)
+        {
             return Err(VfsError::PermissionDenied);
         }
         match crate::device::alias(meta.rdev, meta.kind, meta.mode) {
@@ -1452,42 +1843,30 @@ fn open_inode_inner(
     } else {
         inode
     };
-    if must_dir && meta.kind != InodeKind::Directory {
-        return Err(VfsError::NotADirectory);
-    }
-    let mut truncated = false;
-    if !path_op {
-        if meta.kind == InodeKind::Directory
-            && (acc == abi::O_WRONLY || acc == abi::O_RDWR || trunc)
-        {
-            return Err(VfsError::IsADirectory);
-        }
-        if meta.kind != InodeKind::Directory
-            && meta.kind != InodeKind::Symlink
-            && !newly_created
-            // A VFS caller without a current task has no credential set
-            // from which to obtain a discretionary access override.
-            && !sched::current().is_some_and(|task| task.caps().has(sched::cap::CAP_DAC_OVERRIDE))
-        {
-            if (acc == abi::O_RDONLY || acc == abi::O_RDWR) && (meta.mode & 0o444) == 0 {
-                return Err(VfsError::PermissionDenied);
-            }
-            if (acc == abi::O_WRONLY || acc == abi::O_RDWR || trunc) && (meta.mode & 0o222) == 0 {
-                return Err(VfsError::PermissionDenied);
-            }
-        }
-        if trunc && meta.kind == InodeKind::Regular && (acc == abi::O_WRONLY || acc == abi::O_RDWR)
-        {
-            inode.truncate(0)?;
-            truncated = true;
-        }
+    let regular = !path_op && meta.kind == InodeKind::Regular;
+    let truncate = regular && trunc && opening == Opening::Existing;
+    let writes = matches!(acc, abi::O_WRONLY | abi::O_RDWR);
+    // Neither is possible while the file is being executed.
+    let writer = if regular && (writes || truncate) {
+        Some(WriteAccess::new(&inode)?)
+    } else {
+        None
+    };
+    if truncate {
+        permission::remove_privileges(&*inode, &AtomicU64::new(0))?;
+        inode.truncate(0)?;
     }
     let inode = if path_op {
         inode
     } else {
         inode.open(flags)?.unwrap_or(inode)
     };
-    let file = Arc::new(OpenFile::new(inode, final_path, flags));
+    let mut file = OpenFile::new(inode, final_path, flags);
+    file.mount = mount;
+    let file = Arc::new(match writer.filter(|_| writes) {
+        Some(writer) => file.writing(writer),
+        None => file,
+    });
     // Settle in the opener's namespace whether the mount is writable.
     file.prime(meta.kind);
     // do_open(): vfs_open() reports fsnotify_open(), then handle_truncate()'s
@@ -1500,7 +1879,7 @@ fn open_inode_inner(
             0
         };
         file.fsnotify(IN_OPEN | isdir);
-        if truncated {
+        if truncate {
             file.fsnotify(IN_MODIFY);
         }
     }
@@ -1515,8 +1894,8 @@ fn check_writable(path: &str) -> Result<(), VfsError> {
     }
 }
 
-pub fn open_abs_opts(
-    abs_path: &str,
+pub fn open_abs_opts<'a>(
+    abs_path: impl Into<PathRef<'a>>,
     flags: u32,
     mode: u32,
     opts: &LookupOptions,
@@ -1529,7 +1908,8 @@ pub fn open_abs_opts(
     } else {
         opts
     };
-    let norm = normalize_rooted(abs_path, &opts.root);
+    let at = abs_path.into();
+    let norm = normalize_rooted(at.path, &opts.root);
     let create = (flags & abi::O_CREAT) != 0;
     let excl = (flags & abi::O_EXCL) != 0;
     let nofollow = (flags & abi::O_NOFOLLOW) != 0;
@@ -1542,12 +1922,13 @@ pub fn open_abs_opts(
     let mut lookup = opts.clone();
     lookup.follow_final = follow;
 
-    let (inode, final_path, newly_created) = match lookup_abs_opts(&norm, &lookup) {
-        Ok((ino, p)) => {
+    let (inode, final_path, newly_created, mount) = match lookup_with_mount(at.with(&norm), &lookup)
+    {
+        Ok((ino, p, mount)) => {
             if create && excl {
                 return Err(VfsError::AlreadyExists);
             }
-            (ino, p, false)
+            (ino, p, false, mount)
         }
         Err(VfsError::NotFound) if create => {
             let (parent_path, filename) =
@@ -1556,17 +1937,19 @@ pub fn open_abs_opts(
                 follow_final: true,
                 ..lookup.clone()
             };
-            let (parent_inode, parent_path) = lookup_abs_opts(&parent_path, &parent_lookup)?;
+            let (parent_inode, _, mount) =
+                lookup_with_mount(at.with(&parent_path), &parent_lookup)?;
+            if mount.flags & abi::MS_RDONLY != 0 {
+                return Err(VfsError::ReadOnlyFs);
+            }
+            permission::may_create(&*parent_inode)?;
             let parent_meta = parent_inode.metadata()?;
-            let mount = find_mount(&parent_path)?.0;
-            let created = parent_inode.create(
-                &filename,
-                InodeKind::Regular,
-                mode & 0o7777 & !current_umask(),
-            )?;
+            let birth = Birth::new(&*parent_inode, InodeKind::Regular, mode)?;
+            let created = parent_inode.create(&filename, InodeKind::Regular, birth.mode)?;
+            birth.settle(&*created)?;
             publish_created(&mount, parent_meta.ino, &filename, &created);
             crate::ipc::inotify::created(&norm, false);
-            (created, norm, true)
+            (created, norm, true, mount)
         }
         Err(e) => return Err(e),
     };
@@ -1593,35 +1976,57 @@ pub fn open_abs_opts(
             }
         }
     }
-    open_inode_inner(inode, final_path, flags, newly_created)
+    let opening = if newly_created {
+        Opening::Created
+    } else {
+        Opening::Existing
+    };
+    if flags & abi::O_PATH == 0
+        && (create || trunc || acc == abi::O_WRONLY || acc == abi::O_RDWR)
+        && mount.flags & abi::MS_RDONLY != 0
+    {
+        return Err(VfsError::ReadOnlyFs);
+    }
+    open_inode_inner(inode, final_path, flags, opening, Some(mount))
 }
 
 /// Create a persistent filesystem entry for a pathname socket.
-pub fn create_socket_abs(abs_path: &str) -> Result<(), VfsError> {
-    let norm = normalize_path("/", abs_path);
+pub fn create_socket_abs<'a>(abs_path: impl Into<PathRef<'a>>) -> Result<(), VfsError> {
+    let at = abs_path.into();
+    let norm = normalize_path("/", at.path);
     check_writable(&norm)?;
     let (parent_path, name) = split_parent_name(&norm).ok_or(VfsError::InvalidArgument)?;
-    let (parent, parent_path) = lookup_abs(&parent_path, true)?;
+    let (parent, parent_path) = lookup_abs(at.with(&parent_path), true)?;
+    permission::may_create(&*parent)?;
     let parent_meta = parent.metadata()?;
     let mount = find_mount(&parent_path)?.0;
-    let created = parent.create(&name, InodeKind::Socket, 0o777 & !current_umask())?;
+    let birth = Birth::new(&*parent, InodeKind::Socket, 0o777)?;
+    let created = parent.create(&name, InodeKind::Socket, birth.mode)?;
+    birth.settle(&*created)?;
     publish_created(&mount, parent_meta.ino, &name, &created);
     crate::ipc::inotify::created(&norm, false);
     Ok(())
 }
 
 /// Create a directory at normalized absolute path `abs_path`.
-pub fn mkdir_abs(abs_path: &str, mode: u32) -> Result<Arc<dyn Inode>, VfsError> {
-    let norm = normalize_path("/", abs_path);
+pub fn mkdir_abs<'a>(
+    abs_path: impl Into<PathRef<'a>>,
+    mode: u32,
+) -> Result<Arc<dyn Inode>, VfsError> {
+    let at = abs_path.into();
+    let norm = normalize_path("/", at.path);
     check_writable(&norm)?;
-    if lookup_abs(&norm, false).is_ok() {
+    if lookup_abs(at.with(&norm), false).is_ok() {
         return Err(VfsError::AlreadyExists);
     }
     let (parent_path, name) = split_parent_name(&norm).ok_or(VfsError::AlreadyExists)?;
-    let (parent_inode, parent_path) = lookup_abs(&parent_path, true)?;
+    let (parent_inode, parent_path) = lookup_abs(at.with(&parent_path), true)?;
+    permission::may_create(&*parent_inode)?;
     let parent_meta = parent_inode.metadata()?;
     let mount = find_mount(&parent_path)?.0;
-    let created = parent_inode.mkdir(&name, mode & 0o7777 & !current_umask())?;
+    let birth = Birth::new(&*parent_inode, InodeKind::Directory, mode & 0o1777)?;
+    let created = parent_inode.mkdir(&name, birth.mode)?;
+    birth.settle(&*created)?;
     publish_created(&mount, parent_meta.ino, &name, &created);
     crate::ipc::inotify::created(&norm, true);
     Ok(created)
@@ -1645,6 +2050,7 @@ pub fn bpf_mkobj_abs(abs_path: &str, inode: Arc<dyn Inode>) -> Result<(), VfsErr
     if mount.fs_type != "bpf" {
         return Err(VfsError::NotPermitted);
     }
+    permission::may_create(&*parent_inode)?;
     check_writable(&norm)?;
     parent_inode.insert_node(&name, inode.clone())?;
     publish_created(&mount, parent_meta.ino, &name, &inode);
@@ -1656,19 +2062,25 @@ pub fn bpf_mkobj_abs(abs_path: &str, inode: Arc<dyn Inode>) -> Result<(), VfsErr
 }
 
 /// Remove a file or directory at normalized absolute path `abs_path`.
-pub fn unlink_abs(abs_path: &str, remove_dir: bool) -> Result<(), VfsError> {
-    let norm = normalize_path("/", abs_path);
+pub fn unlink_abs<'a>(abs_path: impl Into<PathRef<'a>>, remove_dir: bool) -> Result<(), VfsError> {
+    let at = abs_path.into();
+    let norm = normalize_path("/", at.path);
     check_writable(&norm)?;
     if norm == "/" {
         return Err(VfsError::Busy);
     }
     let (parent_path, name) = split_parent_name(&norm).ok_or(VfsError::InvalidArgument)?;
-    let (parent_inode, parent_path) = lookup_abs(&parent_path, true)?;
+    let (parent_inode, parent_path) = lookup_abs(at.with(&parent_path), true)?;
     let parent_meta = parent_inode.metadata()?;
     let mount = find_mount(&parent_path)?.0;
-    let target_meta = lookup_abs(&norm, false)
+    let target_meta = lookup_abs(at.with(&norm), false)
         .ok()
         .and_then(|(inode, _)| inode.metadata().ok());
+    match &target_meta {
+        Some(victim) => permission::may_delete(&*parent_inode, victim)?,
+        // There may be nothing to delete, which is for the filesystem to say.
+        None => permission::permission(&*parent_inode, MAY_EXEC)?,
+    }
     let target_ino = target_meta.as_ref().map(|meta| meta.ino);
     if remove_dir {
         parent_inode.rmdir(&name)?;
@@ -1692,38 +2104,40 @@ pub fn unlink_abs(abs_path: &str, remove_dir: bool) -> Result<(), VfsError> {
 }
 
 /// Create the hard link `new_abs` to the existing file `old_abs`.
-pub fn link_abs(old_abs: &str, new_abs: &str, follow: bool) -> Result<(), VfsError> {
+pub fn link_abs<'a, 'b>(
+    old_abs: impl Into<PathRef<'a>>,
+    new_abs: impl Into<PathRef<'b>>,
+    follow: bool,
+) -> Result<(), VfsError> {
     let (target, target_path) = lookup_abs(old_abs, follow)?;
-    let norm = normalize_path("/", new_abs);
+    let at = new_abs.into();
+    let norm = normalize_path("/", at.path);
     check_writable(&norm)?;
-    if lookup_abs(&norm, false).is_ok() {
+    if lookup_abs(at.with(&norm), false).is_ok() {
         return Err(VfsError::AlreadyExists);
     }
     let (parent_path, name) = split_parent_name(&norm).ok_or(VfsError::InvalidArgument)?;
-    let (parent_inode, parent_path) = lookup_abs(&parent_path, true)?;
+    let (parent_inode, parent_path) = lookup_abs(at.with(&parent_path), true)?;
     // The target may be a mount point itself, so the parents are not enough.
     let mount = find_mount(&parent_path)?.0;
     if mount.id != find_mount(&target_path)?.0.id {
         return Err(VfsError::CrossDevice);
     }
     let parent_meta = parent_inode.metadata()?;
-    if procfs::HARDLINKS.get() != 0
-        && let Some(task) = sched::current()
-    {
+    // `may_linkat`: with a link to a file of someone else, a name that only its
+    // owner should have could stay around. `safe_hardlink_source` are plain
+    // files that the caller could change anyway.
+    if procfs::HARDLINKS.get() != 0 {
         let file = target.metadata()?;
-        let creds = task.credentials();
-        if creds.fsuid != file.uid && !task.caps().has(sched::cap::CAP_FOWNER) {
-            let group = creds.fsgid == file.gid || task.groups().contains(&file.gid);
-            let bits = if group { file.mode >> 3 } else { file.mode };
-            if file.kind != InodeKind::Regular
-                || file.mode & 0o4000 != 0
-                || file.mode & 0o2010 == 0o2010
-                || (bits & 6 != 6 && !task.caps().has(sched::cap::CAP_DAC_OVERRIDE))
-            {
-                return Err(VfsError::NotPermitted);
-            }
+        let safe = file.kind == InodeKind::Regular
+            && file.mode & 0o4000 == 0
+            && file.mode & 0o2010 != 0o2010
+            && permission::permission(&*target, MAY_READ | MAY_WRITE).is_ok();
+        if !safe && !permission::owner_or_capable(&file) {
+            return Err(VfsError::NotPermitted);
         }
     }
+    permission::may_create(&*parent_inode)?;
     parent_inode.link(&name, &target)?;
     dcache::invalidate(&dcache::DentryKey::new(mount.sb.id, parent_meta.ino, &name));
     crate::ipc::inotify::linked(&target_path, &norm);
@@ -1731,24 +2145,29 @@ pub fn link_abs(old_abs: &str, new_abs: &str, follow: bool) -> Result<(), VfsErr
 }
 
 /// Atomically rename a path, replacing an existing compatible target.
-pub fn rename_abs(old_abs: &str, new_abs: &str, no_replace: bool) -> Result<(), VfsError> {
-    let old = normalize_path("/", old_abs);
-    let new = normalize_path("/", new_abs);
+pub fn rename_abs<'a, 'b>(
+    old_abs: impl Into<PathRef<'a>>,
+    new_abs: impl Into<PathRef<'b>>,
+    no_replace: bool,
+) -> Result<(), VfsError> {
+    let (old_at, new_at) = (old_abs.into(), new_abs.into());
+    let old = normalize_path("/", old_at.path);
+    let new = normalize_path("/", new_at.path);
     check_writable(&old)?;
     check_writable(&new)?;
     if old == "/" || new == "/" {
         return Err(VfsError::Busy);
     }
     if old == new {
-        return lookup_abs(&old, false).map(|_| ());
+        return lookup_abs(old_at.with(&old), false).map(|_| ());
     }
     if new.starts_with(&format!("{}/", old)) {
         return Err(VfsError::InvalidArgument);
     }
     let (old_parent, old_name) = split_parent_name(&old).ok_or(VfsError::InvalidArgument)?;
     let (new_parent, new_name) = split_parent_name(&new).ok_or(VfsError::InvalidArgument)?;
-    let (old_dir, old_parent) = lookup_abs(&old_parent, true)?;
-    let (new_dir, new_parent) = lookup_abs(&new_parent, true)?;
+    let (old_dir, old_parent) = lookup_abs(old_at.with(&old_parent), true)?;
+    let (new_dir, new_parent) = lookup_abs(new_at.with(&new_parent), true)?;
     let mount = find_mount(&old_parent)?.0;
     if mount.id != find_mount(&new_parent)?.0.id
         || find_mount(&normalize_path(&old_parent, &old_name))?.0.id != mount.id
@@ -1758,13 +2177,24 @@ pub fn rename_abs(old_abs: &str, new_abs: &str, no_replace: bool) -> Result<(), 
     }
     let old_dir_ino = old_dir.metadata()?.ino;
     let new_dir_ino = new_dir.metadata()?.ino;
-    let moved = lookup_abs(&old, false)?.0;
+    let moved = lookup_abs(old_at.with(&old), false)?.0;
     let moved_meta = moved.metadata()?;
     let moved_ino = moved_meta.ino;
-    let replaced_meta = lookup_abs(&new, false)
+    let replaced_meta = lookup_abs(new_at.with(&new), false)
         .ok()
         .and_then(|(inode, _)| inode.metadata().ok());
     let replaced_ino = replaced_meta.as_ref().map(|meta| meta.ino);
+    if replaced_ino != Some(moved_ino) {
+        permission::may_delete(&*old_dir, &moved_meta)?;
+        match &replaced_meta {
+            Some(victim) => permission::may_delete(&*new_dir, victim)?,
+            None => permission::may_create(&*new_dir)?,
+        }
+        // Another parent means another "..", which is written to the directory.
+        if moved_meta.kind == InodeKind::Directory && old_dir_ino != new_dir_ino {
+            permission::permission(&*moved, MAY_WRITE)?;
+        }
+    }
     old_dir.rename(&old_name, &new_dir, &new_name, no_replace)?;
     let sb = mount.sb.id;
     dcache::invalidate(&dcache::DentryKey::new(sb, old_dir_ino, &old_name));
@@ -1794,24 +2224,31 @@ pub fn rename_abs(old_abs: &str, new_abs: &str, no_replace: bool) -> Result<(), 
 }
 
 /// Create a symbolic link at `link_abs` pointing to `target`.
-pub fn symlink_abs(target: &str, link_abs: &str) -> Result<Arc<dyn Inode>, VfsError> {
-    let norm = normalize_path("/", link_abs);
+pub fn symlink_abs<'a>(
+    target: &str,
+    link_abs: impl Into<PathRef<'a>>,
+) -> Result<Arc<dyn Inode>, VfsError> {
+    let at = link_abs.into();
+    let norm = normalize_path("/", at.path);
     check_writable(&norm)?;
-    if lookup_abs(&norm, false).is_ok() {
+    if lookup_abs(at.with(&norm), false).is_ok() {
         return Err(VfsError::AlreadyExists);
     }
     let (parent_path, name) = split_parent_name(&norm).ok_or(VfsError::InvalidArgument)?;
-    let (parent_inode, parent_path) = lookup_abs(&parent_path, true)?;
+    let (parent_inode, parent_path) = lookup_abs(at.with(&parent_path), true)?;
+    permission::may_create(&*parent_inode)?;
     let parent_meta = parent_inode.metadata()?;
     let mount = find_mount(&parent_path)?.0;
+    let birth = Birth::new(&*parent_inode, InodeKind::Symlink, 0o777)?;
     let created = parent_inode.symlink(&name, target)?;
+    birth.settle(&*created)?;
     publish_created(&mount, parent_meta.ino, &name, &created);
     crate::ipc::inotify::created(&norm, false);
     Ok(created)
 }
 
 /// Read symbolic link target at `abs_path`.
-pub fn readlink_abs(abs_path: &str) -> Result<String, VfsError> {
+pub fn readlink_abs<'a>(abs_path: impl Into<PathRef<'a>>) -> Result<String, VfsError> {
     let (inode, _) = lookup_abs(abs_path, false)?;
     inode.readlink()
 }
@@ -1833,20 +2270,24 @@ pub fn write_file(abs_path: &str, data: &[u8]) -> Result<(), VfsError> {
 /// Convenience helper to read an entire file at `abs_path` into a `Vec<u8>`.
 pub fn read_file(abs_path: &str) -> Result<Vec<u8>, VfsError> {
     let f = open_abs(abs_path, abi::O_RDONLY, 0)?;
-    // Size the buffer up front and read straight into it: growing a Vec in
-    // 64 KiB steps reallocates and copies the whole image repeatedly.
-    let hint = f
-        .inode
-        .metadata()
-        .map(|meta| meta.size as usize)
-        .unwrap_or(0)
-        .min(256 * 1024 * 1024);
-    let mut out = alloc::vec![0u8; hint];
+    // Size the buffer up front and read straight into it, with a spare byte to
+    // see the end of the file without growing.
+    let size = f.inode.metadata().map_or(0, |meta| meta.size);
+    let hint = size.min(256 * 1024 * 1024) as usize + 1;
+    let mut out = Vec::new();
+    let grow = |out: &mut Vec<u8>, length: usize| -> Result<(), VfsError> {
+        out.try_reserve_exact(length - out.len())
+            .map_err(|_| VfsError::NoMemory)?;
+        out.resize(length, 0);
+        Ok(())
+    };
+    grow(&mut out, hint)?;
     let mut filled = 0;
     loop {
         if filled == out.len() {
             // Unknown or understated size (procfs, growing files): keep going.
-            out.resize((out.len() * 2).max(64 * 1024), 0);
+            let length = (out.len() * 2).max(64 * 1024);
+            grow(&mut out, length)?;
         }
         // Keep each read at 64 KiB, the size the block/ext4 path has always
         // been driven with; a single multi-megabyte read failed with EIO.
@@ -2048,6 +2489,9 @@ pub fn init() {
 
 #[cfg(feature = "boot-self-test")]
 pub fn run_self_test() {
+    assert_eq!(rebase("/tmp/newroot/usr", "/tmp/newroot", "/"), "/usr");
+    assert_eq!(rebase("/dev/pts", "/", "/oldroot"), "/oldroot/dev/pts");
+    assert_eq!(rebase("/tmp/newroot", "/tmp/newroot", "/"), "/");
     let runtime = create_fs("tmpfs", "tmpfs", "mode=0700,uid=1000,gid=1001,size=1M").unwrap();
     let stat = runtime.root_inode().metadata().unwrap();
     assert_eq!(

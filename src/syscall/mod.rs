@@ -20,6 +20,7 @@ pub use linux::{
     release_process_locks,
 };
 mod fsops;
+mod kcmp;
 mod memory;
 mod metadata;
 mod newmount;
@@ -27,6 +28,7 @@ pub mod numbers;
 pub mod posix_timers;
 mod prctl;
 mod process;
+pub use process::install_pidfd;
 mod system;
 
 use crate::{
@@ -73,6 +75,7 @@ pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) -> u
     let frame = unsafe { &mut *frame };
     crate::arch::set_in_kernel(1);
     crate::arch::enable_interrupts();
+    sched::with_current(|task| task.set_user_position(frame.rsp, frame.rip));
     if frame.gpr.rax == SYS_RT_SIGRETURN {
         crate::signal::rt_sigreturn(frame);
     } else {
@@ -94,7 +97,11 @@ pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) -> u
         if cloning && let Some(task) = sched::current() {
             task.set_syscall_frame(0);
         }
-        frame.gpr.rax = result as u64;
+        if result == -crate::signal::ERESTARTSYS {
+            crate::signal::restart_syscall(frame)
+        } else {
+            frame.gpr.rax = result as u64;
+        }
     }
     crate::arch::disable_interrupts();
     crate::signal::exit_to_user(frame);
@@ -110,6 +117,7 @@ pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) {
     crate::fpu::disable_current();
     crate::arch::enable_interrupts();
     let nr = frame.x[8];
+    sched::with_current(|task| task.set_user_position(frame.sp, frame.elr));
     if nr == SYS_RT_SIGRETURN {
         crate::signal::rt_sigreturn(frame);
     } else {
@@ -123,7 +131,11 @@ pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) {
         if let Some(ref task) = task {
             task.set_syscall_frame(0);
         }
-        frame.x[0] = result as u64;
+        if result == -crate::signal::ERESTARTSYS {
+            crate::signal::restart_syscall(frame)
+        } else {
+            frame.x[0] = result as u64;
+        }
     }
     crate::arch::disable_interrupts();
     crate::signal::exit_to_user(frame);
@@ -141,6 +153,7 @@ pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) {
     crate::fpu::disable_current();
     crate::arch::enable_interrupts();
     let nr = frame.a7;
+    sched::with_current(|task| task.set_user_position(frame.sp, frame.sepc));
     if nr == SYS_RT_SIGRETURN {
         crate::signal::rt_sigreturn(frame);
     } else {
@@ -154,7 +167,11 @@ pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) {
         if let Some(ref task) = task {
             task.set_syscall_frame(0);
         }
-        frame.a0 = result as u64;
+        if result == -crate::signal::ERESTARTSYS {
+            crate::signal::restart_syscall(frame)
+        } else {
+            frame.a0 = result as u64;
+        }
     }
     crate::arch::disable_interrupts();
     crate::signal::exit_to_user(frame);
@@ -162,12 +179,6 @@ pub extern "C" fn spacekernel_syscall_c(frame: *mut crate::arch::TrapFrame) {
     unsafe {
         let _ = crate::fpu::enable_user();
     }
-}
-
-/// `(number, arg0, arg1)` of the syscall `tid` is executing, or `None` when it
-/// is running in user mode.
-pub fn current_syscall(tid: u64) -> Option<(u64, u64, u64)> {
-    sched::find_task(tid).and_then(|task| task.cur_syscall())
 }
 
 /// Kernel command line syscall tracing, a debugging aid for finding which
@@ -260,7 +271,7 @@ fn trace_syscall(num: u64, args: [u64; 6], result: i64) {
 
 pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
     let tif = sched::with_current(|task| {
-        task.set_cur_syscall(num, arg0, arg1);
+        task.set_cur_syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5]);
         task.tif_flags()
     })
     .unwrap_or(0);
@@ -278,21 +289,6 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
     sched::with_current(|task| task.clear_cur_syscall());
     if tracing {
         trace_syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5], result);
-    }
-    // Data transfer announces itself per object. These rarer calls change
-    // connection state or signals for tasks this path cannot identify.
-    if matches!(
-        num,
-        SYS_CLOSE
-            | SYS_SHUTDOWN
-            | SYS_CONNECT
-            | SYS_ACCEPT
-            | SYS_ACCEPT4
-            | SYS_KILL
-            | SYS_TKILL
-            | SYS_TGKILL
-    ) {
-        crate::ipc::wake_pollers();
     }
     result
 }
@@ -674,6 +670,14 @@ fn dispatch_inner(
         SYS_GETCPU => linux::getcpu(arg0, arg1),
         SYS_GETPRIORITY => linux::getpriority(arg0 as u32, arg1),
         SYS_SETPRIORITY => linux::setpriority(arg0 as u32, arg1, arg2 as i32),
+        SYS_PROCESS_VM_READV | SYS_PROCESS_VM_WRITEV => process_vm(
+            arg0 as i32,
+            [arg1, arg3],
+            [arg2, arg4],
+            arg5,
+            num == SYS_PROCESS_VM_WRITEV,
+        ),
+        SYS_KCMP => kcmp::kcmp(arg0 as i32, arg1 as i32, arg2 as u32, arg3, arg4),
         SYS_IOPRIO_SET => linux::ioprio_set(arg0 as i32, arg1 as i32, arg2 as i32),
         SYS_IOPRIO_GET => linux::ioprio_get(arg0 as i32, arg1 as i32),
         SYS_SCHED_GETSCHEDULER => linux::sched_getscheduler(arg0),
@@ -886,6 +890,7 @@ fn sys_openat2(dirfd: i32, path_ptr: *const u8, how_ptr: u64, size: usize) -> i6
         beneath: resolve & abi::RESOLVE_BENEATH != 0,
         xdev_start: None,
         allow_final_symlink: path_op && nofollow,
+        real_ids: false,
     };
     // Linux: O_CREAT on a name that must be a directory fails with EISDIR.
     if create && vfs::trailing_slash(&path) {
@@ -953,8 +958,7 @@ fn sys_close(fd: i32) -> i64 {
     }
 }
 
-/// Linux `MAX_RW_COUNT`: most bytes one call transfers.
-const MAX_RW_COUNT: usize = 0x7fff_f000;
+use crate::ipc::MAX_RW_COUNT;
 /// Bytes moved per kernel buffer. Regular files and memory devices continue
 /// past it, so large transfers do not surface as short counts.
 const IO_CHUNK: usize = 1024 * 1024;
@@ -1166,6 +1170,70 @@ fn read_user_iovecs(
     Ok(result)
 }
 
+/// `process_vm_readv` and `process_vm_writev`: copy between this process and
+/// another one. `vectors` and `counts` are for the local side, then the remote.
+fn process_vm(pid: i32, vectors: [u64; 2], counts: [u64; 2], flags: u64, write: bool) -> i64 {
+    const CHUNK: usize = 16 * 4096;
+    if flags != 0 {
+        return -abi::EINVAL;
+    }
+    let read = |side: usize| read_user_iovecs(vectors[side] as *const IoVec, counts[side] as usize);
+    let (local, remote) = match (read(0), read(1)) {
+        (Ok(local), Ok(remote)) => (local, remote),
+        (Err(error), _) | (_, Err(error)) => return error,
+    };
+    if local.is_empty() || remote.is_empty() {
+        return 0;
+    }
+    let Some(task) = u64::try_from(pid)
+        .ok()
+        .and_then(|id| sched::ns::current_ns_proxy().pid.vpid_to_global(id))
+        .and_then(sched::find_by_ltid)
+    else {
+        return -abi::ESRCH;
+    };
+    if !vfs::permission::may_trace(&task) {
+        return -abi::EPERM;
+    }
+    let Some(space) = task.address_space() else {
+        return -abi::EINVAL;
+    };
+    let mut local = local.into_iter();
+    let mut here = (0, 0);
+    let mut done = 0usize;
+    let mut buffer = alloc::vec![0u8; CHUNK];
+    'copy: for (mut address, mut left) in remote {
+        while left != 0 {
+            if here.1 == 0 {
+                match local.next() {
+                    Some(part) => here = part,
+                    None => break 'copy,
+                }
+            }
+            let want = left.min(here.1).min(CHUNK);
+            let part = &mut buffer[..want];
+            let copied = if write {
+                let taken = uaccess::read(here.0, part).map_or(0, |()| want);
+                uaccess::write_remote(&space, address, &part[..taken])
+            } else {
+                let got = uaccess::read_remote(&space, address, part);
+                uaccess::write(here.0, &part[..got]).map_or(0, |()| got)
+            };
+            done += copied;
+            if copied < want {
+                break 'copy;
+            }
+            address += want as u64;
+            left -= want;
+            here = (here.0 + want as u64, here.1 - want);
+        }
+    }
+    if done == 0 {
+        return -abi::EFAULT;
+    }
+    done as i64
+}
+
 /// `readv`/`writev` on a file that takes the whole vector at once, `None` if it
 /// cannot. For a pipe this matters: the boundary between two parts must neither
 /// end a packet nor discard the rest of a short read.
@@ -1203,36 +1271,6 @@ fn sys_readv(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
     }
     if let Some(result) = vector_iter(&entry.file, iov_ptr, iovcnt, false) {
         return result;
-    }
-    if entry
-        .file
-        .inode
-        .metadata()
-        .is_ok_and(|m| m.kind == vfs::InodeKind::Socket)
-    {
-        let iovecs = match read_user_iovecs(iov_ptr, iovcnt) {
-            Ok(iovecs) => iovecs,
-            Err(errno) => return errno,
-        };
-        let capacity = iovecs.iter().map(|(_, length)| length).sum::<usize>();
-        if let Some(received) = crate::ipc::recv_buffer(fd as u64, capacity, 0) {
-            let bytes = match received {
-                Ok(bytes) => bytes,
-                Err(e) => return e.to_errno(),
-            };
-            let mut copied = 0usize;
-            for (base, length) in iovecs {
-                if copied >= bytes.len() {
-                    break;
-                }
-                let chunk = length.min(bytes.len() - copied);
-                if let Err(e) = uaccess::write(base, &bytes[copied..copied + chunk]) {
-                    return e.to_errno();
-                }
-                copied += chunk;
-            }
-            return copied as i64;
-        }
     }
     let mut total = 0i64;
     for i in 0..iovcnt {
@@ -1279,33 +1317,6 @@ fn sys_writev(fd: i32, iov_ptr: *const IoVec, iovcnt: usize) -> i64 {
     }
     if let Some(result) = vector_iter(&entry.file, iov_ptr, iovcnt, true) {
         return result;
-    }
-    if entry
-        .file
-        .inode
-        .metadata()
-        .is_ok_and(|m| m.kind == vfs::InodeKind::Socket)
-    {
-        let iovecs = match read_user_iovecs(iov_ptr, iovcnt) {
-            Ok(iovecs) => iovecs,
-            Err(errno) => return errno,
-        };
-        // Bound the kernel copy; a stream socket reports the short write and
-        // no datagram socket accepts a message this large anyway.
-        const SOCKET_WRITEV_MAX: usize = 4 << 20;
-        let mut payload = alloc::vec::Vec::new();
-        for (base, length) in iovecs {
-            let start = payload.len();
-            let length = length.min(SOCKET_WRITEV_MAX - start);
-            if length == 0 {
-                break;
-            }
-            payload.resize(start + length, 0);
-            if let Err(e) = uaccess::read(base, &mut payload[start..]) {
-                return e.to_errno();
-            }
-        }
-        return crate::ipc::send_buffer(fd as u64, &payload, 0);
     }
     if entry
         .file
@@ -1787,7 +1798,7 @@ fn encode_termios(settings: &crate::tty::Termios) -> [u8; 36] {
     let mut bytes = [0u8; 36];
     let iflag = if settings.icrnl { TERMIOS_ICRNL } else { 0 };
     let cflag = TERMIOS_CS8 | TERMIOS_CREAD | 0xf; // B38400
-    let mut lflag = 0;
+    let mut lflag = if settings.tostop { 0x100 } else { 0 };
     if settings.signals {
         lflag |= TERMIOS_ISIG;
     }
@@ -1814,6 +1825,7 @@ fn decode_termios(bytes: &[u8]) -> crate::tty::Termios {
     let iflag = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let lflag = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
     crate::tty::Termios {
+        tostop: lflag & 0x100 != 0,
         canonical: lflag & TERMIOS_ICANON != 0,
         echo: lflag & TERMIOS_ECHO != 0,
         signals: lflag & TERMIOS_ISIG != 0,
@@ -1836,13 +1848,13 @@ const TIOCSCTTY: u64 = 0x540E;
 const TIOCNOTTY: u64 = 0x5422;
 
 // Native ifreq has a 16-byte name followed by the ifr_data pointer.
-fn ethtool(ifreq: u64) -> Result<(), vfs::VfsError> {
+fn ethtool(net: &sched::ns::NetNamespace, ifreq: u64) -> Result<(), vfs::VfsError> {
     use vfs::VfsError;
     let mut request = [0; 24];
     uaccess::read(ifreq, &mut request)?;
     let end = request[..15].iter().position(|&c| c == 0).unwrap_or(15);
     let name = core::str::from_utf8(&request[..end]).map_err(|_| VfsError::NoDevice)?;
-    let dev = crate::net::dev::by_name(name).ok_or(VfsError::NoDevice)?;
+    let dev = net.named(name).ok_or(VfsError::NoDevice)?;
     let data = u64::from_ne_bytes(request[16..].try_into().unwrap());
     const ETHTOOL_GDRVINFO: u32 = 3;
     if uaccess::read_value::<u32>(data)? != ETHTOOL_GDRVINFO {
@@ -1866,16 +1878,26 @@ fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
         Ok(e) => e,
         Err(e) => return e.to_errno(),
     };
-    match cmd {
-        0x8946
-            if entry
-                .file
-                .inode
-                .metadata()
-                .is_ok_and(|m| m.kind == vfs::InodeKind::Socket) =>
-        {
-            return ethtool(arg).map_or_else(|e| e.to_errno(), |_| 0);
+    if let Some(net) = entry.file.socket_net.as_ref() {
+        let result = match cmd {
+            0x8946 => Some(ethtool(net, arg)),
+            0x8910
+            | 0x8912..=0x891e
+            | 0x8921..=0x8924
+            | 0x8927
+            | 0x8929
+            | 0x8933
+            | 0x8942
+            | 0x8943
+            | 0x8970
+            | 0x8971 => Some(crate::net::interface::ioctl(net, cmd, arg)),
+            _ => None,
+        };
+        if let Some(result) = result {
+            return result.map_or_else(|e| e.to_errno(), |_| 0);
         }
+    }
+    match cmd {
         // Generic descriptor ioctls, valid on every file type.
         FIONBIO => {
             let enable = match uaccess::read_value::<i32>(arg) {
@@ -1961,7 +1983,7 @@ fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
             };
             if size != current {
                 WINSIZES.lock()[index] = Some(size);
-                let pgid = crate::tty::foreground_pgrp();
+                let pgid = device.job().1;
                 if pgid != 0 {
                     let _ = crate::signal::send_to_pgrp(pgid, crate::signal::SIGWINCH);
                 }
@@ -1970,12 +1992,26 @@ fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
         }
     }
     let console = console_vt.is_some();
+    let device = console_vt
+        .map(|vt| vfs::fd::console_device(entry.file.inode.metadata().map_or(0, |m| m.rdev), vt))
+        .unwrap_or(crate::tty::TtyDevice::Foreground);
+    if console && cmd == 0x540b {
+        if let Err(e) = crate::tty::tty_check_change(device.job(), false) {
+            return e.to_errno();
+        }
+        match arg {
+            0 | 2 => device.flush(),
+            1 => {}
+            _ => return -abi::EINVAL,
+        }
+        return 0;
+    }
     if console && cmd == TIOCNOTTY {
         let Some(task) = sched::current() else {
             return -abi::ESRCH;
         };
         let stats = task.stats();
-        if crate::tty::controlling_session() != stats.sid {
+        if device.job().0 != stats.sid {
             return -abi::ENOTTY;
         }
         if stats.tgid == stats.sid {
@@ -1991,17 +2027,18 @@ fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
         if stats.tgid != stats.sid {
             return -abi::EPERM;
         }
-        if crate::tty::controlling_session() == stats.sid {
+        if device.job().0 == stats.sid {
             return 0;
         }
-        if !crate::tty::assign_session(stats.sid) {
-            if arg != 1 || task.credentials().euid != 0 {
-                return -abi::EPERM;
-            }
-            crate::tty::release_session(crate::tty::controlling_session());
-            crate::tty::assign_session(stats.sid);
+        if crate::tty::pty::session_info(stats.sid).is_some()
+            || !device.assign(
+                stats.sid,
+                stats.pgid,
+                arg == 1 && task.credentials().euid == 0,
+            )
+        {
+            return -abi::EPERM;
         }
-        crate::tty::set_foreground_pgrp(stats.sid, stats.pgid);
         return 0;
     }
     const TCGETS2: u64 = 0x802c542a;
@@ -2033,10 +2070,16 @@ fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
             bytes[40..44].copy_from_slice(&38400u32.to_ne_bytes());
             return uaccess::write(arg, &bytes[..size]).map_or_else(|e| e.to_errno(), |_| 0);
         }
+        if let Err(e) = crate::tty::tty_check_change(device.job(), false) {
+            return e.to_errno();
+        }
         let bytes = match uaccess::read_vec(arg, size, 44) {
             Ok(bytes) => bytes,
             Err(e) => return e.to_errno(),
         };
+        if matches!(cmd, abi::TCSETSF | TCSETSF2) {
+            device.flush()
+        }
         return crate::tty::set_termios(device, decode_termios(&bytes)).map_or(-abi::ENOTTY, |_| 0);
     }
     // Only the console is handled here; other terminals (pty slaves) implement
@@ -2051,58 +2094,32 @@ fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
         }
         match cmd {
             abi::TIOCGPGRP => {
-                if crate::tty::controlling_session() != stats.sid {
+                if device.job().0 != stats.sid {
                     return -abi::ENOTTY;
                 }
-                let pgrp = crate::tty::foreground_pgrp() as u32;
+                let pgrp = task.ns_proxy().pid.nr(device.job().1) as u32;
                 return match uaccess::write_value(arg, &pgrp) {
                     Ok(()) => 0,
                     Err(e) => e.to_errno(),
                 };
             }
             abi::TIOCGSID => {
-                if crate::tty::controlling_session() != stats.sid {
+                if device.job().0 != stats.sid {
                     return -abi::ENOTTY;
                 }
-                let sid = stats.sid as u32;
+                let sid = task.ns_proxy().pid.nr(stats.sid) as u32;
                 return match uaccess::write_value(arg, &sid) {
                     Ok(()) => 0,
                     Err(e) => e.to_errno(),
                 };
             }
             _ => {
-                if crate::tty::controlling_session() != stats.sid {
-                    return -abi::ENOTTY;
-                }
-                let pgrp = match uaccess::read_value::<i32>(arg) {
-                    Ok(pgrp) if pgrp >= 0 => pgrp as u64,
-                    Ok(_) => return -abi::EINVAL,
+                let group = match crate::tty::tiocspgrp(device.job(), arg) {
+                    Ok(g) => g,
                     Err(e) => return e.to_errno(),
                 };
-                let target = match sched::tasks().into_iter().find(|candidate| {
-                    let other = candidate.stats();
-                    other.user && (other.pgid == pgrp || other.tgid == pgrp || other.ltid == pgrp)
-                }) {
-                    Some(target) => target,
-                    None => return -abi::ESRCH,
-                };
-                if target.stats().sid != stats.sid {
-                    return -abi::EPERM;
-                }
-                // Linux tty_check_change(): an orphaned background group gets
-                // EIO; otherwise SIGTTOU is queued (if not ignored) and the
-                // request still proceeds.  Interactive shells ignore SIGTTOU
-                // so they can hand the foreground group back and forth.
-                if stats.pgid != crate::tty::foreground_pgrp() {
-                    if crate::signal::pgrp_orphaned(stats.pgid, stats.sid) {
-                        return -abi::EIO;
-                    }
-                    if !crate::signal::signal_ignored(&task, crate::signal::SIGTTOU) {
-                        let _ = crate::signal::send_to_pgrp(stats.pgid, crate::signal::SIGTTOU);
-                    }
-                }
-                if !crate::tty::set_foreground_pgrp(stats.sid, pgrp) {
-                    return -abi::EPERM;
+                if !device.set_group(stats.sid, group) {
+                    return -abi::ENOTTY;
                 }
                 return 0;
             }
@@ -2346,27 +2363,25 @@ fn sys_faccessat(dirfd: i32, path_ptr: *const u8, mode: u32, flags: u32) -> i64 
         Ok(s) => s,
         Err(e) => return e.to_errno(),
     };
-    let meta_res = if (flags & abi::AT_EMPTY_PATH) != 0 && path_str.is_empty() {
-        get_open_file(dirfd).and_then(|entry| entry.file.inode.metadata())
+    // Unlike everything else, this is about the real user and group.
+    let real_ids = flags & abi::AT_EACCESS == 0;
+    let found = if (flags & abi::AT_EMPTY_PATH) != 0 && path_str.is_empty() {
+        get_open_file(dirfd).map(|entry| (entry.file.inode.clone(), entry.file.abs_path.clone()))
     } else {
         let abs_path = match vfs::resolve_at_path(dirfd, &path_str) {
             Ok(p) => p,
             Err(e) => return e.to_errno(),
         };
-        let follow = (flags & abi::AT_SYMLINK_NOFOLLOW) == 0;
-        vfs::lookup_abs(&abs_path, follow).and_then(|(inode, _)| inode.metadata())
+        let opts = vfs::LookupOptions {
+            root: vfs::current_root(),
+            follow_final: (flags & abi::AT_SYMLINK_NOFOLLOW) == 0,
+            real_ids,
+            ..vfs::LookupOptions::default()
+        };
+        vfs::lookup_abs_opts(&abs_path, &opts)
     };
-    match meta_res {
-        Ok(meta) => {
-            let dac_override = sched::cap::current_capable(sched::cap::CAP_DAC_OVERRIDE);
-            if (!dac_override && mode & 4 != 0 && meta.mode & 0o444 == 0)
-                || (!dac_override && mode & 2 != 0 && meta.mode & 0o222 == 0)
-                || (mode & 1 != 0 && meta.mode & 0o111 == 0)
-            {
-                return -abi::EACCES;
-            }
-            0
-        }
+    match found.and_then(|(inode, path)| vfs::permission::access(&*inode, &path, mode, real_ids)) {
+        Ok(()) => 0,
         Err(e) => e.to_errno(),
     }
 }
@@ -2386,15 +2401,7 @@ fn sys_ftruncate(fd: i32, length: u64) -> i64 {
     if entry.file.flags() & abi::O_PATH != 0 {
         return -abi::EBADF;
     }
-    let regular = entry
-        .file
-        .inode
-        .metadata()
-        .is_ok_and(|meta| meta.kind == vfs::InodeKind::Regular);
-    if !regular || !entry.file.can_write() {
-        return -abi::EINVAL;
-    }
-    match entry.file.inode.truncate(length) {
+    match entry.file.truncate(length) {
         Ok(()) => {
             // notify_change(ATTR_SIZE) reports FS_MODIFY.
             crate::ipc::inotify::notify(&entry.file.abs_path, crate::ipc::inotify::IN_MODIFY);
@@ -2437,6 +2444,9 @@ fn sys_chdir(path_ptr: *const u8) -> i64 {
     };
     match inode.metadata() {
         Ok(meta) if meta.kind == vfs::InodeKind::Directory => {
+            if let Err(error) = vfs::permission::permission(&*inode, vfs::permission::MAY_EXEC) {
+                return error.to_errno();
+            }
             vfs::set_current_cwd(final_path);
             0
         }
@@ -2532,6 +2542,9 @@ fn sys_mount(
     flags: u64,
     data_ptr: u64,
 ) -> i64 {
+    if let Err(error) = vfs::may_mount() {
+        return error.to_errno();
+    }
     let source = if source_ptr.is_null() {
         String::from("none")
     } else {
@@ -2610,13 +2623,6 @@ fn resolve_mount_path(path: &str) -> Result<String, vfs::VfsError> {
 }
 
 fn sys_pivot_root(new_root_ptr: *const u8, put_old_ptr: *const u8) -> i64 {
-    let task = match sched::current() {
-        Some(task) => task,
-        None => return -abi::ESRCH,
-    };
-    if task.credentials().euid != 0 {
-        return -abi::EPERM;
-    }
     let new_root = match read_c_string(new_root_ptr, uaccess::PATH_MAX) {
         Ok(path) => path,
         Err(error) => return error.to_errno(),
@@ -2644,7 +2650,7 @@ fn sys_chroot(path_ptr: *const u8) -> i64 {
         Some(task) => task,
         None => return -abi::ESRCH,
     };
-    if task.credentials().euid != 0 {
+    if !task.caps().has(sched::cap::CAP_SYS_CHROOT) {
         return -abi::EPERM;
     }
     let path = match read_c_string(path_ptr, uaccess::PATH_MAX) {
@@ -2666,14 +2672,17 @@ fn sys_chroot(path_ptr: *const u8) -> i64 {
     if meta.kind != vfs::InodeKind::Directory {
         return -abi::ENOTDIR;
     }
-    if meta.mode & 0o111 == 0 {
-        return -abi::EACCES;
+    if let Err(error) = vfs::permission::permission(&*inode, vfs::permission::MAY_EXEC) {
+        return error.to_errno();
     }
     vfs::current_fs().lock().root = resolved;
     0
 }
 
 fn sys_umount2(target_ptr: *const u8, _flags: u32) -> i64 {
+    if let Err(error) = vfs::may_mount() {
+        return error.to_errno();
+    }
     let target = match read_c_string(target_ptr, uaccess::PATH_MAX) {
         Ok(s) => s,
         Err(e) => return e.to_errno(),
@@ -2688,7 +2697,7 @@ fn sys_umount2(target_ptr: *const u8, _flags: u32) -> i64 {
             Err(error) => return error.to_errno(),
         }
     } else {
-        target
+        String::from(&*target)
     };
     match vfs::umount_with_flags(&target, _flags & vfs::abi::MNT_DETACH != 0) {
         Ok(()) => 0,
@@ -2733,6 +2742,9 @@ fn sys_exit(code: i32, group: bool) -> i64 {
         let stats = task.stats();
         if group || stats.ltid == stats.tgid {
             crate::tty::vt::release_owner(stats.tgid);
+            if stats.tgid == stats.sid {
+                crate::tty::release_session(stats.sid)
+            }
         }
     }
     let leader = sched::current()
@@ -2776,29 +2788,28 @@ fn sys_brk(addr: u64) -> i64 {
 
 #[cfg(target_arch = "x86_64")]
 fn sys_arch_prctl(code: u32, addr: u64) -> i64 {
+    const ARCH_SET_GS: u32 = 0x1001;
     const ARCH_SET_FS: u32 = 0x1002;
     const ARCH_GET_FS: u32 = 0x1003;
-    const IA32_FS_BASE: u32 = 0xc000_0100;
+    const ARCH_GET_GS: u32 = 0x1004;
 
-    match code {
+    let base = match code {
+        ARCH_SET_GS | ARCH_SET_FS if addr >= crate::user::UserAddressSpace::user_limit() => {
+            return -abi::EPERM;
+        }
+        ARCH_SET_GS => {
+            crate::arch::write_user_gs_base(addr);
+            return 0;
+        }
         ARCH_SET_FS => {
-            if addr >= crate::user::UserAddressSpace::user_limit() {
-                return -abi::EPERM;
-            }
             crate::arch::write_fs_base(addr);
-            0
+            return 0;
         }
-        ARCH_GET_FS => {
-            let val = crate::arch::read_fs_base();
-            if addr != 0 {
-                if let Err(e) = uaccess::write_value(addr, &val) {
-                    return e.to_errno();
-                }
-            }
-            0
-        }
-        _ => -abi::EINVAL,
-    }
+        ARCH_GET_FS => crate::arch::read_fs_base(),
+        ARCH_GET_GS => crate::arch::read_user_gs_base(),
+        _ => return -abi::EINVAL,
+    };
+    uaccess::write_value(addr, &base).map_or_else(|error| error.to_errno(), |()| 0)
 }
 
 #[cfg(feature = "boot-self-test")]

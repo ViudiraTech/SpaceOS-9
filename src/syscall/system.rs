@@ -22,7 +22,8 @@ pub fn uname(pointer: u64) -> i64 {
 }
 
 fn privileged() -> bool {
-    sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN)
+    let user_ns = &sched::ns::current_ns_proxy().uts.user_ns;
+    sched::cap::ns_capable(user_ns, sched::cap::CAP_SYS_ADMIN)
 }
 
 pub fn sethostname(pointer: u64, length: u64) -> i64 {

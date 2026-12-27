@@ -44,6 +44,7 @@ mod journal;
 
 use self::format::*;
 use self::journal::{Journal, JournalMap};
+use super::acl::{self, Acl};
 use crate::{
     block::{self, BlockDevice, Run, SECTOR_SIZE},
     hashmap::HashMap,
@@ -4555,11 +4556,27 @@ impl Inode for Ext4Inode {
     }
 
     fn getxattr(&self, name: &str) -> Result<Vec<u8>, VfsError> {
-        let mut state = self.fs.state.lock();
-        state.xattr_get(self.ino, name)
+        let value = self.fs.state.lock().xattr_get(self.ino, name)?;
+        if !matches!(name, acl::ACCESS | acl::DEFAULT) {
+            return Ok(value);
+        }
+        // Ext4 has a format of its own for these. Earlier versions of this
+        // kernel stored the one of the system call instead.
+        Acl::from_ext4(&value)
+            .or_else(|_| Acl::from_xattr(&value))?
+            .map(|acl| acl.to_xattr())
+            .ok_or(VfsError::NoData)
     }
 
     fn setxattr(&self, name: &str, value: &[u8], flags: u32) -> Result<(), VfsError> {
+        let converted;
+        let value = if matches!(name, acl::ACCESS | acl::DEFAULT) {
+            let acl = Acl::from_xattr(value)?.ok_or(VfsError::InvalidArgument)?;
+            converted = acl.to_ext4();
+            &converted
+        } else {
+            value
+        };
         let mut state = self.fs.begin()?;
         state.xattr_set(self.ino, name, value, flags)?;
         state.operation_end()

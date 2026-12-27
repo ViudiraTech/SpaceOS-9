@@ -17,33 +17,62 @@
 
 use alloc::{
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
 
 use crate::vfs::{self, VfsError};
 
 const MAX_SHEBANG_DEPTH: u32 = 4;
+/// Linux `BINPRM_BUF_SIZE`.
 const MAX_SHEBANG_LINE: usize = 256;
 
-pub struct ResolvedExec {
-    pub data: Vec<u8>,
-    pub argv: Vec<String>,
-    /// Script path as supplied to execve, used for comm and AT_EXECFN.
-    pub path: String,
-    /// Metadata of the ELF image that actually runs (the final interpreter
-    /// for scripts). Setuid/setgid bits are taken from this file.
+/// A file that is about to run, and cannot be written to until `busy` is gone.
+pub struct Program {
+    pub inode: Arc<dyn vfs::Inode>,
     pub meta: vfs::Stat,
-    /// Absolute path of that final ELF image, used for mount flag checks.
-    pub exec_path: String,
+    /// Resolved absolute path.
+    pub path: String,
+    pub busy: Arc<vfs::DenyWrite>,
+    /// Closing it is reported to inotify watchers.
+    _file: Arc<vfs::OpenFile>,
 }
 
-fn check_executable(path: &str) -> Result<(vfs::Stat, String), VfsError> {
-    let (inode, resolved) = vfs::lookup_abs(path, true)?;
-    let meta = inode.metadata()?;
-    if meta.kind != vfs::InodeKind::Regular || meta.mode & 0o111 == 0 {
-        return Err(VfsError::PermissionDenied);
+impl Program {
+    /// Linux `do_open_execat`.
+    pub fn open(path: &str) -> Result<Self, VfsError> {
+        let file = vfs::open_exec(path)?;
+        let busy = Arc::new(vfs::DenyWrite::new(&file.inode)?);
+        Ok(Self {
+            inode: file.inode.clone(),
+            meta: file.inode.metadata()?,
+            path: file.abs_path.clone(),
+            busy,
+            _file: file,
+        })
     }
-    Ok((meta, resolved))
+
+    /// Read until `buffer` is full or the file ends.
+    pub fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<usize, VfsError> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match self
+                .inode
+                .read_at(offset + filled as u64, &mut buffer[filled..])?
+            {
+                0 => break,
+                count => filled += count,
+            }
+        }
+        Ok(filled)
+    }
+}
+
+pub struct ResolvedExec {
+    /// The ELF image that actually runs: the final interpreter for scripts.
+    /// Setuid/setgid bits and mount flags are taken from this file.
+    pub program: Program,
+    pub argv: Vec<String>,
 }
 
 fn shebang_fields(data: &[u8]) -> Option<(String, Option<String>)> {
@@ -87,15 +116,13 @@ fn shebang_fields(data: &[u8]) -> Option<(String, Option<String>)> {
 }
 
 fn resolve_inner(path: &str, argv: &[String], depth: u32) -> Result<ResolvedExec, VfsError> {
-    let (meta, exec_path) = check_executable(path)?;
-    let data = vfs::read_file(path)?;
-    let Some((interpreter, argument)) = shebang_fields(&data) else {
+    let program = Program::open(path)?;
+    let mut start = [0; MAX_SHEBANG_LINE];
+    let length = program.read(0, &mut start)?;
+    let Some((interpreter, argument)) = shebang_fields(&start[..length]) else {
         return Ok(ResolvedExec {
-            data,
+            program,
             argv: argv.to_vec(),
-            path: path.to_string(),
-            meta,
-            exec_path,
         });
     };
     if depth == 0 {
@@ -108,11 +135,7 @@ fn resolve_inner(path: &str, argv: &[String], depth: u32) -> Result<ResolvedExec
     }
     next_argv.push(path.to_string());
     next_argv.extend(argv.iter().skip(1).cloned());
-    let mut resolved = resolve_inner(&interpreter, &next_argv, depth - 1)?;
-    // Keep the script path for comm/AT_EXECFN even when the interpreter is a
-    // chain of scripts.
-    resolved.path = path.to_string();
-    Ok(resolved)
+    resolve_inner(&interpreter, &next_argv, depth - 1)
 }
 
 /// Resolve `path` to the ELF image that actually runs.  `argv[0]` is replaced

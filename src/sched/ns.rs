@@ -18,7 +18,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::cap::{self, CAP_SYS_ADMIN};
 use super::{TaskRef, current};
@@ -62,6 +62,10 @@ pub const MAX_USER_NS_LEVEL: u32 = 32;
 /// Linux unmapped UID/GID overflow identity (`nobody` / `nogroup`).
 pub const OVERFLOW_UID: u32 = 65534;
 pub const OVERFLOW_GID: u32 = 65534;
+/// `kernel.overflowuid` and `kernel.overflowgid`: what users and groups that a
+/// namespace does not know are shown as.
+pub static OVERFLOW_IDS: [AtomicU32; 2] =
+    [AtomicU32::new(OVERFLOW_UID), AtomicU32::new(OVERFLOW_GID)];
 
 /// Maximum extents accepted in `/proc/<pid>/{uid_map,gid_map}` (Linux 4.15+).
 pub const MAX_ID_MAP_EXTENTS: usize = 340;
@@ -101,6 +105,8 @@ fn fill_uts_field(text: &str) -> [u8; UTS_FIELD_LEN] {
 pub struct UtsNamespace {
     pub id: u64,
     pub inum: u64,
+    /// Who may change the names.
+    pub user_ns: Arc<UserNamespace>,
     nodename: SpinLock<String>,
     domainname: SpinLock<String>,
 }
@@ -116,6 +122,7 @@ pub fn init_uts_ns() -> Arc<UtsNamespace> {
     let ns = Arc::new(UtsNamespace {
         id: 1,
         inum: PROC_UTS_INIT_INO,
+        user_ns: init_user_ns(),
         nodename: SpinLock::new(String::from(UTS_DEFAULT_NODENAME)),
         domainname: SpinLock::new(String::from(UTS_DOMAINNAME)),
     });
@@ -126,12 +133,13 @@ pub fn init_uts_ns() -> Arc<UtsNamespace> {
 impl UtsNamespace {
     /// Clone this UTS namespace, copying current hostname and domainname into
     /// an independent child namespace.
-    pub fn clone_ns(&self) -> Arc<Self> {
+    pub fn clone_ns(&self, user_ns: Arc<UserNamespace>) -> Arc<Self> {
         let nodename = self.nodename();
         let domainname = self.domainname();
         Arc::new(Self {
             id: NEXT_UTS_ID.fetch_add(1, Ordering::Relaxed),
             inum: alloc_inum(),
+            user_ns,
             nodename: SpinLock::new(nodename),
             domainname: SpinLock::new(domainname),
         })
@@ -286,9 +294,11 @@ pub struct NetNamespace {
     pub id: u64,
     pub inum: u64,
     pub name: String,
+    /// Who may configure the network.
+    pub user_ns: Arc<UserNamespace>,
     ipv4_forwarding: AtomicBool,
     ipv6_forwarding: AtomicBool,
-    loopback_up: AtomicBool,
+    pub(crate) interfaces: Option<crate::net::interface::Interfaces>,
     devices: SpinLock<BTreeSet<u32>>,
 }
 
@@ -304,9 +314,10 @@ pub fn init_net_ns() -> Arc<NetNamespace> {
         id: 1,
         inum: PROC_NET_INIT_INO,
         name: String::from("init"),
+        user_ns: init_user_ns(),
         ipv4_forwarding: AtomicBool::new(false),
         ipv6_forwarding: AtomicBool::new(false),
-        loopback_up: AtomicBool::new(true),
+        interfaces: None,
         devices: SpinLock::new(BTreeSet::new()),
     });
     *guard = Some(ns.clone());
@@ -315,16 +326,17 @@ pub fn init_net_ns() -> Arc<NetNamespace> {
 
 impl NetNamespace {
     /// Allocate a fresh isolated network namespace with its own loopback tag.
-    pub fn new_isolated() -> Arc<Self> {
+    pub fn new_isolated(user_ns: Arc<UserNamespace>) -> Arc<Self> {
         let id = NEXT_NET_ID.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
             id,
             inum: alloc_inum(),
             name: format!("netns-{}", id),
+            user_ns,
             ipv4_forwarding: AtomicBool::new(false),
             ipv6_forwarding: AtomicBool::new(false),
-            loopback_up: AtomicBool::new(false),
-            devices: SpinLock::new(BTreeSet::new()),
+            interfaces: Some(crate::net::interface::Interfaces::new()),
+            devices: SpinLock::new(BTreeSet::from([1])),
         })
     }
 
@@ -346,14 +358,6 @@ impl NetNamespace {
 
     pub fn set_ipv6_forwarding(&self, enabled: bool) {
         self.ipv6_forwarding.store(enabled, Ordering::Release);
-    }
-
-    pub fn loopback_up(&self) -> bool {
-        self.loopback_up.load(Ordering::Acquire)
-    }
-
-    pub fn set_loopback_up(&self, up: bool) {
-        self.loopback_up.store(up, Ordering::Release);
     }
 
     pub fn attach_device(&self, ifindex: u32) {
@@ -394,6 +398,8 @@ pub struct PidNamespace {
     reaper_dead: AtomicBool,
 }
 
+// Serialize publication across all levels against namespace teardown.
+static PID_ALLOCATION: SpinLock<()> = SpinLock::new(());
 static INIT_PID_NS: SpinLock<Option<Arc<PidNamespace>>> = SpinLock::new(None);
 
 /// Return the initial (root) PID namespace (`level == 0`).
@@ -472,14 +478,60 @@ impl PidNamespace {
     /// Register `global_tid` in this PID namespace and every ancestor up to root.
     /// Returns the vPID in `self`.
     pub fn register_hierarchy(&self, global_tid: u64) -> Result<u64, VfsError> {
-        if self.reaper_dead.load(Ordering::Acquire) {
+        if self.level == 0 {
+            return Ok(global_tid);
+        }
+        let _guard = PID_ALLOCATION.lock();
+        let chain = core::iter::successors(Some(self), |ns| ns.parent.as_deref())
+            .take_while(|ns| ns.level != 0);
+        if chain.clone().any(|ns| ns.is_reaper_dead()) {
             return Err(VfsError::NoMemory);
         }
-        let vpid = self.allocate_vpid(global_tid);
-        if let Some(ref parent) = self.parent {
-            let _ = parent.register_hierarchy(global_tid);
+        for ns in chain {
+            ns.allocate_vpid(global_tid);
         }
-        Ok(vpid)
+        Ok(self.nr(global_tid))
+    }
+
+    /// PID as seen in this namespace, or zero for an invisible task.
+    pub fn nr(&self, id: u64) -> u64 {
+        if self.level == 0 {
+            id
+        } else {
+            self.global_to_vpid(id).unwrap_or(0)
+        }
+    }
+
+    pub fn contains(&self, child: &Self) -> bool {
+        core::iter::successors(Some(child), |n| n.parent.as_deref()).any(|n| n.id == self.id)
+    }
+
+    pub fn numbers(&self, child: &Self, id: u64) -> String {
+        let mut values = Vec::new();
+        for ns in core::iter::successors(Some(child), |n| n.parent.as_deref()) {
+            values.push(format!("{}", ns.nr(id)));
+            if ns.id == self.id {
+                values.reverse();
+                return values.join("\t");
+            }
+        }
+        String::from("0")
+    }
+
+    /// Unwind a reservation when fork fails before the child is published.
+    pub fn cancel_pid(&self, id: u64) {
+        let _guard = PID_ALLOCATION.lock();
+        for ns in
+            core::iter::successors(Some(self), |n| n.parent.as_deref()).take_while(|n| n.level != 0)
+        {
+            if let Some(n) = ns.global_to_pid.lock().remove(&id) {
+                ns.pid_to_global.lock().remove(&n);
+                if n == 1 {
+                    ns.init_global_tid.store(0, Ordering::Release);
+                    ns.next_pid.store(1, Ordering::Release);
+                }
+            }
+        }
     }
 
     /// Unregister a dying/reaped `global_tid` from this namespace and ancestors.
@@ -557,6 +609,7 @@ impl PidNamespace {
         if self.level == 0 {
             return Vec::new();
         }
+        let _guard = PID_ALLOCATION.lock();
         self.reaper_dead.store(true, Ordering::Release);
         let init_tid = self.init_global_tid.load(Ordering::Acquire);
         self.global_to_pid
@@ -596,6 +649,50 @@ pub struct UserNamespace {
     gid_map: SpinLock<Option<Vec<IdMapExtent>>>,
     setgroups_allowed: AtomicBool,
     setgroups_locked: AtomicBool,
+}
+
+/// Whether there ever was a user namespace besides the initial one. Until then
+/// IDs are the same for everyone, which spares system calls the translation.
+static NESTED_USER_NS: AtomicBool = AtomicBool::new(false);
+
+/// `from_kuid_munged(current_user_ns(), uid)`: a UID as the current task knows
+/// it.
+pub fn uid_to_user(uid: u32) -> u32 {
+    if !NESTED_USER_NS.load(Ordering::Acquire) {
+        return uid;
+    }
+    current_ns_proxy().user.map_uid_from_host(uid)
+}
+
+/// `from_kgid_munged(current_user_ns(), gid)`.
+pub fn gid_to_user(gid: u32) -> u32 {
+    if !NESTED_USER_NS.load(Ordering::Acquire) {
+        return gid;
+    }
+    current_ns_proxy().user.map_gid_from_host(gid)
+}
+
+/// `make_kuid(current_user_ns(), uid)`: the UID that the current task means,
+/// `None` if there is none.
+pub fn uid_from_user(uid: u32) -> Option<u32> {
+    if uid == u32::MAX {
+        return None;
+    }
+    if !NESTED_USER_NS.load(Ordering::Acquire) {
+        return Some(uid);
+    }
+    current_ns_proxy().user.map_uid_to_host(uid)
+}
+
+/// `make_kgid(current_user_ns(), gid)`.
+pub fn gid_from_user(gid: u32) -> Option<u32> {
+    if gid == u32::MAX {
+        return None;
+    }
+    if !NESTED_USER_NS.load(Ordering::Acquire) {
+        return Some(gid);
+    }
+    current_ns_proxy().user.map_gid_to_host(gid)
 }
 
 static INIT_USER_NS: SpinLock<Option<Arc<UserNamespace>>> = SpinLock::new(None);
@@ -640,6 +737,11 @@ impl UserNamespace {
         if parent.level >= MAX_USER_NS_LEVEL {
             return Err(VfsError::NoSpace);
         }
+        // The creator has to exist in the parent.
+        if !parent.has_ids(owner_uid, owner_gid) {
+            return Err(VfsError::NotPermitted);
+        }
+        NESTED_USER_NS.store(true, Ordering::Release);
         Ok(Arc::new(Self {
             id: NEXT_USER_NS_ID.fetch_add(1, Ordering::Relaxed),
             inum: alloc_inum(),
@@ -834,15 +936,44 @@ impl UserNamespace {
         None
     }
 
+    /// Whether this is `other` or one of its descendants, over which
+    /// capabilities in `other` extend.
+    pub fn is_within(&self, other: &Self) -> bool {
+        let mut namespace = self;
+        while namespace.id != other.id {
+            match &namespace.parent {
+                Some(parent) => namespace = parent,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether a host UID is root here or in a namespace around this one.
+    pub fn has_root(&self, uid: u32) -> bool {
+        self.try_map_id_from_host(uid, false) == Some(0)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.has_root(uid))
+    }
+
+    /// Whether both a host UID and a host GID exist in this namespace
+    /// (Linux `privileged_wrt_inode_uidgid`).
+    pub fn has_ids(&self, uid: u32, gid: u32) -> bool {
+        self.try_map_id_from_host(uid, false).is_some()
+            && self.try_map_id_from_host(gid, true).is_some()
+    }
+
     /// Translate a namespace-local UID into the initial (host) UID, or `None` if unmapped.
     pub fn map_uid_to_host(&self, ns_uid: u32) -> Option<u32> {
         self.map_id_to_host(ns_uid, false)
     }
 
-    /// Translate a host UID into this namespace's UID, returning `OVERFLOW_UID` (65534) if unmapped.
+    /// Translate a host UID into this namespace's UID, returning `kernel.overflowuid` if unmapped.
     pub fn map_uid_from_host(&self, host_uid: u32) -> u32 {
         self.try_map_id_from_host(host_uid, false)
-            .unwrap_or(OVERFLOW_UID)
+            .unwrap_or_else(|| OVERFLOW_IDS[0].load(Ordering::Relaxed))
     }
 
     /// Translate a namespace-local GID into the initial (host) GID, or `None` if unmapped.
@@ -850,33 +981,49 @@ impl UserNamespace {
         self.map_id_to_host(ns_gid, true)
     }
 
-    /// Translate a host GID into this namespace's GID, returning `OVERFLOW_GID` (65534) if unmapped.
+    /// Translate a host GID into this namespace's GID, returning `kernel.overflowgid` if unmapped.
     pub fn map_gid_from_host(&self, host_gid: u32) -> u32 {
         self.try_map_id_from_host(host_gid, true)
-            .unwrap_or(OVERFLOW_GID)
+            .unwrap_or_else(|| OVERFLOW_IDS[1].load(Ordering::Relaxed))
     }
 
-    fn format_map(lock: &SpinLock<Option<Vec<IdMapExtent>>>) -> String {
-        let guard = lock.lock();
-        let Some(extents) = guard.as_ref() else {
-            return String::new();
+    /// The map as `viewer` sees it: outside IDs in terms of its own namespace,
+    /// or of the parent when it looks at its own map.
+    fn format_map(&self, is_gid: bool, viewer: &UserNamespace) -> String {
+        let extents = if is_gid {
+            self.gid_map.lock().clone()
+        } else {
+            self.uid_map.lock().clone()
         };
         let mut out = String::new();
-        for ext in extents {
+        for ext in extents.unwrap_or_default() {
+            let outside = match &self.parent {
+                Some(parent) if viewer.id != self.id => parent
+                    .map_id_to_host(ext.outside_id, is_gid)
+                    .and_then(|host| viewer.try_map_id_from_host(host, is_gid))
+                    .unwrap_or(u32::MAX),
+                _ => ext.outside_id,
+            };
             out.push_str(&format!(
                 "{:>10} {:>10} {:>10}\n",
-                ext.inside_id, ext.outside_id, ext.count
+                ext.inside_id, outside, ext.count
             ));
         }
         out
     }
 
-    pub fn format_uid_map(&self) -> String {
-        Self::format_map(&self.uid_map)
+    pub fn format_uid_map(&self, viewer: &UserNamespace) -> String {
+        self.format_map(false, viewer)
     }
 
-    pub fn format_gid_map(&self) -> String {
-        Self::format_map(&self.gid_map)
+    pub fn format_gid_map(&self, viewer: &UserNamespace) -> String {
+        self.format_map(true, viewer)
+    }
+
+    /// `userns_may_setgroups`: dropping a group may not gain access before the
+    /// parent agreed to it with a map.
+    pub fn may_setgroups(&self) -> bool {
+        self.gid_map.lock().is_some() && self.setgroups_allowed()
     }
 
     /// Write `/proc/<pid>/setgroups` (`"allow"` or `"deny"`).
@@ -1012,6 +1159,8 @@ pub const NS_DIR_NAMES: &[&str] = &[
 pub struct NsFileInode {
     target: NsTarget,
     opened: bool,
+    /// The process in whose directory the link is.
+    task: Option<super::TaskWeak>,
 }
 
 impl NsFileInode {
@@ -1019,7 +1168,21 @@ impl NsFileInode {
         Arc::new(Self {
             target,
             opened: false,
+            task: None,
         })
+    }
+
+    /// Only those who may inspect a process learn about its namespaces.
+    fn check_owner(&self) -> Result<(), VfsError> {
+        let Some(task) = &self.task else {
+            return Ok(());
+        };
+        let task = task.upgrade().ok_or(VfsError::NotFound)?;
+        if crate::vfs::permission::may_inspect(&task) {
+            Ok(())
+        } else {
+            Err(VfsError::PermissionDenied)
+        }
     }
 
     /// Construct the `/proc/<pid>/ns/<name>` inode for `task`.
@@ -1036,7 +1199,11 @@ impl NsFileInode {
             "cgroup" => NsTarget::Cgroup(proxy.cgroup_ns_id),
             _ => return Err(VfsError::NotFound),
         };
-        Ok(Self::new(target))
+        Ok(Arc::new(Self {
+            target,
+            opened: false,
+            task: Some(task.downgrade()),
+        }))
     }
 
     pub fn target(&self) -> &NsTarget {
@@ -1094,20 +1261,23 @@ impl Inode for NsFileInode {
         Ok(Some(Arc::new(Self {
             target: self.target.clone(),
             opened: true,
+            task: None,
         })))
     }
 
-    fn magic_target(&self) -> Option<(Arc<dyn Inode>, String)> {
+    fn magic_target(&self) -> Result<Option<(Arc<dyn Inode>, String)>, VfsError> {
         if self.opened {
-            return None;
+            return Ok(None);
         }
-        Some((
+        self.check_owner()?;
+        Ok(Some((
             Arc::new(Self {
                 target: self.target.clone(),
                 opened: true,
+                task: None,
             }),
-            self.readlink().ok()?,
-        ))
+            self.readlink()?,
+        )))
     }
 
     fn ioctl(&self, cmd: u64, _arg: u64) -> Result<u64, VfsError> {
@@ -1118,6 +1288,7 @@ impl Inode for NsFileInode {
     }
 
     fn readlink(&self) -> Result<String, VfsError> {
+        self.check_owner()?;
         Ok(format!("{}:[{}]", self.kind_name(), self.inum()))
     }
 }
@@ -1133,19 +1304,99 @@ enum UserNsFileKind {
 
 struct UserNsMapInode {
     ino: u64,
+    /// Of the process in whose directory the file is.
+    owner: (u32, u32),
     user_ns: Arc<UserNamespace>,
     kind: UserNsFileKind,
+    opener: Opener,
+}
+
+/// What whoever opened the file could do then. A program must not be tricked
+/// into writing a map that its caller has no right to.
+struct Opener {
+    user_ns: Arc<UserNamespace>,
+    euid: u32,
+    egid: u32,
+    /// `CAP_SYS_ADMIN` over the namespace.
+    admin: bool,
+    /// `CAP_SETUID` or `CAP_SETGID` over its parent.
+    set_ids: bool,
+}
+
+impl UserNsMapInode {
+    fn new(user_ns: Arc<UserNamespace>, owner: (u32, u32), kind: UserNsFileKind) -> Arc<Self> {
+        let creds = current().map(|task| task.credentials()).unwrap_or_default();
+        let opener = Opener {
+            user_ns: current_ns_proxy().user.clone(),
+            euid: creds.euid,
+            egid: creds.egid,
+            admin: cap::ns_capable(&user_ns, CAP_SYS_ADMIN),
+            set_ids: Self::may_set_ids(&user_ns, kind),
+        };
+        Arc::new(Self {
+            ino: tree::ino(),
+            owner,
+            user_ns,
+            kind,
+            opener,
+        })
+    }
+
+    fn may_set_ids(user_ns: &UserNamespace, kind: UserNsFileKind) -> bool {
+        let cap = match kind {
+            UserNsFileKind::UidMap => cap::CAP_SETUID,
+            _ => cap::CAP_SETGID,
+        };
+        user_ns
+            .parent
+            .as_ref()
+            .is_some_and(|parent| cap::ns_capable(parent, cap))
+    }
+
+    /// Linux `map_write` and `new_idmap_permitted`.
+    fn may_map(&self, extents: &[IdMapExtent]) -> Result<(), VfsError> {
+        let parent = self.user_ns.parent.as_ref().ok_or(VfsError::NotPermitted)?;
+        let opener = &self.opener;
+        if ![self.user_ns.id, parent.id].contains(&opener.user_ns.id) || !opener.admin {
+            return Err(VfsError::NotPermitted);
+        }
+        // Everyone may map what they already are.
+        if let [only] = extents
+            && only.count == 1
+            && self.user_ns.owner_uid == opener.euid
+        {
+            let own = match self.kind {
+                UserNsFileKind::UidMap => {
+                    parent.map_uid_to_host(only.outside_id) == Some(opener.euid)
+                }
+                _ => {
+                    !self.user_ns.setgroups_allowed()
+                        && parent.map_gid_to_host(only.outside_id) == Some(opener.egid)
+                }
+            };
+            if own {
+                return Ok(());
+            }
+        }
+        if opener.set_ids && Self::may_set_ids(&self.user_ns, self.kind) {
+            Ok(())
+        } else {
+            Err(VfsError::NotPermitted)
+        }
+    }
 }
 
 impl Inode for UserNsMapInode {
     fn metadata(&self) -> Result<Stat, VfsError> {
-        Ok(Stat::simple(self.ino, InodeKind::Regular, 0o644, 0))
+        let mut stat = Stat::simple(self.ino, InodeKind::Regular, 0o644, 0);
+        (stat.uid, stat.gid) = self.owner;
+        Ok(stat)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         let content = match self.kind {
-            UserNsFileKind::UidMap => self.user_ns.format_uid_map(),
-            UserNsFileKind::GidMap => self.user_ns.format_gid_map(),
+            UserNsFileKind::UidMap => self.user_ns.format_uid_map(&self.opener.user_ns),
+            UserNsFileKind::GidMap => self.user_ns.format_gid_map(&self.opener.user_ns),
             UserNsFileKind::Setgroups => String::from(self.user_ns.format_setgroups()),
         };
         Ok(tree::read_slice(content.as_bytes(), offset, buf))
@@ -1157,8 +1408,17 @@ impl Inode for UserNsMapInode {
         }
         let text = core::str::from_utf8(buf).map_err(|_| VfsError::InvalidArgument)?;
         match self.kind {
-            UserNsFileKind::UidMap => self.user_ns.write_uid_map(text)?,
-            UserNsFileKind::GidMap => self.user_ns.write_gid_map(text)?,
+            UserNsFileKind::UidMap => {
+                self.may_map(&UserNamespace::parse_id_map(text)?)?;
+                self.user_ns.write_uid_map(text)?;
+            }
+            UserNsFileKind::GidMap => {
+                self.may_map(&UserNamespace::parse_id_map(text)?)?;
+                self.user_ns.write_gid_map(text)?;
+            }
+            UserNsFileKind::Setgroups if !self.opener.admin => {
+                return Err(VfsError::PermissionDenied);
+            }
             UserNsFileKind::Setgroups => self.user_ns.write_setgroups(text)?,
         }
         Ok(buf.len())
@@ -1170,30 +1430,18 @@ impl Inode for UserNsMapInode {
 }
 
 /// Build a `/proc/<pid>/uid_map` inode bound to `user_ns`.
-pub fn uid_map_inode(user_ns: Arc<UserNamespace>) -> Arc<dyn Inode> {
-    Arc::new(UserNsMapInode {
-        ino: tree::ino(),
-        user_ns,
-        kind: UserNsFileKind::UidMap,
-    })
+pub fn uid_map_inode(user_ns: Arc<UserNamespace>, owner: (u32, u32)) -> Arc<dyn Inode> {
+    UserNsMapInode::new(user_ns, owner, UserNsFileKind::UidMap)
 }
 
 /// Build a `/proc/<pid>/gid_map` inode bound to `user_ns`.
-pub fn gid_map_inode(user_ns: Arc<UserNamespace>) -> Arc<dyn Inode> {
-    Arc::new(UserNsMapInode {
-        ino: tree::ino(),
-        user_ns,
-        kind: UserNsFileKind::GidMap,
-    })
+pub fn gid_map_inode(user_ns: Arc<UserNamespace>, owner: (u32, u32)) -> Arc<dyn Inode> {
+    UserNsMapInode::new(user_ns, owner, UserNsFileKind::GidMap)
 }
 
 /// Build a `/proc/<pid>/setgroups` inode bound to `user_ns`.
-pub fn setgroups_inode(user_ns: Arc<UserNamespace>) -> Arc<dyn Inode> {
-    Arc::new(UserNsMapInode {
-        ino: tree::ino(),
-        user_ns,
-        kind: UserNsFileKind::Setgroups,
-    })
+pub fn setgroups_inode(user_ns: Arc<UserNamespace>, owner: (u32, u32)) -> Arc<dyn Inode> {
+    UserNsMapInode::new(user_ns, owner, UserNsFileKind::Setgroups)
 }
 
 // ------------------------------------------------------------------ unshare & clone & setns
@@ -1225,12 +1473,20 @@ pub fn setns_on_proxy(
         NsTarget::Net(target) => proxy.net = target.clone(),
         // Linux setns(2) on a PID namespace switches `pid_for_children` only.
         NsTarget::Pid(target) | NsTarget::PidForChildren(target) => {
+            if !proxy.pid.contains(target) {
+                return Err(VfsError::InvalidArgument);
+            }
             proxy.pid_for_children = target.clone();
         }
         NsTarget::User(target) => proxy.user = target.clone(),
         NsTarget::Cgroup(id) => proxy.cgroup_ns_id = *id,
     }
     Ok(())
+}
+
+/// Whether the current task holds `cap` over its network namespace.
+pub fn current_net_capable(cap: u32) -> bool {
+    cap::ns_capable(&current_ns_proxy().net.user_ns, cap)
 }
 
 /// Linux `setns(2)`: reassociate the calling thread with the namespace
@@ -1270,11 +1526,31 @@ pub fn setns(fd: i32, nstype: i32) -> i64 {
         return -abi::EINVAL;
     }
 
-    let allowed = cap::current_capable(CAP_SYS_ADMIN)
-        || matches!(
-            ns_inode.target(),
-            NsTarget::User(target_user) if target_user.owner_uid == task.credentials().euid
-        );
+    // Linux `ns->ops->install`: over the namespace, and over one's own unless
+    // that is what changes.
+    let over = |user_ns: &UserNamespace| cap::ns_capable(user_ns, CAP_SYS_ADMIN);
+    let allowed = match ns_inode.target() {
+        NsTarget::User(target) => {
+            // `userns_install`: not again the own one, and only for a process
+            // whose threads agree about it.
+            if target.id == task.ns_proxy().user.id || shares_process(&task) {
+                return -abi::EINVAL;
+            }
+            over(target)
+        }
+        target => {
+            cap::current_ns_capable(CAP_SYS_ADMIN)
+                && match target {
+                    NsTarget::Mnt(target) => {
+                        let user_ns = target.read().user_ns.clone();
+                        over(&user_ns)
+                    }
+                    NsTarget::Uts(target) => over(&target.user_ns),
+                    NsTarget::Net(target) => over(&target.user_ns),
+                    _ => cap::current_capable(CAP_SYS_ADMIN),
+                }
+        }
+    };
     if !allowed {
         return -abi::EPERM;
     }
@@ -1288,9 +1564,18 @@ pub fn setns(fd: i32, nstype: i32) -> i64 {
     if matches!(ns_inode.target(), NsTarget::Mnt(_)) {
         task.set_mount_namespace(next_mnt);
     } else {
-        task.set_ns_proxy(Arc::new(next_proxy));
+        task.enter_namespaces(
+            Arc::new(next_proxy),
+            matches!(ns_inode.target(), NsTarget::User(_)),
+        );
     }
     0
+}
+
+/// Whether other threads, or another process through `CLONE_FS`, share state
+/// that a change of user namespace would affect.
+pub fn shares_process(task: &TaskRef) -> bool {
+    super::tasks_in_group(task.stats().tgid).len() > 1 || Arc::strong_count(&task.fs()) > 2
 }
 
 /// Clone namespaces requested by `flags` for `unshare(2)`.
@@ -1303,7 +1588,7 @@ pub fn unshare_namespaces(flags: u64) -> Result<NsProxy, VfsError> {
         return Err(VfsError::InvalidArgument);
     }
     let creating_user = flags & CLONE_NEWUSER != 0;
-    if !creating_user && flags != 0 && !cap::current_capable(CAP_SYS_ADMIN) {
+    if !creating_user && flags != 0 && !cap::current_ns_capable(CAP_SYS_ADMIN) {
         return Err(VfsError::NotPermitted);
     }
 
@@ -1320,16 +1605,19 @@ pub fn unshare_namespaces(flags: u64) -> Result<NsProxy, VfsError> {
         next.user = UserNamespace::new_child(next.user.clone(), owner_uid, owner_gid)?;
     }
     if flags & CLONE_NEWUTS != 0 {
-        next.uts = next.uts.clone_ns();
+        next.uts = next.uts.clone_ns(next.user.clone());
     }
     if flags & CLONE_NEWIPC != 0 {
         next.ipc = IpcNamespace::new_isolated();
     }
     if flags & CLONE_NEWNET != 0 {
-        next.net = NetNamespace::new_isolated();
+        next.net = NetNamespace::new_isolated(next.user.clone());
     }
     if flags & CLONE_NEWPID != 0 {
         // unshare(CLONE_NEWPID) affects future children, not the caller's own PID.
+        if next.pid.id != next.pid_for_children.id {
+            return Err(VfsError::InvalidArgument);
+        }
         next.pid_for_children = PidNamespace::new_child(next.pid_for_children.clone())?;
     }
     if flags & CLONE_NEWCGROUP != 0 {
@@ -1350,7 +1638,7 @@ pub fn clone_namespaces(
 ) -> Result<NsProxy, VfsError> {
     let ns_flags = flags & CLONE_NEW_ALL;
     let creating_user = ns_flags & CLONE_NEWUSER != 0;
-    if !creating_user && ns_flags != 0 && !cap::current_capable(CAP_SYS_ADMIN) {
+    if !creating_user && ns_flags != 0 && !cap::current_ns_capable(CAP_SYS_ADMIN) {
         return Err(VfsError::NotPermitted);
     }
 
@@ -1363,15 +1651,18 @@ pub fn clone_namespaces(
         child.user = UserNamespace::new_child(child.user.clone(), owner_uid, owner_gid)?;
     }
     if ns_flags & CLONE_NEWUTS != 0 {
-        child.uts = child.uts.clone_ns();
+        child.uts = child.uts.clone_ns(child.user.clone());
     }
     if ns_flags & CLONE_NEWIPC != 0 {
         child.ipc = IpcNamespace::new_isolated();
     }
     if ns_flags & CLONE_NEWNET != 0 {
-        child.net = NetNamespace::new_isolated();
+        child.net = NetNamespace::new_isolated(child.user.clone());
     }
     if ns_flags & CLONE_NEWPID != 0 {
+        if parent.pid.id != parent.pid_for_children.id {
+            return Err(VfsError::InvalidArgument);
+        }
         let new_pid = PidNamespace::new_child(child.pid.clone())?;
         child.pid = new_pid.clone();
         child.pid_for_children = new_pid;
@@ -1388,7 +1679,7 @@ pub fn self_test() {
     // 1. UTS namespace isolation.
     let root_uts = init_uts_ns();
     let orig_host = root_uts.nodename();
-    let child_uts = root_uts.clone_ns();
+    let child_uts = root_uts.clone_ns(init_user_ns());
     assert_ne!(child_uts.id, root_uts.id);
     assert_ne!(child_uts.inum, root_uts.inum);
     assert_eq!(child_uts.nodename(), orig_host);
@@ -1416,8 +1707,10 @@ pub fn self_test() {
     assert_eq!(root_ipc.lookup_shm(0x1234), None);
 
     let root_net = init_net_ns();
+    #[cfg(feature = "boot-self-test")]
+    crate::net::interface::test_namespace();
     assert_eq!(root_net.id, 1);
-    let child_net = NetNamespace::new_isolated();
+    let child_net = NetNamespace::new_isolated(init_user_ns());
     assert_ne!(child_net.id, 1);
     child_net.set_ipv4_forwarding(true);
     assert!(child_net.ipv4_forwarding());
@@ -1433,8 +1726,14 @@ pub fn self_test() {
     let root_pid = init_pid_ns();
     let child_pid = PidNamespace::new_child(root_pid.clone()).expect("child pid ns");
     assert_eq!(child_pid.level, 1);
+    let nested = PidNamespace::new_child(child_pid.clone()).unwrap();
     let v1 = child_pid.allocate_vpid(500);
     let v2 = child_pid.allocate_vpid(501);
+    assert_eq!(nested.register_hierarchy(502).unwrap(), 1);
+    assert_eq!(root_pid.numbers(&nested, 502), "502\t3\t1");
+    assert_eq!(nested.nr(500), 0);
+    nested.unregister(502);
+    assert!(nested.register_hierarchy(503).is_err());
     assert_eq!(v1, 1);
     assert_eq!(v2, 2);
     assert_eq!(child_pid.init_global_tid(), 500);
@@ -1468,7 +1767,11 @@ pub fn self_test() {
         child_user.write_uid_map("0 2000 10\n"),
         Err(VfsError::NotPermitted)
     );
-    assert!(!child_user.format_uid_map().is_empty());
+    assert!(!child_user.format_uid_map(&child_user).is_empty());
+    // A nested map reads differently from each namespace.
+    let nested = UserNamespace::new_child(child_user.clone(), 1005, 1005);
+    assert!(nested.is_err(), "no gid_map yet");
+    assert!(!child_user.may_setgroups());
 
     child_user.write_setgroups("deny").expect("setgroups deny");
     assert!(!child_user.setgroups_allowed());
@@ -1486,6 +1789,17 @@ pub fn self_test() {
         child_user.write_gid_map("0 2000 10\n"),
         Err(VfsError::NotPermitted)
     );
+
+    let nested = UserNamespace::new_child(child_user.clone(), 1005, 1005).expect("nested");
+    nested.write_uid_map("0 5 1\n").expect("nested uid_map");
+    assert_eq!(nested.map_uid_to_host(0), Some(1005));
+    let seen = |viewer: &UserNamespace| {
+        let map = nested.format_uid_map(viewer);
+        map.split_whitespace().nth(1).map(String::from)
+    };
+    assert_eq!(seen(&nested).as_deref(), Some("5"));
+    assert_eq!(seen(&child_user).as_deref(), Some("5"));
+    assert_eq!(seen(&init_user_ns()).as_deref(), Some("1005"));
 
     // 5. NsFileInode readlink, open(), Any downcasting, and setns switching.
     let uts_link = NsFileInode::new(NsTarget::Uts(child_uts.clone()));

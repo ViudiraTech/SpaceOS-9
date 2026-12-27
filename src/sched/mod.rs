@@ -521,7 +521,13 @@ pub fn tasks_in_group(tgid: u64) -> Vec<TaskRef> {
         .collect()
 }
 
+/// The task that user space knows by this number.
 pub fn find_by_ltid(ltid: u64) -> Option<TaskRef> {
+    if let Some(task) = current()
+        && task.stats().ltid == ltid
+    {
+        return Some(task);
+    }
     task::all().into_iter().find(|task| {
         let stats = task.stats();
         stats.user && stats.ltid == ltid && stats.state != TaskState::Zombie
@@ -1179,7 +1185,18 @@ pub(crate) fn finish_switch() {
                 }
                 // Orphans are adopted by the nearest child subreaper, or PID 1.
                 task::deliver_pdeathsig(stats.tgid);
-                let reaper = task::nearest_reaper(stats.tgid);
+                let ns = retired.value.ns_proxy().pid.clone();
+                if ns.level != 0 && ns.is_init_process(stats.tgid) {
+                    for id in ns.mark_init_exited() {
+                        if let Some(target) = find_by_ltid(id) {
+                            crate::signal::send_to_thread(
+                                &target,
+                                crate::signal::Signal::kernel(crate::signal::SIGKILL),
+                            );
+                        }
+                    }
+                }
+                let reaper = task::nearest_reaper(stats.tgid, stats.ppid, &ns);
                 task::reparent_children(stats.tgid, reaper);
                 let (code, status) = if stats.exit_code & 0x7f == 0 {
                     (crate::signal::CLD_EXITED, (stats.exit_code >> 8) & 0xff)

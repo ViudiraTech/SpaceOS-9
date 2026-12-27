@@ -52,6 +52,7 @@ struct Interest {
     /// Identifies the open file. Valid while the interest exists, because the
     /// file removes the interest before it is freed.
     file: *const OpenFile,
+    description: alloc::sync::Weak<OpenFile>,
     inode: Arc<dyn Inode>,
     events: u32,
     data: u64,
@@ -114,6 +115,45 @@ impl EpollInstance {
             .ok_or(VfsError::BadFileDescriptor)
     }
 
+    /// The address of the `offset`th open file watched as number `fd`.
+    pub fn target(&self, fd: i32, offset: usize) -> Option<usize> {
+        let interests = self.interests.lock();
+        let mut same = interests.list.iter().filter(|interest| interest.fd == fd);
+        same.nth(offset).map(|interest| interest.file as usize)
+    }
+
+    pub(crate) fn fdinfo(&self, out: &mut alloc::string::String) {
+        use core::fmt::Write;
+        // Offset and metadata access may sleep. Never hold the interest lock
+        // across them or the final release of a watched file.
+        let snapshot: Vec<_> = self
+            .interests
+            .lock()
+            .list
+            .iter()
+            .map(|i| {
+                let events = if i.enabled {
+                    i.events | EPOLLERR | EPOLLHUP
+                } else {
+                    i.events & (EPOLLWAKEUP | EPOLLONESHOT | EPOLLET | EPOLLEXCLUSIVE)
+                };
+                (i.fd, events, i.data, i.description.clone())
+            })
+            .collect();
+        for (fd, events, data, weak) in snapshot {
+            let Some(file) = weak.upgrade() else { continue };
+            if let Ok(stat) = file.inode.metadata() {
+                let _ = writeln!(
+                    out,
+                    "tfd: {fd:8} events: {events:8x} data: {data:16x}  pos:{} ino:{:x} sdev:{:x}",
+                    file.offset() as i64,
+                    stat.ino,
+                    stat.dev
+                );
+            }
+        }
+    }
+
     pub fn control(self: &Arc<Self>, op: u32, fd: i32, event: u64) -> Result<(), VfsError> {
         let result = self.apply_control(op, fd, event);
         crate::ipc::wake_object(Arc::as_ptr(self));
@@ -136,6 +176,7 @@ impl EpollInstance {
                 let interest = Interest {
                     fd,
                     file: Arc::as_ptr(&file),
+                    description: Arc::downgrade(&file),
                     inode: file.inode.clone(),
                     events,
                     data,

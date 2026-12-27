@@ -26,6 +26,7 @@ use super::{
     header::{IPV4_HLEN, IpMeta, TxTemplate},
     output,
 };
+use crate::{ipc::message, user::uaccess::IoBuffer};
 use crate::{
     sched,
     sync::SpinLock,
@@ -111,7 +112,7 @@ static DELIVERED: AtomicU64 = AtomicU64::new(0);
 static NEXT_PING_IDENT: AtomicU16 = AtomicU16::new(1);
 
 fn privileged() -> bool {
-    sched::current().is_none_or(|task| task.credentials().euid == 0)
+    sched::ns::current_net_capable(sched::cap::CAP_NET_RAW)
 }
 
 fn alloc_ping_ident() -> u16 {
@@ -681,6 +682,35 @@ impl Inode for RawSocket {
 
     fn write_at(&self, _offset: u64, buffer: &[u8]) -> Result<usize, VfsError> {
         self.send_to(buffer, None, false)
+    }
+
+    fn read_iter(
+        &self,
+        _offset: u64,
+        to: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        let portion = message::portion(false, length);
+        Some((|| {
+            let bytes = self.receive(portion, false)?.0;
+            let bytes = &bytes[..bytes.len().min(length)];
+            message::store(to, 0, bytes).map(|()| bytes.len())
+        })())
+    }
+
+    fn write_iter(
+        &self,
+        _offset: u64,
+        from: &IoBuffer<'_>,
+        length: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        Some(message::send(
+            message::Boundary::Message(0xffff),
+            from,
+            length,
+            0,
+            |bytes, _| self.send_to(bytes, None, false),
+        ))
     }
 
     fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {

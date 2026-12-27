@@ -14,25 +14,30 @@ pub mod futex_op;
 pub mod inotify;
 pub mod io_uring;
 pub mod memfd;
+pub mod message;
 pub use crate::net::netlink;
 pub mod pollwait;
 pub mod shm;
 pub mod signalfd;
 pub mod timerfd;
 
-pub use pollwait::{block_briefly, poll_kick, wake_object, wake_pollers};
+pub use pollwait::{block_briefly, kick_object, wake_object, wake_pollers};
 pub mod unix;
 
 use crate::{
     sched,
     sync::SpinLock,
-    user::uaccess,
+    user::uaccess::{self, IoBuffer},
     vfs::{
         self, FdEntry, Inode, InodeKind, OpenFile, Stat, VfsError,
         abi::{self, O_CLOEXEC, O_NONBLOCK},
     },
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
+use message::{MSG_PEEK, MSG_WAITALL};
+
+/// Linux `MAX_RW_COUNT`: most bytes one call transfers.
+pub const MAX_RW_COUNT: usize = 0x7fff_f000;
 
 const EFD_SEMAPHORE: u32 = 1;
 const MAX_COUNTER: u64 = u64::MAX - 1;
@@ -169,21 +174,17 @@ pub fn eventfd2(initval: u32, flags: u32) -> i64 {
 
 // ---- AF_UNIX system call surface ------------------------------------------
 
-const MSG_PEEK: u64 = 2;
+const MSG_OOB: u64 = 1;
 const MSG_CTRUNC: i32 = 0x08;
 const MSG_TRUNC: u64 = 0x20;
 const MSG_DONTWAIT: u64 = 0x40;
 const MSG_EOR: u64 = 0x80;
-const MSG_WAITALL: u64 = 0x100;
-const MSG_NOSIGNAL: u64 = 0x4000;
-const MSG_MORE: u64 = 0x8000;
 const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 
-const SEND_FLAGS: u64 = MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR | MSG_MORE;
-const RECV_FLAGS: u64 = MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC | MSG_WAITALL | MSG_CMSG_CLOEXEC;
 const MAX_SCM_FDS: usize = 253;
 const CMSG_HEADER: usize = 16;
-const MAX_IOV_TOTAL: usize = 256 * 1024;
+/// `net.core.optmem_max`, the bound on control data.
+const MAX_CONTROL: usize = 128 * 1024;
 
 fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, VfsError> {
     Ok(u32::from_le_bytes(
@@ -570,16 +571,14 @@ pub fn shutdown(fd: u64, how: u32) -> i64 {
     }
 }
 
+#[derive(Default)]
 struct SendControl {
     descriptors: Vec<Arc<OpenFile>>,
     credentials: Option<unix::Credentials>,
 }
 
 fn parse_control(control: &[u8]) -> Result<SendControl, VfsError> {
-    let mut result = SendControl {
-        descriptors: Vec::new(),
-        credentials: None,
-    };
+    let mut result = SendControl::default();
     let mut offset = 0usize;
     let mut saw_rights = false;
     let mut saw_credentials = false;
@@ -619,14 +618,8 @@ fn parse_control(control: &[u8]) -> Result<SendControl, VfsError> {
                     saw_credentials = true;
                     let credentials =
                         unix::Credentials::decode(&control[offset + CMSG_HEADER..offset + length])?;
-                    let current = unix::current_credentials();
-                    if (credentials.pid != 0 && credentials.pid != current.pid)
-                        || credentials.uid != current.uid
-                        || credentials.gid != current.gid
-                    {
-                        return Err(VfsError::PermissionDenied);
-                    }
-                    result.credentials = Some(current);
+                    credentials.may_claim()?;
+                    result.credentials = Some(credentials);
                 }
                 // Unknown SOL_SOCKET control messages are ignored, matching
                 // Linux's treatment of control data it does not implement.
@@ -646,95 +639,143 @@ fn parse_control(control: &[u8]) -> Result<SendControl, VfsError> {
     Ok(result)
 }
 
-fn read_iovecs(address: u64, count: u64, partial: bool) -> Result<Vec<(u64, usize)>, VfsError> {
+/// `import_iovec()`: at most `UIO_MAXIOV` parts, cut to `MAX_RW_COUNT` in all.
+fn read_iovecs(address: u64, count: u64) -> Result<Vec<(u64, usize)>, VfsError> {
     if count > 1024 {
-        return Err(VfsError::InvalidArgument);
+        return Err(VfsError::MessageTooLong);
     }
-    let bytes = uaccess::read_vec(
-        address,
-        (count as usize)
-            .checked_mul(16)
-            .ok_or(VfsError::InvalidArgument)?,
-        64 * 1024,
-    )?;
-    let mut result = Vec::new();
+    let bytes = uaccess::read_vec(address, count as usize * 16, 16 * 1024)?;
+    let mut result = Vec::with_capacity(count as usize);
     let mut total = 0usize;
     for entry in bytes.chunks_exact(16) {
         let base = u64_at(entry, 0)?;
         let length = u64_at(entry, 8)?;
-        let length = usize::try_from(length).map_err(|_| VfsError::InvalidArgument)?;
-        if length > isize::MAX as usize {
+        if length > i64::MAX as u64 {
             return Err(VfsError::InvalidArgument);
         }
-        // Large receive vectors describe capacity, not the size of a
-        // kernel allocation. Streams may also make a short write.
-        let remaining = MAX_IOV_TOTAL - total;
-        if !partial && length > remaining {
-            return Err(VfsError::MessageTooLong);
-        }
-        let take = length.min(remaining);
+        let take = (length as usize).min(MAX_RW_COUNT - total);
         result.push((base, take));
         total += take;
-        if partial && total == MAX_IOV_TOTAL {
-            break;
-        }
     }
     Ok(result)
 }
 
-fn read_payload(iovecs: &[(u64, usize)]) -> Result<Vec<u8>, VfsError> {
-    let total = iovecs.iter().map(|(_, length)| *length).sum::<usize>();
-    let mut payload = Vec::with_capacity(total);
-    for &(base, length) in iovecs {
-        payload.extend_from_slice(&uaccess::read_vec(base, length, MAX_IOV_TOTAL)?);
-    }
-    Ok(payload)
+fn total_length(iovecs: &[(u64, usize)]) -> usize {
+    iovecs.iter().map(|(_, length)| length).sum()
 }
 
-fn write_payload(iovecs: &[(u64, usize)], payload: &[u8]) -> Result<(), VfsError> {
-    let mut written = 0usize;
-    for &(base, length) in iovecs {
-        if written >= payload.len() {
-            break;
-        }
-        let count = length.min(payload.len() - written);
-        if count != 0 {
-            uaccess::write(base, &payload[written..written + count])?;
-            written += count;
-        }
-    }
-    Ok(())
-}
-
-fn send_with_control(
-    socket: &Arc<unix::UnixSocket>,
-    destination: Option<&unix::UnixAddress>,
-    payload: &[u8],
-    control: &SendControl,
+/// Send `length` bytes of `from` on the socket `fd`, whatever its family.
+fn send_message(
+    fd: u64,
+    from: &IoBuffer<'_>,
+    length: usize,
+    name: (u64, u64),
+    control: (u64, usize),
     flags: u64,
 ) -> Result<usize, VfsError> {
-    let dontwait = flags & MSG_DONTWAIT != 0;
-    if let Some(address) = destination {
-        if socket.kind() != unix::SocketKind::Dgram {
-            return Err(VfsError::AlreadyConnected);
-        }
-        if address.is_unnamed() {
-            return Err(VfsError::DestinationRequired);
-        }
-        let target = unix::lookup(address)?;
-        socket.send_to(
-            &target,
-            address.clone(),
-            payload,
-            &control.descriptors,
-            control.credentials,
-            dontwait,
-        )
+    if flags & MSG_OOB != 0 {
+        return Err(VfsError::NotSupported);
+    }
+    let named = name.0 != 0 && name.1 != 0;
+    if let Some(socket) = netlink::instance(fd) {
+        let destination = if named {
+            uaccess::read_vec(name.0, name.1 as usize, 128)?
+        } else {
+            Vec::new()
+        };
+        let limit = message::Boundary::Message(netlink::MAX_SEND);
+        return message::send(limit, from, length, flags, |bytes, _| {
+            socket.send(&destination, bytes)
+        });
+    }
+    if let Some(socket) = crate::net::socket::InetSocket::instance(fd) {
+        let destination = if named {
+            Some(uaccess::read_vec(name.0, name.1 as usize, 128)?)
+        } else {
+            None
+        };
+        return message::send(socket.boundary(), from, length, flags, |bytes, _| {
+            socket.send(bytes, destination.as_deref(), flags)
+        });
+    }
+    let socket = socket_inode(fd)?;
+    // `unix_seqpacket_sendmsg` ignores an address.
+    let destination = if named && socket.kind() != unix::SocketKind::Seqpacket {
+        Some(read_sockaddr(name.0, name.1)?)
     } else {
-        if socket.kind() == unix::SocketKind::Dgram && !socket.has_peer() {
-            return Err(VfsError::DestinationRequired);
+        None
+    };
+    let control = if control.0 == 0 || control.1 == 0 {
+        SendControl::default()
+    } else {
+        if control.1 > MAX_CONTROL {
+            return Err(VfsError::NoBuffers);
         }
-        socket.send(payload, &control.descriptors, control.credentials, dontwait)
+        parse_control(&uaccess::read_vec(control.0, control.1, MAX_CONTROL)?)?
+    };
+    let target = match &destination {
+        Some(_) if socket.kind() == unix::SocketKind::Stream => {
+            return Err(if socket.has_peer() {
+                VfsError::AlreadyConnected
+            } else {
+                VfsError::NotSupported
+            });
+        }
+        Some(address) if address.is_unnamed() => return Err(VfsError::InvalidArgument),
+        Some(address) => Some(unix::lookup(address)?),
+        None => None,
+    };
+    let dontwait = flags & MSG_DONTWAIT != 0;
+    message::send(socket.boundary(), from, length, flags, |bytes, first| {
+        let descriptors = if first { &control.descriptors[..] } else { &[] };
+        match &target {
+            Some(target) => {
+                socket.send_to(target, bytes, descriptors, control.credentials, dontwait)
+            }
+            None => socket.send(bytes, descriptors, control.credentials, dontwait),
+        }
+    })
+}
+
+pub fn sendto(
+    fd: u64,
+    buffer: u64,
+    length: u64,
+    flags: u64,
+    address: u64,
+    address_len: u64,
+) -> i64 {
+    let length = length.min(MAX_RW_COUNT as u64) as usize;
+    let from = IoBuffer::user(buffer);
+    count(send_message(
+        fd,
+        &from,
+        length,
+        (address, address_len),
+        (0, 0),
+        flags,
+    ))
+}
+
+pub fn sendmsg(fd: u64, message: u64, flags: u64) -> i64 {
+    count((|| {
+        let header = read_msghdr(message)?;
+        let iovecs = read_iovecs(header.iov, header.iovlen)?;
+        send_message(
+            fd,
+            &IoBuffer::vectors(&iovecs),
+            total_length(&iovecs),
+            (header.name, u64::from(header.namelen)),
+            (header.control, header.controllen as usize),
+            flags,
+        )
+    })())
+}
+
+fn count(result: Result<usize, VfsError>) -> i64 {
+    match result {
+        Ok(count) => count as i64,
+        Err(error) => error.to_errno(),
     }
 }
 
@@ -760,220 +801,6 @@ pub fn sendmmsg(fd: u64, vector: u64, count: u32, flags: u64) -> i64 {
     sent
 }
 
-pub fn sendmsg(fd: u64, message: u64, flags: u64) -> i64 {
-    if let Some(socket) = netlink::instance(fd) {
-        let result = (|| -> Result<usize, VfsError> {
-            let header = read_msghdr(message)?;
-            let destination = if header.name == 0 || header.namelen == 0 {
-                Vec::new()
-            } else {
-                uaccess::read_vec(header.name, header.namelen as usize, 128)?
-            };
-            let mut payload = Vec::new();
-            for index in 0..header.iovlen.min(1024) {
-                let vector = uaccess::read_value::<abi::IoVec>(header.iov + index * 16)?;
-                payload.extend_from_slice(&uaccess::read_vec(
-                    vector.iov_base as u64,
-                    vector.iov_len as usize,
-                    65536,
-                )?);
-            }
-            socket.send(&destination, &payload)
-        })();
-        return match result {
-            Ok(count) => count as i64,
-            Err(error) => error.to_errno(),
-        };
-    }
-    if let Some(socket) = crate::net::socket::InetSocket::instance(fd) {
-        if flags & !SEND_FLAGS != 0 {
-            return -abi::EINVAL;
-        }
-        let result = (|| -> Result<usize, VfsError> {
-            let header = read_msghdr(message)?;
-            let destination = if header.name != 0 && header.namelen != 0 {
-                Some(uaccess::read_vec(
-                    header.name,
-                    header.namelen as usize,
-                    128,
-                )?)
-            } else {
-                None
-            };
-            let iovecs = read_iovecs(header.iov, header.iovlen, false)?;
-            let payload = read_payload(&iovecs)?;
-            socket.send(&payload, destination.as_deref(), flags)
-        })();
-        return match result {
-            Ok(count) => count as i64,
-            Err(error) => error.to_errno(),
-        };
-    }
-    if flags & !SEND_FLAGS != 0 {
-        return -abi::EINVAL;
-    }
-    let header = match read_msghdr(message) {
-        Ok(header) => header,
-        Err(error) => return error.to_errno(),
-    };
-    let destination = if header.name != 0 && header.namelen != 0 {
-        match read_sockaddr(header.name, header.namelen as u64) {
-            Ok(address) => Some(address),
-            Err(error) => return error.to_errno(),
-        }
-    } else {
-        None
-    };
-    let socket = match socket_inode(fd) {
-        Ok(socket) => socket,
-        Err(error) => return error.to_errno(),
-    };
-    let iovecs = match read_iovecs(
-        header.iov,
-        header.iovlen,
-        socket.kind() == unix::SocketKind::Stream,
-    ) {
-        Ok(iovecs) => iovecs,
-        Err(error) => return error.to_errno(),
-    };
-    let payload = match read_payload(&iovecs) {
-        Ok(payload) => payload,
-        Err(error) => return error.to_errno(),
-    };
-    let control_bytes = if header.controllen == 0 {
-        Vec::new()
-    } else {
-        match uaccess::read_vec(header.control, header.controllen as usize, MAX_IOV_TOTAL) {
-            Ok(bytes) => bytes,
-            Err(error) => return error.to_errno(),
-        }
-    };
-    let control = match parse_control(&control_bytes) {
-        Ok(control) => control,
-        Err(error) => return error.to_errno(),
-    };
-    match send_with_control(&socket, destination.as_ref(), &payload, &control, flags) {
-        Ok(count) => count as i64,
-        Err(error) => error.to_errno(),
-    }
-}
-
-/// Send one message built in kernel memory, as `writev(2)` on a socket does:
-/// Linux's `sock_write_iter()` hands the whole iovec to a single
-/// `sock_sendmsg()`, so a datagram socket gets one datagram for all of it.
-pub fn send_buffer(fd: u64, payload: &[u8], flags: u64) -> i64 {
-    if let Some(socket) = netlink::instance(fd) {
-        return match socket.send(&[], payload) {
-            Ok(count) => count as i64,
-            Err(error) => error.to_errno(),
-        };
-    }
-    if let Some(socket) = crate::net::socket::InetSocket::instance(fd) {
-        return match socket.send(payload, None, flags) {
-            Ok(count) => count as i64,
-            Err(error) => error.to_errno(),
-        };
-    }
-    let socket = match socket_inode(fd) {
-        Ok(socket) => socket,
-        Err(error) => return error.to_errno(),
-    };
-    let control = SendControl {
-        descriptors: Vec::new(),
-        credentials: None,
-    };
-    match send_with_control(&socket, None, payload, &control, flags) {
-        Ok(count) => count as i64,
-        Err(error) => error.to_errno(),
-    }
-}
-
-/// Receive one message into kernel memory for `readv(2)` on a socket
-/// (`sock_read_iter()` → one `sock_recvmsg()`); bytes of a datagram beyond
-/// `capacity` are discarded, as for `read(2)`. `None` for netlink sockets,
-/// whose receive path writes user memory directly.
-pub fn recv_buffer(fd: u64, capacity: usize, flags: u64) -> Option<Result<Vec<u8>, VfsError>> {
-    if netlink::instance(fd).is_some() {
-        return None;
-    }
-    if let Some(socket) = crate::net::socket::InetSocket::instance(fd) {
-        return Some(
-            socket
-                .receive(capacity, flags)
-                .map(|received| received.data),
-        );
-    }
-    Some(socket_inode(fd).and_then(|socket| {
-        receive_into(&socket, capacity.min(MAX_IOV_TOTAL), flags).map(|received| received.bytes)
-    }))
-}
-
-pub fn sendto(
-    fd: u64,
-    buffer: u64,
-    length: u64,
-    flags: u64,
-    address: u64,
-    address_len: u64,
-) -> i64 {
-    if flags & !SEND_FLAGS != 0 {
-        return -abi::EINVAL;
-    }
-    if length > MAX_IOV_TOTAL as u64 {
-        return -abi::EMSGSIZE;
-    }
-    let payload = match uaccess::read_vec(buffer, length as usize, MAX_IOV_TOTAL) {
-        Ok(payload) => payload,
-        Err(error) => return error.to_errno(),
-    };
-    if let Some(socket) = netlink::instance(fd) {
-        let result = (if address != 0 && address_len != 0 {
-            uaccess::read_vec(address, address_len as usize, 128)
-        } else {
-            Ok(Vec::new())
-        })
-        .and_then(|destination| socket.send(&destination, &payload));
-        return match result {
-            Ok(count) => count as i64,
-            Err(error) => error.to_errno(),
-        };
-    }
-    if let Some(socket) = crate::net::socket::InetSocket::instance(fd) {
-        let destination = if address != 0 && address_len != 0 {
-            match uaccess::read_vec(address, address_len as usize, 128) {
-                Ok(destination) => Some(destination),
-                Err(error) => return error.to_errno(),
-            }
-        } else {
-            None
-        };
-        return match socket.send(&payload, destination.as_deref(), flags) {
-            Ok(count) => count as i64,
-            Err(error) => error.to_errno(),
-        };
-    }
-    let destination = if address != 0 && address_len != 0 {
-        match read_sockaddr(address, address_len) {
-            Ok(address) => Some(address),
-            Err(error) => return error.to_errno(),
-        }
-    } else {
-        None
-    };
-    let socket = match socket_inode(fd) {
-        Ok(socket) => socket,
-        Err(error) => return error.to_errno(),
-    };
-    let control = SendControl {
-        descriptors: Vec::new(),
-        credentials: None,
-    };
-    match send_with_control(&socket, destination.as_ref(), &payload, &control, flags) {
-        Ok(count) => count as i64,
-        Err(error) => error.to_errno(),
-    }
-}
-
 struct MsgHdr {
     name: u64,
     namelen: u32,
@@ -995,42 +822,53 @@ fn read_msghdr(address: u64) -> Result<MsgHdr, VfsError> {
     })
 }
 
-fn receive_into(
-    socket: &Arc<unix::UnixSocket>,
-    total: usize,
+/// Receive into `to`. Also returns how many bytes of it were filled.
+fn receive_inet(
+    socket: &crate::net::socket::InetSocket,
+    to: &IoBuffer<'_>,
+    capacity: usize,
     flags: u64,
-) -> Result<unix::Received, VfsError> {
-    let peek = flags & MSG_PEEK != 0;
-    let dontwait = flags & MSG_DONTWAIT != 0;
-    let mut received = socket.receive(total, peek, dontwait)?;
-    if flags & MSG_WAITALL != 0
-        && !peek
-        && socket.kind() == unix::SocketKind::Stream
-        && !received.eof
-        && !received.bytes.is_empty()
-    {
-        while received.bytes.len() < total {
-            match socket.receive(total - received.bytes.len(), false, dontwait) {
-                Ok(more) => {
-                    if more.eof || more.bytes.is_empty() {
-                        received.eof = true;
-                        break;
-                    }
-                    received.bytes.extend_from_slice(&more.bytes);
-                    if received.descriptors.is_empty() {
-                        received.descriptors = more.descriptors;
-                    }
-                    if received.credentials.is_none() {
-                        received.credentials = more.credentials;
-                    }
-                    received.truncated |= more.truncated;
-                }
-                Err(VfsError::WouldBlock) => break,
-                Err(error) => return Err(error),
-            }
-        }
+) -> Result<(crate::net::socket::InetReceived, usize), VfsError> {
+    let stream = matches!(socket.boundary(), message::Boundary::Stream);
+    let flags_once = flags & !MSG_WAITALL;
+    let received = socket.receive(message::portion(stream, capacity), flags_once)?;
+    message::store(to, 0, &received.data)?;
+    let mut copied = received.data.len();
+    if stream && !received.eof {
+        copied = message::wait_all(to, copied, capacity, flags, |want| {
+            let more = socket.receive(want, flags_once)?;
+            Ok(Some(more.data))
+        });
     }
-    Ok(received)
+    Ok((received, copied))
+}
+
+/// Receive into `to`. Also returns how many bytes of it were filled.
+fn receive_unix(
+    socket: &Arc<unix::UnixSocket>,
+    to: &IoBuffer<'_>,
+    capacity: usize,
+    flags: u64,
+) -> Result<(unix::Received, usize), VfsError> {
+    let dontwait = flags & MSG_DONTWAIT != 0;
+    let stream = socket.kind() == unix::SocketKind::Stream;
+    let portion = message::portion(stream, capacity);
+    let mut received = socket.receive(portion, flags & MSG_PEEK != 0, dontwait)?;
+    message::store(to, 0, &received.bytes)?;
+    let mut copied = received.bytes.len();
+    if stream && !received.eof {
+        copied = message::wait_all(to, copied, capacity, flags, |want| {
+            // Descriptors mark the end of what one call returns.
+            if !received.descriptors.is_empty() {
+                return Ok(None);
+            }
+            let more = socket.receive(want, false, dontwait)?;
+            received.descriptors = more.descriptors;
+            received.credentials = received.credentials.or(more.credentials);
+            Ok(Some(more.bytes))
+        });
+    }
+    Ok((received, copied))
 }
 
 fn pad_control(control: &mut Vec<u8>) {
@@ -1175,7 +1013,7 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
         const MSG_TRUNC_OUT: u32 = 0x20;
         let result = (|| -> Result<usize, VfsError> {
             let header = read_msghdr(message)?;
-            let iovecs = read_iovecs(header.iov, header.iovlen, true)?;
+            let iovecs = read_iovecs(header.iov, header.iovlen)?;
             let (pid, groups, payload, creds) =
                 socket.receive_message(flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
             let mut copied = 0usize;
@@ -1236,18 +1074,14 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
     if let Some(socket) = crate::net::socket::InetSocket::instance(fd) {
         const MSG_ERRQUEUE: u64 = 0x2000;
         const INET_MSG_CTRUNC: i32 = 0x08;
-        if flags & !(RECV_FLAGS | MSG_ERRQUEUE) != 0 {
-            return -abi::EINVAL;
-        }
         if flags & MSG_ERRQUEUE != 0 {
             return -abi::EAGAIN;
         }
         let result = (|| -> Result<usize, VfsError> {
             let header = read_msghdr(message)?;
-            let iovecs = read_iovecs(header.iov, header.iovlen, true)?;
-            let total = iovecs.iter().map(|(_, length)| *length).sum::<usize>();
-            let received = socket.receive(total, flags)?;
-            write_payload(&iovecs, &received.data)?;
+            let iovecs = read_iovecs(header.iov, header.iovlen)?;
+            let to = IoBuffer::vectors(&iovecs);
+            let (received, copied) = receive_inet(&socket, &to, total_length(&iovecs), flags)?;
             if header.name != 0
                 && let Some(source) = received.source.as_deref()
             {
@@ -1279,7 +1113,7 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
             if received.truncated && flags & MSG_TRUNC != 0 {
                 Ok(received.full_len)
             } else {
-                Ok(received.data.len())
+                Ok(copied)
             }
         })();
         return match result {
@@ -1287,23 +1121,20 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
             Err(error) => error.to_errno(),
         };
     }
-    if flags & !RECV_FLAGS != 0 {
-        return -abi::EINVAL;
-    }
     let header = match read_msghdr(message) {
         Ok(header) => header,
         Err(error) => return error.to_errno(),
     };
-    let iovecs = match read_iovecs(header.iov, header.iovlen, true) {
+    let iovecs = match read_iovecs(header.iov, header.iovlen) {
         Ok(iovecs) => iovecs,
         Err(error) => return error.to_errno(),
     };
-    let total = iovecs.iter().map(|(_, length)| *length).sum::<usize>();
+    let to = IoBuffer::vectors(&iovecs);
     let socket = match socket_inode(fd) {
         Ok(socket) => socket,
         Err(error) => return error.to_errno(),
     };
-    let mut received = match receive_into(&socket, total, flags) {
+    let (mut received, copied) = match receive_unix(&socket, &to, total_length(&iovecs), flags) {
         Ok(received) => received,
         Err(error) => return error.to_errno(),
     };
@@ -1360,9 +1191,6 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
             control_truncated = true;
         }
     }
-    if let Err(error) = write_payload(&iovecs, &received.bytes) {
-        return error.to_errno();
-    }
     if header.name != 0 {
         let source = received
             .source
@@ -1404,7 +1232,7 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
     if data_truncated && socket.kind() != unix::SocketKind::Stream && flags & MSG_TRUNC != 0 {
         return received.full_len as i64;
     }
-    received.bytes.len() as i64
+    copied as i64
 }
 
 pub fn recvfrom_netlink(
@@ -1442,21 +1270,16 @@ pub fn recvfrom(
     address: u64,
     address_len: u64,
 ) -> i64 {
+    let length = length.min(MAX_RW_COUNT as u64);
     if let Some(socket) = netlink::instance(fd) {
         return recvfrom_netlink(&socket, buffer, length, flags, address, address_len);
     }
+    let to = IoBuffer::user(buffer);
     if let Some(socket) = crate::net::socket::InetSocket::instance(fd) {
-        let allowed = MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC | MSG_WAITALL;
-        if flags & !allowed != 0 {
-            return -abi::EINVAL;
-        }
-        let received = match socket.receive(length as usize, flags) {
+        let (received, copied) = match receive_inet(&socket, &to, length as usize, flags) {
             Ok(received) => received,
             Err(error) => return error.to_errno(),
         };
-        if let Err(error) = uaccess::write(buffer, &received.data) {
-            return error.to_errno();
-        }
         if address != 0
             && let Some(source) = received.source.as_deref()
         {
@@ -1474,26 +1297,16 @@ pub fn recvfrom(
         if received.truncated && flags & MSG_TRUNC != 0 {
             return received.full_len as i64;
         }
-        return received.data.len() as i64;
-    }
-    let allowed = MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC | MSG_WAITALL;
-    if flags & !allowed != 0 {
-        return -abi::EINVAL;
-    }
-    if length > MAX_IOV_TOTAL as u64 {
-        return -abi::EINVAL;
+        return copied as i64;
     }
     let socket = match socket_inode(fd) {
         Ok(socket) => socket,
         Err(error) => return error.to_errno(),
     };
-    let received = match receive_into(&socket, length as usize, flags) {
+    let (received, copied) = match receive_unix(&socket, &to, length as usize, flags) {
         Ok(received) => received,
         Err(error) => return error.to_errno(),
     };
-    if let Err(error) = uaccess::write(buffer, &received.bytes) {
-        return error.to_errno();
-    }
     if address != 0 {
         let source = received
             .source
@@ -1507,7 +1320,7 @@ pub fn recvfrom(
     if received.truncated && flags & MSG_TRUNC != 0 {
         return received.full_len as i64;
     }
-    received.bytes.len() as i64
+    copied as i64
 }
 
 fn read_optlen(pointer: u64) -> Result<usize, VfsError> {
@@ -1529,6 +1342,27 @@ fn write_option(value: &[u8], pointer: u64, length_pointer: u64) -> Result<(), V
 }
 
 pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, length: u64) -> i64 {
+    const SO_COOKIE: u64 = 57;
+    if level as i32 == unix::SOL_SOCKET && name == SO_COOKIE {
+        // `sock_gen_cookie`: a number that no other socket ever has, which the
+        // inode number already is.
+        let result = (|| {
+            let file = vfs::current_fd_table()
+                .read()
+                .get(fd as usize)
+                .ok_or(VfsError::BadFileDescriptor)?
+                .file;
+            let stat = file.inode.metadata()?;
+            if stat.kind != InodeKind::Socket {
+                return Err(VfsError::NotASocket);
+            }
+            if read_optlen(length)? < 8 {
+                return Err(VfsError::InvalidArgument);
+            }
+            write_option(&stat.ino.to_ne_bytes(), value, length)
+        })();
+        return result.map_or_else(|error| error.to_errno(), |()| 0);
+    }
     if let Some(socket) = netlink::instance(fd) {
         let result = socket.getsockopt(level, name).and_then(|bytes| {
             let room = uaccess::read_value::<u32>(length)? as usize;
@@ -1575,22 +1409,27 @@ pub fn getsockopt(fd: u64, level: u64, name: u64, value: u64, length: u64) -> i6
             Some(credentials) => (credentials.encode().to_vec(), Ok(())),
             None => (Vec::new(), Err(-abi::ENOTCONN)),
         },
+        unix::SO_PEERPIDFD => match socket.peer_process() {
+            // The descriptor goes to the caller only once it fits.
+            Some(_) if !read_optlen(length).is_ok_and(|room| room >= 4) => {
+                (Vec::new(), Err(-abi::EINVAL))
+            }
+            Some(process) => match crate::syscall::install_pidfd(process, 0) {
+                Ok(fd) => ((fd as i32).to_le_bytes().to_vec(), Ok(())),
+                Err(error) => (Vec::new(), Err(error.to_errno())),
+            },
+            None => (Vec::new(), Err(-abi::ENODATA)),
+        },
         unix::SO_PEERGROUPS => match socket.peer_credentials() {
-            Some(credentials) => {
+            Some(_) => {
                 let mut gids = Vec::new();
-                if let Some(task) = crate::sched::find_tgid(u64::from(credentials.pid)) {
-                    let groups = task.groups();
-                    if groups.is_empty() {
-                        gids.push(credentials.gid);
-                    } else {
-                        gids = groups;
-                    }
-                } else {
-                    gids.push(credentials.gid);
+                // The supplementary groups, not the primary one.
+                if let Some(task) = socket.peer_process().and_then(|task| task.upgrade()) {
+                    gids = task.groups();
                 }
                 let mut out = Vec::with_capacity(gids.len() * 4);
                 for g in gids {
-                    out.extend_from_slice(&g.to_le_bytes());
+                    out.extend_from_slice(&sched::ns::gid_to_user(g).to_le_bytes());
                 }
                 (out, Ok(()))
             }
@@ -1868,7 +1707,7 @@ pub fn timerfd_settime(fd: u64, flags: u32, new_value: u64, old_value: u64) -> i
         Err(error) => return error.to_errno(),
     };
     // A task sleeping on this timer computed its wakeup from the old deadline.
-    wake_pollers();
+    wake_object(Arc::as_ptr(&instance));
     if old_value != 0
         && let Err(error) = uaccess::write_value(old_value, &old)
     {
@@ -1953,14 +1792,14 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, length: u64) -> i6
             0
         }
         unix::SO_SNDBUFFORCE => {
-            if !crate::sched::cap::current_capable(crate::sched::cap::CAP_NET_ADMIN) {
+            if !crate::sched::ns::current_net_capable(crate::sched::cap::CAP_NET_ADMIN) {
                 return -abi::EPERM;
             }
             socket.set_buffer(Some(setting.max(0) as usize), None);
             0
         }
         unix::SO_RCVBUFFORCE => {
-            if !crate::sched::cap::current_capable(crate::sched::cap::CAP_NET_ADMIN) {
+            if !crate::sched::ns::current_net_capable(crate::sched::cap::CAP_NET_ADMIN) {
                 return -abi::EPERM;
             }
             socket.set_buffer(None, Some(setting.max(0) as usize));
@@ -1985,7 +1824,7 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, length: u64) -> i6
         }
         UNIX_SOCK_COMMON_PRIORITY => {
             if !(0..=6).contains(&setting)
-                && !crate::sched::cap::current_capable(crate::sched::cap::CAP_NET_ADMIN)
+                && !crate::sched::ns::current_net_capable(crate::sched::cap::CAP_NET_ADMIN)
             {
                 return -abi::EPERM;
             }

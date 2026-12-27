@@ -409,7 +409,6 @@ fn enqueue(queue: &mut Vec<Signal>, signal: Signal) {
         return;
     }
     queue.push(signal);
-    crate::ipc::poll_kick();
 }
 
 /// Lowest-numbered standard signal first; real-time signals stay FIFO.
@@ -453,6 +452,7 @@ pub fn send_to_thread(task: &sched::TaskRef, signal: Signal) {
     enqueue(&mut state.pending, signal);
     task.set_tif(sched::task::TIF_SIGPENDING);
     drop(state);
+    crate::ipc::kick_object(alloc::sync::Arc::as_ptr(&thread));
     // Linux signal_wake_up: end an interruptible wait of the target now, or
     // make a CPU running it in user mode enter the kernel and see the flag.
     if !sched::wake_task(task) {
@@ -466,7 +466,14 @@ pub fn send_to_process(pid: u64, signal: Signal) -> bool {
     if members.is_empty() {
         return false;
     }
-    if pid == sched::init_pid() && pid != 0 {
+    let target_ns = members[0].ns_proxy().pid.clone();
+    let forced = target_ns.level > 0
+        && matches!(signal.number, SIGKILL | SIGSTOP)
+        && (signal.code == SI_KERNEL || target_ns.nr(current_pid() as u64) == 0);
+    if (pid == sched::init_pid() || (target_ns.level > 0 && target_ns.is_init_process(pid)))
+        && pid != 0
+        && !forced
+    {
         // Linux SIGNAL_UNKILLABLE: init only receives signals it handles.
         let leader = members
             .iter()
@@ -541,6 +548,7 @@ pub fn send_to_process(pid: u64, signal: Signal) -> bool {
         member.set_tif(sched::task::TIF_SIGPENDING);
     }
     drop(queue);
+    crate::ipc::kick_object(alloc::sync::Arc::as_ptr(&shared));
     shared.signal_queued();
     true
 }
@@ -713,6 +721,7 @@ fn notify_parent_event(ppid: u64, pid: u64, code: i32, status: i32) {
         return;
     }
     wake_child_waiters(ppid);
+    let pid = sched::find_tgid(ppid).map_or(pid, |p| p.ns_proxy().pid.nr(pid));
     let signal = Signal {
         timer_seq: 0,
         number: SIGCHLD,
@@ -737,31 +746,18 @@ pub fn current_uid() -> u32 {
         .unwrap_or(0)
 }
 
-/// Permission model: this kernel has a single root user, so existence and range
-/// checks remain, while uid/gid checks cannot fail.
-fn send_by_pid(pid: i64, signal: Signal) -> Result<(), i64> {
-    let current_pid = current_pid() as i64;
-    if signal.number == 0 || signal.number as u64 > SIGRTMAX as u64 {
-        return Err(abi::EINVAL);
-    }
-    let mut delivered = false;
-    if pid > 0 {
-        delivered = send_to_process(pid as u64, signal);
-    } else if pid == 0 {
-        let pgid = sched::current().map(|task| task.stats().pgid).unwrap_or(0);
-        delivered = send_to_group(pgid, signal);
-    } else if pid == -1 {
-        for task in sched::tasks() {
-            let stats = task.stats();
-            if stats.ltid == 0 || stats.ltid != stats.tgid || stats.tgid == current_pid as u64 {
-                continue;
-            }
-            delivered |= send_to_process(stats.tgid, signal);
-        }
-    } else {
-        delivered = send_to_group((-pid) as u64, signal);
-    }
-    if delivered { Ok(()) } else { Err(abi::ESRCH) }
+fn may_signal(target: &sched::TaskRef, number: u32) -> bool {
+    let Some(sender) = sched::current() else {
+        return true;
+    };
+    let src = sender.credentials();
+    let dst = target.credentials();
+    sender.tgid() == target.tgid()
+        || [dst.uid, dst.suid]
+            .iter()
+            .any(|u| *u == src.euid || *u == src.uid)
+        || sched::cap::ns_capable(&target.ns_proxy().user, sched::cap::CAP_KILL)
+        || (number == SIGCONT && sender.stats().sid == target.stats().sid)
 }
 
 fn send_to_group(pgid: u64, signal: Signal) -> bool {
@@ -779,62 +775,81 @@ pub fn kill(pid: i64, sig: u64) -> i64 {
     if sig > SIGRTMAX as u64 {
         return -abi::EINVAL;
     }
-    if sig == 0 {
-        // Signal 0 only performs existence/permission checking; it must never
-        // enter the pending queue (Linux kill(2)).
-        let current = current_pid() as i64;
-        let tasks = sched::tasks();
-        let exists = if pid > 0 {
-            tasks.iter().any(|task| task.stats().tgid == pid as u64)
-        } else if pid == 0 {
-            let pgid = sched::current()
-                .map(|task| task.stats().pgid)
-                .unwrap_or(u64::MAX);
-            tasks.iter().any(|task| task.stats().pgid == pgid)
-        } else if pid == -1 {
-            tasks.iter().any(|task| task.stats().tgid != current as u64)
-                || sched::current().is_some()
-        } else {
-            let pgid = (-pid) as u64;
-            tasks.iter().any(|task| task.stats().pgid == pgid)
+    if pid == i32::MIN as i64 {
+        return -abi::ESRCH;
+    }
+    let proxy = sched::ns::current_ns_proxy();
+    let sender = current_pid() as u64;
+    let pgid = sched::current().map_or(0, |t| t.stats().pgid);
+    let mut result = -abi::ESRCH;
+    for target in sched::tasks() {
+        let stats = target.stats();
+        if !stats.user || (pid <= 0 && stats.ltid != stats.tgid) {
+            continue;
+        }
+        let Some(local) = proxy.pid.global_to_vpid(stats.ltid) else {
+            continue;
         };
-        return if exists { 0 } else { -abi::ESRCH };
+        let selected = match pid {
+            -1 => local > 1 && stats.tgid != sender,
+            0 => stats.pgid == pgid,
+            n if n < 0 => proxy.pid.nr(stats.pgid) == n.unsigned_abs(),
+            n => local == n as u64,
+        };
+        if !selected {
+            continue;
+        }
+        if !may_signal(&target, sig as u32) {
+            if result != 0 {
+                result = -abi::EPERM
+            }
+            continue;
+        }
+        let from = target.ns_proxy().pid.nr(sender);
+        if sig == 0 || send_to_process(stats.tgid, Signal::user(sig as u32, from as u32)) {
+            result = 0;
+        }
+        if pid > 0 {
+            break;
+        }
     }
-    let signal = Signal::user(sig as u32, current_pid());
-    match send_by_pid(pid, signal) {
-        Ok(()) => 0,
-        Err(error) => -error,
-    }
+    result
 }
 
 pub fn tkill(tid: u64, sig: u64) -> i64 {
-    if sig > SIGRTMAX as u64 {
-        return -abi::EINVAL;
-    }
-    let Some(task) = sched::find_by_ltid(tid) else {
-        return -abi::ESRCH;
-    };
-    if sig == 0 {
-        return 0;
-    }
-    send_to_thread(&task, Signal::tkill(sig as u32, current_pid()));
-    0
+    send_tid(None, tid, sig)
 }
 
 pub fn tgkill(tgid: u64, tid: u64, sig: u64) -> i64 {
-    if sig > SIGRTMAX as u64 {
+    if tgid == 0 || tgid > i32::MAX as u64 {
         return -abi::EINVAL;
     }
-    let Some(task) = sched::find_by_ltid(tid) else {
+    send_tid(Some(tgid), tid, sig)
+}
+
+fn send_tid(tgid: Option<u64>, tid: u64, sig: u64) -> i64 {
+    if sig > SIGRTMAX as u64 || tid == 0 || tid > i32::MAX as u64 {
+        return -abi::EINVAL;
+    }
+    let proxy = sched::ns::current_ns_proxy();
+    let Some(task) = proxy.pid.vpid_to_global(tid).and_then(sched::find_by_ltid) else {
         return -abi::ESRCH;
     };
-    if task.stats().tgid != tgid {
-        return -abi::EINVAL;
+    if tgid.is_some_and(|id| proxy.pid.nr(task.tgid()) != id) {
+        return -abi::ESRCH;
     }
-    if sig == 0 {
-        return 0;
+    if !may_signal(&task, sig as u32) {
+        return -abi::EPERM;
     }
-    send_to_thread(&task, Signal::tkill(sig as u32, current_pid()));
+    let target = task.ns_proxy();
+    let sender = target.pid.nr(current_pid() as u64) as u32;
+    if sig != 0
+        && !(target.pid.is_init_process(task.tgid())
+            && task.signals().action(sig as u32).handler == SIG_DFL
+            && !(sender == 0 && target.pid.level > 0 && matches!(sig as u32, SIGKILL | SIGSTOP)))
+    {
+        send_to_thread(&task, Signal::tkill(sig as u32, sender));
+    }
     0
 }
 
@@ -862,14 +877,14 @@ fn write_siginfo(bytes: &mut [u8], signal: &Signal) {
     put_u32(bytes, 8, signal.code as u32);
     if signal.code == SI_TIMER {
         put_u32(bytes, 16, signal.pid);
-        put_u32(bytes, 20, signal.uid);
+        put_u32(bytes, 20, sched::ns::uid_to_user(signal.uid));
         put_u64(bytes, 24, signal.value);
     } else if matches!(signal.number, SIGSEGV | SIGBUS | SIGILL | SIGFPE | SIGTRAP) {
         // Linux 64-bit siginfo_t._sifields._sigfault._addr sits at offset 16.
         put_u64(bytes, 16, signal.value);
     } else {
         put_u32(bytes, 16, signal.pid);
-        put_u32(bytes, 20, signal.uid);
+        put_u32(bytes, 20, sched::ns::uid_to_user(signal.uid));
         if signal.number == SIGCHLD {
             // _sigchld.si_status occupies the first four bytes of the union
             // after pid/uid.
@@ -1606,7 +1621,7 @@ fn update_blocked(task: &sched::TaskRef, signal: u32, action: SigAction) {
     state.blocked = blocked & !(SIGKILL_MASK | SIGSTOP_MASK);
 }
 
-fn terminate_group(task: &sched::TaskRef, signal: u32, core: bool) -> ! {
+fn terminate_group(task: &sched::TaskRef, signal: u32, core: bool, regs: Option<&UserRegs>) -> ! {
     let stats = task.stats();
     if let Some(exec_leader) = task.signals().exec_leader() {
         // de_thread is in progress: only this thread exits (Linux
@@ -1631,6 +1646,9 @@ fn terminate_group(task: &sched::TaskRef, signal: u32, core: bool) -> ! {
     };
     if stats.tgid != 0 {
         crate::tty::vt::release_owner(stats.tgid);
+        if stats.tgid == stats.sid {
+            crate::tty::release_session(stats.sid)
+        }
         for member in sched::tasks_in_group(stats.tgid) {
             if member.stats().ltid != stats.ltid {
                 send_to_thread(&member, Signal::kernel(SIGKILL));
@@ -1639,7 +1657,7 @@ fn terminate_group(task: &sched::TaskRef, signal: u32, core: bool) -> ! {
     }
     if first && core && stats.user {
         crate::arch::enable_interrupts();
-        crate::user::coredump::dump(task, signal);
+        crate::user::coredump::dump(task, signal, regs);
     }
     crate::sched::exit(status)
 }
@@ -1669,7 +1687,40 @@ fn stop_current(task: &sched::TaskRef, signal: u32) {
     }
 }
 
-fn deliver(task: &sched::TaskRef, mut regs: UserRegs) -> Option<UserRegs> {
+pub(crate) const ERESTARTSYS: i64 = 512;
+
+// Entry still holds the original syscall number (x86) or first argument.
+// Rewind only the syscall instruction, unless a caught signal interrupts
+// the call without SA_RESTART. A job-control stop alone never yields EINTR.
+pub(crate) fn restart_syscall(frame: &mut TrapFrame) {
+    let mut retry = UserRegs::from_trap(frame);
+    let mut interrupted = retry;
+    #[cfg(target_arch = "x86_64")]
+    {
+        retry.rip = retry.rip.wrapping_sub(2);
+        interrupted.rax = (-abi::EINTR) as u64;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        retry.pc = retry.pc.wrapping_sub(4);
+        interrupted.x[0] = (-abi::EINTR) as u64;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        retry.frame.sepc = retry.frame.sepc.wrapping_sub(4);
+        interrupted.frame.a0 = (-abi::EINTR) as u64;
+    }
+    let regs = sched::current()
+        .and_then(|task| deliver(&task, retry, Some(interrupted)))
+        .unwrap_or(retry);
+    regs.to_trap(frame);
+}
+
+fn deliver(
+    task: &sched::TaskRef,
+    mut regs: UserRegs,
+    interrupted: Option<UserRegs>,
+) -> Option<UserRegs> {
     loop {
         let Some((signal, action)) = take_pending(task) else {
             return None;
@@ -1696,10 +1747,17 @@ fn deliver(task: &sched::TaskRef, mut regs: UserRegs) -> Option<UserRegs> {
                     stop_current(task, signal.number);
                     continue;
                 }
-                DefaultAction::Terminate(core) => terminate_group(task, signal.number, core),
+                DefaultAction::Terminate(core) => {
+                    terminate_group(task, signal.number, core, Some(&regs))
+                }
             },
             handler => {
                 let action = SigAction { handler, ..action };
+                if action.flags & SA_RESTART == 0
+                    && let Some(saved) = interrupted
+                {
+                    regs = saved;
+                }
                 // Linux sigmask_to_save(): the frame carries the mask from
                 // before a sigsuspend-style wait, so returning restores it.
                 let saved = {
@@ -1710,7 +1768,7 @@ fn deliver(task: &sched::TaskRef, mut regs: UserRegs) -> Option<UserRegs> {
                     state.sigsuspend_restore.take().unwrap_or(blocked)
                 };
                 if setup_frame(task, &mut regs, signal, action, saved).is_err() {
-                    terminate_group(task, SIGSEGV, true);
+                    terminate_group(task, SIGSEGV, true, Some(&regs));
                 }
                 update_blocked(task, signal.number, action);
                 if action.flags & SA_RESETHAND != 0 {
@@ -1814,7 +1872,7 @@ fn exit_work(frame: &mut TrapFrame, flags: u32, resched: bool, bad_ip: bool) -> 
         deliver_sync_fault(frame, fault, "bad return address");
     }
     let mut delivered = false;
-    if signal && let Some(regs) = deliver(&task, UserRegs::from_trap(frame)) {
+    if signal && let Some(regs) = deliver(&task, UserRegs::from_trap(frame), None) {
         regs.to_trap(frame);
         delivered = true;
     }
@@ -1869,7 +1927,7 @@ pub fn deliver_sync_fault(frame: &mut TrapFrame, fault: Fault, name: &str) {
     );
     crate::user::uaccess::report_fatal_fault(fault.address, ip, sp);
     crate::syscall::set_last_user_exit_code(128 + number as i32);
-    terminate_group(&task, number, true);
+    terminate_group(&task, number, true, Some(&UserRegs::from_trap(frame)));
 }
 
 /// Restore the frame saved by `setup_frame`. Call with interrupts enabled.
@@ -1879,7 +1937,7 @@ pub fn rt_sigreturn(frame: &mut TrapFrame) {
     };
     let mut regs = UserRegs::from_trap(frame);
     if restore_frame(&task, &mut regs).is_err() {
-        terminate_group(&task, SIGSEGV, true);
+        terminate_group(&task, SIGSEGV, true, Some(&UserRegs::from_trap(frame)));
     }
     regs.to_trap(frame);
 }
@@ -2263,7 +2321,7 @@ pub fn force_fatal(signal: u32, core: bool) -> ! {
     let Some(task) = sched::current() else {
         crate::sched::exit(signal as i32 | if core { 0x80 } else { 0 })
     };
-    terminate_group(&task, signal, core)
+    terminate_group(&task, signal, core, None)
 }
 
 /// Send SIGCHLD for a terminating child.  `code` is the `siginfo.si_code`
@@ -2273,6 +2331,7 @@ pub fn notify_child_exit(ppid: u64, pid: u64, code: i32, status: i32) {
         return;
     }
     wake_child_waiters(ppid);
+    let pid = sched::find_tgid(ppid).map_or(pid, |p| p.ns_proxy().pid.nr(pid));
     let signal = Signal {
         timer_seq: 0,
         number: SIGCHLD,
@@ -2300,6 +2359,9 @@ pub fn rt_sigqueueinfo(pid: i32, number: u32, info: u64) -> i64 {
         Err(e) => return e.to_errno(),
     };
     let code = i32::from_ne_bytes(bytes[8..12].try_into().unwrap());
+    let Some(pid) = sched::ns::current_ns_proxy().pid.vpid_to_global(pid as u64) else {
+        return -abi::ESRCH;
+    };
     if (code >= 0 || code == -6) && pid as u32 != current_pid() {
         return -abi::EPERM;
     }
@@ -2314,7 +2376,7 @@ pub fn rt_sigqueueinfo(pid: i32, number: u32, info: u64) -> i64 {
     if ![dst.uid, dst.suid]
         .iter()
         .any(|u| *u == src.euid || *u == src.uid)
-        && !sched::cap::current_capable(sched::cap::CAP_KILL)
+        && !sched::cap::ns_capable(&target.ns_proxy().user, sched::cap::CAP_KILL)
         && !(number == SIGCONT && sender.stats().sid == target.stats().sid)
     {
         return -abi::EPERM;

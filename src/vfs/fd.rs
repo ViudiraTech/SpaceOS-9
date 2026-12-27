@@ -236,10 +236,9 @@ impl Inode for ConsoleInode {
             if stats.user
                 && stats.sid != 0
                 && stats.tgid == stats.sid
-                && crate::tty::controlling_session() == 0
-                && crate::tty::assign_session(stats.sid)
+                && tty::pty::session_info(stats.sid).is_none()
             {
-                crate::tty::set_foreground_pgrp(stats.sid, stats.pgid);
+                console_device(self.rdev, self.vt).assign(stats.sid, stats.pgid, false);
             }
         }
         // O_NONBLOCK belongs to this open description, not the device.
@@ -261,28 +260,13 @@ impl Inode for ConsoleInode {
         if buf.is_empty() {
             return Ok(0);
         }
-        if let Some(task) = crate::sched::current() {
-            let stats = task.stats();
-            let session = tty::controlling_session();
-            if stats.user
-                && session != 0
-                && stats.sid == session
-                && stats.pgid != tty::foreground_pgrp()
-            {
-                // POSIX: a blocked or ignored SIGTTIN turns the read into
-                // EIO; an orphaned background group also gets EIO.
-                if crate::signal::signal_ignored(&task, crate::signal::SIGTTIN)
-                    || crate::signal::pgrp_orphaned(stats.pgid, stats.sid)
-                {
-                    return Err(VfsError::IoError);
-                }
-                let _ = crate::signal::send_to_pgrp(stats.pgid, crate::signal::SIGTTIN);
-                return Err(VfsError::Interrupted);
-            }
-        }
+        let device = console_device(self.rdev, self.vt);
+        let mut wait = crate::ipc::pollwait::PollWait::new();
         loop {
+            tty::tty_check_change(device.job(), true)?;
+            wait.arm_object(device.input_key());
             tty::poll_serial();
-            match tty::read(console_device(self.rdev, self.vt), buf) {
+            match tty::read(device, buf) {
                 Ok(n) => return Ok(n),
                 Err(ReadError::WouldBlock) => {
                     if self.nonblock.load(Ordering::Acquire) {
@@ -291,7 +275,7 @@ impl Inode for ConsoleInode {
                     if crate::signal::pending_for_current() {
                         return Err(VfsError::Interrupted);
                     }
-                    crate::sched::sleep_micros(1000);
+                    wait.sleep();
                 }
                 Err(_) => return Err(VfsError::IoError),
             }
@@ -299,6 +283,10 @@ impl Inode for ConsoleInode {
     }
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+        let device = console_device(self.rdev, self.vt);
+        if tty::termios(device).is_ok_and(|t| t.tostop) {
+            tty::tty_check_change(device.job(), false)?;
+        }
         if self.rdev == abi::makedev(5, 1)
             && crate::sched::current().is_some_and(|task| task.stats().tgid == 1)
         {
@@ -314,6 +302,10 @@ impl Inode for ConsoleInode {
             abi::TCGETS | abi::TIOCGWINSZ => Ok(0),
             _ => Err(VfsError::InvalidArgument),
         }
+    }
+
+    fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
+        sources.object(console_device(self.rdev, self.vt).input_key());
     }
 
     fn poll(&self) -> u32 {
@@ -333,8 +325,10 @@ impl Inode for ConsoleInode {
 
 /// Kernel open file description (`struct file` in Linux).
 pub struct OpenFile {
+    pub(crate) socket_net: Option<Arc<crate::sched::ns::NetNamespace>>,
     pub inode: Arc<dyn Inode>,
     pub abs_path: String,
+    pub(super) mount: Option<Arc<super::MountEntry>>,
     flags: AtomicU32,
     /// Kind of `inode`, which never changes, once it was needed: index into
     /// `KINDS` plus one.
@@ -351,6 +345,10 @@ pub struct OpenFile {
     read_only: AtomicU64,
     /// Epoll instances with an interest in this file.
     epolls: SpinLock<Vec<Weak<EpollInstance>>>,
+    /// Of a regular file that is open for writing.
+    _writer: Option<super::WriteAccess>,
+    /// For `permission::remove_privileges`.
+    unprivileged: AtomicU64,
 }
 
 const KINDS: [InodeKind; 7] = [
@@ -395,8 +393,10 @@ impl OpenFile {
 
     pub fn new(inode: Arc<dyn Inode>, abs_path: String, flags: u32) -> Self {
         Self {
+            socket_net: None,
             inode,
             abs_path,
+            mount: None,
             flags: AtomicU32::new(flags),
             kind: AtomicU8::new(0),
             offset: Mutex::new(0),
@@ -405,7 +405,29 @@ impl OpenFile {
             // No generation has this value.
             read_only: AtomicU64::new(u64::MAX),
             epolls: SpinLock::new(Vec::new()),
+            _writer: None,
+            unprivileged: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn in_socket_namespace(mut self) -> Self {
+        self.socket_net = Some(crate::sched::ns::current_ns_proxy().net.clone());
+        self
+    }
+
+    /// Keep the file from being executed while it is open.
+    pub(super) fn writing(mut self, writer: super::WriteAccess) -> Self {
+        self._writer = Some(writer);
+        self
+    }
+
+    /// Set the size of a file that is open for writing (Linux `do_ftruncate`).
+    pub fn truncate(&self, length: u64) -> Result<(), VfsError> {
+        if !self.can_write() || self.kind()? != InodeKind::Regular {
+            return Err(VfsError::InvalidArgument);
+        }
+        self.check_write()?;
+        self.inode.truncate(length)
     }
 
     /// An epoll instance got its first or another interest in this file.
@@ -547,6 +569,10 @@ impl OpenFile {
         match self.kind()? {
             InodeKind::Directory => Err(VfsError::IsADirectory),
             InodeKind::Regular if self.on_read_only_mount() => Err(VfsError::ReadOnlyFs),
+            InodeKind::Regular => {
+                super::permission::remove_privileges(&*self.inode, &self.unprivileged)?;
+                Ok(InodeKind::Regular)
+            }
             kind => Ok(kind),
         }
     }

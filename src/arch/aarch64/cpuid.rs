@@ -71,3 +71,30 @@ pub fn detect(_index: usize) -> CpuInfo {
     info.counter_hz = (frequency != 0).then_some(frequency);
     info
 }
+
+/// `AT_HWCAP`: what programs may use. They cannot read the ID registers, so this
+/// is the only place where they learn about it.
+pub fn hwcap() -> u64 {
+    let isar0: u64;
+    // SAFETY: reading an ID register has no side effect.
+    unsafe { core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0) };
+    let has = |shift: u32, least: u64| isar0 >> shift & 15 >= least;
+    [
+        (1 << 0, crate::cpuid::has(Feature::Fpu)),
+        (1 << 1, crate::cpuid::has(Feature::AdvSimd)),
+        (1 << 3, has(4, 1)),  // AES
+        (1 << 4, has(4, 2)),  // PMULL
+        (1 << 5, has(8, 1)),  // SHA1
+        (1 << 6, has(12, 1)), // SHA2
+        (1 << 7, has(16, 1)), // CRC32
+        (1 << 8, crate::cpuid::has(Feature::Atomics)),
+    ]
+    .into_iter()
+    .filter(|&(_, present)| present)
+    .map(|(bit, _)| bit)
+    .sum()
+}
+
+pub fn hwcap2() -> u64 {
+    0
+}

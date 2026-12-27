@@ -4,10 +4,11 @@
  *       2026/10/24 By JiTianYu391
  *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  */
+use crate::sched::ns::uid_to_user;
 use crate::{
     arch, sched,
     sync::{Mutex, SpinLock},
-    user::{UserAddressSpace, elf, stack, uaccess},
+    user::{UserAddressSpace, elf, exec::Program, stack, uaccess},
     vfs::{self, VfsError, abi},
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
@@ -67,13 +68,22 @@ fn exec_credentials(
 
 /// Linux `get_file_caps`: no file capabilities on a nosuid mount or without a
 /// `security.capability` xattr; a malformed xattr fails the exec.
-fn exec_file_caps(path: &str, nosuid: bool) -> Result<Option<sched::cap::FileCaps>, VfsError> {
+fn exec_file_caps(
+    program: &Program,
+    nosuid: bool,
+) -> Result<Option<sched::cap::FileCaps>, VfsError> {
     if nosuid {
         return Ok(None);
     }
-    let (inode, _) = vfs::lookup_abs(path, true)?;
-    match inode.getxattr(sched::cap::XATTR_NAME_CAPS) {
-        Ok(bytes) => sched::cap::FileCaps::from_xattr(&bytes).map(Some),
+    match program.inode.getxattr(sched::cap::XATTR_NAME_CAPS) {
+        Ok(bytes) => {
+            // `rootid_owns_currentns`: only for the namespaces of that root.
+            let caps = sched::cap::FileCaps::from_xattr(&bytes)?;
+            Ok(sched::ns::current_ns_proxy()
+                .user
+                .has_root(caps.rootid)
+                .then_some(caps))
+        }
         Err(VfsError::NoData | VfsError::NotSupported) => Ok(None),
         Err(error) => Err(error),
     }
@@ -84,44 +94,42 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
         let path = uaccess::string(path, 4096)?;
         let cwd = vfs::current_cwd();
         let path = vfs::normalize_path(&cwd, &path);
-        let (inode, resolved_path) = vfs::lookup_abs(&path, true)?;
-        let meta = inode.metadata()?;
-        if meta.kind != vfs::InodeKind::Regular || meta.mode & 0o111 == 0 {
-            return Err(VfsError::PermissionDenied);
-        }
         let argv = strings(argv)?;
         let env = strings(envp)?;
         let resolved = crate::user::exec::resolve(&path, &argv)?;
         let task = sched::current().ok_or(VfsError::InvalidArgument)?;
-        let (original_mount, _) = vfs::find_mount(&resolved_path)?;
-        let (exec_mount, _) = vfs::find_mount(&resolved.exec_path)?;
-        if original_mount.flags & MS_NOEXEC != 0 || exec_mount.flags & MS_NOEXEC != 0 {
-            return Err(VfsError::PermissionDenied);
-        }
-        let nosuid = exec_mount.flags & MS_NOSUID != 0;
+        let program = &resolved.program;
+        // `mnt_may_suid`, and `bprm_fill_uid`: a user namespace has to know the
+        // owner to become them.
+        let nosuid = vfs::find_mount(&program.path)?.0.flags & MS_NOSUID != 0;
+        let known = task
+            .ns_proxy()
+            .user
+            .has_ids(program.meta.uid, program.meta.gid);
         let (new_creds, secure) = exec_credentials(
             task.credentials(),
-            &resolved.meta,
+            &program.meta,
             task.no_new_privs(),
-            nosuid,
+            nosuid || !known,
         );
         // cap_bprm_creds_from_file: a set-user-ID-root image (or a root real
         // UID) gains the bounding set, file capabilities apply otherwise.
-        let file_caps = exec_file_caps(&resolved.exec_path, nosuid)?;
+        let file_caps = exec_file_caps(program, nosuid)?;
         let old_caps = task.caps();
         let mut new_caps = old_caps;
         sched::cap::apply_exec(
             &mut new_caps,
-            new_creds.euid,
-            new_creds.uid,
+            // Root is whoever has UID 0 in the task's namespace.
+            uid_to_user(new_creds.euid),
+            uid_to_user(new_creds.uid),
             file_caps,
             task.no_new_privs(),
         );
         // AT_SECURE also when a non-root caller gains capabilities.
-        let secure =
-            secure || (new_creds.uid != 0 && new_caps.permitted & !old_caps.permitted != 0);
+        let secure = secure
+            || (uid_to_user(new_creds.uid) != 0 && new_caps.permitted & !old_caps.permitted != 0);
         let mut space = UserAddressSpace::new().map_err(|_| VfsError::NoMemory)?;
-        let loaded = elf::load_elf(&mut space, &resolved.data).map_err(|_| VfsError::ExecFormat)?;
+        let loaded = elf::load_elf(&mut space, elf::Image::File(program))?;
         let args: Vec<_> = resolved.argv.iter().map(|s| s.as_str()).collect();
         let environment: Vec<_> = env.iter().map(|s| s.as_str()).collect();
         let sp = stack::setup(&mut space, &loaded, &path, &args, &environment, secure)
@@ -346,17 +354,17 @@ pub fn getrandom(pointer: u64, count: usize, flags: u32) -> i64 {
 /// Return the parent task id of the current process.
 #[inline]
 pub fn getppid() -> i64 {
-    crate::sched::with_current(|task| task.ppid() as i64).unwrap_or(0)
+    crate::sched::with_current(|task| task.ns_proxy().pid.nr(task.ppid()) as i64).unwrap_or(0)
 }
 
 #[inline]
 pub fn getpid() -> i64 {
-    crate::sched::with_current(|task| task.tgid() as i64).unwrap_or(0)
+    crate::sched::with_current(|task| task.ns_proxy().pid.nr(task.tgid()) as i64).unwrap_or(0)
 }
 
 #[inline]
 pub fn gettid() -> i64 {
-    crate::sched::with_current(|task| task.ltid() as i64).unwrap_or(0)
+    crate::sched::with_current(|task| task.ns_proxy().pid.nr(task.ltid()) as i64).unwrap_or(0)
 }
 
 const WNOHANG: u32 = 1;
@@ -393,6 +401,7 @@ pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
     let Some(current) = crate::sched::current() else {
         return -abi::ESRCH;
     };
+    let ns = current.ns_proxy().pid.clone();
     let parent = current.stats().tgid;
     let pgid = current.stats().pgid;
     let matches = |child: u64, child_pgid: u64| -> bool {
@@ -401,9 +410,9 @@ pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
         } else if pid == 0 {
             child_pgid == pgid
         } else if pid > 0 {
-            child == pid as u64
+            ns.nr(child) == pid as u64
         } else {
-            child_pgid == pid.unsigned_abs()
+            ns.nr(child_pgid) == pid.unsigned_abs()
         }
     };
     let mut rechecked = false;
@@ -432,7 +441,7 @@ pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
             {
                 return error.to_errno();
             }
-            return stats.tgid as i64;
+            return ns.nr(stats.tgid) as i64;
         }
         if options & WUNTRACED != 0 {
             for task in crate::sched::tasks() {
@@ -462,7 +471,7 @@ pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
                     {
                         return error.to_errno();
                     }
-                    return stats.tgid as i64;
+                    return ns.nr(stats.tgid) as i64;
                 }
             }
         }
@@ -489,7 +498,7 @@ pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
                     {
                         return error.to_errno();
                     }
-                    return stats.tgid as i64;
+                    return ns.nr(stats.tgid) as i64;
                 }
             }
         }
@@ -544,6 +553,9 @@ const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 // CLONE_DETACHED is ignored by Linux for the classic clone syscall.
 const CLONE_DETACHED: u64 = 0x0040_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+/// Only debuggers see a difference, and there is no tracing of clones.
+const CLONE_UNTRACED: u64 = 0x0080_0000;
+const CLONE_IO: u64 = 0x8000_0000;
 
 const CLONE_KNOWN: u64 = CLONE_VM
     | CLONE_FS
@@ -558,6 +570,8 @@ const CLONE_KNOWN: u64 = CLONE_VM
     | CLONE_CHILD_CLEARTID
     | CLONE_DETACHED
     | CLONE_CHILD_SETTID
+    | CLONE_UNTRACED
+    | CLONE_IO
     | CLONE_NEWNS
     | CLONE_NEW_OTHER
     | 0xff;
@@ -577,18 +591,27 @@ pub fn unshare(flags: u64) -> i64 {
     let ns_other = flags & CLONE_NEW_OTHER;
     if flags & CLONE_NEWNS != 0
         && (flags & CLONE_NEWUSER == 0)
-        && !crate::sched::cap::current_capable(crate::sched::cap::CAP_SYS_ADMIN)
+        && !crate::sched::cap::current_ns_capable(crate::sched::cap::CAP_SYS_ADMIN)
     {
         return -abi::EPERM;
     }
+    let new_user = flags & CLONE_NEWUSER != 0;
+    if (new_user || flags & CLONE_NEWPID != 0)
+        && crate::sched::tasks_in_group(task.stats().tgid).len() > 1
+    {
+        return -abi::EINVAL;
+    }
+    // CLONE_NEWUSER implies CLONE_FS.
+    let flags = if new_user { flags | CLONE_FS } else { flags };
     if ns_other != 0 {
         match crate::sched::ns::unshare_namespaces(ns_other) {
-            Ok(proxy) => task.set_ns_proxy(Arc::new(proxy)),
+            Ok(proxy) => task.enter_namespaces(Arc::new(proxy), new_user),
             Err(error) => return error.to_errno(),
         }
     }
     if flags & CLONE_NEWNS != 0 {
-        let ns = crate::vfs::copy_mount_namespace(&task.mount_namespace());
+        let ns =
+            crate::vfs::copy_mount_namespace(&task.mount_namespace(), task.ns_proxy().user.clone());
         task.set_mount_namespace(ns);
         let fs = Arc::new(SpinLock::new((*task.fs().lock()).clone()));
         task.set_fs(fs);
@@ -630,14 +653,27 @@ fn clone_inner(
         return -abi::EINVAL;
     }
     if flags & CLONE_NEWNS != 0
-        && crate::sched::current().is_some_and(|t| t.credentials().euid != 0)
+        && flags & CLONE_NEWUSER == 0
+        && !crate::sched::cap::current_ns_capable(crate::sched::cap::CAP_SYS_ADMIN)
     {
         return -abi::EPERM;
+    }
+    // One process, one user namespace and one PID namespace.
+    if (thread && flags & (CLONE_NEWUSER | CLONE_NEWPID) != 0)
+        || (flags & CLONE_FS != 0 && flags & CLONE_NEWUSER != 0)
+    {
+        return -abi::EINVAL;
     }
     let Some(parent) = crate::sched::current() else {
         return -abi::ESRCH;
     };
     let parent_stats = parent.stats();
+    let parent_ns = parent.ns_proxy();
+    if (thread && parent_ns.pid.id != parent_ns.pid_for_children.id)
+        || (flags & CLONE_PARENT != 0 && parent_ns.pid.is_init_process(parent_stats.tgid))
+    {
+        return -abi::EINVAL;
+    }
     if !parent_stats.user {
         return -abi::EINVAL;
     }
@@ -678,11 +714,6 @@ fn clone_inner(
     } else {
         Arc::new(SpinLock::new((*parent.fs().lock()).clone()))
     };
-    let mount_ns = if flags & CLONE_NEWNS != 0 {
-        crate::vfs::copy_mount_namespace(&parent.mount_namespace())
-    } else {
-        parent.mount_namespace()
-    };
     let signals = if flags & CLONE_SIGHAND != 0 {
         parent.signals()
     } else {
@@ -709,13 +740,6 @@ fn clone_inner(
         child_context.set_tls(tls);
     }
     let child_context = alloc::boxed::Box::new(child_context);
-
-    if flags & CLONE_PARENT_SETTID != 0
-        && parent_tid != 0
-        && let Err(error) = uaccess::write_value(parent_tid, &(ltid as i32))
-    {
-        return error.to_errno();
-    }
 
     let set_child_tid = (flags & CLONE_CHILD_SETTID != 0).then_some(child_tid);
     let cleared_tid = if flags & CLONE_CHILD_CLEARTID != 0 {
@@ -754,6 +778,23 @@ fn clone_inner(
             Arc::new(next)
         }
     };
+    let pid_ns = child_ns_proxy.pid.clone();
+    let child_id = match pid_ns.register_hierarchy(ltid) {
+        Ok(id) => id,
+        Err(e) => {
+            crate::vfs::cgroup::uncharge_pid(&child_cg);
+            return e.to_errno();
+        }
+    };
+    let parent_id = parent_ns.pid.nr(ltid);
+    if flags & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
+        let _ = uaccess::write_value(parent_tid, &(parent_id as i32));
+    }
+    let mount_ns = if flags & CLONE_NEWNS != 0 {
+        crate::vfs::copy_mount_namespace(&parent.mount_namespace(), child_ns_proxy.user.clone())
+    } else {
+        parent.mount_namespace()
+    };
     let spec = crate::sched::UserTaskSpec {
         fpu: parent.fork_fpu(),
         vfork_done: vfork_done.clone(),
@@ -764,12 +805,24 @@ fn clone_inner(
         sid: parent_stats.sid,
         exit_signal,
         clear_child_tid: cleared_tid,
+        nice: parent_stats.nice,
+        io_context: parent.io_context().and_then(|context| {
+            if flags & CLONE_IO != 0 {
+                Some(context)
+            } else {
+                context.fork()
+            }
+        }),
         creds: parent_creds,
         groups: parent.groups(),
         comm: parent.comm(),
         no_new_privs: parent.no_new_privs(),
         dumpable: parent.dumpable(),
-        caps: parent.caps(),
+        caps: if flags & CLONE_NEWUSER != 0 {
+            crate::sched::cap::CapSet::root()
+        } else {
+            parent.caps()
+        },
         ns_proxy: child_ns_proxy,
         cgroup: child_cg.clone(),
         fd_table: files,
@@ -789,7 +842,7 @@ fn clone_inner(
                 // the GS/SYSRET handoff.
                 let _ = child_space_for_tid
                     .lock()
-                    .write_bytes(address, &(ltid as i32).to_le_bytes());
+                    .write_bytes(address, &(child_id as i32).to_le_bytes());
                 crate::arch::disable_interrupts();
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             }
@@ -840,9 +893,10 @@ fn clone_inner(
                 // space back, by exec or by exit (both complete `vfork_done`).
                 done.wait();
             }
-            ltid as i64
+            parent_id as i64
         }
         Err(_) => {
+            pid_ns.cancel_pid(ltid);
             crate::vfs::cgroup::uncharge_pid(&child_cg);
             -abi::ENOMEM
         }
@@ -863,7 +917,11 @@ pub fn getpgid(pid: i64) -> i64 {
     let target = if pid == 0 {
         current.stats().tgid
     } else if pid > 0 {
-        pid as u64
+        current
+            .ns_proxy()
+            .pid
+            .vpid_to_global(pid as u64)
+            .unwrap_or(0)
     } else {
         return -abi::ESRCH;
     };
@@ -871,7 +929,7 @@ pub fn getpgid(pid: i64) -> i64 {
         .into_iter()
         .find(|task| task.stats().tgid == target && task.stats().user)
     {
-        Some(task) => task.stats().pgid as i64,
+        Some(task) => current.ns_proxy().pid.nr(task.stats().pgid) as i64,
         None => -abi::ESRCH,
     }
 }
@@ -887,7 +945,11 @@ pub fn setpgid(pid: i64, pgid: i64) -> i64 {
     let target_pid = if pid == 0 {
         current_stats.tgid
     } else {
-        pid as u64
+        current
+            .ns_proxy()
+            .pid
+            .vpid_to_global(pid as u64)
+            .unwrap_or(0)
     };
     let Some(target) = crate::sched::tasks().into_iter().find(|task| {
         let stats = task.stats();
@@ -905,7 +967,11 @@ pub fn setpgid(pid: i64, pgid: i64) -> i64 {
     let new_pgid = if pgid == 0 {
         target_stats.tgid
     } else {
-        pgid as u64
+        current
+            .ns_proxy()
+            .pid
+            .vpid_to_global(pgid as u64)
+            .unwrap_or(0)
     };
     let group_exists = crate::sched::tasks().into_iter().any(|task| {
         let stats = task.stats();
@@ -929,7 +995,7 @@ pub fn setsid() -> i64 {
     let mut task = current.lock();
     task.sid = stats.tgid;
     task.pgid = stats.tgid;
-    stats.tgid as i64
+    task.ns_proxy.pid.nr(stats.tgid) as i64
 }
 
 pub fn getsid(pid: i64) -> i64 {
@@ -942,13 +1008,17 @@ pub fn getsid(pid: i64) -> i64 {
     let target = if pid == 0 {
         current.stats().tgid
     } else {
-        pid as u64
+        current
+            .ns_proxy()
+            .pid
+            .vpid_to_global(pid as u64)
+            .unwrap_or(0)
     };
     match crate::sched::tasks()
         .into_iter()
         .find(|task| task.stats().tgid == target && task.stats().user)
     {
-        Some(task) => task.stats().sid as i64,
+        Some(task) => current.ns_proxy().pid.nr(task.stats().sid) as i64,
         None => -abi::ESRCH,
     }
 }
@@ -978,26 +1048,36 @@ pub fn pidfd_open(pid: i64, flags: u32) -> i64 {
     if pid <= 0 || (flags & !PIDFD_NONBLOCK) != 0 {
         return -abi::EINVAL;
     }
-    let Some(task) = crate::sched::find_tgid(pid as u64) else {
+    let Some(task) = crate::sched::ns::current_ns_proxy()
+        .pid
+        .vpid_to_global(pid as u64)
+        .and_then(crate::sched::find_tgid)
+    else {
         return -abi::ESRCH;
     };
-    let inode = crate::vfs::fd::PidFdInode::new(task.downgrade());
+    match install_pidfd(task.downgrade(), flags & PIDFD_NONBLOCK) {
+        Ok(fd) => fd as i64,
+        Err(e) => e.to_errno(),
+    }
+}
+
+/// Give the current task a pidfd for `process`.
+pub fn install_pidfd(
+    process: crate::sched::TaskWeak,
+    flags: u32,
+) -> Result<usize, crate::vfs::VfsError> {
     let file = Arc::new(crate::vfs::fd::OpenFile::new(
-        inode,
+        crate::vfs::fd::PidFdInode::new(process),
         alloc::string::String::from("anon_inode:[pidfd]"),
-        abi::O_RDWR | (flags & PIDFD_NONBLOCK),
+        abi::O_RDWR | flags,
     ));
-    let res = crate::vfs::fd::install(
+    crate::vfs::fd::install(
         0,
         crate::vfs::fd::FdEntry {
             file,
             cloexec: true,
         },
-    );
-    match res {
-        Ok(fd) => fd as i64,
-        Err(e) => e.to_errno(),
-    }
+    )
 }
 
 pub fn pidfd_getfd(pidfd: i32, fd: i32, flags: u32) -> i64 {
@@ -1019,6 +1099,8 @@ pub fn pidfd_getfd(pidfd: i32, fd: i32, flags: u32) -> i64 {
     let group = current.stats().tgid;
     // PTRACE_MODE_ATTACH_REALCREDS. Snapshot the checked task's files
     // together with its credentials, then release it before allocating.
+    let user_ns = target.ns_proxy().user.clone();
+    let privileged = crate::sched::cap::ns_capable(&user_ns, crate::sched::cap::CAP_SYS_PTRACE);
     let files = {
         let task = target.lock();
         if matches!(
@@ -1029,7 +1111,7 @@ pub fn pidfd_getfd(pidfd: i32, fd: i32, flags: u32) -> i64 {
         }
         let c = &task.creds;
         if group != task.tgid
-            && !caps.has(crate::sched::cap::CAP_SYS_PTRACE)
+            && !privileged
             && (task.dumpable != 1
                 || [c.uid, c.euid, c.suid] != [caller.uid; 3]
                 || [c.gid, c.egid, c.sgid] != [caller.gid; 3]
@@ -1057,6 +1139,12 @@ pub fn pidfd_send_signal(pidfd: i32, sig: i32, _info: u64, flags: u32) -> i64 {
     let Some(target) = pidfd_inode.target().upgrade() else {
         return -abi::ESRCH;
     };
+    if !crate::sched::ns::current_ns_proxy()
+        .pid
+        .contains(&target.ns_proxy().pid)
+    {
+        return -abi::EINVAL;
+    }
     let tstats = target.stats();
     if matches!(
         tstats.state,
@@ -1080,7 +1168,13 @@ pub fn pidfd_send_signal(pidfd: i32, sig: i32, _info: u64, flags: u32) -> i64 {
     if sig == 0 {
         return 0;
     }
-    let signal = crate::signal::Signal::user(sig as u32, crate::signal::current_pid());
+    let signal = crate::signal::Signal::user(
+        sig as u32,
+        target
+            .ns_proxy()
+            .pid
+            .nr(crate::signal::current_pid() as u64) as u32,
+    );
     if crate::signal::send_to_process(tstats.tgid, signal) {
         0
     } else {
@@ -1119,10 +1213,11 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
     let Some(current) = crate::sched::current() else {
         return -abi::ESRCH;
     };
+    let ns = current.ns_proxy().pid.clone();
     let parent = current.stats().tgid;
     let caller_pgid = current.stats().pgid;
     let selector_pid = if idtype == P_PID {
-        id as u64
+        ns.vpid_to_global(id as u64).unwrap_or(0)
     } else if idtype == P_PIDFD {
         let pidfd_inode = match pidfd_from_fd(id as i32) {
             Ok(p) => p,
@@ -1136,7 +1231,11 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
         0
     };
     let selector_pgid = if idtype == P_PGID {
-        if id == 0 { caller_pgid } else { id as u64 }
+        if id == 0 {
+            caller_pgid
+        } else {
+            ns.vpid_to_global(id as u64).unwrap_or(0)
+        }
     } else {
         0
     };
@@ -1172,7 +1271,7 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
                 if options & WNOWAIT == 0 && crate::sched::take_zombie(stats.tgid).is_none() {
                     continue;
                 }
-                if let Err(error) = write_waitid_info(info, code, stats.tgid, status) {
+                if let Err(error) = write_waitid_info(info, code, ns.nr(stats.tgid), status) {
                     return error.to_errno();
                 }
                 return 0;
@@ -1204,7 +1303,7 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
                     if let Err(error) = write_waitid_info(
                         info,
                         crate::signal::CLD_STOPPED,
-                        stats.tgid,
+                        ns.nr(stats.tgid),
                         signal as i32,
                     ) {
                         return error.to_errno();
@@ -1239,7 +1338,7 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
                     if let Err(error) = write_waitid_info(
                         info,
                         crate::signal::CLD_CONTINUED,
-                        stats.tgid,
+                        ns.nr(stats.tgid),
                         crate::signal::SIGCONT as i32,
                     ) {
                         return error.to_errno();
@@ -1392,7 +1491,10 @@ fn start_alarm_thread() {
                     });
                 }
                 for pid in fired {
-                    let _ = crate::signal::kill(pid as i64, u64::from(crate::signal::SIGALRM));
+                    let _ = crate::signal::send_to_process(
+                        pid,
+                        crate::signal::Signal::kernel(crate::signal::SIGALRM),
+                    );
                 }
             }
         },

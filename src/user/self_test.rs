@@ -33,12 +33,12 @@ pub fn run() {
         assert!(s.map_zeroed(0x10000, 4096, 3).is_err());
         s.unmap(0x10000, 4096).unwrap();
         let data = super::test_binaries::TEST_USER_ELF;
-        let loaded = elf::load_elf(&mut s, data).unwrap();
+        let loaded = elf::load_elf(&mut s, elf::Image::Memory(data)).unwrap();
         assert!(s.validate(loaded.entry, 1, false).is_ok());
         let mut bad = data.to_vec();
         bad[54..56].fill(0);
         let before = s.resident_pages();
-        assert!(elf::load_elf(&mut s, &bad).is_err());
+        assert!(elf::load_elf(&mut s, elf::Image::Memory(&bad)).is_err());
         assert_eq!(before, s.resident_pages());
 
         // Construct an ELF with PT_LOAD (text + data), PT_GNU_RELRO, and PT_TLS
@@ -92,7 +92,7 @@ pub fn run() {
         custom[8192..8200].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
 
         let mut s2 = UserAddressSpace::new().unwrap();
-        let loaded2 = elf::load_elf(&mut s2, &custom).unwrap();
+        let loaded2 = elf::load_elf(&mut s2, elf::Image::Memory(&custom)).unwrap();
         assert_ne!(loaded2.tls_tp, 0);
         // Like Linux, exec leaves the RELRO page as its PT_LOAD maps it: glibc
         // static startup writes __libc_stack_end there before it mprotects
@@ -159,7 +159,7 @@ pub fn syscalls() {
         syscall::{dispatch, numbers::*},
         vfs::{self, abi},
     };
-    use alloc::sync::Arc;
+    use alloc::{sync::Arc, vec, vec::Vec};
     let task = crate::sched::current().unwrap();
     let old = task.address_space();
     let scratch = Arc::new(Mutex::new(UserAddressSpace::new().unwrap()));
@@ -485,7 +485,8 @@ pub fn syscalls() {
         .unwrap();
     let accepted = dispatch(SYS_ACCEPT4, server as u64, 0x10700, 0x10770, 0x80000, 0, 0);
     assert!(accepted >= 0);
-    assert!(read_u32(0x10770) > 2);
+    // A client that has no name of its own is unnamed.
+    assert_eq!(read_u32(0x10770), 2);
     scratch.lock().write_bytes(0x10620, b"path").unwrap();
     assert_eq!(dispatch(SYS_WRITE, client as u64, 0x10620, 4, 0, 0, 0), 4);
     assert_eq!(dispatch(SYS_READ, accepted as u64, 0x10630, 4, 0, 0, 0), 4);
@@ -525,6 +526,137 @@ pub fn syscalls() {
         task.stats().tgid as u32
     );
     assert_eq!(u32::from_le_bytes(credentials[4..8].try_into().unwrap()), 0);
+
+    // The accepted end goes by the name of the listener.
+    let set_length = |length: u32| {
+        let bytes = length.to_le_bytes();
+        scratch.lock().write_bytes(0x10770, &bytes).unwrap();
+    };
+    set_length(110);
+    assert_eq!(
+        dispatch(SYS_GETSOCKNAME, accepted as u64, 0x10700, 0x10770, 0, 0, 0),
+        0
+    );
+    assert_eq!(read_u32(0x10770) as usize, address_len);
+    // SO_COOKIE tells sockets apart, and SO_PEERPIDFD is the other process.
+    let option = |fd: i64, name: u64, length: u32| {
+        set_length(length);
+        dispatch(SYS_GETSOCKOPT, fd as u64, 1, name, 0x10790, 0x10770, 0)
+    };
+    assert_eq!(option(client, 57, 4), -22);
+    assert_eq!(option(client, 57, 8), 0);
+    let cookie = read_u32(0x10790);
+    assert_eq!(option(accepted, 57, 8), 0);
+    assert_ne!(read_u32(0x10790), cookie);
+    assert_eq!(option(accepted, 77, 4), 0);
+    assert_eq!(
+        dispatch(SYS_CLOSE, u64::from(read_u32(0x10790)), 0, 0, 0, 0, 0),
+        0
+    );
+
+    // kcmp: the same open file behind two numbers, also through an epoll
+    // instance, and an order that both sides agree on.
+    let tid = task.stats().ltid;
+    let kcmp = |kind: u64, first: i64, second: u64| {
+        dispatch(SYS_KCMP, tid, tid, kind, first as u64, second, 0)
+    };
+    let duplicate = dispatch(SYS_DUP, client as u64, 0, 0, 0, 0, 0);
+    assert!(duplicate >= 0);
+    assert_eq!(kcmp(0, client, duplicate as u64), 0);
+    let order = kcmp(0, client, accepted as u64);
+    assert!(order == 1 || order == 2);
+    assert_eq!(kcmp(0, accepted, client as u64), 3 - order);
+    assert_eq!(kcmp(0, client, 9999), -9);
+    let epoll = dispatch(SYS_EPOLL_CREATE1, 0, 0, 0, 0, 0, 0);
+    assert!(epoll >= 0);
+    scratch.lock().write_bytes(0x107b0, &[0u8; 12]).unwrap();
+    assert_eq!(
+        dispatch(
+            SYS_EPOLL_CTL,
+            epoll as u64,
+            1,
+            duplicate as u64,
+            0x107b0,
+            0,
+            0
+        ),
+        0
+    );
+    let mut info = alloc::string::String::new();
+    crate::ipc::epoll::instance(epoll as u64)
+        .unwrap()
+        .fdinfo(&mut info);
+    assert!(info.starts_with(&alloc::format!(
+        "tfd: {duplicate:8} events:       18 data: "
+    )));
+    let slot = |target: i64, offset: u32| {
+        let words = [epoll as u32, target as u32, offset];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        scratch.lock().write_bytes(0x107b0, &bytes).unwrap();
+        0x107b0
+    };
+    assert_eq!(kcmp(7, client, slot(duplicate, 0)), 0);
+    assert_eq!(kcmp(7, client, slot(duplicate, 1)), -2);
+    assert_eq!(kcmp(7, client, slot(client, 0)), -2);
+    for kind in 1..=5 {
+        assert_eq!(kcmp(kind, 0, 0), 0);
+    }
+    assert_eq!(kcmp(6, 0, 0), -95);
+    assert_eq!(kcmp(8, 0, 0), -22);
+    assert_eq!(dispatch(SYS_KCMP, tid, u64::from(u32::MAX), 1, 0, 0, 0), -3);
+    for fd in [epoll, duplicate] {
+        assert_eq!(dispatch(SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        const ARCH_SET_GS: u64 = 0x1001;
+        const ARCH_GET_GS: u64 = 0x1004;
+        let gs = |code: u64, address: u64| dispatch(SYS_ARCH_PRCTL, code, address, 0, 0, 0, 0);
+        assert_eq!(gs(ARCH_SET_GS, 0x1234_5000), 0);
+        // The base is the task's, whoever runs in between.
+        crate::sched::yield_now();
+        assert_eq!(gs(ARCH_GET_GS, 0x10790), 0);
+        assert_eq!(read_u32(0x10790), 0x1234_5000);
+        assert_eq!(gs(ARCH_SET_GS, u64::MAX), -1);
+        assert_eq!(gs(ARCH_GET_GS, 8), -14);
+        assert_eq!(gs(ARCH_SET_GS, 0), 0);
+    }
+
+    // A stream takes as much of a large buffer as there is room for, and
+    // MSG_WAITALL collects all of it.
+    const LARGE: u64 = 0x10_0000;
+    scratch.lock().map_zeroed(LARGE, 1 << 20, 3).unwrap();
+    let pattern: Vec<u8> = (0..1usize << 20).map(|i| (i / 251) as u8).collect();
+    scratch.lock().write_bytes(LARGE, &pattern).unwrap();
+    let sent = dispatch(SYS_SENDTO, client as u64, LARGE, 1 << 20, 0x40, 0, 0);
+    assert!(sent > 0);
+    assert_eq!(
+        dispatch(SYS_SENDTO, client as u64, LARGE, 1 << 20, 0x40, 0, 0),
+        -11
+    );
+    scratch.lock().write_bytes(LARGE, &[0; 1 << 12]).unwrap();
+    assert_eq!(
+        dispatch(
+            SYS_RECVFROM,
+            accepted as u64,
+            LARGE,
+            sent as u64,
+            0x100,
+            0,
+            0
+        ),
+        sent
+    );
+    let mut received = vec![0u8; sent as usize];
+    scratch.lock().read_bytes(LARGE, &mut received).unwrap();
+    assert!(received == pattern[..sent as usize]);
+    scratch.lock().unmap(LARGE, 1 << 20).unwrap();
+
+    // A thread can ask about itself by number.
+    let own = dispatch(SYS_GETTID, 0, 0, 0, 0, 0, 0) as u64;
+    let masks = [0, own].map(|id| dispatch(SYS_SCHED_GETAFFINITY, id, 1024, 0x10790, 0, 0, 0));
+    assert!(masks[0] > 0 && masks[0] == masks[1]);
 
     // Abstract namespace: same flow without a filesystem path.
     crate::verbose::log(format_args!("ipc selftest: abstract"));
@@ -697,6 +829,8 @@ pub fn syscalls() {
     credentials_cmsg[0..8].copy_from_slice(&28u64.to_le_bytes());
     credentials_cmsg[8..12].copy_from_slice(&1i32.to_le_bytes());
     credentials_cmsg[12..16].copy_from_slice(&2i32.to_le_bytes());
+    let own = task.stats().tgid as u32;
+    credentials_cmsg[16..20].copy_from_slice(&own.to_le_bytes());
     scratch
         .lock()
         .write_bytes(0x10950, &credentials_cmsg)
@@ -820,6 +954,8 @@ pub fn syscalls() {
 /// epoll, signalfd and timerfd semantics through the real syscall dispatcher.
 #[cfg(feature = "boot-self-test")]
 pub fn ipc_advanced() {
+    super::coredump::test_status();
+    crate::ipc::unix::datagram_release_test();
     use crate::{
         signal::{self, SIGUSR1},
         sync::Mutex,
@@ -1458,4 +1594,92 @@ pub fn ipc_advanced() {
     crate::verbose::log(format_args!(
         "epoll/signalfd/timerfd syscall self-test passed"
     ));
+}
+
+/// A program is mapped from its file instead of being read, and the file cannot
+/// be written to while it runs.
+pub fn file_mapped_exec() {
+    use super::{address_space::PAGE_SIZE, exec::Program, uaccess};
+    use crate::{
+        sync::Mutex,
+        vfs::{self, VfsError, abi},
+    };
+    use alloc::{sync::Arc, vec, vec::Vec};
+    const PATH: &str = "/tmp/mapped-exec";
+    const TEXT: u64 = 0x3000_0000;
+    const DATA: u64 = 0x3002_0000;
+    // 16 pages of code, then data that ends inside a page, and .bss.
+    let mut image = vec![0u8; 0x11800];
+    for (index, byte) in image.iter_mut().enumerate().skip(4096) {
+        *byte = (index / 4096) as u8;
+    }
+    let segments = [
+        (5u32, 0u64, TEXT, 0x10000u64, 0x10000u64),
+        (6, 0x10000, DATA, 0x1100, 0x4000),
+    ];
+    image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    image[16..18].copy_from_slice(&2u16.to_le_bytes());
+    image[18..20].copy_from_slice(&elf::MACHINE.to_le_bytes());
+    image[20..24].copy_from_slice(&1u32.to_le_bytes());
+    image[24..32].copy_from_slice(&(TEXT + 0x1000).to_le_bytes());
+    image[32..40].copy_from_slice(&64u64.to_le_bytes());
+    image[52..54].copy_from_slice(&64u16.to_le_bytes());
+    image[54..56].copy_from_slice(&56u16.to_le_bytes());
+    image[56..58].copy_from_slice(&(segments.len() as u16).to_le_bytes());
+    for (index, (flags, offset, address, filesz, memsz)) in segments.into_iter().enumerate() {
+        let header = &mut image[64 + index * 56..][..56];
+        header[..4].copy_from_slice(&elf_format::PT_LOAD.to_le_bytes());
+        header[4..8].copy_from_slice(&flags.to_le_bytes());
+        header[8..16].copy_from_slice(&offset.to_le_bytes());
+        header[16..24].copy_from_slice(&address.to_le_bytes());
+        header[32..40].copy_from_slice(&filesz.to_le_bytes());
+        header[40..48].copy_from_slice(&memsz.to_le_bytes());
+        header[48..56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+    }
+    vfs::write_file(PATH, &image).unwrap();
+    assert!(matches!(
+        Program::open(PATH),
+        Err(VfsError::PermissionDenied)
+    ));
+    let (inode, _) = vfs::lookup_abs(PATH, true).unwrap();
+    inode.chmod(0o755).unwrap();
+
+    let writer = vfs::open_abs(PATH, abi::O_WRONLY, 0).unwrap();
+    assert!(matches!(Program::open(PATH), Err(VfsError::TextBusy)));
+    drop(writer);
+    let program = Program::open(PATH).unwrap();
+    let mut space = UserAddressSpace::new().unwrap();
+    let loaded = elf::load_elf(&mut space, elf::Image::File(&program)).unwrap();
+    drop(program);
+    assert_eq!(loaded.phdr, TEXT + 64);
+    // Only the page that has both data and .bss is there already.
+    assert_eq!(space.resident_pages(), 1);
+    // The address space keeps writers away, not the open file.
+    let open = |flags| vfs::open_abs(PATH, flags, 0).map(drop);
+    assert_eq!(open(abi::O_RDWR), Err(VfsError::TextBusy));
+    assert_eq!(open(abi::O_RDONLY), Ok(()));
+
+    let space = Arc::new(Mutex::new(space));
+    let fault = |address, write| uaccess::resolve_fault(&space, address, write, false);
+    let read = |address: u64, length: usize| -> Vec<u8> {
+        let mut bytes = vec![0xff; length];
+        space.lock().read_bytes(address, &mut bytes).unwrap();
+        bytes
+    };
+    assert_eq!(fault(TEXT + 0x5000, false), Ok(true));
+    assert_eq!(read(TEXT + 0x5000, 4096), image[0x5000..0x6000]);
+    assert_eq!(fault(TEXT + 0x5000, true), Ok(false), "code is writable");
+    assert_eq!(fault(DATA, true), Ok(true));
+    assert_eq!(read(DATA, 4096), image[0x10000..0x11000]);
+    space.lock().write_bytes(DATA, b"private").unwrap();
+    // The file goes on behind the segment, but its memory does not.
+    assert_eq!(read(DATA + 0x1000, 0x100), image[0x11000..0x11100]);
+    assert_eq!(read(DATA + 0x1100, 0xf00), [0; 0xf00]);
+    assert_eq!(fault(DATA + 0x3000, true), Ok(true));
+    assert_eq!(read(DATA + 0x3000, 4096), [0; 4096]);
+    assert_eq!(vfs::read_file(PATH).unwrap(), image, "wrote to the file");
+    drop(space);
+    assert_eq!(open(abi::O_RDWR), Ok(()));
+    vfs::unlink_abs(PATH, false).unwrap();
+    crate::verbose::log(format_args!("user: file-mapped exec self-test passed"));
 }

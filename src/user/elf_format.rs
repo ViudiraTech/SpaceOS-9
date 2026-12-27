@@ -6,13 +6,20 @@
  */
 
 //! Pure parsing: no pointer casts, allocation of physical pages or mutations.
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+//! Only headers are read; what segments contain is up to the loader.
+use alloc::{string::String, vec, vec::Vec};
 pub const PT_LOAD: u32 = 1;
 pub const PT_DYNAMIC: u32 = 2;
 pub const PT_INTERP: u32 = 3;
 pub const PT_PHDR: u32 = 6;
 pub const PT_TLS: u32 = 7;
 pub const PT_GNU_RELRO: u32 = 0x6474e552;
+/// Where the bytes of an image come from.
+pub trait Source {
+    fn size(&self) -> u64;
+    /// Fill `buffer` from `offset`, or fail if the image ends before that.
+    fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<(), &'static str>;
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Segment {
     pub kind: u32,
@@ -23,17 +30,27 @@ pub struct Segment {
     pub memsz: u64,
     pub align: u64,
 }
+/// Whole pages that segments of equal protection cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub start: u64,
+    pub end: u64,
+    pub prot: u32,
+}
 pub struct Plan {
     pub entry: u64,
     pub bias: u64,
-    pub phoff: usize,
+    /// The program header table as it is in the file.
+    pub headers: Vec<u8>,
     pub phnum: u16,
     pub phdr: Option<u64>,
     pub interpreter: Option<String>,
     pub has_dynamic: bool,
     pub segments: Vec<Segment>,
-    pub pages: BTreeMap<u64, u32>,
-    pub end: u64,
+    /// Pages of the image in ascending order, without overlaps.
+    pub ranges: Vec<Range>,
+    /// Template of the initial TLS block, only for a program without an
+    /// interpreter: with one, thread storage is up to `ld.so`.
     pub tls: Option<Segment>,
     pub relro: Option<(u64, u64)>,
 }
@@ -58,15 +75,75 @@ fn end(a: u64, b: u64) -> Result<u64, &'static str> {
 fn up(n: u64) -> Result<u64, &'static str> {
     Ok(end(n, 4095)? & !4095)
 }
+fn fetch(image: &impl Source, offset: u64, length: usize) -> Result<Vec<u8>, &'static str> {
+    if end(offset, length as u64)? > image.size() {
+        return Err("truncated ELF");
+    }
+    let mut bytes = vec![0; length];
+    image.read(offset, &mut bytes)?;
+    Ok(bytes)
+}
+impl Segment {
+    /// `PROT_*` bits of the segment.
+    pub fn prot(&self) -> u32 {
+        (self.flags & 4) >> 2 | self.flags & 2 | (self.flags & 1) << 2
+    }
+}
+impl Plan {
+    /// Lowest and highest address of the image, page aligned.
+    pub fn span(&self) -> (u64, u64) {
+        match (self.ranges.first(), self.ranges.last()) {
+            (Some(first), Some(last)) => (first.start, last.end),
+            _ => (0, 0),
+        }
+    }
+    /// Add the pages of a segment. Where it shares its first or last page with
+    /// a neighbour, that page needs the permissions of both.
+    fn cover(&mut self, start: u64, end: u64, prot: u32) -> Result<(), &'static str> {
+        let mut pieces = Vec::new();
+        let mut next = start;
+        for range in core::mem::take(&mut self.ranges) {
+            if range.end <= start || range.start >= end {
+                pieces.push(range);
+                continue;
+            }
+            let (low, high) = (range.start.max(start), range.end.min(end));
+            for (start, end, prot) in [
+                (range.start, low, range.prot),
+                (next, low, prot),
+                (low, high, range.prot | prot),
+                (high, range.end, range.prot),
+            ] {
+                if start < end {
+                    pieces.push(Range { start, end, prot });
+                }
+            }
+            next = high;
+        }
+        if next < end {
+            pieces.push(Range {
+                start: next,
+                end,
+                prot,
+            });
+        }
+        if pieces.iter().any(|range| range.prot & 6 == 6) {
+            return Err("writable executable ELF page prohibited");
+        }
+        pieces.sort_unstable_by_key(|range| range.start);
+        self.ranges = pieces;
+        Ok(())
+    }
+}
 
 pub fn parse(
-    data: &[u8],
+    image: &impl Source,
     machine: u16,
     dynamic_bias: u64,
     user_limit: u64,
 ) -> Result<Plan, &'static str> {
-    if data.len() < 64
-        || &data[..4] != b"\x7fELF"
+    let data = &fetch(image, 0, 64)?[..];
+    if &data[..4] != b"\x7fELF"
         || data[4..7] != [2, 1, 1]
         || u16_at(data, 18)? != machine
         || u32_at(data, 20)? != 1
@@ -87,31 +164,28 @@ pub fn parse(
     if phnum == 0 || phnum > 1024 {
         return Err("invalid ELF program header count");
     }
-    let phoff = usize::try_from(u64_at(data, 32)?).map_err(|_| "ELF offset overflow")?;
-    if phoff < 64
-        || phoff
-            .checked_add(phnum as usize * 56)
-            .is_none_or(|e| e > data.len())
-    {
+    let phoff = u64_at(data, 32)?;
+    if phoff < 64 {
         return Err("ELF program headers outside file");
     }
+    let headers = fetch(image, phoff, phnum as usize * 56)?;
     let mut raw = Vec::new();
     let mut alignment = 4096;
     for i in 0..phnum as usize {
-        let o = phoff + i * 56;
+        let header = &headers[i * 56..][..56];
         let s = Segment {
-            kind: u32_at(data, o)?,
-            flags: u32_at(data, o + 4)?,
-            offset: u64_at(data, o + 8)?,
-            address: u64_at(data, o + 16)?,
-            filesz: u64_at(data, o + 32)?,
-            memsz: u64_at(data, o + 40)?,
-            align: u64_at(data, o + 48)?,
+            kind: u32_at(header, 0)?,
+            flags: u32_at(header, 4)?,
+            offset: u64_at(header, 8)?,
+            address: u64_at(header, 16)?,
+            filesz: u64_at(header, 32)?,
+            memsz: u64_at(header, 40)?,
+            align: u64_at(header, 48)?,
         };
-        if end(s.offset, s.filesz)? > data.len() as u64 {
+        if end(s.offset, s.filesz)? > image.size() {
             return Err("ELF segment outside file");
         }
-        if matches!(s.kind, PT_LOAD | PT_TLS) {
+        if s.kind == PT_LOAD {
             if s.filesz > s.memsz
                 || s.flags & !7 != 0
                 || s.align > 1
@@ -121,8 +195,6 @@ pub fn parse(
             {
                 return Err("invalid ELF segment geometry");
             }
-        }
-        if s.kind == PT_LOAD {
             if s.address % 4096 != s.offset % 4096 {
                 return Err("ELF page alignment mismatch");
             }
@@ -142,26 +214,26 @@ pub fn parse(
     let mut plan = Plan {
         entry,
         bias,
-        phoff,
+        headers,
         phnum,
         phdr: None,
         interpreter: None,
         has_dynamic: false,
         segments: Vec::new(),
-        pages: BTreeMap::new(),
-        end: 0,
+        ranges: Vec::new(),
         tls: None,
         relro: None,
     };
     let mut pt_phdr = None;
     let mut dynamic_seg = None;
+    let mut tls = Vec::new();
     for mut s in raw {
         s.address = end(s.address, bias)?;
         if s.kind == PT_PHDR {
             if pt_phdr.is_some()
                 || s.filesz != phnum as u64 * 56
                 || s.memsz != s.filesz
-                || s.offset != phoff as u64
+                || s.offset != phoff
             {
                 return Err("invalid ELF PT_PHDR");
             }
@@ -178,7 +250,7 @@ pub fn parse(
             if plan.interpreter.is_some() || s.filesz < 2 || s.filesz > 4096 {
                 return Err("invalid ELF interpreter length");
             }
-            let bytes = &data[s.offset as usize..(s.offset + s.filesz) as usize];
+            let bytes = fetch(image, s.offset, s.filesz as usize)?;
             if bytes.last() != Some(&0) || bytes[..bytes.len() - 1].contains(&0) || bytes[0] != b'/'
             {
                 return Err("invalid ELF interpreter path");
@@ -191,12 +263,12 @@ pub fn parse(
         if s.kind == 0x6474e551 && s.flags & 1 != 0 {
             return Err("executable ELF stacks prohibited");
         }
-        if matches!(s.kind, PT_LOAD | PT_TLS) {
+        if s.kind == PT_LOAD {
             let high = end(s.address, s.memsz)?;
-            if s.address < 4096 || high > user_limit || s.memsz > 256 * 1024 * 1024 {
+            if s.address < 4096 || high > user_limit {
                 return Err("ELF segment outside user range");
             }
-            if s.kind == PT_LOAD && s.memsz != 0 {
+            if s.memsz != 0 {
                 if plan.segments.iter().any(|p: &Segment| {
                     p.kind == PT_LOAD
                         && p.memsz != 0
@@ -205,31 +277,14 @@ pub fn parse(
                 }) {
                     return Err("conflicting ELF segment overlap");
                 }
-                let prot = if s.flags & 4 != 0 { 1 } else { 0 }
-                    | if s.flags & 2 != 0 { 2 } else { 0 }
-                    | if s.flags & 1 != 0 { 4 } else { 0 };
-                for p in (s.address & !4095..up(high)?).step_by(4096) {
-                    let permission = plan.pages.entry(p).or_insert(0);
-                    *permission |= prot;
-                    if *permission & 6 == 6 {
-                        return Err("writable executable ELF page prohibited");
-                    }
-                    if plan.pages.len() > 65536 {
-                        return Err("ELF image exceeds resource limit");
-                    }
+                plan.cover(s.address & !4095, up(high)?, s.prot())?;
+                if s.offset <= phoff && phoff + plan.headers.len() as u64 <= s.offset + s.filesz {
+                    plan.phdr = Some(s.address + phoff - s.offset);
                 }
-                let phend = phoff as u64 + phnum as u64 * 56;
-                if s.offset <= phoff as u64 && phend <= s.offset + s.filesz {
-                    plan.phdr = Some(s.address + phoff as u64 - s.offset);
-                }
-                plan.end = plan.end.max(up(high)?);
             }
-            if s.kind == PT_TLS {
-                if plan.tls.is_some() {
-                    return Err("duplicate ELF TLS template");
-                }
-                plan.tls = Some(s);
-            }
+        }
+        if s.kind == PT_TLS {
+            tls.push(s);
         }
         // Recorded for diagnostics only; Linux binfmt_elf neither applies
         // nor validates PT_GNU_RELRO, so a quirky one never refuses an exec.
@@ -252,8 +307,11 @@ pub fn parse(
             return Err("ELF PT_DYNAMIC outside load image");
         }
         if kind == 3 && plan.interpreter.is_none() {
-            let dyn_bytes = &data[d.offset as usize..(d.offset + d.filesz) as usize];
-            for entry_bytes in dyn_bytes.chunks_exact(16) {
+            let entries = usize::try_from(d.filesz).map_err(|_| "ELF offset overflow")?;
+            if entries > 1024 * 1024 {
+                return Err("invalid ELF PT_DYNAMIC");
+            }
+            for entry_bytes in fetch(image, d.offset, entries)?.chunks_exact(16) {
                 let tag = u64::from_le_bytes(entry_bytes[..8].try_into().unwrap());
                 if tag == 0 {
                     break;
@@ -269,14 +327,23 @@ pub fn parse(
     }) {
         return Err("ELF entry outside executable segment");
     }
-    if let Some(t) = plan.tls {
-        if !plan.segments.iter().any(|s| {
-            s.kind == PT_LOAD
-                && t.address >= s.address
-                && t.address + t.memsz <= s.address + s.memsz
-        }) {
-            return Err("ELF TLS outside load image");
-        }
+    // Linux does not look at PT_TLS at all, and neither does this for a program
+    // with an interpreter. One without gets its first TLS block from the kernel,
+    // which copies `filesz` bytes and clears the rest. Those need not be part of
+    // a load segment: `.tbss` takes no room in the image, so a template without
+    // initialized data commonly starts just past the end of one.
+    if plan.interpreter.is_none() {
+        plan.tls = match tls[..] {
+            [] => None,
+            [t] if t.filesz <= t.memsz
+                && t.memsz <= 256 * 1024 * 1024
+                && (t.align <= 1 || t.align.is_power_of_two() && t.align <= 2 * 1024 * 1024) =>
+            {
+                Some(t)
+            }
+            [_] => return Err("invalid ELF TLS template"),
+            _ => return Err("duplicate ELF TLS template"),
+        };
     }
     Ok(plan)
 }

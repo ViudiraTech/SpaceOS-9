@@ -246,7 +246,11 @@ impl Inotify {
         instance
     }
 
-    pub fn add_watch(&self, path: &str, mask: u32) -> Result<i32, VfsError> {
+    pub fn add_watch<'a>(
+        &self,
+        path: impl Into<vfs::PathRef<'a>>,
+        mask: u32,
+    ) -> Result<i32, VfsError> {
         // Linux inotify_add_watch(): only a mask with no ALL_INOTIFY_BITS bit
         // is invalid; event-type bits such as IN_ISDIR are accepted and
         // filtered out of the watch mask (inotify_arg_to_mask()).
@@ -262,6 +266,7 @@ impl Inotify {
         if mask & IN_ONLYDIR != 0 && inode.metadata()?.kind != InodeKind::Directory {
             return Err(VfsError::NotADirectory);
         }
+        vfs::permission::permission(&*inode, vfs::permission::MAY_READ)?;
         let events = (mask & IN_ALL_EVENTS) | (mask & IN_ONESHOT);
         let mut state = self.state.lock();
         if let Some((&wd, watch)) = state
@@ -394,8 +399,8 @@ fn deliver(path: &str, mask: u32, cookie: u32, route: Route) {
     for instance in instances() {
         instance.record(path, mask, cookie, route);
         instance.wait.wake_all();
+        crate::ipc::wake_object(Arc::as_ptr(&instance));
     }
-    crate::ipc::wake_pollers();
 }
 
 /// A file event on `path` (`fsnotify_parent()`); the caller includes
@@ -437,8 +442,8 @@ fn removed(path: &str) {
     for instance in instances() {
         instance.forget(path);
         instance.wait.wake_all();
+        crate::ipc::wake_object(Arc::as_ptr(&instance));
     }
-    crate::ipc::wake_pollers();
 }
 
 /// `vfs_unlink()` / `vfs_rmdir()`: `fsnotify_link_count()` on a file, then
@@ -527,8 +532,8 @@ impl Inode for Inotify {
         }
     }
 
-    fn poll_sources(&self, _sources: &mut crate::ipc::pollwait::PollSources) {
-        // Delivery announces itself through wake_pollers.
+    fn poll_sources(&self, sources: &mut crate::ipc::pollwait::PollSources) {
+        sources.object(self as *const Self);
     }
 
     fn poll(&self) -> u32 {

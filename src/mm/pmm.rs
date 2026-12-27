@@ -565,13 +565,20 @@ fn alloc_one() -> Option<u64> {
 
 /// Contiguous frames ending at or below frame `limit`.
 fn alloc_run(pages: usize, limit: usize) -> Option<u64> {
-    let first = POOL.lock().take_run(pages, limit).or_else(|| {
-        // The caches may hold the frames that complete a block.
-        drain_caches();
-        let mut pool = POOL.lock();
-        pool.take_run(pages, limit)
-            .or_else(|| pool.take_scattered_run(pages, limit))
-    })?;
+    // A statement of its own, so that the pool is unlocked again before
+    // `drain_caches` takes a cache lock and then the pool: a guard in the
+    // expression that `or_else` continues would live until the end of it.
+    let found = POOL.lock().take_run(pages, limit);
+    let first = match found {
+        Some(first) => first,
+        None => {
+            // The caches may hold the frames that complete a block.
+            drain_caches();
+            let mut pool = POOL.lock();
+            pool.take_run(pages, limit)
+                .or_else(|| pool.take_scattered_run(pages, limit))?
+        }
+    };
     for frame in first..first + pages {
         hand_out(frame);
     }

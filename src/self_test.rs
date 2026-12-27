@@ -85,6 +85,9 @@ pub fn spawn_late() {
             crate::module::self_test::usb_late();
             crate::vfs::pseudo_test::processes();
             crate::vfs::dcache::self_test();
+            crate::vfs::acl::self_test();
+            crate::vfs::permission::self_test();
+            crate::user::self_test::file_mapped_exec();
             crate::user::self_test::syscalls();
             crate::user::self_test::ipc_advanced();
             crate::sched::ns::self_test();
@@ -176,6 +179,20 @@ pub fn run() {
     assert!(large.iter().all(|byte| *byte == 0xa5));
     drop(small);
     drop(large);
+    assert!(
+        tty::check_background(false, true, || panic!(
+            "ignored SIGTTOU checked orphan status"
+        ))
+        .is_ok()
+    );
+    assert!(matches!(
+        tty::check_background(true, true, || false),
+        Err(crate::vfs::VfsError::IoError)
+    ));
+    assert!(matches!(
+        tty::check_background(false, false, || true),
+        Err(crate::vfs::VfsError::IoError)
+    ));
     let mut line = tty::LineDiscipline::new();
     assert_eq!(
         line.feed(b'a'),

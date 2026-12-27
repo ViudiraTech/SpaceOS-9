@@ -115,7 +115,7 @@ pub fn init() {
 }
 
 fn privileged() -> bool {
-    sched::current().is_none_or(|task| task.credentials().euid == 0)
+    sched::cap::current_capable(sched::cap::CAP_SYS_MODULE)
 }
 
 /// Load a module image.  Returns a negative errno on failure.

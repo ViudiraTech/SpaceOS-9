@@ -203,6 +203,8 @@ pub struct UserAddressSpace {
     pub brk_base: u64,
     pub brk: u64,
     pub image: Option<ProcessImage>,
+    /// Keeps the running program from being written to (Linux `mm->exe_file`).
+    pub executable_file: Option<Arc<crate::vfs::DenyWrite>>,
 }
 
 /// Nonzero leaf entries of a range in ascending order: page, location, value.
@@ -376,6 +378,7 @@ impl UserAddressSpace {
             brk_base: 0x2000_0000,
             brk: 0x2000_0000,
             image: None,
+            executable_file: None,
         })
     }
 
@@ -583,6 +586,7 @@ impl UserAddressSpace {
         child.brk_base = self.brk_base;
         child.brk = self.brk;
         child.image = self.image.clone();
+        child.executable_file = self.executable_file.clone();
 
         let (mut protected, mut first) = (0usize, 0);
         let result = (|| {

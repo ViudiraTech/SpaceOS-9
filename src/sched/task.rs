@@ -149,14 +149,16 @@ pub(crate) fn deliver_pdeathsig(parent: u64) {
 
 /// Linux subreaper adoption: the nearest living ancestor marked as a child
 /// subreaper inherits orphaned descendants, otherwise PID 1 does.
-pub(crate) fn nearest_reaper(exiting: u64) -> u64 {
-    let mut parent = find(exiting).map(|task| task.ppid()).unwrap_or(0);
+pub(crate) fn nearest_reaper(exiting: u64, mut parent: u64, ns: &super::ns::PidNamespace) -> u64 {
     for _ in 0..64 {
         if parent == 0 {
             break;
         }
-        match find(parent) {
+        match find_tgid(parent) {
             Some(task) => {
+                if task.ns_proxy().pid.id != ns.id {
+                    break;
+                }
                 if task.child_subreaper() {
                     return parent;
                 }
@@ -165,7 +167,7 @@ pub(crate) fn nearest_reaper(exiting: u64) -> u64 {
             None => break,
         }
     }
-    1
+    ns.reaper_for_exit(exiting)
 }
 
 /// Re-parent live children and already-exited zombies after their parent dies.
@@ -186,6 +188,25 @@ pub(crate) fn reparent_children(old: u64, new: u64) {
 pub fn last_tid() -> u64 {
     NEXT_TID.load(Ordering::Relaxed).saturating_sub(1)
 }
+/// Linux `struct io_context`: what a task's I/O is scheduled by. A task has none
+/// until it asks for something special, and shares it with `CLONE_IO`.
+#[derive(Default)]
+pub struct IoContext {
+    ioprio: core::sync::atomic::AtomicU16,
+}
+
+impl IoContext {
+    /// `copy_io` without `CLONE_IO`: a child starts with the same priority.
+    pub fn fork(&self) -> Option<Arc<Self>> {
+        let ioprio = self.ioprio.load(Ordering::Relaxed);
+        (ioprio != 0).then(|| {
+            Arc::new(Self {
+                ioprio: ioprio.into(),
+            })
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Credentials {
     pub uid: u32,
@@ -326,11 +347,15 @@ impl TaskRef {
     }
 
     #[inline]
-    pub fn set_cur_syscall(&self, nr: u64, a0: u64, a1: u64) {
+    pub fn set_cur_syscall(&self, nr: u64, args: [u64; 6]) {
         unsafe {
             let p = self.0.as_ptr();
-            (*core::ptr::addr_of!((*p).cur_syscall_a0)).store(a0, Ordering::Relaxed);
-            (*core::ptr::addr_of!((*p).cur_syscall_a1)).store(a1, Ordering::Relaxed);
+            for (slot, arg) in (*core::ptr::addr_of!((*p).cur_syscall_args))
+                .iter()
+                .zip(args)
+            {
+                slot.store(arg, Ordering::Relaxed);
+            }
             (*core::ptr::addr_of!((*p).cur_syscall_nr)).store(nr, Ordering::Release);
         }
     }
@@ -361,17 +386,34 @@ impl TaskRef {
     }
 
     #[inline]
-    pub fn cur_syscall(&self) -> Option<(u64, u64, u64)> {
+    pub fn cur_syscall(&self) -> Option<(u64, [u64; 6])> {
         unsafe {
             let p = self.0.as_ptr();
             let nr = (*core::ptr::addr_of!((*p).cur_syscall_nr)).load(Ordering::Acquire);
             (nr != u64::MAX).then(|| {
+                let args = &*core::ptr::addr_of!((*p).cur_syscall_args);
                 (
                     nr,
-                    (*core::ptr::addr_of!((*p).cur_syscall_a0)).load(Ordering::Relaxed),
-                    (*core::ptr::addr_of!((*p).cur_syscall_a1)).load(Ordering::Relaxed),
+                    core::array::from_fn(|index| args[index].load(Ordering::Relaxed)),
                 )
             })
+        }
+    }
+
+    /// The user stack pointer and program counter at the last system call.
+    #[inline]
+    pub fn set_user_position(&self, sp: u64, pc: u64) {
+        unsafe {
+            let position = &*core::ptr::addr_of!((*self.0.as_ptr()).user_position);
+            position[0].store(sp, Ordering::Relaxed);
+            position[1].store(pc, Ordering::Relaxed);
+        }
+    }
+
+    pub fn user_position(&self) -> [u64; 2] {
+        unsafe {
+            let position = &*core::ptr::addr_of!((*self.0.as_ptr()).user_position);
+            core::array::from_fn(|index| position[index].load(Ordering::Relaxed))
         }
     }
 
@@ -505,6 +547,15 @@ impl TaskRef {
     pub fn set_ns_proxy(&self, proxy: Arc<super::ns::NsProxy>) {
         self.lock().ns_proxy = proxy;
     }
+    /// Switch namespaces. Entering a user namespace gives every capability in
+    /// it and none outside of it (`set_cred_user_ns`).
+    pub fn enter_namespaces(&self, proxy: Arc<super::ns::NsProxy>, new_user: bool) {
+        let mut task = self.lock();
+        task.ns_proxy = proxy;
+        if new_user {
+            task.caps = super::cap::CapSet::root();
+        }
+    }
     pub fn cgroup(&self) -> Arc<crate::vfs::cgroup::CgroupNode> {
         self.lock().cgroup.clone()
     }
@@ -530,12 +581,20 @@ impl TaskRef {
         self.lock().nice = nice;
     }
 
+    pub fn io_context(&self) -> Option<Arc<IoContext>> {
+        self.lock().io_context.clone()
+    }
+
     pub fn ioprio(&self) -> u16 {
-        self.lock().ioprio
+        let task = self.lock();
+        let context = task.io_context.as_ref();
+        context.map_or(0, |context| context.ioprio.load(Ordering::Relaxed))
     }
 
     pub fn set_ioprio(&self, ioprio: u16) {
-        self.lock().ioprio = ioprio;
+        let mut task = self.lock();
+        let context = task.io_context.get_or_insert_default();
+        context.ioprio.store(ioprio, Ordering::Relaxed);
     }
 
     pub fn clear_child_tid(&self) -> u64 {
@@ -765,8 +824,8 @@ pub(crate) struct Task {
     pub gid_egid: AtomicU64,
     pub tif_flags: AtomicU32,
     pub cur_syscall_nr: AtomicU64,
-    pub cur_syscall_a0: AtomicU64,
-    pub cur_syscall_a1: AtomicU64,
+    pub cur_syscall_args: [AtomicU64; 6],
+    pub user_position: [AtomicU64; 2],
     pub mm_root_phys: AtomicU64,
     pub pgid: u64,
     pub sid: u64,
@@ -779,7 +838,7 @@ pub(crate) struct Task {
     pub continue_pending: bool,
     pub files_shared: bool,
     pub nice: i32,
-    pub ioprio: u16,
+    pub io_context: Option<Arc<IoContext>>,
     pub start_ns: u64,
     pub(crate) state: TaskState,
     pub(crate) on_cpu: usize,
@@ -998,8 +1057,8 @@ impl Task {
             gid_egid: AtomicU64::new(0),
             tif_flags: AtomicU32::new(0),
             cur_syscall_nr: AtomicU64::new(u64::MAX),
-            cur_syscall_a0: AtomicU64::new(0),
-            cur_syscall_a1: AtomicU64::new(0),
+            cur_syscall_args: [const { AtomicU64::new(0) }; 6],
+            user_position: [const { AtomicU64::new(0) }; 2],
             mm_root_phys: AtomicU64::new(0),
             pgid: 0,
             sid: 0,
@@ -1012,7 +1071,7 @@ impl Task {
             continue_pending: false,
             files_shared: false,
             nice: 0,
-            ioprio: 0,
+            io_context: None,
             start_ns,
             state: TaskState::Ready,
             on_cpu: cpu,
@@ -1109,8 +1168,8 @@ impl Task {
             gid_egid: AtomicU64::new(init_gid_egid),
             tif_flags: AtomicU32::new(init_tif),
             cur_syscall_nr: AtomicU64::new(u64::MAX),
-            cur_syscall_a0: AtomicU64::new(0),
-            cur_syscall_a1: AtomicU64::new(0),
+            cur_syscall_args: [const { AtomicU64::new(0) }; 6],
+            user_position: [const { AtomicU64::new(0) }; 2],
             mm_root_phys: AtomicU64::new(init_root),
             pgid: spec.pgid,
             sid: spec.sid,
@@ -1122,8 +1181,8 @@ impl Task {
             stop_reported: false,
             continue_pending: false,
             files_shared: spec.files_shared,
-            nice: 0,
-            ioprio: super::current().map_or(0, |parent| parent.ioprio()),
+            nice: spec.nice,
+            io_context: spec.io_context,
             start_ns,
             state: TaskState::Ready,
             on_cpu: cpu,
@@ -1183,6 +1242,8 @@ pub(crate) struct UserTaskSpec {
     pub sid: u64,
     pub exit_signal: u32,
     pub clear_child_tid: u64,
+    pub nice: i32,
+    pub io_context: Option<Arc<IoContext>>,
     pub creds: Credentials,
     pub groups: Vec<u32>,
     pub comm: [u8; 16],
@@ -1249,4 +1310,14 @@ extern "C" fn task_entry() -> ! {
     arch::enable_interrupts();
     entry.call();
     super::exit(0)
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        if self.user && self.ns_proxy.pid.level != 0 {
+            self.ns_proxy
+                .pid
+                .unregister(self.ltid.load(Ordering::Relaxed));
+        }
+    }
 }

@@ -100,14 +100,28 @@ pub fn receive(device: TtyDevice, byte: u8) -> InputEvent {
         InputEvent::Suspend => Some(crate::signal::SIGTSTP),
         _ => None,
     };
-    let foreground = state.foreground_pgrp;
+    let foreground = state.jobs[number.unwrap_or(0)].1;
+    let active = state.active_vt;
     drop(state);
+    notify_input(number, active);
     if let Some(number) = control_signal
         && foreground != 0
     {
         let _ = crate::signal::send_to_pgrp(foreground, number);
     }
     event
+}
+
+fn notify_input(number: Option<usize>, active: usize) {
+    use crate::ipc::pollwait::wake_object;
+    wake_object(
+        number
+            .map_or(TtyDevice::Serial0, TtyDevice::Virtual)
+            .input_key(),
+    );
+    if number == Some(active) {
+        wake_object(TtyDevice::Foreground.input_key())
+    }
 }
 
 pub fn read(device: TtyDevice, output: &mut [u8]) -> Result<usize, ReadError> {
@@ -151,7 +165,9 @@ pub fn termios(device: TtyDevice) -> Result<Termios, ReadError> {
 
 pub fn set_termios(device: TtyDevice, termios: Termios) -> Result<(), ReadError> {
     let mut state = CONSOLE.lock();
-    match device {
+    let active = state.active_vt;
+    let index = device.index(&state);
+    let result = match device {
         TtyDevice::Serial0 => state.serial_line.set_termios(termios),
         TtyDevice::Foreground => {
             let active = state.active_vt;
@@ -161,7 +177,10 @@ pub fn set_termios(device: TtyDevice, termios: Termios) -> Result<(), ReadError>
             state.virtual_lines[number - 1].set_termios(termios)
         }
         _ => Err(ReadError::NoDevice),
-    }
+    };
+    drop(state);
+    notify_input((index != 0).then_some(index), active);
+    result
 }
 
 /// Take in what the serial port received. Called by its interrupt handler and by

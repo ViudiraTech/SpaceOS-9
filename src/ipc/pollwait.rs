@@ -22,7 +22,7 @@
 
 use crate::{sched::WaitQueueHead, sync::SpinLock};
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 const TICK_MICROS: u64 = 1000;
 /// Upper bound on a sleep, so a state change with no announcement is late rather
@@ -151,6 +151,8 @@ static BUCKETS: [Bucket; 1 << BUCKET_BITS] = [const { Bucket::new() }; 1 << BUCK
 /// Every registered waiter once, for events that concern all of them.
 static EVERYONE: Bucket = Bucket::new();
 static KICK: AtomicBool = AtomicBool::new(false);
+/// Objects to announce from the next timer tick.
+static KICKED: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
 fn bucket(key: usize) -> &'static Bucket {
     // Fibonacci hashing: allocation addresses differ mostly in their middle bits.
@@ -287,7 +289,7 @@ impl Drop for PollWait {
 }
 
 /// Announce that `object` may have changed readiness. Callable from IRQ context,
-/// but not while holding a scheduler lock; use `poll_kick` where that is unknown.
+/// but not while holding a scheduler lock; use `kick_object` where that is unknown.
 pub fn wake_object<T: ?Sized>(object: *const T) {
     let key = object as *const () as usize;
     bucket(key).wake(Some(key));
@@ -298,15 +300,34 @@ pub fn wake_pollers() {
     EVERYONE.wake(None);
 }
 
-/// Request `wake_pollers` from the next timer tick. Safe in any context, which
-/// signal delivery and object teardown on the task exit path both need.
-pub fn poll_kick() {
-    KICK.store(true, Ordering::Release);
+/// Request `wake_object` from the next timer tick. Safe in any context, as
+/// signal delivery and the kernel log need it.
+pub fn kick_object<T: ?Sized>(object: *const T) {
+    let key = object as *const () as usize;
+    fence(Ordering::SeqCst);
+    if bucket(key).count.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let noted = KICKED.iter().any(|slot| {
+        match slot.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => true,
+            Err(other) => other == key,
+        }
+    });
+    if !noted {
+        KICK.store(true, Ordering::Release);
+    }
 }
 
-/// Serve wakeups deferred by `poll_kick`; called from one CPU's scheduler
+/// Serve wakeups deferred by `kick_object`; called from one CPU's scheduler
 /// tick. Deadlines are handled by the scheduler's timed park.
 pub fn timer_tick(_now: u64) {
+    for slot in &KICKED {
+        if slot.load(Ordering::Acquire) != 0 {
+            let key = slot.swap(0, Ordering::AcqRel);
+            bucket(key).wake(Some(key));
+        }
+    }
     if !(KICK.load(Ordering::Acquire) && KICK.swap(false, Ordering::AcqRel)) {
         return;
     }

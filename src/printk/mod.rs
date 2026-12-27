@@ -14,7 +14,9 @@ mod drain;
 mod ring;
 
 pub use drain::{emergency, fatal};
-pub use ring::{Record, next_sequence, oldest_sequence, read, record, record_with_facility};
+pub use ring::{
+    Record, next_sequence, oldest_sequence, poll_sources, read, record, record_with_facility,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
