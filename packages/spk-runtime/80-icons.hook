@@ -1,0 +1,25 @@
+#
+#       packages/spk-runtime/80-icons.hook
+#       Refresh icon caches after package transactions
+#
+#       2026/12/27 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
+#
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/share/icons/*/index.theme
+Target = usr/bin/gtk-update-icon-cache
+Target = usr/share/icons/*/*
+Target = usr/share/icons/*/*/*
+Target = usr/share/icons/*/*/*/*
+Target = usr/share/icons/*/*/*/*/*
+Target = usr/share/icons/*/*/*/*/*/*
+
+[Action]
+Description = Update icon caches
+When = PostTransaction
+Exec = if command -v gtk-update-icon-cache >/dev/null 2>&1; then for index in /usr/share/icons/*/index.theme; do if [ -f "$index" ]; then gtk-update-icon-cache -q -t -f "${index%/*}" || exit 1; fi; done; fi

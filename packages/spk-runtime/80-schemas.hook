@@ -1,0 +1,20 @@
+#
+#       packages/spk-runtime/80-schemas.hook
+#       Refresh GSettings schemas after package transactions
+#
+#       2026/12/27 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
+#
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/share/glib-2.0/schemas/*
+Target = usr/bin/glib-compile-schemas
+
+[Action]
+Description = Update GSettings schemas
+When = PostTransaction
+Exec = if command -v glib-compile-schemas >/dev/null 2>&1 && [ -d /usr/share/glib-2.0/schemas ]; then glib-compile-schemas /usr/share/glib-2.0/schemas; fi

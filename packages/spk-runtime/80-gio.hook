@@ -1,0 +1,20 @@
+#
+#       packages/spk-runtime/80-gio.hook
+#       Refresh GIO modules after package transactions
+#
+#       2026/12/27 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
+#
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/lib/gio/modules/*.so
+Target = usr/bin/gio-querymodules
+
+[Action]
+Description = Update GIO modules
+When = PostTransaction
+Exec = if command -v gio-querymodules >/dev/null 2>&1 && [ -d /usr/lib/gio/modules ]; then gio-querymodules /usr/lib/gio/modules; fi

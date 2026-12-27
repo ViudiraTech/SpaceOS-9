@@ -1,0 +1,27 @@
+#
+#       packages/spk-runtime/80-fonts.hook
+#       Refresh font caches after package transactions
+#
+#       2026/12/27 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
+#
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/share/fonts/*
+Target = usr/bin/fc-cache
+Target = usr/share/fonts/*/*
+Target = usr/share/fonts/*/*/*
+Target = usr/share/fonts/*/*/*/*
+Target = usr/share/fonts/*/*/*/*/*
+Target = usr/share/fonts/*/*/*/*/*/*
+Target = usr/share/fontconfig/conf.avail/*
+Target = etc/fonts/conf.d/*
+
+[Action]
+Description = Update font caches
+When = PostTransaction
+Exec = if command -v fc-cache >/dev/null 2>&1; then fc-cache -s; fi

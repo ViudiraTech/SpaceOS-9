@@ -1,0 +1,20 @@
+#
+#       packages/spk-runtime/80-mime.hook
+#       Refresh MIME database after package transactions
+#
+#       2026/12/27 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
+#
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/share/mime/packages/*.xml
+Target = usr/bin/update-mime-database
+
+[Action]
+Description = Update MIME database
+When = PostTransaction
+Exec = if command -v update-mime-database >/dev/null 2>&1 && [ -d /usr/share/mime/packages ]; then update-mime-database /usr/share/mime; fi

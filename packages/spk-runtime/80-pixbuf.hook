@@ -1,0 +1,20 @@
+#
+#       packages/spk-runtime/80-pixbuf.hook
+#       Refresh GdkPixbuf loaders after package transactions
+#
+#       2026/12/27 By JiTianYu391
+#       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
+#
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/lib/gdk-pixbuf-2.0/*/loaders/*.so
+Target = usr/bin/gdk-pixbuf-query-loaders
+
+[Action]
+Description = Update GdkPixbuf loaders
+When = PostTransaction
+Exec = if command -v gdk-pixbuf-query-loaders >/dev/null 2>&1; then mkdir -p /usr/lib/gdk-pixbuf-2.0/2.10.0 && gdk-pixbuf-query-loaders --update-cache; fi
