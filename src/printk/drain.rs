@@ -69,8 +69,3 @@ pub fn emergency(arguments: fmt::Arguments<'_>) {
     let _ = Serial.write_fmt(arguments);
     let _ = Serial.write_str("\r\n");
 }
-
-/// An unrecoverable error; the caller halts afterwards.
-pub fn fatal(reason: fmt::Arguments<'_>) {
-    emergency(format_args!("Kernel panic - not syncing: {reason}"));
-}

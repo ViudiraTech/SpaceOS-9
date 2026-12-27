@@ -13,7 +13,7 @@
 mod drain;
 mod ring;
 
-pub use drain::{emergency, fatal};
+pub use drain::emergency;
 pub use ring::{
     Record, next_sequence, oldest_sequence, poll_sources, read, record, record_with_facility,
 };

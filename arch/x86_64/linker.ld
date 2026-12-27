@@ -20,6 +20,7 @@ PHDRS {
 SECTIONS {
     . = 0;
     .text : { *(.text .text.*) } :text
+    __text_end = .;
     . = ALIGN(4096);
     .rodata : {
         *(.rodata .rodata.*)

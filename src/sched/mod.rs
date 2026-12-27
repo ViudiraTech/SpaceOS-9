@@ -607,6 +607,24 @@ pub fn current() -> Option<TaskRef> {
     task
 }
 
+/// Name and process ID of what runs here, for the panic report: does not wait
+/// for the task's lock.
+pub fn current_for_panic() -> Option<(crate::panic::Text<16>, u64)> {
+    let mut name = crate::panic::Text::new();
+    let task = current()?;
+    let pid = {
+        let inner = task.try_lock()?;
+        let length = inner.comm.iter().position(|&byte| byte == 0).unwrap_or(16);
+        let text = core::str::from_utf8(&inner.comm[..length]).unwrap_or("?");
+        let _ =
+            core::fmt::Write::write_str(&mut name, if text.is_empty() { "kernel" } else { text });
+        inner.tgid
+    };
+    // Giving up the reference could free the task, which takes locks.
+    core::mem::forget(task);
+    Some((name, pid))
+}
+
 pub fn cpu_count() -> usize {
     scheduler().cpus.len()
 }
@@ -1175,13 +1193,10 @@ pub(crate) fn finish_switch() {
                 let init = init_pid();
                 if init != 0 && stats.tgid == init {
                     // Linux panics rather than leaving a namespace without init.
-                    crate::printk::fatal(format_args!(
+                    crate::panic::fatal(format_args!(
                         "Attempted to kill init! exitcode={:#x}",
                         stats.exit_code
                     ));
-                    loop {
-                        arch::halt();
-                    }
                 }
                 // Orphans are adopted by the nearest child subreaper, or PID 1.
                 task::deliver_pdeathsig(stats.tgid);
@@ -1270,6 +1285,9 @@ pub fn timer_interrupt(_irq: u32) {
     tick();
 }
 pub fn reschedule_interrupt(_irq: u32) {
+    if crate::panic::active() {
+        crate::panic::park(smp::current_cpu());
+    }
     scheduler().cpus[smp::current_cpu()].set_need_resched();
 }
 pub fn tick() {

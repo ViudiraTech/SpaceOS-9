@@ -223,6 +223,21 @@ impl Queue {
         Ok(count)
     }
 }
+impl Queue {
+    /// Whether the device finishes everything it was given within `micros`.
+    fn drained(&self, micros: u64) -> bool {
+        let base = self.ring.pointer() as u64;
+        let deadline = crate::time::uptime_micros().saturating_add(micros);
+        while rd16(base + 8194) != self.available {
+            if crate::time::uptime_micros() > deadline {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        fence(Ordering::Acquire);
+        true
+    }
+}
 pub struct Transport {
     pub address: pci::Address,
     common: u64,
@@ -437,6 +452,47 @@ impl Transport {
             .lock()
             .submit(request.clone())?;
         Ok(request)
+    }
+    /// A command made ahead of time, for `run_in_panic`.
+    pub fn prepare(&self, command: &[u8], response_size: usize) -> Result<Arc<Request>, VfsError> {
+        let memory = Dma::new(command.len())?;
+        memory.write(0, command)?;
+        Ok(Arc::new(Request {
+            done: AtomicBool::new(false),
+            error: AtomicI32::new(0),
+            response_len: AtomicU32::new(0),
+            command: memory,
+            response: Dma::new(response_size)?,
+            retain: SpinLock::new(Vec::new()),
+        }))
+    }
+    /// Run prepared commands after a kernel panic, when no other CPU runs and
+    /// interrupts are off. Nothing is allocated or freed.
+    pub fn run_in_panic(&self, requests: &[Arc<Request>]) {
+        const TIMEOUT: u64 = 500_000;
+        if self.failed.load(Ordering::Acquire) {
+            return;
+        }
+        // Held only if this CPU failed inside the queue code: then the rings
+        // cannot be trusted and the screen stays as it is.
+        let Some(mut queue) = self.queues[0].try_lock() else {
+            return;
+        };
+        if queue.drained(TIMEOUT) {
+            // All descriptors are free. Whoever waits for the old requests is
+            // never told, and their memory is not given back.
+            queue.busy = [false; N];
+            for slot in queue.pending.iter_mut() {
+                core::mem::forget(slot.take());
+            }
+            queue.used = queue.available;
+        }
+        for request in requests {
+            if queue.submit(request.clone()).is_err() {
+                return;
+            }
+        }
+        queue.drained(TIMEOUT);
     }
     pub fn poll(&self) {
         if self.failed.load(Ordering::Acquire) {

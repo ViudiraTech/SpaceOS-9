@@ -112,6 +112,10 @@ pub fn init() {
     {
         super::fbcon::splash::enable();
     }
+    // A kernel panic goes to the screen even if the console does not.
+    if let Some(framebuffer) = boot::framebuffer() {
+        crate::panic::screen::use_boot_framebuffer(framebuffer);
+    }
     // Allocate terminal buffers before taking the console lock. Nothing in
     // the allocator may call printk while a terminal lock is held.
     let framebuffer = vt

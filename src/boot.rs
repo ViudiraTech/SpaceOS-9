@@ -140,6 +140,14 @@ pub fn kernel_virtual() -> u64 {
 
 /// Physical base of the kernel image, the anchor for virtual-to-physical
 /// translation of kernel-image addresses.
+/// Whether `address` is in the code of the kernel image.
+pub fn is_kernel_text(address: u64) -> bool {
+    unsafe extern "C" {
+        static __text_end: u8;
+    }
+    (kernel_virtual()..&raw const __text_end as u64).contains(&address)
+}
+
 pub fn kernel_physical() -> u64 {
     ADDRESS
         .response()

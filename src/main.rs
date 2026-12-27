@@ -39,6 +39,7 @@ mod mm;
 #[cfg(feature = "modules")]
 pub mod module;
 pub mod net;
+mod panic;
 pub mod pci;
 pub mod printk;
 mod random;
@@ -54,13 +55,12 @@ pub mod sound;
 pub mod spk;
 mod sync;
 pub mod syscall;
+mod sysrq;
 mod time;
 pub mod tty;
 pub mod user;
 pub mod verbose;
 pub mod vfs;
-
-use core::panic::PanicInfo;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain() -> ! {
@@ -274,13 +274,4 @@ pub extern "C" fn kmain() -> ! {
 #[alloc_error_handler]
 fn allocation_error(layout: core::alloc::Layout) -> ! {
     panic!("kernel heap allocation failed: {layout:?}")
-}
-
-#[panic_handler]
-fn panic(info: &PanicInfo<'_>) -> ! {
-    arch::disable_interrupts();
-    printk::fatal(format_args!("{info}"));
-    loop {
-        arch::halt();
-    }
 }

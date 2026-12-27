@@ -42,6 +42,6 @@ pub use paging::{
 pub use scheduler::set_kernel_stack;
 pub use serial::{serial_enable_irq, serial_init, serial_try_read, serial_write};
 #[allow(unused_imports)]
-pub use signal::{GprFrame, TrapFrame};
+pub use signal::{FRAME_LINK, GprFrame, TrapFrame, current_registers, send_stop_nmi};
 pub use syscall::enter_user_mode;
 pub use tlb::{MmContext, enter_lazy, leave, serve_tlb_requests, tlb_shootdown, user_root_loaded};

@@ -25,11 +25,12 @@ struct Stack([u8; STACK_SIZE]);
 
 #[repr(C)]
 pub struct HartState {
-    pub kernel_stack: usize, // offset 0
-    pub user_sp: usize,      // offset 8
-    pub index: usize,        // offset 16
-    pub scratch_t0: usize,   // offset 24
-    pub scratch_t1: usize,   // offset 32
+    pub kernel_stack: usize,    // offset 0
+    pub user_sp: usize,         // offset 8
+    pub index: usize,           // offset 16
+    pub scratch_t0: usize,      // offset 24
+    pub scratch_t1: usize,      // offset 32
+    pub emergency_stack: usize, // offset 40
     _stack: Box<Stack>,
 }
 
@@ -54,6 +55,7 @@ pub fn init_bsp() -> usize {
             index,
             scratch_t0: 0,
             scratch_t1: 0,
+            emergency_stack: stack_top,
             _stack: stack,
         }));
     }

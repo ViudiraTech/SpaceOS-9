@@ -9,18 +9,21 @@
 # The kernel reserves a PROGBITS section named .spk_kallsyms. This script
 # reads the final ELF symbol table and rewrites that section in place:
 #
-#   header  magic "SPKS", version 1, count, flags, payload length
+#   header  magic "SPKS", version 2, count, flags, payload length
 #   record  address:u64, type:u8, prefix:u16, suffix_len:u16, suffix
+#   marker  offset:u32 of every 256th record, after the last record
 #
 # Names are stored in address order with front-coding against the previous
 # name, which roughly halves the Rust-mangled symbol table.  Addresses remain
 # link-time values; the kernel adds the runtime slide reported by Limine.
+# A record with a marker has its whole name, so that a lookup can start there.
 
 import struct
 import sys
 
 MAGIC = 0x534B5053  # "SPKS"
-VERSION = 1
+VERSION = 2
+MARKER_EVERY = 256
 HEADER = struct.Struct("<IIIIQ8x")
 RECORD_FIXED = 13
 
@@ -150,7 +153,11 @@ def symbols(elf: Elf, include_data: bool):
 def build(table) -> bytes:
     payload = bytearray()
     previous = b""
-    for address, kind, name in table:
+    markers = bytearray()
+    for index, (address, kind, name) in enumerate(table):
+        if index % MARKER_EVERY == 0:
+            markers += struct.pack("<I", HEADER.size + len(payload))
+            previous = b""
         encoded = name.encode("utf-8")
         prefix = 0
         limit = min(len(previous), len(encoded))
@@ -160,7 +167,7 @@ def build(table) -> bytes:
         payload += struct.pack("<QBHH", address, ord(kind), prefix, len(suffix))
         payload += suffix
         previous = encoded
-    return bytes(HEADER.pack(MAGIC, VERSION, len(table), 0, len(payload))) + bytes(payload)
+    return bytes(HEADER.pack(MAGIC, VERSION, len(table), 0, len(payload))) + bytes(payload + markers)
 
 
 def main() -> int:

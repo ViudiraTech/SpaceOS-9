@@ -419,7 +419,16 @@ test-quota-tree:
 	rustc --edition=2024 --test tools/quota_tree_test.rs -o build/quota-tree-test
 	build/quota-tree-test
 
-test-host: test-quota-tree test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi
+test-panic-qr:
+	mkdir -p build
+	rustc --edition=2024 --test tools/panic_qr_test.rs -o build/panic-qr-test
+	build/panic-qr-test
+
+# Crash the self-test kernel in every way it has to report.
+test-panic: iso
+	python3 tools/panic_test.py $(ARCH) $(ISO_ROOT) $(FIRMWARE) --cpus $(CPUS) --memory $(MEMORY_MIB) --machine '$(MACHINE)'
+
+test-host: test-panic-qr test-quota-tree test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi
 
 test-single: iso
 	python3 tools/check_no_simd.py $(ARCH) $(KERNEL)

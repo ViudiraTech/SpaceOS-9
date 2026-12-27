@@ -25,7 +25,10 @@ pub use cpu::{
     counter, disable_interrupts, enable_interrupts, halt, irq_restore, irq_save, irqs_enabled,
     system_reset,
 };
-pub use exceptions::{TrapFrame, init_bsp as init_exceptions, load_cpu as load_exceptions};
+pub use exceptions::{
+    FRAME_LINK, TrapFrame, current_registers, init_bsp as init_exceptions,
+    load_cpu as load_exceptions, send_stop_nmi,
+};
 pub use paging::{
     MmContext, enter_lazy, flush_page, flush_spurious_fault, flush_table, leave, page_root,
     paging_geometry, pte_is_table, pte_kernel, pte_leaf, pte_phys, pte_present, pte_table,

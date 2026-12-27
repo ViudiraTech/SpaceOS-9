@@ -255,6 +255,29 @@ pub fn is_mapped(virtual_address: u64) -> bool {
     arch::pte_present(unsafe { entry_ptr(table, virtual_address, 0).read_volatile() })
 }
 
+/// `is_mapped` for the panic report, which cannot wait for the lock: walks the
+/// tables of this CPU, whose kernel half is the same in all of them.
+pub fn mapped_lockless(virtual_address: u64) -> bool {
+    // User addresses are never of interest there.
+    if virtual_address >> 63 == 0 {
+        return false;
+    }
+    let geometry = arch::paging_geometry();
+    let mut table = arch::page_root();
+    for level in (0..geometry.levels).rev() {
+        // SAFETY: page tables are in the direct map and this walk only reads.
+        let value = unsafe { entry_ptr(table, virtual_address, level).read_volatile() };
+        if !arch::pte_present(value) {
+            return false;
+        }
+        if level == 0 || !arch::pte_is_table(value, level) {
+            return true;
+        }
+        table = arch::pte_phys(value);
+    }
+    false
+}
+
 /// Map a contiguous physical run into the higher half outside the managed
 /// VMM slot. Module text and data live here so code can be placed within the
 /// architecture's relocation range. Page-table frames stay owned by the VMM;

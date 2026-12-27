@@ -10,6 +10,7 @@
 """Boot the generated ISO and require the kernel's self-test marker."""
 
 import selectors
+import socket
 import argparse
 import json
 import os
@@ -50,6 +51,25 @@ def write_result(path, result):
         stream.write("\n")
 
 
+def screenshot(path, picture):
+    """Save what the display shows as a PNG through QMP."""
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(path)
+        stream = connection.makefile("rwb")
+        stream.readline()
+        for request in ({"execute": "qmp_capabilities"},
+                        {"execute": "screendump",
+                         "arguments": {"filename": os.path.abspath(picture), "format": "png"}}):
+            stream.write(json.dumps(request).encode() + b"\n")
+            stream.flush()
+            while True:
+                reply = json.loads(stream.readline())
+                if "error" in reply:
+                    raise RuntimeError(reply["error"]["desc"])
+                if "return" in reply:
+                    break
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=["x86_64", "aarch64", "riscv64"])
@@ -76,6 +96,9 @@ def main():
     parser.add_argument("--online-cpus", type=int)
     parser.add_argument("--require", action="append", default=[])
     parser.add_argument("--result", help="Write a machine-readable JSON result")
+    parser.add_argument("--panic", metavar="PNG",
+                        help="The kernel is meant to panic: pass once its report is complete "
+                             "and save a picture of the screen")
     parser.add_argument("--verbose", action="store_true", help="Print full log on success")
     parser.add_argument("--gdb", type=int, metavar="PORT",
                         help="Expose the QEMU gdbstub on this TCP port (build with "
@@ -116,6 +139,11 @@ def main():
         if arch != "x86_64":
             command += ["-device", "ramfb"]
         args.require.append("DRM_SIMPLEFB_OK")
+    if args.panic:
+        if not args.gpu and arch != "x86_64":
+            command += ["-device", "ramfb"]
+        qmp = tempfile.TemporaryDirectory(prefix="spacekernel_qmp_")
+        command += ["-qmp", f"unix:{qmp.name}/sock,server=on,wait=off"]
     cpu = args.cpu or ("max" if arch == "aarch64" else None)
     if cpu:
         command += ["-cpu", cpu]
@@ -213,7 +241,16 @@ def main():
                     output.extend(chunk)
                     if args.stream:
                         print(chunk.decode(errors="replace"), end="", flush=True)
-                    if b"Kernel panic - not syncing" in output:
+                    if args.panic:
+                        if b"---[ end Kernel panic ]---" in output and all(
+                                marker.encode() in output for marker in args.require):
+                            screenshot(f"{qmp.name}/sock", args.panic)
+                            print(f"PASS: {arch} panic {args.require}")
+                            return 0
+                        if b"---[ end Kernel panic ]---" in output:
+                            # Complete, but not what it should say.
+                            deadline = min(deadline, time.monotonic() + 1)
+                    elif b"Kernel panic - not syncing" in output:
                         deadline = min(deadline, time.monotonic() + 2)
                     if b"BOOT_OK" in output and all(marker.encode() in output for marker in args.require):
                         decoded = output.decode(errors="replace")

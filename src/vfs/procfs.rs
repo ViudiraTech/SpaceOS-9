@@ -37,6 +37,7 @@ const SYSTEM: &[&str] = &[
     "cmdline",
     "stat",
     "loadavg",
+    "sysrq-trigger",
     #[cfg(feature = "kallsyms")]
     "kallsyms",
     #[cfg(feature = "modules")]
@@ -1164,6 +1165,7 @@ impl Inode for Node {
             },
             _ if kind == InodeKind::Directory => 0o555,
             _ if kind == InodeKind::Symlink => 0o777,
+            View::File(None, name) if name == "sysrq-trigger" => 0o200,
             _ if writable => 0o644,
             _ => 0o444,
         };
@@ -1242,6 +1244,16 @@ impl Inode for Node {
                     }) =>
             {
                 Err(VfsError::PermissionDenied)
+            }
+            View::File(None, name) if name == "sysrq-trigger" => {
+                if !sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN) {
+                    return Err(VfsError::PermissionDenied);
+                }
+                // Only the first character counts, as with a line from `echo`.
+                if let Some(&key) = b.first() {
+                    crate::sysrq::handle(key);
+                }
+                Ok(b.len())
             }
             View::Control(_) | View::IpSetting(..)
                 if sched::current().is_some_and(|t| {

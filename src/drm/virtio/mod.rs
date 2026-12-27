@@ -95,6 +95,19 @@ pub struct Capset {
     pub size: u32,
 }
 
+/// Puts the picture of a kernel panic on the first scanout.
+struct PanicScreen {
+    gpu: Arc<Gpu>,
+    _backing: Arc<ConsoleBacking>,
+    requests: [Arc<transport::Request>; 3],
+}
+
+impl crate::panic::screen::Present for PanicScreen {
+    fn present(&self) {
+        self.gpu.transport.run_in_panic(&self.requests);
+    }
+}
+
 struct Retirement {
     id: u32,
     pages: Vec<Dma>,
@@ -589,10 +602,40 @@ impl Gpu {
             width,
             height
         ));
+        self.prepare_panic_screen(&backing)?;
         *self.console.lock() = Some(backing);
         self.console_visible.store(true, Ordering::Release);
         Ok(())
     }
+    /// A panic draws over the console's memory. What brings it to the screen,
+    /// whatever a client shows there at the time, has to exist by then.
+    fn prepare_panic_screen(
+        self: &Arc<Self>,
+        backing: &Arc<ConsoleBacking>,
+    ) -> Result<(), VfsError> {
+        let r = &backing.resource;
+        let prepare = |kind, words: &[u32]| self.transport.prepare(&command(kind, 0, words), 24);
+        let screen = alloc::boxed::Box::leak(alloc::boxed::Box::new(PanicScreen {
+            gpu: self.clone(),
+            _backing: backing.clone(),
+            requests: [
+                prepare(0x105, &[0, 0, r.width, r.height, 0, 0, r.id, 0])?,
+                prepare(0x103, &[0, 0, r.width, r.height, 0, r.id])?,
+                prepare(0x104, &[0, 0, r.width, r.height, r.id, 0])?,
+            ],
+        }));
+        // SAFETY: the leaked screen keeps the pixels mapped for good.
+        unsafe {
+            crate::panic::screen::use_driver_framebuffer(
+                backing.base as usize,
+                r.width as usize,
+                r.height as usize,
+                screen,
+            );
+        }
+        Ok(())
+    }
+
     /// While the text console owns the display, its framebuffer is flushed to
     /// the host at display refresh rate (deferred I/O); once a DRM client has
     /// programmed a scanout only idle log updates need a deadline.

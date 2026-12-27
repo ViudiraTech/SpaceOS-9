@@ -18,7 +18,15 @@ __spacekernel_aarch64_vectors:
         .elseif (\vector % 4) == 1
             b __spacekernel_aarch64_irq_entry
         .else
-            mov x16, #\vector
+            // No way back from here. The stack may be what is broken, so the
+            // frame goes to the top of the emergency stack of this CPU.
+            msr tpidrro_el0, x16
+            mrs x16, tpidr_el1
+            ldr x16, [x16]
+            sub x16, x16, #288
+            str x17, [x16, #136]
+            mov x17, #\vector
+            str x17, [x16, #272]
             b __spacekernel_aarch64_exception_entry
         .endif
         .balign 128
@@ -120,13 +128,34 @@ __spacekernel_aarch64_el0_sync_entry:
     eret
 
 __spacekernel_aarch64_exception_entry:
-    mov x1, sp
+    stp x0, x1, [x16, #0]
+    stp x2, x3, [x16, #16]
+    stp x4, x5, [x16, #32]
+    stp x6, x7, [x16, #48]
+    stp x8, x9, [x16, #64]
+    stp x10, x11, [x16, #80]
+    stp x12, x13, [x16, #96]
+    stp x14, x15, [x16, #112]
+    mrs x0, tpidrro_el0
+    str x0, [x16, #128]
+    stp x18, x19, [x16, #144]
+    stp x20, x21, [x16, #160]
+    stp x22, x23, [x16, #176]
+    stp x24, x25, [x16, #192]
+    stp x26, x27, [x16, #208]
+    stp x28, x29, [x16, #224]
+    str x30, [x16, #240]
+    mrs x0, elr_el1
+    str x0, [x16, #248]
     mrs x17, spsr_el1
+    str x17, [x16, #256]
+    mov x0, sp
+    str x0, [x16, #264]
+    // The exit of a task that failed at EL0 has to run on its own stack.
     tst x17, #15
     b.eq 2f
-    mrs x17, tpidr_el1
-    ldr x17, [x17]
-    mov sp, x17
+    mov sp, x16
 2:
-    mov x0, x16
+    ldr x0, [x16, #272]
+    mov x1, x16
     bl spacekernel_aarch64_exception

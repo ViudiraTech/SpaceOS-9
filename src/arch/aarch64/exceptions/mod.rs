@@ -14,6 +14,6 @@ mod per_cpu;
 mod vector;
 
 pub use per_cpu::{current_kernel_stack, init_bsp, load_cpu, set_kernel_stack};
-pub use vector::TrapFrame;
+pub use vector::{FRAME_LINK, TrapFrame, current_registers, send_stop_nmi};
 
 pub(crate) use per_cpu::current_cpu_index;

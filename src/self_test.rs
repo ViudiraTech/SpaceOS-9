@@ -61,6 +61,9 @@ pub fn spawn_late() {
                         crate::kinfo!("SELFTEST_OK suite=drm drm={}", status);
                         crate::kinfo!("BOOT_OK");
                     }
+                    other if other.starts_with("crash-") => {
+                        crate::panic::self_test::run(&other["crash-".len()..]);
+                    }
                     other => panic!("unknown selftest suite '{other}'"),
                 }
                 return;

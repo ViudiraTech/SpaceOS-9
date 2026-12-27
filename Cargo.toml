@@ -25,6 +25,7 @@ sound-dummy = ["sound"]
 
 [dependencies]
 limine = { version = "=0.6.5", default-features = false }
+rustc-demangle = { version = "=0.1.27", default-features = false }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_64 = { version = "=0.15.4", default-features = false, features = ["instructions", "abi_x86_interrupt"] }

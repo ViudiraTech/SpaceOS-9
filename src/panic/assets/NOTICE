@@ -1,0 +1,5 @@
+phrases.a4: rasterized text set in Lato Light and Regular.
+Copyright 2010-2014 Lukasz Dziedzic, SIL Open Font License 1.1.
+mono.a4: rasterized glyphs of JetBrains Mono Regular. Copyright 2020 JetBrains
+s.r.o., Apache License 2.0 (see src/tty/fbcon/assets/LICENSE).
+Generated with tools/build_panic_font.py; only coverage maps are embedded.

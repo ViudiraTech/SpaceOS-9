@@ -19,7 +19,9 @@
 use alloc::{string::String, vec::Vec};
 
 const MAGIC: u32 = 0x534b_5053; // "SPKS"
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// The build tool stores where every such record is, and stores its whole name.
+const MARKER_EVERY: usize = 256;
 const HEADER_SIZE: usize = 32;
 pub const CAPACITY: usize = 8 * 1024 * 1024;
 
@@ -31,6 +33,15 @@ struct Blob([u8; CAPACITY]);
 #[used]
 #[unsafe(link_section = ".spk_kallsyms")]
 static KALLSYMS: Blob = Blob([0x5a; CAPACITY]);
+
+/// The table that the build wrote into the finished image. The compiler has
+/// only seen the placeholder and would fold it into every lookup, so the
+/// address goes through a volatile read.
+fn blob() -> &'static [u8; CAPACITY] {
+    let pointer: *const Blob = &KALLSYMS;
+    // SAFETY: reads a local pointer to a static that nothing writes.
+    unsafe { &(*(&raw const pointer).read_volatile()).0 }
+}
 
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
@@ -56,7 +67,7 @@ struct Table {
 }
 
 fn table() -> Option<Table> {
-    let bytes = &KALLSYMS.0;
+    let bytes = blob();
     if read_u32(bytes, 0)? != MAGIC || read_u32(bytes, 4)? != VERSION {
         return None;
     }
@@ -83,7 +94,7 @@ pub fn append(out: &mut String) {
     let Some(table) = table() else {
         return;
     };
-    let bytes = &KALLSYMS.0;
+    let bytes = blob();
     let base = slide();
     let mut offset = HEADER_SIZE;
     let mut previous: Vec<u8> = Vec::new();
@@ -118,13 +129,69 @@ pub fn append(out: &mut String) {
     }
 }
 
+/// Find the symbol that `address` belongs to: its name goes to `out` and its
+/// address is returned. For the panic report, so it does not allocate; a name
+/// too long for `out` is cut off.
+pub fn lookup<const N: usize>(address: u64, out: &mut crate::panic::Text<N>) -> Option<u64> {
+    let table = table()?;
+    let bytes = blob();
+    let target = address.checked_sub(slide())?;
+    let marker = |index: usize| -> Option<usize> {
+        Some(read_u32(bytes, table.payload_end + index * 4)? as usize)
+    };
+    // How many of the marked records are at or below the target.
+    let (mut low, mut high) = (0, table.count.div_ceil(MARKER_EVERY));
+    while low < high {
+        let middle = low.midpoint(high);
+        if read_u64(bytes, marker(middle)?)? <= target {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    let block = low.checked_sub(1)?;
+    let records = MARKER_EVERY.min(table.count - block * MARKER_EVERY);
+    // The last function at or below the target; records are sorted.
+    let mut name = [0u8; 1024];
+    let mut found: Option<(u64, usize)> = None;
+    let mut found_name = [0u8; 1024];
+    let mut offset = marker(block)?;
+    for _ in 0..records {
+        let start = read_u64(bytes, offset)?;
+        if start > target {
+            break;
+        }
+        let kind = *bytes.get(offset + 8)?;
+        let prefix = read_u16(bytes, offset + 9)? as usize;
+        let suffix = read_u16(bytes, offset + 11)? as usize;
+        let end = offset + 13 + suffix;
+        if end > table.payload_end {
+            return None;
+        }
+        // Keep what fits, at the place where it belongs.
+        let fits = suffix.min(name.len().saturating_sub(prefix));
+        if fits != 0 {
+            name[prefix..prefix + fits].copy_from_slice(&bytes[offset + 13..][..fits]);
+        }
+        if matches!(kind, b't' | b'T') {
+            let length = (prefix + suffix).min(name.len());
+            found_name[..length].copy_from_slice(&name[..length]);
+            found = Some((start, length));
+        }
+        offset = end;
+    }
+    let (start, length) = found?;
+    let _ = core::fmt::Write::write_str(out, core::str::from_utf8(&found_name[..length]).ok()?);
+    Some(start.wrapping_add(slide()))
+}
+
 /// Whether a symbol is present in the generated table.  Used by boot
 /// self-tests to prove that build-time patching ran.
 pub fn has_symbol(name: &str) -> bool {
     let Some(table) = table() else {
         return false;
     };
-    let bytes = &KALLSYMS.0;
+    let bytes = blob();
     let mut offset = HEADER_SIZE;
     let mut previous: Vec<u8> = Vec::new();
     for _ in 0..table.count {

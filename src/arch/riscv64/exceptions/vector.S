@@ -50,12 +50,31 @@ __spacekernel_riscv64_trap:
     // Restore sscratch to point to HartState
     csrw sscratch, sp
 
+    // A store that faulted close to sp hit the guard page below the stack.
+    // Saving the frame there would fault again, forever.
+    csrr t1, scause
+    addi t1, t1, -15
+    bnez t1, .Lstack_ok
+    csrr t1, stval
+    sub t1, t1, t0
+    addi t1, t1, 2047
+    addi t1, t1, 1
+    srli t1, t1, 12
+    beqz t1, .Lstack_overflow
+.Lstack_ok:
     // sp is back to incoming kernel sp
     mv sp, t0
     // Allocate 272-byte trap frame
     addi sp, sp, -272
     // Mark user sp as 0
     sd zero, 256(sp)
+    j .Lsave_trap_context
+
+.Lstack_overflow:
+    ld sp, 40(sp)
+    addi sp, sp, -272
+    // Tells the exception branch that this is the emergency stack.
+    sd t0, 256(sp)
 
 .Lsave_trap_context:
     sd ra, 0(sp)
@@ -127,13 +146,17 @@ __spacekernel_riscv64_trap:
     j 4f
 
 .Lkernel_exception:
-    // Exception branch: switch to panic stack
+    // No way back from here: report on the emergency stack of this hart, so
+    // that the one with the error stays as it is.
     csrr t0, sscratch
     beqz t0, 2f
-    ld t1, 0(t0)
-    addi a0, sp, 272
-    ld a1, 8(sp)
-    mv sp, t1
+    mv a0, sp
+    ld t1, 256(sp)
+    bnez t1, 5f
+    addi t1, sp, 272
+    sd t1, 256(sp)
+    ld sp, 40(t0)
+5:
     call spacekernel_riscv64_exception
 2:
     wfi

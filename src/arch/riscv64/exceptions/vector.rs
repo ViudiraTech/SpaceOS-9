@@ -10,7 +10,7 @@
 
 use core::arch::{asm, global_asm};
 
-use crate::{arch, printk};
+use crate::arch;
 
 global_asm!(include_str!("vector.S"));
 
@@ -153,24 +153,119 @@ extern "C" fn spacekernel_riscv64_user_exception(frame: *mut TrapFrame) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn spacekernel_riscv64_exception(original_sp: u64, original_t0: u64) -> ! {
-    let (cause, epc, tval, status): (u64, u64, u64, u64);
+extern "C" fn spacekernel_riscv64_exception(frame: *const TrapFrame) -> ! {
+    // SAFETY: vector.S passes the frame it saved on the interrupted stack.
+    let frame = unsafe { &*frame };
+    let (cause, tval): (u64, u64);
     // SAFETY: supervisor CSRs describe the currently entered trap.
     unsafe {
-        asm!("csrr {cause}, scause", "csrr {epc}, sepc", "csrr {tval}, stval",
-            "csrr {status}, sstatus", cause = out(reg) cause, epc = out(reg) epc,
-            tval = out(reg) tval, status = out(reg) status, options(nomem, nostack));
+        asm!("csrr {cause}, scause", "csrr {tval}, stval", cause = out(reg) cause,
+            tval = out(reg) tval, options(nomem, nostack));
     }
     arch::disable_interrupts();
-    if status & (1 << 8) == 0 {
+    if frame.sstatus & (1 << 8) == 0 {
         crate::fpu::disable_current();
         crate::syscall::set_last_user_exit_code(139);
         crate::sched::exit(139);
     }
-    printk::fatal(format_args!(
-        "riscv64 trap cause={cause:#x} EPC={epc:#x} TVAL={tval:#x} STATUS={status:#x} SP={original_sp:#x} T0={original_t0:#x}"
-    ));
-    loop {
-        arch::halt();
+    crate::panic::exception(
+        format_args!("{} at {tval:#x}, cause {cause:#x}", cause_name(cause)),
+        frame.registers(),
+    )
+}
+
+fn cause_name(cause: u64) -> &'static str {
+    match cause {
+        0 | 4 | 6 => "misaligned access",
+        1 | 5 | 7 => "access fault",
+        2 => "illegal instruction",
+        3 => "breakpoint",
+        12 => "instruction page fault",
+        13 => "load page fault",
+        15 => "store page fault",
+        _ => "unexpected trap",
     }
+}
+
+/// Where the caller's frame pointer is, relative to a frame pointer, which
+/// points above the frame on RISC-V. The return address follows it.
+pub const FRAME_LINK: i64 = -16;
+
+/// There is no NMI: a hart that keeps interrupts off cannot be stopped.
+pub fn send_stop_nmi(_cpu: usize) {}
+
+impl TrapFrame {
+    /// For the panic report.
+    pub fn registers(&self) -> crate::panic::Registers {
+        let mut out = crate::panic::Registers::new(self.sepc, self.s0);
+        let (cause, tval): (u64, u64);
+        // SAFETY: reading the cause of the last trap changes nothing.
+        unsafe {
+            asm!("csrr {}, scause", "csrr {}, stval", out(reg) cause, out(reg) tval,
+                options(nomem, nostack));
+        }
+        for (name, value) in [
+            ("PC", self.sepc),
+            ("RA", self.ra),
+            ("SP", self.sp),
+            ("GP", self.gp),
+            ("TP", self.tp),
+            ("T0", self.t0),
+            ("T1", self.t1),
+            ("T2", self.t2),
+            ("S0", self.s0),
+            ("S1", self.s1),
+            ("A0", self.a0),
+            ("A1", self.a1),
+            ("A2", self.a2),
+            ("A3", self.a3),
+            ("A4", self.a4),
+            ("A5", self.a5),
+            ("A6", self.a6),
+            ("A7", self.a7),
+            ("S2", self.s2),
+            ("S3", self.s3),
+            ("S4", self.s4),
+            ("S5", self.s5),
+            ("S6", self.s6),
+            ("S7", self.s7),
+            ("S8", self.s8),
+            ("S9", self.s9),
+            ("S10", self.s10),
+            ("S11", self.s11),
+            ("T3", self.t3),
+            ("T4", self.t4),
+            ("T5", self.t5),
+            ("T6", self.t6),
+            ("STA", self.sstatus),
+            ("CAU", cause),
+            ("VAL", tval),
+        ] {
+            out.push(name, value);
+        }
+        out
+    }
+}
+
+/// The registers here, for a panic that no exception raised.
+#[inline(always)]
+pub fn current_registers() -> crate::panic::Registers {
+    let mut frame = [0u64; 34];
+    // SAFETY: stores every register at its place in the frame.
+    unsafe {
+        asm!(
+            "sd ra, 0(a0)", "sd t0, 8(a0)", "sd t1, 16(a0)", "sd t2, 24(a0)", "sd a0, 32(a0)",
+            "sd a1, 40(a0)", "sd a2, 48(a0)", "sd a3, 56(a0)", "sd a4, 64(a0)",
+            "sd a5, 72(a0)", "sd a6, 80(a0)", "sd a7, 88(a0)", "sd t3, 96(a0)",
+            "sd t4, 104(a0)", "sd t5, 112(a0)", "sd t6, 120(a0)", "sd s0, 128(a0)",
+            "sd s1, 136(a0)", "sd s2, 144(a0)", "sd s3, 152(a0)", "sd s4, 160(a0)",
+            "sd s5, 168(a0)", "sd s6, 176(a0)", "sd s7, 184(a0)", "sd s8, 192(a0)",
+            "sd s9, 200(a0)", "sd s10, 208(a0)", "sd s11, 216(a0)", "sd gp, 224(a0)",
+            "sd tp, 232(a0)", "auipc a1, 0", "sd a1, 240(a0)", "csrr a1, sstatus",
+            "sd a1, 248(a0)", "sd sp, 256(a0)",
+            in("a0") &raw mut frame, out("a1") _,
+        );
+    }
+    // SAFETY: the frame is 34 registers, as in vector.S.
+    unsafe { core::mem::transmute::<[u64; 34], TrapFrame>(frame) }.registers()
 }
