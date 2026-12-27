@@ -1,10 +1,7 @@
 # SpaceOS-9 原生包管理器（spk）完整执行计划
 
-> 状态：设计定稿草案，未开始实现。
-> 来源：本文件由 Uinxed-Kernel 会话整理，供 SpaceKernel 会话继续执行。
-> 目标仓库：`~/Project/SpaceKernel`。
-> 托管：FadeHost Standard（app `goutoustdio`，域名 `https://goutoustdio.top`）。
-> 新增软件包的操作手册见 [ADDING_PACKAGES.md](ADDING_PACKAGES.md)。
+> 桌面发布版已包含 SPK，并支持从软件源安装和更新软件。日常操作见[软件指南](SOFTWARE.zh-CN.md)。
+> 本文记录原始设计目标和实施计划。当前命令与接口见 [SPK 参考文档](../user/spk/README.md)，打包步骤见[新增软件包](ADDING_PACKAGES.md)。
 
 ## 0. 定位与原则
 

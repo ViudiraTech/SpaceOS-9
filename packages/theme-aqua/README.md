@@ -1,11 +1,7 @@
-# theme-aqua
+# Aqua Classic
 
-Declarative Aqua Classic theme pack for SpaceOS SPUI (`schema = 2`).
+Aqua Classic gives the SpaceOS-9 desktop brushed-silver title bars, glossy window buttons on the left, a top panel and a blue wave wallpaper. It includes a Graphite accent and a dark mode.
 
-Features:
-- Brushed silver centered titlebars (`title_align = "center"`)
-- Left-side 14×14 glossy crystal traffic-light caption buttons (`button_layout = "left"`)
-- Glossy silver top panel (`panel_position = "top"`, `panel_size = 28`)
-- Crystal gel pill controls and smooth progress bars (`progress_chunk_w = 0`)
-- Graphite accent variant (`[accents.graphite]`) and Aqua Dark mode (`[dark]`)
-- Blue wave 1080p wallpaper (`/usr/share/spui/wallpapers/aqua-wave.jpg`)
+Open **Space Store** and search for `theme-aqua`, or run `doas spk install theme-aqua` in the SpaceOS-9 terminal. After installation, select **Aqua Classic** in **Settings → Appearance** (**设置 → 外观**).
+
+See [installing and updating software](../../docs/SOFTWARE.md) for help with Space Store, or [theme.toml](theme.toml) for the theme definition.

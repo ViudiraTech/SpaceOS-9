@@ -1,8 +1,8 @@
 # SpaceOS-9 进程、信号与 init 设计
 
-日期：2026-10-25。状态：设计已选型；PMM 引用计数与 CoW 地址空间复制已落地内核自测，系统调用/用户页故障尚未接线。
+SpaceKernel 实现了 Linux 风格的进程创建、信号处理和用户程序加载。当前桌面发布版使用 ext4 根文件系统，并默认由 systemd 启动。本文保留 2026-10-25 起草的 systemg、FAT32 和 splibc 方案及其阶段记录。
 
-## 1. 选型结论
+## 1. 初期选型
 
 | 主题 | 选择 |
 | --- | --- |
@@ -120,7 +120,7 @@
 
 验收必须使用实际运行的 QEMU 日志和退出码；未运行的项目写入“未验收”，不能用模型或占位值代替。
 
-## 10. 当前进度
+## 10. 阶段实施记录
 
 - 已完成：PMM `u16` 帧引用计数、`retain/release/refcount`、CoW `fork_copy`/`cow_break`、写路径 COW 处理、`unmap`/`Drop` 引用释放、内核自测。
 - 已完成（x86_64）：用户写页故障的 COW 解析；`SYS_CLONE`/`SYS_FORK`/`SYS_WAIT4`/`SYS_GETPPID`；僵尸保留、wait4 回收、父进程退出后孤儿 ppid 改挂 1；内核自测回收自身子进程。
@@ -129,7 +129,7 @@
 - 未完成：动态 `libsplibc.so`/`ld.so` 与非 x86 用户态发行版镜像。
 - **2026-12-14 跨架构 ABI 补齐更新**：AArch64 与 RISC-V 64 已补齐完整用户态页故障解析（COW / 按需匿名 / 文件页 / 同步 `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`）、`clone`（`CONFIG_CLONE_BACKWARDS` 参数顺序）/`clone3`、Linux `rt_sigframe`（含 AArch64 `fpsimd_context` 与 RISC-V 64 `__riscv_d_ext_state`）、共享 RX `sigreturn` trampoline 与 `rt_sigreturn`，并修正 `struct sigaction` 架构 ABI（AArch64 32 字节含 `sa_restorer`，RISC-V 64 24 字节无 `sa_restorer`）。新增 `user/test/clone_signal_aarch64.S` 与 `user/test/clone_signal_riscv64.S` 用户态测试，均已在 QEMU 4 核 SMP 启动自测中实测通过（`user_elf=ok`、`SELFTEST_OK`、`BOOT_OK`）。
 
-## 11. IPC 子系统（已选型，尚未实现）
+## 11. 进程间通信
 
 选型：核心 IPC 全量，单 IPC namespace，首轮不做 netlink。范围包括：
 
@@ -142,4 +142,4 @@
 
 调研依据：[unix(7)](https://man7.org/linux/man-pages/man7/unix.7.html)、[epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html)、[eventfd(2)](https://man7.org/linux/man-pages/man2/eventfd.2.html)、[memfd_create(2)](https://man7.org/linux/man-pages/man2/memfd_create.2.html)；SysV IPC/`mq_overview` 已调研但不在首轮范围：[sysvipc(7)](https://man7.org/linux/man-pages/man7/sysvipc.7.html)、[mq_overview(7)](https://man7.org/linux/man-pages/man7/mq_overview.7.html)。
 
-当前状态：`eventfd2` 已实现并通过内核 syscall 自测；AF_UNIX、SCM_RIGHTS、epoll、signalfd、timerfd、memfd 尚未开始。未实现项继续返回真实错误，不以空对象冒充。
+当前实现覆盖 Unix 域套接字、文件描述符传递、eventfd、epoll、signalfd、timerfd 和 memfd。具体行为见 [IPC 源码](../src/ipc/mod.rs)和[系统调用分发](../src/syscall/linux.rs)。

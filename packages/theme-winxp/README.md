@@ -1,22 +1,7 @@
-# XP Luna SPUI Theme (`theme-winxp` 1.0.0-3)
+# XP Luna
 
-This package provides a complete XP Luna skin for SPUI 4.0 driven entirely by SPUI's
-declarative CSS & SVG theme engine (`schema = 2` in `theme.toml`), paired with the
-1080p Bliss landscape wallpaper (`winxp-bliss.jpg`) and SpaceOS emblem on the curved
-green Start button.
+XP Luna gives the SpaceOS-9 desktop glossy blue window borders, a green Start button, a two-column Start menu and the Bliss landscape wallpaper. It includes olive, silver and dark color variants.
 
-## Features
-- **Declarative CSS + SVG Chrome (`schema = 2`)**:
-  - 15-stop glossy Luna Blue titlebar with 8px top-only rounded corners and 6-layer 3D window bevels
-  - 21×21 pixel-crisp SVG caption buttons (`close*.svg`, `minimize*.svg`, `maximize*.svg`, `restore*.svg`)
-  - 16-stop royal-blue taskbar, curved green Start button pill with SpaceOS emblem, and 12-stop light-blue notification tray well
-  - Classic **Two-Column XP Start Menu** (`layout = "two_column"`) with glossy blue user banner, 2px orange divider, white left programs column with green "所有程序" arrow, `#d3e5fa` right system places column, and blue footer with square Logout / Reboot / Shutdown badges
-  - Authentic Luna controls: warm amber hover-glow buttons, orange-highlighted tabs, chunked green progress bars, and 3-grip-line blue scrollbars
-- **Built-in Color Schemes**:
-  - **Luna Blue** (Default Light Mode)
-  - **Olive Green / Homestead** (Select Green `#10b981` or Amber `#f59e0b` accent swatch in Settings)
-  - **Metallic Silver** (Select Slate `#64748b`, Violet `#8b5cf6`, or Indigo `#6366f1` accent swatch in Settings)
-  - **Royale Noir / Zune Dark** (Switch Appearance Mode to Dark `深色` in Settings)
-- **Apply**:
-  - Select **XP Luna** directly in **System Settings → 外观与主题**, or
-  - Run `spui-theme-winxp` / **XP Luna Theme** from the applications menu.
+Open **Space Store** and search for `theme-winxp`, or run `doas spk install theme-winxp` in the SpaceOS-9 terminal. After installation, select **XP Luna** in **Settings → Appearance** (**设置 → 外观**). Use the accent color or dark appearance settings to switch variants.
+
+See [installing and updating software](../../docs/SOFTWARE.md) for help with Space Store, or [theme.toml](theme.toml) for the theme definition.
