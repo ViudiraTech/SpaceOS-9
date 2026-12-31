@@ -28,7 +28,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 const TCGETS: u64 = 0x5401;
 const TCSETS: u64 = 0x5402;
@@ -46,6 +46,16 @@ const TIOCOUTQ: u64 = 0x5411;
 const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSWINSZ: u64 = 0x5414;
 const FIONREAD: u64 = 0x541B;
+const TIOCPKT: u64 = 0x5420;
+const TIOCGPKT: u64 = 0x8004_5438;
+const TIOCPKT_DATA: u8 = 0;
+const TIOCPKT_FLUSHREAD: u8 = 1;
+const TIOCPKT_FLUSHWRITE: u8 = 2;
+const TIOCPKT_STOP: u8 = 4;
+const TIOCPKT_START: u8 = 8;
+const TIOCPKT_NOSTOP: u8 = 16;
+const TIOCPKT_DOSTOP: u8 = 32;
+const TIOCPKT_IOCTL: u8 = 64;
 const TIOCNOTTY: u64 = 0x5422;
 const TIOCGSID: u64 = 0x5429;
 const TIOCGPTN: u64 = 0x8004_5430;
@@ -63,6 +73,7 @@ const ICRNL: u32 = 0o400;
 const INLCR: u32 = 0o100;
 const IUTF8: u32 = 0o40000;
 const IXON: u32 = 0o2000;
+const IXANY: u32 = 0o4000;
 // c_oflag
 const OPOST: u32 = 0o1;
 const ONLCR: u32 = 0o4;
@@ -79,6 +90,7 @@ const TOSTOP: u32 = 0o400;
 const ECHOCTL: u32 = 0o1000;
 const ECHOKE: u32 = 0o4000;
 const IEXTEN: u32 = 0o100000;
+const EXTPROC: u32 = 0o200000;
 // c_cc indices
 const VINTR: usize = 0;
 const VQUIT: usize = 1;
@@ -86,6 +98,8 @@ const VERASE: usize = 2;
 const VKILL: usize = 3;
 const VEOF: usize = 4;
 const VMIN: usize = 6;
+const VSTART: usize = 8;
+const VSTOP: usize = 9;
 const VSUSP: usize = 10;
 const VREPRINT: usize = 12;
 const VWERASE: usize = 14;
@@ -120,8 +134,8 @@ impl Termios {
         cc[VREPRINT] = 18;
         cc[VWERASE] = 23;
         cc[VLNEXT] = 22;
-        cc[8] = 17; // VSTART
-        cc[9] = 19; // VSTOP
+        cc[VSTART] = 17;
+        cc[VSTOP] = 19;
         Self {
             iflag: ICRNL | IXON | IUTF8,
             oflag: OPOST | ONLCR,
@@ -130,6 +144,14 @@ impl Termios {
             line: 0,
             cc,
         }
+    }
+
+    fn standard_flow(&self) -> bool {
+        self.iflag & IXON != 0 && self.cc[VSTART] == 17 && self.cc[VSTOP] == 19
+    }
+
+    fn canonical(&self) -> bool {
+        self.lflag & (ICANON | EXTPROC) == ICANON
     }
 
     fn encode(&self) -> [u8; 36] {
@@ -184,6 +206,64 @@ struct PtyState {
     locked: bool,
     exclusive: bool,
     nonblock_master: bool,
+    packet: bool,
+    packet_status: u8,
+    master_stopped: bool,
+    /// TCOOFF overrides a software restart until TCOON.
+    tco_stopped: bool,
+    stopped: bool,
+    deferred_echo: VecDeque<u8>,
+}
+
+impl PtyState {
+    /// Linux reports a single coalesced control byte ahead of any data.
+    fn notify(&mut self, flags: u8) {
+        if !self.packet {
+            return;
+        }
+        if flags & (TIOCPKT_STOP | TIOCPKT_START) != 0 {
+            self.packet_status &= !(TIOCPKT_STOP | TIOCPKT_START);
+        }
+        if flags & (TIOCPKT_DOSTOP | TIOCPKT_NOSTOP) != 0 {
+            self.packet_status &= !(TIOCPKT_DOSTOP | TIOCPKT_NOSTOP);
+        }
+        self.packet_status |= flags;
+        self.output_arrivals += 1;
+    }
+
+    fn flush_input(&mut self) {
+        self.input.clear();
+        self.line.clear();
+        self.literal_next = false;
+        self.eof_pending = 0;
+        self.input_reads += 1;
+        self.notify(TIOCPKT_FLUSHREAD);
+    }
+
+    fn set_stopped(&mut self, stop: bool) {
+        if self.stopped == stop || (!stop && self.tco_stopped) {
+            return;
+        }
+        self.stopped = stop;
+        if stop {
+            self.notify(TIOCPKT_STOP);
+        } else {
+            self.notify(TIOCPKT_START);
+            self.output_reads += 1;
+            if !self.deferred_echo.is_empty() {
+                self.output.append(&mut self.deferred_echo);
+                self.output_arrivals += 1;
+            }
+        }
+    }
+
+    fn echo(&mut self, byte: u8) {
+        if !self.stopped {
+            self.output.push_back(byte);
+        } else if self.deferred_echo.len() < QUEUE_LIMIT {
+            self.deferred_echo.push_back(byte);
+        }
+    }
 }
 
 pub struct PtyCore {
@@ -232,15 +312,15 @@ impl PtyCore {
             && byte < 32
             && !matches!(byte, b'\t' | b'\n' | 0x11 | 0x13)
         {
-            state.output.push_back(b'^');
-            state.output.push_back(byte + 64);
+            state.echo(b'^');
+            state.echo(byte + 64);
         } else if byte == b'\n' || byte == b'\r' {
             if byte == b'\n' && state.termios.oflag & ONLCR != 0 {
-                state.output.push_back(b'\r');
+                state.echo(b'\r');
             }
-            state.output.push_back(byte);
+            state.echo(byte);
         } else {
-            state.output.push_back(byte);
+            state.echo(byte);
         }
     }
 
@@ -254,7 +334,9 @@ impl PtyCore {
                     1
                 };
                 for _ in 0..extra {
-                    state.output.extend(b"\x08 \x08");
+                    for &byte in b"\x08 \x08" {
+                        state.echo(byte);
+                    }
                 }
             }
             if byte & 0xC0 != 0x80 || state.termios.iflag & IUTF8 == 0 {
@@ -266,6 +348,12 @@ impl PtyCore {
     /// Line-discipline input path: one byte typed at the terminal.
     fn input_byte(state: &mut PtyState, mut byte: u8) {
         let termios = state.termios;
+        if termios.lflag & EXTPROC != 0 {
+            if state.input.len() < QUEUE_LIMIT {
+                state.input.push_back(byte);
+            }
+            return;
+        }
         if state.literal_next {
             state.literal_next = false;
             if termios.lflag & ICANON != 0 {
@@ -278,6 +366,19 @@ impl PtyCore {
             }
             return;
         }
+        if termios.iflag & IXON != 0 {
+            if byte != 0 && byte == termios.cc[VSTART] {
+                state.set_stopped(false);
+                return;
+            }
+            if byte != 0 && byte == termios.cc[VSTOP] {
+                state.set_stopped(true);
+                return;
+            }
+            if termios.iflag & IXANY != 0 {
+                state.set_stopped(false);
+            }
+        }
         if byte == b'\r' {
             if termios.iflag & IGNCR != 0 {
                 return;
@@ -288,7 +389,7 @@ impl PtyCore {
         } else if byte == b'\n' && termios.iflag & INLCR != 0 {
             byte = b'\r';
         }
-        if termios.lflag & ISIG != 0 {
+        if termios.lflag & ISIG != 0 && byte != 0 {
             let signal = if byte == termios.cc[VINTR] {
                 Some(crate::signal::SIGINT)
             } else if byte == termios.cc[VQUIT] {
@@ -300,8 +401,12 @@ impl PtyCore {
             };
             if let Some(signal) = signal {
                 if termios.lflag & NOFLSH == 0 {
-                    state.input.clear();
-                    state.line.clear();
+                    state.flush_input();
+                    state.deferred_echo.clear();
+                    state.notify(TIOCPKT_FLUSHWRITE);
+                }
+                if termios.iflag & IXON != 0 {
+                    state.set_stopped(false);
                 }
                 if termios.lflag & ECHO != 0 {
                     Self::echo_byte(state, byte);
@@ -368,6 +473,55 @@ impl PtyCore {
         }
     }
 
+    /// Both endpoints write directly into the peer. Keep the stop check and
+    /// delivery under one lock so a concurrent TCOOFF cannot slip between them.
+    fn write(&self, buffer: &[u8], slave: Option<&PtySlave>) -> Result<usize, VfsError> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let mut wait = crate::ipc::pollwait::PollWait::new();
+        loop {
+            wait.arm_object(self);
+            {
+                let mut state = self.state.lock();
+                if !state.master_open {
+                    return Err(VfsError::IoError);
+                }
+                if let Some(slave) = slave {
+                    if !state.stopped {
+                        Self::output_bytes(&mut state, buffer);
+                        state.output_arrivals += 1;
+                        break;
+                    }
+                    if slave.nonblock.load(Ordering::Relaxed) {
+                        return Err(VfsError::WouldBlock);
+                    }
+                } else if !state.master_stopped {
+                    Self::input_bytes(&mut state, buffer);
+                    break;
+                } else if state.nonblock_master {
+                    return Err(VfsError::WouldBlock);
+                }
+            }
+            if crate::signal::pending_for_current() {
+                return Err(VfsError::Interrupted);
+            }
+            wait.sleep();
+        }
+        crate::ipc::pollwait::wake_object(self);
+        Ok(buffer.len())
+    }
+
+    fn input_bytes(state: &mut PtyState, bytes: &[u8]) {
+        let before = (state.output.len(), state.input.len() + state.eof_pending);
+        for &byte in bytes {
+            Self::input_byte(state, byte);
+        }
+        // Echo, and what became readable: not a line that is still edited.
+        state.output_arrivals += u64::from(state.output.len() > before.0);
+        state.input_arrivals += u64::from(state.input.len() + state.eof_pending > before.1);
+    }
+
     fn output_bytes(state: &mut PtyState, bytes: &[u8]) {
         let flags = state.termios.oflag;
         if flags & OPOST == 0 {
@@ -388,14 +542,29 @@ impl PtyCore {
 
     fn set_termios(&self, raw: &[u8], flush_input: bool) {
         let mut state = self.state.lock();
-        let was_canonical = state.termios.lflag & ICANON != 0;
-        state.termios = Termios::decode(raw);
+        let old = state.termios;
+        let mut new = Termios::decode(raw);
+        new.cflag = (new.cflag & !0o460) | 0o260; // no parity, CS8 | CREAD
         if flush_input {
-            state.input.clear();
-            state.line.clear();
+            state.flush_input();
         }
+        if old.standard_flow() != new.standard_flow() {
+            state.notify(if new.standard_flow() {
+                TIOCPKT_DOSTOP
+            } else {
+                TIOCPKT_NOSTOP
+            });
+        }
+        if (old.lflag | new.lflag) & EXTPROC != 0 {
+            state.notify(TIOCPKT_IOCTL);
+        }
+        if old.iflag & IXON != 0 && new.iflag & IXON == 0 {
+            state.set_stopped(false);
+        }
+        state.termios = new;
         // Leaving canonical mode makes the partial line readable.
-        if was_canonical && state.termios.lflag & ICANON == 0 {
+        if old.canonical() && !new.canonical() {
+            state.literal_next = false;
             let line = core::mem::take(&mut state.line);
             state.input.extend(line);
             state.input_arrivals += 1;
@@ -456,20 +625,62 @@ impl PtyCore {
                 }
                 Ok(0)
             }
-            TCSBRK | TCXONC => Ok(0),
-            TCFLSH => {
+            TCSBRK => Ok(0),
+            TCXONC => {
                 let mut state = self.state.lock();
                 match arg {
-                    0 | 2 => {
-                        state.input.clear();
-                        state.line.clear();
+                    0 | 1 if slave => {
+                        let stop = arg == 0;
+                        if state.tco_stopped != stop {
+                            state.tco_stopped = stop;
+                            state.set_stopped(stop);
+                        }
                     }
-                    1 => {}
+                    0 | 1 => {
+                        if state.master_stopped && arg == 1 {
+                            state.input_reads += 1;
+                        }
+                        state.master_stopped = arg == 0;
+                    }
+                    2 | 3 => {
+                        // TCIOFF/TCION transmit an unprocessed character, not a local stop.
+                        let index = if arg == 2 { VSTOP } else { VSTART };
+                        if slave {
+                            let byte = state.termios.cc[index];
+                            if byte != 0 {
+                                state.output.push_back(byte);
+                                state.output_arrivals += 1;
+                            }
+                        } else {
+                            Self::input_bytes(&mut state, &[Termios::defaults().cc[index]]);
+                        }
+                    }
                     _ => return Err(VfsError::InvalidArgument),
                 }
-                if matches!(arg, 1 | 2) {
-                    state.output.clear();
+                drop(state);
+                crate::ipc::pollwait::wake_object(Arc::as_ptr(self));
+                Ok(0)
+            }
+            TCFLSH => {
+                if arg > 2 {
+                    return Err(VfsError::InvalidArgument);
                 }
+                let mut state = self.state.lock();
+                if arg != 1 {
+                    if slave {
+                        state.flush_input();
+                    } else {
+                        state.output.clear();
+                        state.output_reads += 1;
+                    }
+                }
+                // Writes go directly to the peer's line discipline. TCOFLUSH
+                // cannot retract already delivered input from that peer.
+                if slave && arg != 0 {
+                    state.notify(TIOCPKT_FLUSHWRITE);
+                }
+                drop(state);
+                crate::ipc::pollwait::wake_object(Arc::as_ptr(self));
                 Ok(0)
             }
             TIOCEXCL => {
@@ -492,8 +703,8 @@ impl PtyCore {
                 Ok(0)
             }
             TIOCOUTQ => {
-                let count = self.state.lock().output.len();
-                uaccess::write_value(arg, &(if slave { count } else { 0 } as i32))?;
+                // Neither endpoint has a separate driver transmit queue.
+                uaccess::write_value(arg, &0i32)?;
                 Ok(0)
             }
             TIOCGPGRP => {
@@ -595,7 +806,10 @@ pub fn open_controlling() -> Option<Arc<dyn Inode>> {
     let (_, _, session) = current_ids();
     let core = controlling::lookup(session)?;
     core.state.lock().slaves += 1;
-    Some(Arc::new(PtySlave { core }))
+    Some(Arc::new(PtySlave {
+        core,
+        nonblock: AtomicBool::new(false),
+    }))
 }
 
 pub struct PtyMaster {
@@ -650,11 +864,13 @@ impl Inode for PtyMaster {
     fn poll(&self) -> u32 {
         let state = self.core.state.lock();
         let mut events = 0;
-        if !state.output.is_empty() {
-            events |= 1;
+        if state.packet_status != 0 {
+            events |= 0x043; // POLLIN | POLLPRI | POLLRDNORM
+        } else if !state.output.is_empty() {
+            events |= 0x041;
         }
-        if state.input.len() < QUEUE_LIMIT {
-            events |= 4;
+        if !state.master_stopped && state.input.len() < QUEUE_LIMIT {
+            events |= 0x104; // POLLOUT | POLLWRNORM
         }
         if state.ever_opened_slave && state.slaves == 0 {
             events |= 16;
@@ -671,15 +887,26 @@ impl Inode for PtyMaster {
             wait.arm_object(Arc::as_ptr(&self.core));
             {
                 let mut state = self.core.state.lock();
+                if state.packet_status != 0 {
+                    buffer[0] = core::mem::take(&mut state.packet_status);
+                    return Ok(1);
+                }
                 if !state.output.is_empty() {
-                    let count = buffer.len().min(state.output.len());
-                    for slot in buffer[..count].iter_mut() {
+                    let header = usize::from(state.packet);
+                    if state.packet {
+                        buffer[0] = TIOCPKT_DATA;
+                        if buffer.len() == 1 {
+                            return Ok(1);
+                        }
+                    }
+                    let count = (buffer.len() - header).min(state.output.len());
+                    for slot in &mut buffer[header..header + count] {
                         *slot = state.output.pop_front().unwrap();
                     }
                     state.output_reads += 1;
                     drop(state);
                     crate::ipc::wake_object(Arc::as_ptr(&self.core));
-                    return Ok(count);
+                    return Ok(count + header);
                 }
                 // Linux reports EIO once every slave handle is gone.
                 if state.ever_opened_slave && state.slaves == 0 {
@@ -697,21 +924,25 @@ impl Inode for PtyMaster {
     }
 
     fn write_at(&self, _offset: u64, buffer: &[u8]) -> Result<usize, VfsError> {
-        let mut state = self.core.state.lock();
-        let before = (state.output.len(), state.input.len() + state.eof_pending);
-        for &byte in buffer {
-            PtyCore::input_byte(&mut state, byte);
-        }
-        // Echo, and what became readable: not a line that is still edited.
-        state.output_arrivals += u64::from(state.output.len() > before.0);
-        state.input_arrivals += u64::from(state.input.len() + state.eof_pending > before.1);
-        drop(state);
-        crate::ipc::wake_object(Arc::as_ptr(&self.core));
-        Ok(buffer.len())
+        self.core.write(buffer, None)
     }
 
     fn ioctl(&self, command: u64, arg: u64) -> Result<u64, VfsError> {
         match command {
+            TIOCPKT => {
+                let enable = uaccess::read_value::<i32>(arg)? != 0;
+                let mut state = self.core.state.lock();
+                if state.packet != enable {
+                    state.packet_status = 0;
+                    state.packet = enable;
+                }
+                Ok(0)
+            }
+            TIOCGPKT => {
+                let enabled = i32::from(self.core.state.lock().packet);
+                uaccess::write_value(arg, &enabled)?;
+                Ok(0)
+            }
             TIOCGPTN => {
                 uaccess::write_value(arg, &self.core.index)?;
                 Ok(0)
@@ -727,21 +958,20 @@ impl Inode for PtyMaster {
                 Ok(0)
             }
             TIOCGPTPEER => {
-                self.core.state.lock().slaves += 1;
-                self.core.state.lock().ever_opened_slave = true;
-                let slave: Arc<dyn Inode> = Arc::new(PtySlave {
+                let node = PtsNode {
                     core: self.core.clone(),
-                });
+                };
+                let slave = node.open(arg as u32)?.ok_or(VfsError::IoError)?;
                 let file = Arc::new(crate::vfs::OpenFile::new(
                     slave,
                     format!("/dev/pts/{}", self.core.index),
-                    (arg as u32 & !0o1000000) | 0,
+                    arg as u32 & !crate::vfs::abi::O_CLOEXEC,
                 ));
                 let fd = crate::vfs::fd::install(
                     0,
                     crate::vfs::FdEntry {
                         file,
-                        cloexec: arg as u32 & 0o2000000 != 0,
+                        cloexec: arg as u32 & crate::vfs::abi::O_CLOEXEC != 0,
                     },
                 )?;
                 Ok(fd as u64)
@@ -753,6 +983,7 @@ impl Inode for PtyMaster {
 
 pub struct PtySlave {
     core: Arc<PtyCore>,
+    nonblock: AtomicBool,
 }
 
 impl Drop for PtySlave {
@@ -775,6 +1006,11 @@ impl PtySlave {
 }
 
 impl Inode for PtySlave {
+    fn set_nonblock(&self, nonblock: bool) -> Result<(), VfsError> {
+        self.nonblock.store(nonblock, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn metadata(&self) -> Result<Stat, VfsError> {
         let mut stat = self.core.attributes.fill(Stat::simple(
             0x7000_0000 + u64::from(self.core.index),
@@ -809,13 +1045,11 @@ impl Inode for PtySlave {
     fn poll(&self) -> u32 {
         let state = self.core.state.lock();
         let mut events = 0;
-        let canonical = state.termios.lflag & ICANON != 0;
-        let _ = canonical;
         if !state.input.is_empty() || state.eof_pending != 0 || !state.master_open {
-            events |= 1;
+            events |= 0x041;
         }
-        if state.output.len() < QUEUE_LIMIT {
-            events |= 4;
+        if !state.stopped && state.output.len() < QUEUE_LIMIT {
+            events |= 0x104;
         }
         if !state.master_open {
             events |= 16;
@@ -833,7 +1067,8 @@ impl Inode for PtySlave {
             wait.arm_object(Arc::as_ptr(&self.core));
             {
                 let mut state = self.core.state.lock();
-                let canonical = state.termios.lflag & ICANON != 0;
+                let canonical = state.termios.canonical();
+                let nonblock = self.nonblock.load(Ordering::Relaxed);
                 if !state.input.is_empty() {
                     let mut count = 0;
                     while count < buffer.len() {
@@ -847,7 +1082,16 @@ impl Inode for PtySlave {
                         }
                     }
                     let minimum = usize::from(state.termios.cc[VMIN]);
-                    if canonical || count >= minimum.min(buffer.len()) || minimum == 0 {
+                    if canonical || nonblock || count >= minimum.min(buffer.len()) || minimum == 0 {
+                        // With external processing a lone canonical EOF is
+                        // still consumed as an empty read (Linux n_tty).
+                        if state.termios.lflag & (ICANON | EXTPROC) == (ICANON | EXTPROC)
+                            && count == 1
+                            && buffer[0] == state.termios.cc[VEOF]
+                            && state.input.is_empty()
+                        {
+                            count = 0;
+                        }
                         state.input_reads += 1;
                         drop(state);
                         crate::ipc::wake_object(Arc::as_ptr(&self.core));
@@ -863,6 +1107,8 @@ impl Inode for PtySlave {
                     return Ok(0);
                 } else if !canonical && state.termios.cc[VMIN] == 0 {
                     return Ok(0);
+                } else if nonblock {
+                    return Err(VfsError::WouldBlock);
                 }
             }
             if crate::signal::pending_for_current() {
@@ -874,15 +1120,7 @@ impl Inode for PtySlave {
 
     fn write_at(&self, _offset: u64, buffer: &[u8]) -> Result<usize, VfsError> {
         self.job_control_check(false)?;
-        let mut state = self.core.state.lock();
-        if !state.master_open {
-            return Err(VfsError::IoError);
-        }
-        PtyCore::output_bytes(&mut state, buffer);
-        state.output_arrivals += 1;
-        drop(state);
-        crate::ipc::wake_object(Arc::as_ptr(&self.core));
-        Ok(buffer.len())
+        self.core.write(buffer, Some(self))
     }
 
     fn ioctl(&self, command: u64, arg: u64) -> Result<u64, VfsError> {
@@ -928,7 +1166,13 @@ impl Inode for PtmxNode {
                 foreground: 0,
                 locked: true,
                 exclusive: false,
-                nonblock_master: flags & 0o4000 != 0,
+                nonblock_master: flags & crate::vfs::abi::O_NONBLOCK != 0,
+                packet: false,
+                packet_status: 0,
+                master_stopped: false,
+                tco_stopped: false,
+                stopped: false,
+                deferred_echo: VecDeque::new(),
             }),
         });
         PTYS.lock().insert(index, Arc::downgrade(&core));
@@ -967,10 +1211,7 @@ impl Inode for PtsNode {
     fn open(&self, flags: u32) -> Result<Option<Arc<dyn Inode>>, VfsError> {
         const O_NOCTTY: u32 = 0o400;
         let mut state = self.core.state.lock();
-        if state.locked {
-            return Err(VfsError::NoSuchDeviceOrAddress);
-        }
-        if !state.master_open {
+        if state.locked || !state.master_open {
             return Err(VfsError::IoError);
         }
         let root = crate::sched::current().is_some_and(|task| task.credentials().euid == 0);
@@ -995,6 +1236,7 @@ impl Inode for PtsNode {
         }
         Ok(Some(Arc::new(PtySlave {
             core: self.core.clone(),
+            nonblock: AtomicBool::new(flags & crate::vfs::abi::O_NONBLOCK != 0),
         })))
     }
 }
