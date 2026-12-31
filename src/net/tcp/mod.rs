@@ -1457,9 +1457,10 @@ impl TcpSocket {
 
     pub fn peer_address(&self) -> Option<Vec<u8>> {
         let state = self.state.lock();
-        if state.status == Status::Closed
-            || state.status == Status::Listen
-            || state.remote.port == 0
+        if matches!(
+            state.status,
+            Status::Closed | Status::Listen | Status::SynSent | Status::SynRecv
+        ) || state.remote.port == 0
         {
             return None;
         }
@@ -1623,7 +1624,7 @@ impl TcpSocket {
         {
             let mut state = self.state.lock();
             match state.status {
-                Status::SynSent => return Err(VfsError::InProgress),
+                Status::SynSent => return Err(VfsError::AlreadyInProgress),
                 Status::Closed => {}
                 _ => return Err(VfsError::AlreadyConnected),
             }
@@ -1700,7 +1701,9 @@ impl TcpSocket {
         let options = build_syn_options(mss, Some(rcv_wscale), true, Some((tcp_ts_ms(now), 0)));
         let _ = transmit_segment(&ctx, seq, 0, SYN, syn_win, &options, &[]);
         if !blocking {
-            return Ok(());
+            // Let poll/epoll and SO_ERROR report handshake completion. Returning
+            // success here lets TLS clients write while still in SYN_SENT.
+            return Err(VfsError::InProgress);
         }
         loop {
             let seen = self.events();
@@ -1738,6 +1741,22 @@ impl TcpSocket {
             let seen = self.events();
             let (accepted, plans) = {
                 let mut state = self.state.lock();
+                // Like sk_stream_wait_connect, wait for the handshake without
+                // holding the state lock or losing a concurrent wakeup.
+                if matches!(state.status, Status::SynSent | Status::SynRecv)
+                    && !state.write_shutdown
+                    && state.error.is_none()
+                {
+                    drop(state);
+                    if flags & MSG_DONTWAIT != 0 || self.nonblock.load(Ordering::Acquire) {
+                        return Err(VfsError::WouldBlock);
+                    }
+                    if crate::signal::pending_for_current() {
+                        return Err(VfsError::Interrupted);
+                    }
+                    self.wait_change(seen);
+                    continue;
+                }
                 let refused = match state.status {
                     _ if state.write_shutdown => Some(VfsError::BrokenPipe),
                     Status::Established | Status::CloseWait => None,
@@ -3996,9 +4015,10 @@ pub fn self_test() {
         client6.getsockopt(SOL_TCP, TCP_CONGESTION).unwrap(),
         b"cubic\0"
     );
-    client6
-        .connect(&encode_sockaddr_in6(Ipv6Addr::LOCALHOST, 23_700, 0), false)
-        .expect("tcp6 connect");
+    assert_eq!(
+        client6.connect(&encode_sockaddr_in6(Ipv6Addr::LOCALHOST, 23_700, 0), false),
+        Err(VfsError::InProgress)
+    );
     dev::process_pending();
     assert_eq!(client6.status(), Status::Established);
     let server6 = listener6.accept(true).expect("tcp6 accept");
@@ -4035,9 +4055,10 @@ pub fn self_test() {
     dual_listener.listen(4).expect("dual listen");
 
     let v4_client = TcpSocket::create(true);
-    v4_client
-        .connect(&encode_sockaddr_in(Ipv4Addr::LOCALHOST, 23_701), false)
-        .expect("v4 to dual connect");
+    assert_eq!(
+        v4_client.connect(&encode_sockaddr_in(Ipv4Addr::LOCALHOST, 23_701), false),
+        Err(VfsError::InProgress)
+    );
     dev::process_pending();
     assert_eq!(v4_client.status(), Status::Established);
     let dual_server = dual_listener.accept(true).expect("dual accept");

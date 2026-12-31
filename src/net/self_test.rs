@@ -420,6 +420,9 @@ fn netlink_route() {
     assert_eq!(entry.hardware, hardware);
     assert_eq!(entry.state & neigh::NUD_PERMANENT, neigh::NUD_PERMANENT);
 
+    // This interface discards transmitted frames, so the peer never replies.
+    tcp_pending(gateway);
+
     send(RTM_GETNEIGH, NLM_F_DUMP, 7, &ndmsg, &|_| {});
     let mut saw_neighbor = false;
     'neigh: loop {
@@ -533,6 +536,26 @@ fn udp_loopback() {
     }
 }
 
+fn tcp_pending(peer: super::ip::Ipv4Addr) {
+    use super::{
+        socket::encode_sockaddr_in,
+        tcp::{Status, TcpSocket},
+    };
+    use crate::vfs::{Inode, VfsError};
+    const POLLOUT: u32 = 4;
+    let client = TcpSocket::create(true);
+    let addr = encode_sockaddr_in(peer, 443);
+    assert_eq!(client.connect(&addr, false), Err(VfsError::InProgress));
+    assert_eq!(client.status(), Status::SynSent);
+    assert_eq!(
+        client.connect(&addr, false),
+        Err(VfsError::AlreadyInProgress)
+    );
+    assert_eq!(client.peer_address(), None);
+    assert_eq!(client.poll() & POLLOUT, 0);
+    assert_eq!(client.send(b"x", 0), Err(VfsError::WouldBlock));
+}
+
 fn tcp_loopback() {
     use super::{
         ip::Ipv4Addr,
@@ -545,18 +568,15 @@ fn tcp_loopback() {
         .expect("tcp bind");
     listener.listen(4).expect("tcp listen");
 
+    use crate::vfs::{Inode, VfsError};
+    const POLLOUT: u32 = 4;
     let client = TcpSocket::create(true);
-    client
-        .connect(&encode_sockaddr_in(Ipv4Addr::LOCALHOST, 23_500), false)
-        .expect("tcp connect");
-    // Loopback delivery is synchronous: the handshake may already be
-    // complete by the time connect() returns.
-    assert!(matches!(
-        client.status(),
-        Status::SynSent | Status::Established
-    ));
+    let addr = encode_sockaddr_in(Ipv4Addr::LOCALHOST, 23_500);
+    assert_eq!(client.connect(&addr, false), Err(VfsError::InProgress));
     dev::process_pending();
     assert_eq!(client.status(), Status::Established, "client handshake");
+    assert_ne!(client.poll() & POLLOUT, 0);
+    assert!(client.peer_address().is_some());
     let server = listener.accept(true).expect("tcp accept");
     assert_eq!(server.status(), Status::Established, "server handshake");
 
