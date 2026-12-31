@@ -13,6 +13,7 @@
 pub mod identity;
 #[cfg(feature = "modules")]
 mod kmod;
+pub(crate) mod landlock;
 mod linux;
 pub(crate) use linux::{core_limit, drop_limits, mark_core_helper};
 pub use linux::{
@@ -365,6 +366,15 @@ fn dispatch_inner(
             arg4,
         ),
         SYS_PIDFD_GETFD => process::pidfd_getfd(arg0 as i32, arg1 as i32, arg2 as u32),
+        SYS_LANDLOCK_CREATE_RULESET => {
+            landlock::create(arg0, arg1, arg2 as u32).unwrap_or_else(|e| e.to_errno())
+        }
+        SYS_LANDLOCK_ADD_RULE => landlock::add(arg0 as i32, arg1 as u32, arg2, arg3 as u32)
+            .unwrap_or_else(|e| e.to_errno()),
+        SYS_LANDLOCK_RESTRICT_SELF => {
+            landlock::restrict(arg0 as i32, arg1 as u32).unwrap_or_else(|e| e.to_errno())
+        }
+        SYS_USERFAULTFD => crate::ipc::userfaultfd::create(arg0 as u32),
         SYS_MSEAL => memory::mseal(arg0, arg1, arg2),
         SYS_MKDIRAT => sys_mkdirat(arg0 as i32, arg1 as *const u8, arg2 as u32),
         SYS_UNLINKAT => sys_unlinkat(arg0 as i32, arg1 as *const u8, arg2 as u32),
@@ -613,9 +623,10 @@ fn dispatch_inner(
         SYS_MADVISE => memory::madvise(arg0, arg1, arg2 as u32),
         SYS_MSYNC => memory::msync(arg0, arg1, arg2 as u32),
         SYS_MINCORE => memory::mincore(arg0, arg1, arg2),
-        SYS_MLOCK | SYS_MUNLOCK => memory::mlock(arg0, arg1),
-        SYS_MLOCK2 => memory::mlock(arg0, arg1),
-        SYS_MLOCKALL | SYS_MUNLOCKALL => 0,
+        SYS_MLOCK | SYS_MUNLOCK => memory::mlock(arg0, arg1, num == SYS_MLOCK, 0),
+        SYS_MLOCK2 => memory::mlock(arg0, arg1, true, arg2 as u32),
+        SYS_MLOCKALL => memory::mlockall(arg0 as u32, false),
+        SYS_MUNLOCKALL => memory::mlockall(0, true),
         SYS_SHMGET => crate::ipc::shm::shmget(arg0 as i32, arg1, arg2 as u32),
         SYS_SHMAT => crate::ipc::shm::shmat(arg0 as i32, arg1, arg2 as u32),
         SYS_SHMDT => crate::ipc::shm::shmdt(arg0),

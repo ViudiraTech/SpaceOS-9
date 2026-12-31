@@ -84,7 +84,8 @@ extern "C" fn spacekernel_aarch64_el0_exception(frame: *mut TrapFrame) {
             let handled = crate::sched::current()
                 .and_then(|task| task.address_space())
                 .is_some_and(|space| {
-                    crate::user::uaccess::resolve_fault(&space, far, write, exec).unwrap_or(false)
+                    crate::user::uaccess::resolve_user_fault(&space, far, write, exec)
+                        .unwrap_or(false)
                 });
             if handled {
                 return_to_user(frame);

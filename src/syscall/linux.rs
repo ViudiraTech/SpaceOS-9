@@ -272,10 +272,10 @@ pub fn getrusage(who: i32, pointer: u64) -> i64 {
         usage[2] = stats.system_ns / 1_000_000_000;
         usage[3] = stats.system_ns % 1_000_000_000 / 1000;
         if let Some(space) = task.address_space() {
-            usage[4] = space.lock().resident_pages() as u64 * 4;
+            usage[4] = space.lock().peak_resident_pages() as u64 * 4;
         }
-        usage[14] = stats.voluntary_switches;
-        usage[15] = stats.involuntary_switches;
+        usage[16] = stats.voluntary_switches;
+        usage[17] = stats.involuntary_switches;
     }
     status(uaccess::write_value(pointer, &usage))
 }
@@ -289,15 +289,16 @@ pub fn sysinfo(pointer: u64) -> i64 {
         offset += 8;
     };
     put(crate::time::uptime_micros() / 1_000_000);
-    for _ in 0..3 {
-        put(0);
+    for load in sched::linux_loads() {
+        put(load);
     }
     put(stats.frames as u64 * 4096);
     put(stats.free as u64 * 4096);
     put(0);
     put(0);
-    put(0);
-    put(0);
+    let (total, free) = crate::block::zram::swap_stats();
+    put(total * 1024);
+    put(free * 1024);
     let procs = sched::all_tasks_count() as u16;
     raw[80..82].copy_from_slice(&procs.to_le_bytes());
     raw[104..108].copy_from_slice(&1u32.to_le_bytes());
@@ -441,6 +442,20 @@ pub(crate) fn mark_core_helper(tgid: u64) {
     LIMITS.lock().entry(tgid).or_insert_with(default_limits)[4] = [1, 1];
 }
 
+pub(super) fn memlock_limit() -> u64 {
+    if sched::cap::current_capable(sched::cap::CAP_IPC_LOCK) {
+        return u64::MAX;
+    }
+    let Some(current) = sched::current() else {
+        return 0;
+    };
+    let tgid = current.stats().tgid;
+    LIMITS
+        .lock()
+        .get(&tgid)
+        .map_or_else(|| default_limits()[8][0], |table| table[8][0])
+}
+
 pub fn current_stack_limit() -> u64 {
     let default = default_limits()[RLIMIT_STACK][0];
     let Some(current) = sched::current() else {
@@ -481,27 +496,52 @@ const SCHED_OTHER: u32 = 0;
 const SCHED_BATCH: u32 = 3;
 const SCHED_IDLE: u32 = 5;
 
-pub fn sched_getscheduler(pid: u64) -> i64 {
-    if pid != 0 && sched::find_by_ltid(pid).is_none() {
-        return -abi::ESRCH;
+fn policy_task(pid: u64) -> Option<sched::TaskRef> {
+    if pid == 0 {
+        sched::current()
+    } else {
+        sched::find_by_ltid(pid)
     }
-    i64::from(SCHED_OTHER)
+}
+
+pub fn sched_getscheduler(pid: u64) -> i64 {
+    policy_task(pid).map_or(-abi::ESRCH, |task| i64::from(task.lock().policy))
 }
 
 pub fn sched_setscheduler(pid: u64, policy: u32, param: u64) -> i64 {
-    if pid != 0 && sched::find_by_ltid(pid).is_none() {
+    const RESET: u32 = 0x4000_0000;
+    let Some(task) = policy_task(pid) else {
         return -abi::ESRCH;
-    }
-    let priority: i32 = match uaccess::read_value(param) {
-        Ok(priority) => priority,
-        Err(error) => return error.to_errno(),
     };
-    match policy & !0x4000_0000 {
-        SCHED_OTHER | SCHED_BATCH | SCHED_IDLE if priority == 0 => 0,
-        SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => -abi::EINVAL,
-        1 | 2 | 6 => -abi::EPERM,
-        _ => -abi::EINVAL,
+    let priority = match uaccess::read_value::<i32>(param) {
+        Ok(p) => p,
+        Err(e) => return e.to_errno(),
+    };
+    match policy & !RESET {
+        SCHED_OTHER | SCHED_BATCH | SCHED_IDLE if priority == 0 => {}
+        1 | 2 | 6 => return -abi::EPERM,
+        _ => return -abi::EINVAL,
     }
+    let Some(caller) = sched::current() else {
+        return -abi::ESRCH;
+    };
+    let owner = task.credentials();
+    let privileged = sched::cap::ns_capable(&task.ns_proxy().user, sched::cap::CAP_SYS_NICE);
+    if !privileged && ![owner.uid, owner.euid].contains(&caller.credentials().euid) {
+        return -abi::EPERM;
+    }
+    {
+        let mut t = task.lock();
+        if !privileged
+            && ((t.policy & RESET != 0 && policy & RESET == 0)
+                || (t.policy & !RESET == SCHED_IDLE && policy & !RESET != SCHED_IDLE))
+        {
+            return -abi::EPERM;
+        }
+        t.policy = policy;
+    }
+    sched::kick_task(&task);
+    0
 }
 
 pub fn sched_getparam(pid: u64, param: u64) -> i64 {
@@ -1474,18 +1514,40 @@ pub fn rseq() -> i64 {
 
 /// Without lazily-switched memory contexts every kernel entry is already a full
 /// barrier, but the commands still need a real IPI-free ordering point.
-pub fn membarrier(command: u32, _flags: u32) -> i64 {
-    const QUERY: u32 = 0;
+pub fn membarrier(command: u32, flags: u32) -> i64 {
     const GLOBAL: u32 = 1;
-    const PRIVATE_EXPEDITED: u32 = 8;
-    const REGISTER_PRIVATE_EXPEDITED: u32 = 16;
+    const PRIVATE: u32 = 8;
+    const REGISTER: u32 = 16;
+    const GET_REGISTRATIONS: u32 = 512;
+    if flags != 0 {
+        return -abi::EINVAL;
+    }
+    if command == 0 {
+        return i64::from(GLOBAL | PRIVATE | REGISTER | GET_REGISTRATIONS);
+    }
+    let space = match uaccess::current_space() {
+        Ok(s) => s,
+        Err(e) => return e.to_errno(),
+    };
     match command {
-        QUERY => i64::from(GLOBAL | PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED),
-        GLOBAL | PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED => {
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            // Run on every CPU the group can occupy, forcing their barriers.
-            sched::yield_now();
+        GET_REGISTRATIONS => {
+            if space.lock().private_barrier {
+                REGISTER as i64
+            } else {
+                0
+            }
+        }
+        REGISTER => {
+            space.lock().private_barrier = true;
             0
+        }
+        PRIVATE if !space.lock().private_barrier => -abi::EPERM,
+        GLOBAL | PRIVATE => {
+            if sched::memory_barrier() {
+                0
+            } else {
+                -abi::EAGAIN
+            }
         }
         _ => -abi::EINVAL,
     }

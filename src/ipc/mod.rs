@@ -23,6 +23,7 @@ pub mod timerfd;
 
 pub use pollwait::{block_briefly, kick_object, wake_object, wake_pollers};
 pub mod unix;
+pub mod userfaultfd;
 
 use crate::{
     sched,
@@ -1031,7 +1032,7 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
         let result = (|| -> Result<usize, VfsError> {
             let header = read_msghdr(message)?;
             let iovecs = read_iovecs(header.iov, header.iovlen)?;
-            let (pid, groups, payload, creds) =
+            let (pid, groups, payload, creds, timestamp, stamp) =
                 socket.receive_message(flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
             let mut copied = 0usize;
             for (base, length) in iovecs {
@@ -1048,28 +1049,26 @@ pub fn recvmsg(fd: u64, message: u64, flags: u64) -> i64 {
                 uaccess::write(header.name, &raw[..room])?;
                 uaccess::write_value(message + 8, &(raw.len() as u32))?;
             }
-            let mut used = 0;
-            let mut control_flags = 0;
+            let mut items = Vec::new();
+            timestamp.push_cmsg(stamp, &mut items);
             if let Some(cred) = creds {
-                let mut buf = [0u8; 32];
-                let room = if header.control == 0 {
-                    0
-                } else {
-                    header.controllen.min(32)
-                };
-                if room < 28 {
-                    control_flags = MSG_CTRUNC as u32;
-                }
-                if room >= 16 {
-                    buf[..8].copy_from_slice(&room.min(28).to_ne_bytes());
-                    buf[8..12].copy_from_slice(&unix::SOL_SOCKET.to_ne_bytes());
-                    buf[12..16].copy_from_slice(&unix::SCM_CREDENTIALS.to_ne_bytes());
-                    buf[16..28].copy_from_slice(&cred.encode());
-                    uaccess::write(header.control, &buf[..room as usize])?;
-                    used = room;
-                }
+                items.push(crate::net::socket::CmsgItem {
+                    level: unix::SOL_SOCKET as i32,
+                    kind: unix::SCM_CREDENTIALS as i32,
+                    data: cred.encode().to_vec(),
+                });
             }
-            uaccess::write_value(message + 40, &used)?;
+            let (control, truncated) = crate::net::socket::encode_cmsgs(
+                &items,
+                false,
+                header.control != 0,
+                header.controllen as usize,
+            );
+            if !control.is_empty() {
+                uaccess::write(header.control, &control)?;
+            }
+            uaccess::write_value(message + 40, &(control.len() as u64))?;
+            let control_flags = if truncated { MSG_CTRUNC as u32 } else { 0 };
             let out = control_flags
                 | if copied < payload.len() {
                     MSG_TRUNC_OUT

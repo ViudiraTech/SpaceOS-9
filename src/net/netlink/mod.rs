@@ -251,6 +251,7 @@ pub fn init() {
 // ---- Socket -----------------------------------------------------------------
 
 struct Datagram {
+    timestamp_us: u64,
     credentials: crate::ipc::unix::Credentials,
     sender: u32,
     /// Multicast group number (1-based) or 0 for unicast.
@@ -324,6 +325,7 @@ struct State {
     flags: u32,
     nonblock: bool,
     dump: Option<DumpState>,
+    timestamp: crate::net::socket::TimestampOpt,
     dumping: bool,
 }
 
@@ -374,6 +376,7 @@ impl NetlinkSocket {
                 flags: 0,
                 nonblock,
                 dump: None,
+                timestamp: crate::net::socket::TimestampOpt::Off,
                 dumping: false,
             }),
             me: me.clone(),
@@ -592,14 +595,24 @@ impl NetlinkSocket {
         peek: bool,
     ) -> Result<(u32, u32, Vec<u8>), VfsError> {
         self.receive_message(dontwait, peek)
-            .map(|(pid, group, bytes, _)| (pid, group, bytes))
+            .map(|(pid, group, bytes, ..)| (pid, group, bytes))
     }
 
     pub fn receive_message(
         &self,
         dontwait: bool,
         peek: bool,
-    ) -> Result<(u32, u32, Vec<u8>, Option<crate::ipc::unix::Credentials>), VfsError> {
+    ) -> Result<
+        (
+            u32,
+            u32,
+            Vec<u8>,
+            Option<crate::ipc::unix::Credentials>,
+            crate::net::socket::TimestampOpt,
+            u64,
+        ),
+        VfsError,
+    > {
         loop {
             let seen = self.events.load(core::sync::atomic::Ordering::Acquire);
             let resume = {
@@ -618,6 +631,8 @@ impl NetlinkSocket {
                             group_mask(datagram.dst_group),
                             datagram.payload.clone(),
                             (state.flags & F_PASSCRED != 0).then_some(datagram.credentials),
+                            state.timestamp,
+                            datagram.timestamp_us,
                         ));
                     }
                 } else if let Some(datagram) = state.queue.pop_front() {
@@ -627,6 +642,8 @@ impl NetlinkSocket {
                         group_mask(datagram.dst_group),
                         datagram.payload,
                         (state.flags & F_PASSCRED != 0).then_some(datagram.credentials),
+                        state.timestamp,
+                        datagram.timestamp_us,
                     ));
                 }
                 state.dump.is_some() && !state.dumping
@@ -755,7 +772,11 @@ impl NetlinkSocket {
                 .take()
                 .map(|_| ())
                 .ok_or(VfsError::NotFound),
-            (SOL_SOCKET, SO_TIMESTAMP | SO_TIMESTAMPNS) => Ok(()),
+            (SOL_SOCKET, SO_TIMESTAMP | SO_TIMESTAMPNS | 63 | 64) => {
+                let enabled = int()? != 0;
+                self.state.lock().timestamp.set(name, enabled);
+                Ok(())
+            }
             (SOL_NETLINK, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) => {
                 if !self.may_join() {
                     return Err(VfsError::NotPermitted);
@@ -811,7 +832,7 @@ impl NetlinkSocket {
             (SOL_SOCKET, SO_PROTOCOL) => int(self.protocol),
             (SOL_SOCKET, SO_SNDBUF) => int(state.sndbuf as u32),
             (SOL_SOCKET, SO_RCVBUF) => int(state.rcvbuf as u32),
-            (SOL_SOCKET, SO_TIMESTAMP | SO_TIMESTAMPNS) => int(0),
+            (SOL_SOCKET, SO_TIMESTAMP | SO_TIMESTAMPNS | 63 | 64) => int(state.timestamp.get(name)),
             (SOL_SOCKET, SO_ERROR) => {
                 drop(state);
                 let error = self.state.lock().error.take().unwrap_or(0);
@@ -919,6 +940,7 @@ fn enqueue(
     force: bool,
 ) -> Result<(), VfsError> {
     let mut datagram = Datagram {
+        timestamp_us: crate::time::realtime_micros(),
         credentials: if sender == 0 {
             crate::ipc::unix::Credentials {
                 pid: 0,

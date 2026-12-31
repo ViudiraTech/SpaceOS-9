@@ -24,6 +24,7 @@ pub mod fat32;
 pub mod fd;
 pub mod fifo;
 pub mod fuse;
+use crate::syscall::landlock as ll;
 pub mod inode;
 pub mod overlay;
 pub mod path;
@@ -342,6 +343,9 @@ pub fn copy_mount_namespace(
 
 /// Linux `may_mount`: whether the current task may change its mounts.
 pub fn may_mount() -> Result<(), VfsError> {
+    if ll::restricted() {
+        return Err(VfsError::NotPermitted);
+    }
     let user_ns = current_mount_namespace().read().user_ns.clone();
     if sched::cap::ns_capable(&user_ns, sched::cap::CAP_SYS_ADMIN) {
         Ok(())
@@ -469,6 +473,7 @@ pub const FS_TYPES: &[&str] = &[
     "bpf",
     "overlay",
     "fuse",
+    "fuseblk",
     "autofs",
     "autofs4",
     "devpts",
@@ -518,7 +523,10 @@ pub fn create_fs(source: &str, fstype: &str, data: &str) -> Result<Arc<dyn FileS
         "pstore" => pseudofs::PseudoFs::pstore(),
         "bpf" => pseudofs::PseudoFs::bpf(data)?,
         "overlay" => overlay::OverlayFs::parse_options_and_mount(data)?,
-        "fuse" => fuse::mount_from_options(data)?,
+        "fuse" | "fuseblk" => fuse::mount_from_options(data)?,
+        kind if kind.starts_with("fuse.") || kind.starts_with("fuseblk.") => {
+            fuse::mount_from_options(data)?
+        }
         "autofs" | "autofs4" => autofs::mount_from_options(data)?,
         "devpts" => Arc::new(crate::tty::pty::DevPts),
         "proc" | "procfs" => {
@@ -1797,6 +1805,23 @@ fn open_inode_inner(
         return Err(VfsError::NoSuchDeviceOrAddress);
     }
     let acc = flags & abi::O_ACCMODE;
+    if !path_op {
+        let mut rights = if opening == Opening::Program {
+            ll::EXEC
+        } else if meta.kind == InodeKind::Directory {
+            ll::READ_DIR
+        } else if acc == abi::O_WRONLY {
+            ll::WRITE
+        } else if acc == abi::O_RDWR {
+            ll::READ | ll::WRITE
+        } else {
+            ll::READ
+        };
+        if trunc {
+            rights |= ll::WRITE;
+        }
+        ll::check(&final_path, meta.ino, rights)?;
+    }
     if !path_op && meta.rdev != 0 {
         use crate::bpf::cgroup::{BPF_DEVCG_ACC_READ as READ, BPF_DEVCG_ACC_WRITE as WRITE};
         let mut access = match acc {
@@ -1937,7 +1962,7 @@ pub fn open_abs_opts<'a>(
                 follow_final: true,
                 ..lookup.clone()
             };
-            let (parent_inode, _, mount) =
+            let (parent_inode, resolved_parent, mount) =
                 lookup_with_mount(at.with(&parent_path), &parent_lookup)?;
             if mount.flags & abi::MS_RDONLY != 0 {
                 return Err(VfsError::ReadOnlyFs);
@@ -1945,6 +1970,11 @@ pub fn open_abs_opts<'a>(
             permission::may_create(&*parent_inode)?;
             let parent_meta = parent_inode.metadata()?;
             let birth = Birth::new(&*parent_inode, InodeKind::Regular, mode)?;
+            ll::check(
+                &resolved_parent,
+                parent_meta.ino,
+                ll::make(InodeKind::Regular),
+            )?;
             let created = parent_inode.create(&filename, InodeKind::Regular, birth.mode)?;
             birth.settle(&*created)?;
             publish_created(&mount, parent_meta.ino, &filename, &created);
@@ -2001,6 +2031,7 @@ pub fn create_socket_abs<'a>(abs_path: impl Into<PathRef<'a>>) -> Result<(), Vfs
     let parent_meta = parent.metadata()?;
     let mount = find_mount(&parent_path)?.0;
     let birth = Birth::new(&*parent, InodeKind::Socket, 0o777)?;
+    ll::check(&parent_path, parent_meta.ino, ll::make(InodeKind::Socket))?;
     let created = parent.create(&name, InodeKind::Socket, birth.mode)?;
     birth.settle(&*created)?;
     publish_created(&mount, parent_meta.ino, &name, &created);
@@ -2025,6 +2056,11 @@ pub fn mkdir_abs<'a>(
     let parent_meta = parent_inode.metadata()?;
     let mount = find_mount(&parent_path)?.0;
     let birth = Birth::new(&*parent_inode, InodeKind::Directory, mode & 0o1777)?;
+    ll::check(
+        &parent_path,
+        parent_meta.ino,
+        ll::make(InodeKind::Directory),
+    )?;
     let created = parent_inode.mkdir(&name, birth.mode)?;
     birth.settle(&*created)?;
     publish_created(&mount, parent_meta.ino, &name, &created);
@@ -2081,6 +2117,15 @@ pub fn unlink_abs<'a>(abs_path: impl Into<PathRef<'a>>, remove_dir: bool) -> Res
         // There may be nothing to delete, which is for the filesystem to say.
         None => permission::permission(&*parent_inode, MAY_EXEC)?,
     }
+    ll::check(
+        &parent_path,
+        parent_meta.ino,
+        if remove_dir {
+            ll::REMOVE_DIR
+        } else {
+            ll::REMOVE_FILE
+        },
+    )?;
     let target_ino = target_meta.as_ref().map(|meta| meta.ino);
     if remove_dir {
         parent_inode.rmdir(&name)?;
@@ -2138,6 +2183,16 @@ pub fn link_abs<'a, 'b>(
         }
     }
     permission::may_create(&*parent_inode)?;
+    if ll::restricted() {
+        if split_parent_name(&target_path).is_none_or(|(p, _)| p != parent_path) {
+            return Err(VfsError::CrossDevice);
+        }
+        ll::check(
+            &parent_path,
+            parent_meta.ino,
+            ll::make(target.metadata()?.kind),
+        )?;
+    }
     parent_inode.link(&name, &target)?;
     dcache::invalidate(&dcache::DentryKey::new(mount.sb.id, parent_meta.ino, &name));
     crate::ipc::inotify::linked(&target_path, &norm);
@@ -2195,6 +2250,25 @@ pub fn rename_abs<'a, 'b>(
             permission::permission(&*moved, MAY_WRITE)?;
         }
     }
+    if ll::restricted() {
+        if old_parent != new_parent {
+            return Err(VfsError::CrossDevice);
+        }
+        let remove = |kind| {
+            if kind == InodeKind::Directory {
+                ll::REMOVE_DIR
+            } else {
+                ll::REMOVE_FILE
+            }
+        };
+        ll::check(
+            &old_parent,
+            old_dir_ino,
+            remove(moved_meta.kind)
+                | ll::make(moved_meta.kind)
+                | replaced_meta.as_ref().map_or(0, |m| remove(m.kind)),
+        )?;
+    }
     old_dir.rename(&old_name, &new_dir, &new_name, no_replace)?;
     let sb = mount.sb.id;
     dcache::invalidate(&dcache::DentryKey::new(sb, old_dir_ino, &old_name));
@@ -2240,6 +2314,7 @@ pub fn symlink_abs<'a>(
     let parent_meta = parent_inode.metadata()?;
     let mount = find_mount(&parent_path)?.0;
     let birth = Birth::new(&*parent_inode, InodeKind::Symlink, 0o777)?;
+    ll::check(&parent_path, parent_meta.ino, ll::make(InodeKind::Symlink))?;
     let created = parent_inode.symlink(&name, target)?;
     birth.settle(&*created)?;
     publish_created(&mount, parent_meta.ino, &name, &created);

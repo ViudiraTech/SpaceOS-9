@@ -42,6 +42,7 @@ const KNOWN_FLAGS: u32 = MAP_SHARED
     | MAP_FIXED_NOREPLACE;
 
 pub fn mmap(hint: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: u64) -> i64 {
+    let mut populate = false;
     let result = (|| -> Result<u64, VfsError> {
         let length = align_up(length)
             .filter(|&n| n != 0)
@@ -95,7 +96,17 @@ pub fn mmap(hint: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: u64)
             None
         };
         let space = uaccess::current_space()?;
+        let limit = super::linux::memlock_limit();
         let mut space = space.lock();
+        if flags & MAP_LOCKED != 0 || space.future_lock != 0 {
+            if limit == 0 && flags & MAP_LOCKED != 0 {
+                return Err(VfsError::NotPermitted);
+            }
+            if space.locked_bytes().saturating_add(length) > limit {
+                return Err(VfsError::WouldBlock);
+            }
+            populate = flags & MAP_LOCKED != 0 || space.future_lock & 4 == 0;
+        }
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         let address = if fixed {
             if hint & 4095 != 0 || !UserAddressSpace::valid_range(hint, length as usize) {
@@ -145,11 +156,14 @@ pub fn mmap(hint: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         } else {
             space.map_lazy(address, length, prot, 7, None, 0, false)?;
         }
+        if flags & MAP_LOCKED != 0 {
+            space.set_lock(address, address + length, true, limit)?
+        }
         Ok(address)
     })();
     match result {
         Ok(address) => {
-            if flags & MAP_POPULATE != 0 {
+            if populate || flags & MAP_POPULATE != 0 {
                 let _ = uaccess::prefault(address, length as usize, false);
             }
             address as i64
@@ -264,14 +278,20 @@ pub fn madvise(address: u64, length: u64, advice: u32) -> i64 {
     {
         return e.to_errno();
     }
+    if matches!(advice, 4 | 8) && space.any_locked(address, address + length) {
+        return -abi::EINVAL;
+    }
     match advice {
         MADV_DONTNEED | MADV_FREE => match space.discard_private(address, length) {
             Ok(()) => 0,
             Err(e) => e.to_errno(),
         },
-        // NORMAL, RANDOM, SEQUENTIAL, WILLNEED, REMOVE-free hints, HUGEPAGE,
-        // NOHUGEPAGE, DONTFORK-style hints do not change visible contents.
-        0..=3 | 9..=21 => 0,
+        10 | 11 | 16..=19 => space
+            .advise_inheritance(address, address + length, advice)
+            .map_or_else(|e| e.to_errno(), |_| 0),
+        // Access and reclaim hints do not mandate an immediate change.
+        0..=3 | 12..=15 | 20..=21 => 0,
+        9 => -abi::EOPNOTSUPP,
         _ => -abi::EINVAL,
     }
 }
@@ -285,16 +305,34 @@ pub fn msync(address: u64, length: u64, flags: u32) -> i64 {
     let Some(length) = align_up(length) else {
         return -abi::EINVAL;
     };
-    match uaccess::current_space() {
-        Ok(space) => {
-            if length == 0 || space.lock().range_mapped(address, length) {
-                0
-            } else {
-                -abi::ENOMEM
-            }
-        }
-        Err(e) => e.to_errno(),
+    let Some(end) = address.checked_add(length) else {
+        return -abi::ENOMEM;
+    };
+    if length == 0 {
+        return 0;
     }
+    let space = match uaccess::current_space() {
+        Ok(space) => space,
+        Err(e) => return e.to_errno(),
+    };
+    // Inode sync can sleep or fault. Never hold the address space across I/O.
+    let (mapped, targets) = {
+        let guard = space.lock();
+        if flags & 2 != 0 && guard.any_locked(address, end) {
+            return -abi::EBUSY;
+        }
+        let mapped = guard.range_mapped(address, length);
+        if flags & 4 == 0 {
+            return if mapped { 0 } else { -abi::ENOMEM };
+        }
+        (mapped, guard.sync_targets(address, end))
+    };
+    for inode in targets {
+        if let Err(e) = inode.sync() {
+            return e.to_errno();
+        }
+    }
+    if mapped { 0 } else { -abi::ENOMEM }
 }
 
 /// `mincore`: this kernel has no swap, so a page is resident or reserved.
@@ -326,23 +364,52 @@ pub fn mincore(address: u64, length: u64, vector: u64) -> i64 {
     }
 }
 
-/// Memory locking is trivially satisfied without swap; ranges are still checked.
-pub fn mlock(address: u64, length: u64) -> i64 {
-    let Some(end) = address.checked_add(length) else {
+pub fn mlock(address: u64, length: u64, lock: bool, flags: u32) -> i64 {
+    if flags & !1 != 0 {
         return -abi::EINVAL;
-    };
-    let start = address & !4095;
-    let Some(span) = align_up(end).map(|end| end - start) else {
-        return -abi::EINVAL;
-    };
-    match uaccess::current_space() {
-        Ok(space) => {
-            if span == 0 || space.lock().range_mapped(start, span) {
-                0
-            } else {
-                -abi::ENOMEM
-            }
-        }
-        Err(e) => e.to_errno(),
     }
+    let limit = super::linux::memlock_limit();
+    if lock && limit == 0 {
+        return -abi::EPERM;
+    }
+    let start = address & !4095;
+    let Some(end) = address.checked_add(length).and_then(align_up) else {
+        return -abi::EINVAL;
+    };
+    if start == end {
+        return 0;
+    }
+    let space = match uaccess::current_space() {
+        Ok(s) => s,
+        Err(e) => return e.to_errno(),
+    };
+    if let Err(e) = space.lock().set_lock(start, end, lock, limit) {
+        return e.to_errno();
+    }
+    if lock && flags == 0 && uaccess::prefault(start, (end - start) as usize, false).is_err() {
+        return -abi::EAGAIN;
+    }
+    0
+}
+
+pub fn mlockall(flags: u32, unlock: bool) -> i64 {
+    if !unlock && (flags & 3 == 0 || flags & !7 != 0) {
+        return -abi::EINVAL;
+    }
+    let limit = super::linux::memlock_limit();
+    if !unlock && limit == 0 {
+        return -abi::EPERM;
+    }
+    let space = match uaccess::current_space() {
+        Ok(s) => s,
+        Err(e) => return e.to_errno(),
+    };
+    let ranges = match space.lock().lock_all(flags, limit) {
+        Ok(r) => r,
+        Err(e) => return e.to_errno(),
+    };
+    for (start, len) in ranges {
+        let _ = uaccess::prefault(start, len as usize, false);
+    }
+    0
 }

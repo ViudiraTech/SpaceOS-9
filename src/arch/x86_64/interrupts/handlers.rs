@@ -213,7 +213,7 @@ extern "C" fn do_page_fault(frame: &mut TrapFrame, code: u64) {
     let handled = crate::sched::current()
         .and_then(|task| task.address_space())
         .is_some_and(|space| {
-            crate::user::uaccess::resolve_fault(
+            crate::user::uaccess::resolve_user_fault(
                 &space,
                 address,
                 access.contains(PageFaultErrorCode::CAUSED_BY_WRITE),

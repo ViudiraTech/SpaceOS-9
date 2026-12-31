@@ -186,6 +186,8 @@ impl IntControl {
         Ok(bytes.len())
     }
 }
+pub(crate) static MAX_QUEUED_EVENTS: IntControl =
+    IntControl::new("max_queued_events", 16384, 0, i32::MAX as u32);
 pub(crate) static MAX_MAP_COUNT: IntControl =
     IntControl::new("max_map_count", 65530, 0, i32::MAX as u32);
 pub(crate) static KEEPALIVE_TIME: IntControl =
@@ -333,6 +335,7 @@ impl Node {
                     TaskState::Zombie => "Z",
                     TaskState::Dead => "Z",
                 };
+                let virtual_pages = space.as_ref().map_or(0, |s| s.virtual_pages());
                 let pages = space.as_ref().map(|s| s.resident_pages()).unwrap_or(0);
                 let text = match name.as_str() {
                     "cmdline" => return Ok(image.map(|i| i.argv.clone()).unwrap_or_default()),
@@ -382,7 +385,7 @@ impl Node {
                             let _ = writeln!(ids, "{key}:\t{}", self.pid_ns.numbers(active, id));
                         }
                         format!(
-                            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\n{ids}VmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n{}NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
+                            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\n{ids}VmSize:\t{} kB\nVmRSS:\t{} kB\nVmLck:\t{} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n{}NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
                             taskname,
                             state,
                             self.pid_ns.nr(stats.tgid),
@@ -397,8 +400,9 @@ impl Node {
                             gid_to_user(creds.sgid),
                             gid_to_user(creds.fsgid),
                             groups_str,
+                            virtual_pages * 4,
                             pages * 4,
-                            pages * 4,
+                            space.as_ref().map_or(0, |s| s.locked_bytes() / 1024),
                             threads,
                             sig_pending,
                             shared_pending,
@@ -413,7 +417,7 @@ impl Node {
                             stats.involuntary_switches
                         )
                     }
-                    "statm" => format!("{} {} 0 0 0 0 0\n", pages, pages),
+                    "statm" => format!("{} {} 0 0 0 0 0\n", virtual_pages, pages),
                     "stat" => {
                         let (tty_nr, tpgid) = crate::tty::stat(stats.sid);
                         let tpgid = if tpgid < 0 {
@@ -435,7 +439,7 @@ impl Node {
                             stats.nice,
                             threads,
                             stats.start_ns / 10_000_000,
-                            pages * 4096,
+                            virtual_pages * 4096,
                             pages,
                             stats.cpu,
                             stats.exit_code
@@ -449,7 +453,7 @@ impl Node {
                             let brk_end =
                                 crate::user::address_space::align_up(s.brk).unwrap_or(s.brk);
                             let exe_name = s.image.as_ref().map(|i| i.executable.as_str());
-                            for (start, end, p, shared, rdev, ino) in map_entries {
+                            for (start, end, p, shared, rdev, ino, offset) in map_entries {
                                 let label = if start == crate::user::vdso::vvar_addr()
                                     && end == start + 4096
                                 {
@@ -472,29 +476,29 @@ impl Node {
                                 };
                                 if let Some(lbl) = label {
                                     out.push_str(&format!(
-                                        "{:08x}-{:08x} {}{}{}{} 00000000 {:02x}:{:02x} {} {}\n",
+                                        "{:08x}-{:08x} {}{}{}{} {offset:08x} {:02x}:{:02x} {} {}\n",
                                         start,
                                         end,
                                         if p & 1 != 0 { "r" } else { "-" },
                                         if p & 2 != 0 { "w" } else { "-" },
                                         if p & 4 != 0 { "x" } else { "-" },
                                         if shared { "s" } else { "p" },
-                                        rdev >> 8,
-                                        rdev & 0xff,
+                                        super::abi::major(rdev),
+                                        super::abi::minor(rdev),
                                         ino,
                                         lbl
                                     ));
                                 } else {
                                     out.push_str(&format!(
-                                        "{:08x}-{:08x} {}{}{}{} 00000000 {:02x}:{:02x} {}\n",
+                                        "{:08x}-{:08x} {}{}{}{} {offset:08x} {:02x}:{:02x} {}\n",
                                         start,
                                         end,
                                         if p & 1 != 0 { "r" } else { "-" },
                                         if p & 2 != 0 { "w" } else { "-" },
                                         if p & 4 != 0 { "x" } else { "-" },
                                         if shared { "s" } else { "p" },
-                                        rdev >> 8,
-                                        rdev & 0xff,
+                                        super::abi::major(rdev),
+                                        super::abi::minor(rdev),
                                         ino
                                     ));
                                 }
@@ -998,7 +1002,7 @@ fn sys_fs_inotify(name: &str) -> Result<String, VfsError> {
     Ok(match name {
         "max_user_instances" => String::from("1024\n"),
         "max_user_watches" => String::from("524288\n"),
-        "max_queued_events" => String::from("16384\n"),
+        "max_queued_events" => format!("{}\n", MAX_QUEUED_EVENTS.get()),
         _ => return Err(VfsError::NotFound),
     })
 }
@@ -1355,10 +1359,11 @@ impl Inode for Node {
                     .store(overflow_id(text)?, Ordering::Relaxed);
                 Ok(b.len())
             }
-            View::SysFsFile(name) if name == "file-max" => Ok(b.len()),
-            View::SysFsInotifyFile(_) | View::SysVmFile(_) => Ok(b.len()),
+            View::SysFsInotifyFile(name) if name == "max_queued_events" => MAX_QUEUED_EVENTS.set(b),
+            View::SysFsFile(name) if name == "file-max" => Err(VfsError::NotSupported),
+            View::SysFsInotifyFile(_) | View::SysVmFile(_) => Err(VfsError::NotSupported),
             View::File(Some(_), name) if matches!(name.as_str(), "oom_score_adj" | "loginuid") => {
-                Ok(b.len())
+                Err(VfsError::NotSupported)
             }
             _ => Err(VfsError::InvalidArgument),
         }

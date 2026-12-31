@@ -1412,7 +1412,7 @@ impl FuseConnection {
     fn write_response(&self, buf: &[u8]) -> Result<usize, VfsError> {
         let hdr = FuseOutHeader::parse(buf)?;
         let msg_len = hdr.len as usize;
-        if msg_len < size_of::<FuseOutHeader>() || msg_len > buf.len() {
+        if msg_len < size_of::<FuseOutHeader>() || msg_len != buf.len() {
             return Err(VfsError::InvalidArgument);
         }
         if hdr.error > 0 || hdr.error <= -1000 {
@@ -1545,6 +1545,24 @@ impl Inode for FuseDevInode {
         let mut s = Stat::simple(20, InodeKind::CharDevice, 0o666, 0);
         s.rdev = FUSE_DEV_RDEV;
         Ok(s)
+    }
+
+    // A writev is one protocol frame, even when the payload spans many pages.
+    fn write_iter(
+        &self,
+        _: u64,
+        from: &crate::user::uaccess::IoBuffer<'_>,
+        len: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        if len < size_of::<FuseOutHeader>() || len > FUSE_MAX_READ_CHUNK + 4096 {
+            return Some(Err(VfsError::InvalidArgument));
+        }
+        let mut frame = vec![0u8; len];
+        // SAFETY: frame owns len writable bytes and does not alias userspace.
+        if unsafe { from.copy_from(0, frame.as_mut_ptr(), len) } != len {
+            return Some(Err(VfsError::Fault));
+        }
+        Some(self.conn.write_response(&frame))
     }
 
     fn set_nonblock(&self, nonblock: bool) -> Result<(), VfsError> {
@@ -2313,6 +2331,11 @@ impl FuseNodeInner {
         }
         if name.len() > 255 {
             return Err(VfsError::Range);
+        }
+        // FUSE_POSIX_ACL is not advertised in INIT. Do not interpret a
+        // daemon's private xattr reply as an ACL for VFS inheritance.
+        if matches!(name, super::acl::ACCESS | super::acl::DEFAULT) {
+            return Err(VfsError::NotSupported);
         }
         let mut query = Vec::with_capacity(size_of::<FuseGetxattrIn>() + name.len() + 1);
         FuseGetxattrIn {

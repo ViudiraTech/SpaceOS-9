@@ -40,6 +40,11 @@ pub fn mknodat(dirfd: i32, pointer: u64, mode: u32, rdev: u64) -> i64 {
             vfs::abi::S_IFSOCK => InodeKind::Socket,
             _ => return Err(VfsError::InvalidArgument),
         };
+        super::landlock::check(
+            &parent_path,
+            parent.metadata()?.ino,
+            super::landlock::make(kind),
+        )?;
         let birth = vfs::permission::Birth::new(&*parent, kind, mode)?;
         let perm = birth.mode;
         let created = match kind {

@@ -128,7 +128,7 @@ extern "C" fn spacekernel_riscv64_user_exception(frame: *mut TrapFrame) {
             let handled = crate::sched::current()
                 .and_then(|task| task.address_space())
                 .is_some_and(|space| {
-                    crate::user::uaccess::resolve_fault(&space, tval, cause == 15, cause == 12)
+                    crate::user::uaccess::resolve_user_fault(&space, tval, cause == 15, cause == 12)
                         .unwrap_or(false)
                 });
             if handled {

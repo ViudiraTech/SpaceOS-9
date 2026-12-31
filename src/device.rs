@@ -88,6 +88,29 @@ impl Inode for DeviceNode {
         self.check()?;
         self.session.write_at(o, b)
     }
+    // Preserve message boundaries for devices such as /dev/fuse.
+    fn write_iter(
+        &self,
+        offset: u64,
+        from: &crate::user::uaccess::IoBuffer<'_>,
+        len: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        if let Err(e) = self.check() {
+            return Some(Err(e));
+        }
+        self.session.write_iter(offset, from, len)
+    }
+    fn read_iter(
+        &self,
+        offset: u64,
+        to: &crate::user::uaccess::IoBuffer<'_>,
+        len: usize,
+    ) -> Option<Result<usize, VfsError>> {
+        if let Err(e) = self.check() {
+            return Some(Err(e));
+        }
+        self.session.read_iter(offset, to, len)
+    }
     fn ioctl(&self, c: u64, a: u64) -> Result<u64, VfsError> {
         self.check()?;
         self.session.ioctl(c, a)

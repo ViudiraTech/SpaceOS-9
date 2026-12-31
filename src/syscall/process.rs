@@ -795,6 +795,10 @@ fn clone_inner(
     } else {
         parent.mount_namespace()
     };
+    let (inherited_policy, inherited_landlock) = {
+        let p = parent.lock();
+        (p.policy & !0x4000_0000, p.landlock.clone())
+    };
     let spec = crate::sched::UserTaskSpec {
         fpu: parent.fork_fpu(),
         vfork_done: vfork_done.clone(),
@@ -830,6 +834,8 @@ fn clone_inner(
         fs,
         mount_ns,
         seccomp: parent.seccomp(),
+        policy: inherited_policy,
+        landlock: inherited_landlock,
         signals,
         thread_signals,
         address_space: child_space,

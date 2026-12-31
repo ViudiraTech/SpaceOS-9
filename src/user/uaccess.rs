@@ -97,6 +97,22 @@ pub fn write_remote(space: &Arc<Mutex<UserAddressSpace>>, address: u64, data: &[
 /// Bring one page in. Returns false when no mapping permits the access.
 ///
 /// May sleep for file I/O and, when memory runs out, for reclaim.
+pub fn resolve_user_fault(
+    space: &Arc<Mutex<UserAddressSpace>>,
+    address: u64,
+    write: bool,
+    exec: bool,
+) -> Result<bool, VfsError> {
+    let page = address & !4095;
+    loop {
+        let fault = space.lock().missing_fault(page, write, exec);
+        let Some(queue) = fault else {
+            return resolve_fault(space, address, write, exec);
+        };
+        queue.sleep(page)?;
+    }
+}
+
 pub fn resolve_fault(
     space: &Arc<Mutex<UserAddressSpace>>,
     address: u64,

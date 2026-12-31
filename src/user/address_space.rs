@@ -18,6 +18,7 @@
 //! record of the pages that are resident. Every resident page lies in a VMA.
 
 use super::pte;
+use crate::ipc::userfaultfd::Queue as FaultQueue;
 use crate::vfs::{Inode, VfsError};
 use crate::{
     arch,
@@ -150,6 +151,11 @@ fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
 /// `vm_area_struct`), keyed by its start.
 #[derive(Clone)]
 struct Vma {
+    faults: alloc::sync::Weak<FaultQueue>,
+    locked: bool,
+    dont_fork: bool,
+    wipe_on_fork: bool,
+    dont_dump: bool,
     end: u64,
     prot: u32,
     /// Most that `mprotect` may grant.
@@ -160,6 +166,11 @@ struct Vma {
 impl Vma {
     fn continued_by(&self, start: u64, next_start: u64, next: &Self) -> bool {
         self.end == next_start
+            && self.faults.ptr_eq(&next.faults)
+            && self.locked == next.locked
+            && self.dont_fork == next.dont_fork
+            && self.wipe_on_fork == next.wipe_on_fork
+            && self.dont_dump == next.dont_dump
             && self.prot == next.prot
             && self.max_prot == next.max_prot
             && self.backing.continued_by(next_start - start, &next.backing)
@@ -203,6 +214,9 @@ pub struct UserAddressSpace {
     packed_end: u64,
     /// Number of nonzero leaf entries.
     resident: usize,
+    peak_resident: usize,
+    pub(crate) private_barrier: bool,
+    pub(crate) future_lock: u32,
     // Disjoint half-open intervals survive page faults and VMA splits.
     sealed: BTreeMap<u64, u64>,
     pub brk_base: u64,
@@ -379,6 +393,9 @@ impl UserAddressSpace {
             vmas: BTreeMap::new(),
             packed_end: MMAP_BASE,
             resident: 0,
+            peak_resident: 0,
+            private_barrier: false,
+            future_lock: 0,
             sealed: BTreeMap::new(),
             brk_base: 0x2000_0000,
             brk: 0x2000_0000,
@@ -446,6 +463,7 @@ impl UserAddressSpace {
             leaf.write_volatile(entry);
         }
         self.resident += 1;
+        self.peak_resident = self.peak_resident.max(self.resident);
         arch::publish_user_page(page);
         Ok(())
     }
@@ -585,8 +603,18 @@ impl UserAddressSpace {
     /// in advance are copied, since nothing else could restore them.
     pub fn fork_copy(&mut self) -> Result<Self, &'static str> {
         let mut child = Self::new()?;
-        child.vmas = self.vmas.clone();
-        child.packed_end = self.packed_end;
+        for (&start, vma) in &self.vmas {
+            if !vma.dont_fork {
+                child.insert_vma(
+                    start,
+                    Vma {
+                        faults: alloc::sync::Weak::new(),
+                        locked: false,
+                        ..vma.clone()
+                    },
+                );
+            }
+        }
         child.sealed = self.sealed.clone();
         child.brk_base = self.brk_base;
         child.brk = self.brk;
@@ -599,7 +627,10 @@ impl UserAddressSpace {
             let mut target: *mut u64 = core::ptr::null_mut();
             let mut target_page = u64::MAX;
             for (&start, vma) in &self.vmas {
-                if matches!(vma.backing, Backing::Shared { .. }) {
+                if vma.dont_fork
+                    || vma.wipe_on_fork
+                    || matches!(vma.backing, Backing::Shared { .. })
+                {
                     continue;
                 }
                 for (page, leaf, mut entry) in self.leaves(start, vma.end) {
@@ -626,6 +657,7 @@ impl UserAddressSpace {
                     }
                     target_page = page + PAGE_SIZE;
                     child.resident += 1;
+                    child.peak_resident = child.resident;
                 }
             }
             Ok::<(), VfsError>(())
@@ -957,6 +989,11 @@ impl UserAddressSpace {
                 end: address + length,
                 prot: prot & PROT_ALL,
                 max_prot,
+                faults: alloc::sync::Weak::new(),
+                locked: self.future_lock != 0,
+                dont_fork: false,
+                wipe_on_fork: false,
+                dont_dump: false,
                 backing,
             },
         );
@@ -1010,6 +1047,11 @@ impl UserAddressSpace {
                 end: address + PAGE_SIZE,
                 prot,
                 max_prot,
+                faults: alloc::sync::Weak::new(),
+                locked: self.future_lock != 0,
+                dont_fork: false,
+                wipe_on_fork: false,
+                dont_dump: false,
                 backing,
             },
         );
@@ -1172,6 +1214,13 @@ impl UserAddressSpace {
         }
         let end = address + length;
         self.check_unsealed(address, end)?;
+        for (_, v) in self.vmas.range(..end) {
+            if v.end > address
+                && let Some(q) = v.faults.upgrade()
+            {
+                q.wake(address, end);
+            }
+        }
         if let Some((start, vma)) = self.vma(address) {
             if start == address && vma.end == end {
                 // Undoing one whole mapping is by far the most common case.
@@ -1614,7 +1663,7 @@ impl UserAddressSpace {
     pub(super) fn core_ranges(&self) -> Option<Vec<(u64, u64, u32)>> {
         let mut ranges: Vec<(u64, u64, u32)> = Vec::new();
         for (&start, vma) in &self.vmas {
-            if !vma.backing.is_private() || vma.prot & PROT_READ == 0 {
+            if vma.dont_dump || !vma.backing.is_private() || vma.prot & PROT_READ == 0 {
                 continue;
             }
             for (page, _, _) in self.leaves(start, vma.end) {
@@ -1638,7 +1687,7 @@ impl UserAddressSpace {
     /// `(start, end, prot, shared, rdev, ino)` for every mapping, as shown in
     /// `/proc/<pid>/maps`. Takes the lock itself because a filesystem's `metadata`
     /// may sleep and so has to run after it is released.
-    pub fn map_entries(space: &Mutex<Self>) -> Vec<(u64, u64, u32, bool, u64, u64)> {
+    pub fn map_entries(space: &Mutex<Self>) -> Vec<(u64, u64, u32, bool, u64, u64, u64)> {
         let vmas = space.lock().vmas.clone();
         vmas.into_iter()
             .map(|(start, vma)| {
@@ -1646,8 +1695,20 @@ impl UserAddressSpace {
                     .backing
                     .inode()
                     .and_then(|inode| inode.metadata().ok())
-                    .map_or((0, 0), |stat| (stat.rdev, stat.ino));
-                (start, vma.end, vma.prot, vma.backing.is_shared(), rdev, ino)
+                    .map_or((0, 0), |stat| (stat.dev, stat.ino));
+                let offset = match &vma.backing {
+                    Backing::Shared { offset, .. } | Backing::Private { offset, .. } => *offset,
+                    _ => 0,
+                };
+                (
+                    start,
+                    vma.end,
+                    vma.prot,
+                    vma.backing.is_shared(),
+                    rdev,
+                    ino,
+                    offset,
+                )
             })
             .collect()
     }
@@ -1670,6 +1731,181 @@ impl UserAddressSpace {
             .iter()
             .map(|(&start, vma)| ((vma.end - start) / PAGE_SIZE) as usize)
             .sum()
+    }
+
+    pub fn peak_resident_pages(&self) -> usize {
+        self.peak_resident
+    }
+
+    pub fn locked_bytes(&self) -> u64 {
+        self.vmas
+            .iter()
+            .filter(|(_, v)| v.locked)
+            .map(|(&start, v)| v.end - start)
+            .sum()
+    }
+
+    pub fn any_locked(&self, start: u64, end: u64) -> bool {
+        self.overlapping(start, end).any(|(_, v)| v.locked)
+    }
+
+    pub fn set_lock(
+        &mut self,
+        start: u64,
+        end: u64,
+        lock: bool,
+        limit: u64,
+    ) -> Result<(), VfsError> {
+        if !self.range_mapped(start, end - start) {
+            return Err(VfsError::NoMemory);
+        }
+        if lock {
+            let extra: u64 = self
+                .overlapping(start, end)
+                .filter(|(_, v)| !v.locked)
+                .map(|(s, v)| v.end.min(end) - s.max(start))
+                .sum();
+            if self.locked_bytes().saturating_add(extra) > limit {
+                return Err(VfsError::NoMemory);
+            }
+        }
+        self.check_map_growth(self.splits(start, end))?;
+        self.update_vmas(start, end, |v| v.locked = lock);
+        Ok(())
+    }
+    pub fn lock_all(&mut self, flags: u32, limit: u64) -> Result<Vec<(u64, u64)>, VfsError> {
+        let mut ranges = Vec::new();
+        if flags & 1 != 0 && self.virtual_pages() as u64 * PAGE_SIZE > limit {
+            return Err(VfsError::NoMemory);
+        }
+        self.future_lock = flags & 6;
+        if flags & 2 == 0 {
+            self.future_lock = 0
+        }
+        if flags == 0 || flags & 1 != 0 {
+            for (&start, v) in self.vmas.iter_mut() {
+                v.locked = flags != 0;
+                if v.locked && flags & 4 == 0 && v.prot != 0 {
+                    ranges.push((start, v.end - start))
+                }
+            }
+        }
+        Ok(ranges)
+    }
+
+    pub fn register_faults(
+        &mut self,
+        start: u64,
+        end: u64,
+        q: &Arc<FaultQueue>,
+        register: bool,
+    ) -> Result<(), VfsError> {
+        if !self.range_mapped(start, end - start) {
+            return Err(VfsError::InvalidArgument);
+        }
+        for (_, v) in self.vmas.range(..end) {
+            if v.end <= start {
+                continue;
+            }
+            if !matches!(v.backing, Backing::Anonymous) {
+                return Err(VfsError::InvalidArgument);
+            }
+            if let Some(other) = v.faults.upgrade()
+                && other.active()
+                && !Arc::ptr_eq(q, &other)
+            {
+                return Err(VfsError::Busy);
+            }
+        }
+        self.check_map_growth(self.splits(start, end))?;
+        self.update_vmas(start, end, |v| {
+            v.faults = if register {
+                Arc::downgrade(q)
+            } else {
+                alloc::sync::Weak::new()
+            }
+        });
+        Ok(())
+    }
+
+    pub fn missing_fault(&self, page: u64, write: bool, exec: bool) -> Option<Arc<FaultQueue>> {
+        let (_, v) = self.vma(page)?;
+        if v.prot == 0
+            || write && v.prot & PROT_WRITE == 0
+            || exec && v.prot & PROT_EXEC == 0
+            || self.entry(page) != 0
+        {
+            return None;
+        }
+        let q = v.faults.upgrade().filter(|q| q.active())?;
+        q.enqueue(page, write);
+        Some(q)
+    }
+
+    pub fn fill_fault(
+        &mut self,
+        page: u64,
+        q: &Arc<FaultQueue>,
+        data: &[u8],
+    ) -> Result<(), VfsError> {
+        let (_, v) = self.vma(page).ok_or(VfsError::NoMemory)?;
+        if !v.faults.ptr_eq(&Arc::downgrade(q))
+            || data.len() != 4096
+            || !matches!(v.backing, Backing::Anonymous)
+        {
+            return Err(VfsError::InvalidArgument);
+        }
+        let prot = v.prot;
+        let frame = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
+        // SAFETY: the fresh frame is private until install publishes it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                pmm::phys_to_virt(frame) as *mut u8,
+                4096,
+            );
+        }
+        self.install(page, pte::new(frame, prot, true, false))
+            .inspect_err(|_| {
+                let _ = pmm::free(frame, 1);
+            })
+    }
+
+    pub fn advise_inheritance(
+        &mut self,
+        start: u64,
+        end: u64,
+        advice: u32,
+    ) -> Result<(), VfsError> {
+        if advice == 18
+            && self
+                .vmas
+                .range(..end)
+                .any(|(_, v)| v.end > start && !matches!(v.backing, Backing::Anonymous))
+        {
+            return Err(VfsError::InvalidArgument);
+        }
+        self.check_map_growth(self.splits(start, end))?;
+        self.update_vmas(start, end, |v| match advice {
+            10 | 11 => v.dont_fork = advice == 10,
+            16 | 17 => v.dont_dump = advice == 16,
+            18 | 19 => v.wipe_on_fork = advice == 18,
+            _ => unreachable!(),
+        });
+        Ok(())
+    }
+
+    pub fn sync_targets(&self, start: u64, end: u64) -> Vec<Arc<dyn Inode>> {
+        let mut files = Vec::new();
+        for (_, vma) in self.vmas.range(..end) {
+            if vma.end > start
+                && let Backing::Shared { file, .. } = &vma.backing
+                && !files.iter().any(|other| Arc::ptr_eq(other, file))
+            {
+                files.push(file.clone());
+            }
+        }
+        files
     }
 
     pub fn resident_pages(&self) -> usize {

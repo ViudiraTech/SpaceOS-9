@@ -56,7 +56,12 @@ pub fn counter() -> u64 {
 }
 
 /// Reset or power off the machine. Without a platform reset driver this halts.
-pub fn system_reset(_restart: bool) -> ! {
+pub fn system_reset(restart: bool) -> ! {
+    // SBI SRST: shutdown (0) or cold reboot (1), no system failure.
+    let _ = super::clint::sbi_call(0x53525354, 0, usize::from(restart), 0, 0);
+    if !restart {
+        let _ = super::clint::sbi_call(8, 0, 0, 0, 0);
+    }
     crate::arch::disable_interrupts();
     loop {
         halt();

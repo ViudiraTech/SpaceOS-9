@@ -618,6 +618,8 @@ struct State {
     last_probe_us: u64,
     broadcast: bool,
     dontroute: bool,
+    user_timeout_ms: u32,
+    syn_retries: u32,
     nodelay: bool,
     cork: bool,
     rcvtimeo_us: u64,
@@ -1383,6 +1385,8 @@ impl TcpSocket {
                 last_probe_us: 0,
                 broadcast: false,
                 dontroute: false,
+                user_timeout_ms: 0,
+                syn_retries: MAX_SYN_RETRIES,
                 nodelay: true,
                 cork: false,
                 rcvtimeo_us: 0,
@@ -2100,7 +2104,21 @@ impl TcpSocket {
                     }
                     Ok(())
                 }
-                TCP_QUICKACK | TCP_USER_TIMEOUT | 7 => Ok(()),
+                TCP_USER_TIMEOUT | 7 => {
+                    let value = u32_val()?;
+                    if value > i32::MAX as u32 || (name == 7 && !(1..=127).contains(&value)) {
+                        return Err(VfsError::InvalidArgument);
+                    }
+                    let mut state = self.state.lock();
+                    if name == 7 {
+                        state.syn_retries = value
+                    } else {
+                        state.user_timeout_ms = value
+                    }
+                    Ok(())
+                }
+                // This stack acknowledges incoming data immediately.
+                TCP_QUICKACK => bool_val().map(|_| ()),
                 _ => Err(VfsError::NoProtocolOption),
             },
             _ => Err(VfsError::NoProtocolOption),
@@ -2169,6 +2187,9 @@ impl TcpSocket {
             SOL_TCP => {
                 let state = self.state.lock();
                 match name {
+                    TCP_USER_TIMEOUT => int(state.user_timeout_ms),
+                    7 => int(state.syn_retries),
+                    TCP_QUICKACK => int(1),
                     TCP_NODELAY => int(u32::from(state.nodelay)),
                     TCP_MAXSEG => int(state.mss as u32),
                     TCP_KEEPIDLE => int(state
@@ -3501,7 +3522,7 @@ impl TcpSocket {
             match state.status {
                 Status::SynSent | Status::SynRecv => {
                     if state.retransmit_at_us != 0 && now >= state.retransmit_at_us {
-                        if state.retransmit_count >= MAX_SYN_RETRIES {
+                        if state.retransmit_count >= state.syn_retries {
                             failed = Some(abi::ETIMEDOUT as i32);
                         } else {
                             state.retransmit_count += 1;
@@ -3577,7 +3598,14 @@ impl TcpSocket {
                             }
                         }
                     }
-                    if state.retransmit_at_us != 0 && now >= state.retransmit_at_us {
+                    if state.user_timeout_ms != 0
+                        && state.retransmit_at_us != 0
+                        && state.snd_una_sent_us != 0
+                        && now.saturating_sub(state.snd_una_sent_us)
+                            >= u64::from(state.user_timeout_ms) * 1000
+                    {
+                        failed = Some(abi::ETIMEDOUT as i32);
+                    } else if state.retransmit_at_us != 0 && now >= state.retransmit_at_us {
                         if state.retransmit_count >= MAX_RETRIES {
                             failed = Some(abi::ETIMEDOUT as i32);
                         } else {

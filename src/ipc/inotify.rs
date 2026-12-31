@@ -62,8 +62,6 @@ const WATCH_FLAGS: u32 =
     IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK | IN_MASK_CREATE | IN_MASK_ADD | IN_ONESHOT;
 /// `inotify_mask_to_arg()`: the bits an event reports to user space.
 const REPORTED_BITS: u32 = IN_ALL_EVENTS | IN_ISDIR | IN_UNMOUNT | IN_IGNORED | IN_Q_OVERFLOW;
-/// `fs.inotify.max_queued_events` default.
-const QUEUE_LIMIT: usize = 16384;
 
 struct Watch {
     path: String,
@@ -78,6 +76,7 @@ struct Event {
 }
 
 struct State {
+    queue_limit: usize,
     watches: BTreeMap<i32, Watch>,
     next_wd: i32,
     queue: VecDeque<Event>,
@@ -192,7 +191,7 @@ pub fn watched(path: &str) -> bool {
 impl State {
     /// `fsnotify_add_event()` with `inotify_merge()`.
     fn queue(&mut self, event: Event) {
-        if self.queue.len() >= QUEUE_LIMIT {
+        if self.queue.len() >= self.queue_limit {
             if !self.overflow_queued {
                 self.overflow_queued = true;
                 self.queued += 1;
@@ -235,6 +234,7 @@ impl Inotify {
     pub fn create(nonblock: bool) -> Arc<Self> {
         let instance = Arc::new(Self {
             state: SpinLock::new(State {
+                queue_limit: crate::vfs::procfs::MAX_QUEUED_EVENTS.get() as usize,
                 watches: BTreeMap::new(),
                 next_wd: 1,
                 queue: VecDeque::new(),

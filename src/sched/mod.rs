@@ -106,6 +106,11 @@ pub fn context_switches() -> u64 {
         .map(|c| c.context_switches.load(Ordering::Relaxed))
         .sum()
 }
+pub fn linux_loads() -> [u64; 3] {
+    // The scheduler stores 11 fractional bits. Linux sysinfo uses 16.
+    core::array::from_fn(|i| LOAD_AVG[i].load(Ordering::Relaxed) << 5)
+}
+
 pub fn loadavg() -> [(u64, u64); 3] {
     let mut out = [(0u64, 0u64); 3];
     for (i, slot) in out.iter_mut().enumerate() {
@@ -290,6 +295,18 @@ impl CpuQueue {
     /// Queue a runnable entity. Returns whether it should preempt this CPU.
     fn admit(&mut self, mut entity: Entity, fresh: bool) -> bool {
         self.account();
+        let policy = {
+            let t = entity.value.lock();
+            let policy = t.policy & !0x4000_0000;
+            if entity.weight != 0 {
+                entity.weight = if policy == 5 {
+                    3
+                } else {
+                    nice_to_weight(t.nice)
+                };
+            }
+            policy
+        };
         if fresh {
             entity.pelt.seed_new(entity.weight, self.clock_us);
         } else {
@@ -310,7 +327,7 @@ impl CpuQueue {
         self.fair.ready.insert(entity);
         self.publish();
         self.fair_current()
-            .is_none_or(|current| self.fair.preempts(key, current))
+            .is_none_or(|current| policy == 0 && self.fair.preempts(key, current))
     }
 }
 // SAFETY: `idle_task` is only compared, never dereferenced.
@@ -939,6 +956,18 @@ fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntar
                 } else {
                     task.involuntary_switches += 1;
                 }
+                let weight = if task.policy & !0x4000_0000 == 5 {
+                    3
+                } else {
+                    nice_to_weight(task.nice)
+                };
+                if weight != previous.weight {
+                    previous.weight = weight;
+                    previous.remainder = 0;
+                    drop(task);
+                    eevdf::RunQueue::renew(&mut previous);
+                    task = previous.value.lock();
+                }
                 task.state = TaskState::Ready;
             }
             previous.key.0 = previous.deadline;
@@ -1284,7 +1313,42 @@ pub fn timer_interrupt(_irq: u32) {
     }
     tick();
 }
+// A generation is acknowledged only after this CPU has performed its fence.
+// Simultaneous callers can share the same IPI without losing an acknowledgement.
+static BARRIER_REQUEST: AtomicU64 = AtomicU64::new(0);
+static BARRIER_ACK: [AtomicU64; smp::MAX_CPUS] = [const { AtomicU64::new(0) }; smp::MAX_CPUS];
+
+fn acknowledge_barrier(cpu: usize) {
+    let generation = BARRIER_REQUEST.load(Ordering::Acquire);
+    if BARRIER_ACK[cpu].load(Ordering::Relaxed) < generation {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        BARRIER_ACK[cpu].store(generation, Ordering::Release);
+    }
+}
+
+pub fn memory_barrier() -> bool {
+    let generation = BARRIER_REQUEST.fetch_add(1, Ordering::SeqCst) + 1;
+    let flags = arch::irq_save();
+    let here = smp::current_cpu();
+    acknowledge_barrier(here);
+    arch::irq_restore(flags);
+    for (cpu, ack) in BARRIER_ACK.iter().enumerate().take(cpu_count()) {
+        if !smp::online(cpu) || ack.load(Ordering::Acquire) >= generation {
+            continue;
+        }
+        if arch::send_reschedule(cpu).is_err() {
+            return false;
+        }
+        while ack.load(Ordering::Acquire) < generation {
+            core::hint::spin_loop();
+        }
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    true
+}
+
 pub fn reschedule_interrupt(_irq: u32) {
+    acknowledge_barrier(smp::current_cpu());
     if crate::panic::active() {
         crate::panic::park(smp::current_cpu());
     }
