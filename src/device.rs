@@ -534,32 +534,8 @@ fn register_inner(
         0o644,
         move || Ok(uevent_text.as_bytes().to_vec()),
         move |buf| {
-            let s = core::str::from_utf8(buf)
-                .map_err(|_| VfsError::InvalidArgument)?
-                .trim();
-            let (action, uuid) = match s.split_once(' ') {
-                Some((action, id))
-                    if id.len() == 36
-                        && id.bytes().enumerate().all(|(i, b)| {
-                            if matches!(i, 8 | 13 | 18 | 23) {
-                                b == b'-'
-                            } else {
-                                b.is_ascii_hexdigit()
-                            }
-                        }) =>
-                {
-                    (action, id)
-                }
-                Some(_) => return Err(VfsError::InvalidArgument),
-                None => (s, "0"),
-            };
-            let action: &'static str = match action {
-                "add" => "add",
-                "remove" => "remove",
-                "change" => "change",
-                _ => return Err(VfsError::InvalidArgument),
-            };
-            emit_event(id, action, Some(uuid))
+            let (action, properties) = synthetic_event(buf)?;
+            emit_event(id, action, properties)
         },
     );
     directory.insert(
@@ -733,7 +709,7 @@ fn register_inner(
         path: path.clone(),
     });
     drop(manager);
-    multicast(&device, "add", sequence, None);
+    multicast(&device, "add", sequence, Vec::new());
     Ok(device)
 }
 pub fn unregister(id: u64) -> Result<(), VfsError> {
@@ -810,7 +786,7 @@ pub fn unregister(id: u64) -> Result<(), VfsError> {
     });
     let backend = device.backend.clone();
     drop(manager);
-    multicast(&device, "remove", sequence, None);
+    multicast(&device, "remove", sequence, Vec::new());
     if let Some(backend) = backend {
         backend.deactivate()?;
     }
@@ -1297,10 +1273,57 @@ pub fn alias(rdev: u64, kind: InodeKind, mode: u32) -> Result<Arc<dyn Inode>, Vf
 }
 
 pub fn trigger_event(id: u64, action: &'static str) -> Result<(), VfsError> {
-    emit_event(id, action, None)
+    emit_event(id, action, Vec::new())
 }
 
-fn multicast(device: &Device, action: &str, sequence: u64, uuid: Option<&str>) {
+type EventProperties = Vec<(String, String)>;
+
+// Linux lib/kobject_uevent.c: one optional terminator, literal space
+// separators and an optional UUID followed by alphanumeric KEY=VALUE pairs.
+fn synthetic_event(buf: &[u8]) -> Result<(&'static str, EventProperties), VfsError> {
+    const ACTIONS: [&str; 8] = [
+        "add", "remove", "change", "move", "online", "offline", "bind", "unbind",
+    ];
+    let invalid = VfsError::InvalidArgument;
+    let text = core::str::from_utf8(buf).map_err(|_| invalid)?;
+    let mut fields = text.strip_suffix(['\n', '\0']).unwrap_or(text).split(' ');
+    let name = fields.next().ok_or(invalid)?;
+    let action = ACTIONS
+        .into_iter()
+        .find(|&action| action == name)
+        .ok_or(invalid)?;
+    let uuid = match fields.next() {
+        None => "0",
+        Some(id)
+            if id.len() == 36
+                && id.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                }) =>
+        {
+            id
+        }
+        _ => return Err(invalid),
+    };
+    let mut env = Vec::new();
+    env.push((String::from("SYNTH_UUID"), String::from(uuid)));
+    let mut size = "SYNTH_UUID=".len() + uuid.len() + 1;
+    let word = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric());
+    for field in fields {
+        let (key, value) = field.split_once('=').ok_or(invalid)?;
+        size += "SYNTH_ARG_".len() + field.len() + 1;
+        if !word(key) || !word(value) || size > 2048 || env.len() >= 64 {
+            return Err(invalid);
+        }
+        env.push((format!("SYNTH_ARG_{key}"), String::from(value)));
+    }
+    Ok((action, env))
+}
+
+fn multicast(device: &Device, action: &str, sequence: u64, extra: EventProperties) {
     let mut env = device.properties.clone();
     env.push((String::from("SUBSYSTEM"), device.subsystem.clone()));
     env.push((String::from("SEQNUM"), format!("{sequence}")));
@@ -1315,13 +1338,11 @@ fn multicast(device: &Device, action: &str, sequence: u64, uuid: Option<&str>) {
             format!("{}", crate::vfs::abi::minor(device.rdev)),
         ));
     }
-    if let Some(id) = uuid {
-        env.push((String::from("SYNTH_UUID"), String::from(id)));
-    }
+    env.extend(extra);
     crate::ipc::netlink::broadcast_uevent(action, &device.path, &env);
 }
 
-fn emit_event(id: u64, action: &'static str, uuid: Option<&str>) -> Result<(), VfsError> {
+fn emit_event(id: u64, action: &'static str, extra: EventProperties) -> Result<(), VfsError> {
     let mut manager = MANAGER.lock();
     let m = manager.as_mut().ok_or(VfsError::NoDevice)?;
     let device = m
@@ -1342,7 +1363,7 @@ fn emit_event(id: u64, action: &'static str, uuid: Option<&str>) -> Result<(), V
         path,
     });
     drop(manager);
-    multicast(&device, action, sequence, uuid);
+    multicast(&device, action, sequence, extra);
     Ok(())
 }
 

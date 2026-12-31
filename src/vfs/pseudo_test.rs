@@ -129,7 +129,25 @@ pub fn devices() {
         .parse()
         .unwrap();
     assert!(write_file("/sys/devices/pseudo_test/uevent", b"invalid\n").is_err());
-    write_file("/sys/devices/pseudo_test/uevent", b"change\n").unwrap();
+    let path = "/sys/devices/pseudo_test/uevent";
+    let uuid = "12345678-1234-4321-8123-123456789abc";
+    for bad in [
+        "PID=",
+        "=1",
+        "Bad_Key=1",
+        "K=a=b",
+        "K=1 ",
+        " K=1",
+        "K=1\r\n",
+    ] {
+        assert!(write_file(path, alloc::format!("add {uuid} {bad}").as_bytes()).is_err());
+    }
+    write_file(
+        path,
+        alloc::format!("add {uuid} PID=58 Comm=udevadm Timestamp=12345\n").as_bytes(),
+    )
+    .unwrap();
+    write_file(path, b"change\n").unwrap();
     let seq_after: u64 = core::str::from_utf8(&read_file("/sys/kernel/uevent_seqnum").unwrap())
         .unwrap()
         .trim()
