@@ -27,4 +27,22 @@ if [ -f "$DICT/NOTICE.txt" ]; then
     install -m 0644 "$DICT/NOTICE.txt" "$STAGE/usr/share/spime/NOTICE.txt"
 fi
 install -m 0644 "$ROOT/packages/spime/spimed.desktop" "$STAGE/etc/xdg/autostart/spimed.desktop"
+install -d -m 0755 "$STAGE/etc/profile.d" "$STAGE/etc/environment.d" "$STAGE/etc/gtk-3.0"
+cat > "$STAGE/etc/profile.d/spime.sh" <<'EOF'
+export XMODIFIERS="${XMODIFIERS:-@im=spime}"
+export GTK_IM_MODULE="${GTK_IM_MODULE:-xim}"
+export QT_IM_MODULE="${QT_IM_MODULE:-xim}"
+export SDL_IM_MODULE="${SDL_IM_MODULE:-xim}"
+EOF
+cat > "$STAGE/etc/environment.d/90-spime.conf" <<'EOF'
+XMODIFIERS=${XMODIFIERS:-@im=spime}
+GTK_IM_MODULE=${GTK_IM_MODULE:-xim}
+QT_IM_MODULE=${QT_IM_MODULE:-xim}
+SDL_IM_MODULE=${SDL_IM_MODULE:-xim}
+EOF
+# DDM also starts non-login sessions outside the systemd user manager.
+cat > "$STAGE/etc/gtk-3.0/settings.ini" <<'EOF'
+[Settings]
+gtk-im-module=xim
+EOF
 printf 'staged spime in %s\n' "$STAGE"

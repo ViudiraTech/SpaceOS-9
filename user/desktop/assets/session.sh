@@ -13,7 +13,9 @@
 
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-SPUI}"
-export XMODIFIERS="@im=spime"
+if [ -r /etc/profile.d/spime.sh ]; then
+    . /etc/profile.d/spime.sh
+fi
 
 # XDG autostart entries are started by the shell (SPUI), which also picks up
 # entries that a package installs while the session is running.

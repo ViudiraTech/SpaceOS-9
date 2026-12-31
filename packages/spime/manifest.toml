@@ -9,7 +9,7 @@
 name = "spime"
 epoch = 0
 version = "1.0.0"
-release = 1
+release = 2
 arch = "x86_64"
 abi = "spaceos-1"
 summary = "SPIME 中文输入法"
@@ -24,7 +24,7 @@ provides = ["spime", "ime"]
 conflicts = []
 replaces = []
 
-conffiles = []
+conffiles = ["/etc/profile.d/spime.sh", "/etc/environment.d/90-spime.conf", "/etc/gtk-3.0/settings.ini"]
 scripts = false
 allow_setuid = false
 
