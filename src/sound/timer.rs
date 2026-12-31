@@ -12,6 +12,7 @@
 //! device `SNDRV_TIMER_GLOBAL_SYSTEM`) and the per-card application timers.
 //! Ticks are generated on the kernel software-timer thread at the requested
 //! resolution, so a timer client never depends on the scheduler tick alone.
+//! PCM slave timers instead follow the actual DMA period counter.
 //! The ioctl surface is the `'T'` group; `read` returns `snd_timer_read`
 //! records, or `snd_timer_tread` records after `SNDRV_TIMER_IOCTL_TREAD`.
 
@@ -40,6 +41,19 @@ static RESOLUTION_NS: AtomicU64 = AtomicU64::new(DEFAULT_RESOLUTION_NS);
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static SESSIONS: Mutex<Vec<Weak<TimerSession>>> = Mutex::new(Vec::new());
 static UTIMERS: Mutex<Vec<Weak<UTimer>>> = Mutex::new(Vec::new());
+// Mixer clients have independent PCM_INFO subdevice numbers and periods.
+// A timer must neither pin a closed client nor alias the hardware stream.
+static MIXER_STREAMS: Mutex<Vec<Weak<super::pcm::Substream>>> = Mutex::new(Vec::new());
+
+pub(super) fn register_client(stream: &Arc<super::pcm::Substream>) {
+    MIXER_STREAMS.lock().push(Arc::downgrade(stream));
+}
+
+pub(super) fn unregister_client(stream: &Arc<super::pcm::Substream>) {
+    MIXER_STREAMS
+        .lock()
+        .retain(|weak| weak.strong_count() != 0 && weak.as_ptr() != Arc::as_ptr(stream));
+}
 
 #[derive(Clone, Copy)]
 struct TimerRecord {
@@ -199,6 +213,11 @@ impl TimerSession {
     }
 
     fn push(&self, record: TimerRecord) {
+        if self.tread.load(Ordering::Acquire)
+            && self.params.lock().filter & (1 << record.event) == 0
+        {
+            return;
+        }
         // Without TREAD, `read` returns only tick records; state changes still
         // wake a blocked reader through the generation counter.
         if record.event != uapi::SNDRV_TIMER_EVENT_TICK && !self.tread.load(Ordering::Acquire) {
@@ -281,6 +300,87 @@ fn restart(session: &TimerSession) {
     }
 }
 
+impl TimerRef {
+    fn pcm(stream: &super::pcm::Substream) -> Self {
+        Self {
+            class: uapi::SNDRV_TIMER_CLASS_PCM,
+            card: stream.card as i32,
+            device: stream.device as i32,
+            subdevice: ((stream.subdevice as i32) << 1) | stream.direction.stream(),
+        }
+    }
+
+    fn is_pcm(self) -> bool {
+        self.class == uapi::SNDRV_TIMER_CLASS_PCM
+    }
+
+    fn name(self) -> alloc::string::String {
+        let direction = if self.subdevice & 1 == 0 {
+            "playback"
+        } else {
+            "capture"
+        };
+        alloc::format!(
+            "PCM {direction} {}-{}-{}",
+            self.card,
+            self.device,
+            self.subdevice
+        )
+    }
+}
+
+// Called after releasing the PCM runtime lock. One slave tick is one period,
+// not one STATUS ioctl or one millisecond of wall time.
+pub(super) fn pcm_event(
+    stream: &super::pcm::Substream,
+    event: i32,
+    ticks: u32,
+    hw: super::pcm::HardwareParams,
+) {
+    let source = TimerRef::pcm(stream);
+    let resolution = pcm_resolution(hw).min(u32::MAX as u64) as u32;
+    let mut sessions = SESSIONS.lock();
+    sessions.retain(|weak| {
+        let Some(session) = weak.upgrade() else {
+            return false;
+        };
+        let bound = session.bound.lock();
+        if *bound != Some(source) {
+            return true;
+        }
+        let mut params = session.params.lock();
+        if !params.running || params.paused {
+            return true;
+        }
+        let tick = event == uapi::SNDRV_TIMER_EVENT_TICK;
+        let once = params.flags & uapi::SNDRV_TIMER_PSFLG_AUTO == 0;
+        if tick && once {
+            params.running = false;
+        }
+        drop(params);
+        let ticks = if tick && once { 1 } else { ticks };
+        let val = if tick {
+            ticks
+        } else if matches!(event, 12 | 14 | 18) {
+            resolution
+        } else {
+            0
+        };
+        session.push(TimerRecord {
+            event,
+            tstamp: uapi::timespec::from_micros(time::uptime_micros()),
+            val,
+            ticks,
+            resolution,
+        });
+        true
+    });
+}
+
+fn pcm_resolution(hw: super::pcm::HardwareParams) -> u64 {
+    hw.period_size.saturating_mul(1_000_000_000) / u64::from(hw.rate.max(1))
+}
+
 fn all_timers() -> Vec<TimerRef> {
     let mut timers = Vec::new();
     timers.push(TimerRef {
@@ -296,7 +396,22 @@ fn all_timers() -> Vec<TimerRef> {
             device: 0,
             subdevice: 0,
         });
+        for pcm in card.pcms() {
+            timers.extend(
+                pcm.playback
+                    .iter()
+                    .chain(&pcm.capture)
+                    .map(|stream| TimerRef::pcm(stream)),
+            );
+        }
     }
+    timers.extend(
+        MIXER_STREAMS
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|stream| TimerRef::pcm(&stream)),
+    );
     for weak in UTIMERS.lock().iter() {
         if let Some(timer) = weak.upgrade() {
             timers.push(TimerRef {
@@ -307,6 +422,7 @@ fn all_timers() -> Vec<TimerRef> {
             });
         }
     }
+    timers.sort_unstable_by_key(|t| (t.class, t.card, t.device, t.subdevice));
     timers
 }
 
@@ -320,6 +436,12 @@ fn timer_matches(reference: TimerRef, id: &uapi::snd_timer_id) -> bool {
         return reference.class == uapi::SNDRV_TIMER_CLASS_GLOBAL
             && reference.device == uapi::SNDRV_TIMER_GLOBAL_SYSTEM
             && (id.device == uapi::SNDRV_TIMER_GLOBAL_SYSTEM || id.device < 0);
+    }
+    if id.dev_class == uapi::SNDRV_TIMER_CLASS_PCM {
+        return reference.is_pcm()
+            && reference.card == id.card
+            && reference.device == id.device
+            && reference.subdevice == id.subdevice;
     }
     if id.dev_class == uapi::SNDRV_TIMER_CLASS_CARD {
         return reference.class == uapi::SNDRV_TIMER_CLASS_CARD
@@ -339,7 +461,25 @@ fn utimer_resolution(id: i32) -> Option<u64> {
 }
 
 fn timer_resolution(timer: TimerRef) -> u64 {
-    if timer.device == uapi::SNDRV_TIMER_GLOBAL_UDRIVEN {
+    if timer.is_pcm() {
+        let direction = if timer.subdevice & 1 == 0 {
+            super::pcm::Direction::Playback
+        } else {
+            super::pcm::Direction::Capture
+        };
+        card::find(timer.card as u32)
+            .and_then(|card| card.find_pcm(timer.device as u32))
+            .and_then(|pcm| pcm.substream(direction, timer.subdevice as u32 >> 1))
+            .or_else(|| {
+                MIXER_STREAMS
+                    .lock()
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .find(|stream| TimerRef::pcm(stream) == timer)
+            })
+            .and_then(|stream| stream.runtime.lock().hw)
+            .map_or(0, pcm_resolution)
+    } else if is_utimer(timer) {
         utimer_resolution(timer.subdevice).unwrap_or(DEFAULT_RESOLUTION_NS)
     } else {
         RESOLUTION_NS.load(Ordering::Acquire)
@@ -372,6 +512,11 @@ fn fill_info(timer: TimerRef, info: &mut uapi::snd_timer_info) {
     info.flags = 0;
     info.card = timer.card;
     match (timer.class, timer.device) {
+        (uapi::SNDRV_TIMER_CLASS_PCM, _) => {
+            info.flags = uapi::SNDRV_TIMER_FLG_SLAVE;
+            set_string(&mut info.id, "PCM");
+            set_string(&mut info.name, &timer.name());
+        }
         (uapi::SNDRV_TIMER_CLASS_GLOBAL, uapi::SNDRV_TIMER_GLOBAL_UDRIVEN) => {
             set_string(&mut info.id, &alloc::format!("uTimer{}", timer.subdevice));
             set_string(&mut info.name, "Userspace timer");
@@ -403,6 +548,11 @@ fn fill_ginfo(timer: TimerRef, info: &mut uapi::snd_timer_ginfo) {
     info.flags = 0;
     info.card = timer.card;
     match (timer.class, timer.device) {
+        (uapi::SNDRV_TIMER_CLASS_PCM, _) => {
+            info.flags = uapi::SNDRV_TIMER_FLG_SLAVE;
+            set_string(&mut info.id, "PCM");
+            set_string(&mut info.name, &timer.name());
+        }
         (uapi::SNDRV_TIMER_CLASS_GLOBAL, uapi::SNDRV_TIMER_GLOBAL_UDRIVEN) => {
             set_string(&mut info.id, &alloc::format!("uTimer{}", timer.subdevice));
             set_string(&mut info.name, "Userspace timer");
@@ -514,10 +664,11 @@ fn timer_ioctl(session: &TimerSession, cmd: u32, arg: u64) -> Result<u64, VfsErr
             let mut status = uaccess::read_value::<uapi::snd_timer_gstatus>(arg)?;
             let timers = all_timers();
             let timer = resolve(&timers, &status.tid).ok_or(VfsError::NoDevice)?;
-            let resolution = RESOLUTION_NS.load(Ordering::Acquire);
+            let resolution = timer_resolution(timer);
             status.tid.dev_class = timer.class;
             status.tid.card = timer.card;
-            status.tid.device = 0;
+            status.tid.device = timer.device;
+            status.tid.subdevice = timer.subdevice;
             status.resolution = resolution;
             status.resolution_num = resolution;
             status.resolution_den = 1_000_000_000;
@@ -528,7 +679,11 @@ fn timer_ioctl(session: &TimerSession, cmd: u32, arg: u64) -> Result<u64, VfsErr
             let select = uaccess::read_value::<uapi::snd_timer_select>(arg)?;
             let timers = all_timers();
             let timer = resolve(&timers, &select.id).ok_or(VfsError::NoDevice)?;
-            *session.bound.lock() = Some(timer);
+            let mut bound = session.bound.lock();
+            session.arm_generation.fetch_add(1, Ordering::AcqRel);
+            session.params.lock().running = false;
+            session.queue.lock().clear();
+            *bound = Some(timer);
             Ok(0)
         }
         uapi::SNDRV_TIMER_IOCTL_INFO => {
@@ -545,13 +700,14 @@ fn timer_ioctl(session: &TimerSession, cmd: u32, arg: u64) -> Result<u64, VfsErr
         }
         uapi::SNDRV_TIMER_IOCTL_PARAMS => {
             let params = uaccess::read_value::<uapi::snd_timer_params>(arg)?;
-            if params.ticks == 0 {
+            let slave = session.bound.lock().is_some_and(TimerRef::is_pcm);
+            if !slave && params.ticks == 0 {
                 return Err(VfsError::InvalidArgument);
             }
             let queue_size = params.queue_size.clamp(32, 1024);
             let mut current = session.params.lock();
             current.flags = params.flags;
-            current.ticks = params.ticks;
+            current.ticks = if slave { 1 } else { params.ticks };
             current.queue_size = queue_size;
             current.filter = params.filter;
             Ok(0)
@@ -591,7 +747,7 @@ fn timer_ioctl(session: &TimerSession, cmd: u32, arg: u64) -> Result<u64, VfsErr
                 ticks: 0,
                 resolution: 0,
             });
-            if !timer.is_some_and(is_utimer) {
+            if !timer.is_some_and(|t| is_utimer(t) || t.is_pcm()) {
                 restart(session);
             }
             Ok(0)
@@ -629,7 +785,7 @@ fn timer_ioctl(session: &TimerSession, cmd: u32, arg: u64) -> Result<u64, VfsErr
                 ticks: 0,
                 resolution: 0,
             });
-            if !timer.is_some_and(is_utimer) {
+            if !timer.is_some_and(|t| is_utimer(t) || t.is_pcm()) {
                 restart(session);
             }
             Ok(0)

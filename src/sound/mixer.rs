@@ -116,7 +116,8 @@ impl ClientStream {
         let is_active;
 
         {
-            let runtime = substream.runtime.lock();
+            let mut runtime = substream.runtime.lock();
+            pcm::refresh_control(&mut runtime);
             if self.seen_reset != reset_seq {
                 self.reset_cursor(runtime.hw_ptr, reset_seq);
             }
@@ -588,6 +589,7 @@ impl MixerInner {
         });
         *client_sub.ops.lock() = Some(ops.clone());
         client_sub.opened.store(true, Ordering::Release);
+        super::timer::register_client(&client_sub);
 
         self.clients
             .lock()
@@ -606,6 +608,7 @@ impl MixerInner {
             clients.retain(|client| client.id != client_id);
             clients.is_empty()
         };
+        super::timer::unregister_client(client_sub);
         *client_sub.forward_wake.lock() = None;
         pcm::release_buffer(client_sub);
         if empty {

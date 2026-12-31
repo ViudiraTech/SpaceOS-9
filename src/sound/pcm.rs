@@ -447,7 +447,7 @@ fn sync_pages(runtime: &mut Runtime) {
     }
 }
 
-fn refresh_control(runtime: &mut Runtime) {
+pub(super) fn refresh_control(runtime: &mut Runtime) {
     if let Some(pages) = &runtime.pages {
         let page = &pages.control;
         // SAFETY: the page is owned by this substream; userspace may update the
@@ -519,6 +519,7 @@ fn period_elapsed_inner(substream: &Substream, notify_forward: bool, in_interrup
     };
     let mut stop = false;
     let mut changed = false;
+    let mut periods = None;
     {
         // Hold `runtime` across `ops.pointer()` so concurrent `STATUS`/`DELAY`
         // callers and IRQ work cannot interleave an older `raw` sample after a
@@ -539,6 +540,7 @@ fn period_elapsed_inner(substream: &Substream, notify_forward: bool, in_interrup
             return;
         }
 
+        refresh_control(&mut runtime);
         let raw = ops.pointer(substream) % buffer_size;
         let raw_delta = (raw + buffer_size - runtime.raw_hw_ptr) % buffer_size;
         let now_us = time::uptime_micros();
@@ -564,6 +566,11 @@ fn period_elapsed_inner(substream: &Substream, notify_forward: bool, in_interrup
         if !backwards_jitter {
             runtime.raw_hw_ptr = raw;
             if delta > 0 {
+                let period = hw.period_size.max(1);
+                let crossed = (runtime.hw_ptr % period + delta) / period;
+                if crossed > 0 {
+                    periods = Some((crossed as u32, hw));
+                }
                 runtime.hw_ptr = (runtime.hw_ptr + delta) % boundary;
                 runtime.last_elapsed_us = now_us;
                 changed = true;
@@ -600,6 +607,9 @@ fn period_elapsed_inner(substream: &Substream, notify_forward: bool, in_interrup
         if changed || in_interrupt {
             publish(substream, &mut runtime);
         }
+    }
+    if let Some((ticks, hw)) = periods {
+        super::timer::pcm_event(substream, uapi::SNDRV_TIMER_EVENT_TICK, ticks, hw);
     }
     if changed || in_interrupt {
         wake_inner(substream, notify_forward);
@@ -1364,6 +1374,7 @@ pub(crate) fn trigger_one(substream: &Arc<Substream>, cmd: i32) -> Result<(), Vf
         if runtime.state == uapi::SNDRV_PCM_STATE_SUSPENDED {
             runtime.suspended_state = runtime.state;
         }
+        refresh_control(&mut runtime);
         runtime.state = new_state;
         let now_us = time::uptime_micros();
         runtime.trigger_tstamp = uapi::timespec::from_micros(now_us);
@@ -1383,6 +1394,19 @@ pub(crate) fn trigger_one(substream: &Arc<Substream>, cmd: i32) -> Result<(), Vf
         runtime.last_elapsed_us = 0;
         publish(substream, &mut runtime);
         return Err(from_errno(error));
+    }
+    let hw = substream.runtime.lock().hw;
+    if let Some(hw) = hw {
+        let event = match cmd {
+            uapi::SNDRV_PCM_TRIGGER_START => uapi::SNDRV_TIMER_EVENT_START,
+            uapi::SNDRV_PCM_TRIGGER_PAUSE_PUSH => uapi::SNDRV_TIMER_EVENT_PAUSE,
+            uapi::SNDRV_PCM_TRIGGER_PAUSE_RELEASE => uapi::SNDRV_TIMER_EVENT_CONTINUE,
+            uapi::SNDRV_PCM_TRIGGER_SUSPEND => uapi::SNDRV_TIMER_EVENT_SUSPEND,
+            uapi::SNDRV_PCM_TRIGGER_RESUME => uapi::SNDRV_TIMER_EVENT_RESUME,
+            _ => uapi::SNDRV_TIMER_EVENT_STOP,
+        };
+        // ALSA master event numbers are the corresponding local events + 10.
+        super::timer::pcm_event(substream, event + 10, 0, hw);
     }
     wake(substream);
     Ok(())
@@ -2162,6 +2186,24 @@ pub fn ioctl(
             }
             let mut runtime = substream.runtime.lock();
             refresh_control(&mut runtime);
+            // Linux snd_pcm_sync_ptr: a clear flag transfers that field from
+            // userspace; a set flag asks for the current hardware-side value.
+            // SAFETY: control consists of two integer fields in the copied union.
+            let control = unsafe { request.c.control };
+            // pcm_lib_apply_appl_ptr accepts an unchanged pointer even before
+            // HW_PARAMS establishes the ring boundary (both are zero at open).
+            if request.flags & uapi::SNDRV_PCM_SYNC_PTR_APPL == 0
+                && control.appl_ptr != runtime.appl_ptr
+            {
+                if control.appl_ptr >= runtime.boundary {
+                    return Err(VfsError::InvalidArgument);
+                }
+                runtime.appl_ptr = control.appl_ptr;
+            }
+            if request.flags & uapi::SNDRV_PCM_SYNC_PTR_AVAIL_MIN == 0 {
+                runtime.sw.avail_min = control.avail_min;
+            }
+            publish(substream, &mut runtime);
             let status = fill_status(substream, &runtime, None);
             let mmap_status = uapi::snd_pcm_mmap_status {
                 state: status.state,
@@ -2177,7 +2219,6 @@ pub fn ioctl(
                 appl_ptr: runtime.appl_ptr,
                 avail_min: runtime.sw.avail_min,
             };
-            sync_pages(&mut runtime);
             drop(runtime);
             uaccess::write_value(arg, &request)?;
             Ok(0)
