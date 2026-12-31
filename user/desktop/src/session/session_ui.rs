@@ -153,6 +153,8 @@ impl Backend {
         keyboard: &str,
         hostname: &str,
         auto_login: bool,
+        theme_id: &str,
+        theme_mode: &str,
     ) -> Result<()> {
         let mut writer = Writer::new(Opcode::OobeCommit);
         writer
@@ -163,7 +165,9 @@ impl Backend {
             .string(locale)
             .string(keyboard)
             .string(hostname)
-            .bool(auto_login);
+            .bool(auto_login)
+            .string(theme_id)
+            .string(theme_mode);
         self.send(&writer.finish())
     }
 
@@ -573,8 +577,7 @@ impl Screen {
         self.canvas.copy_background(&self.background);
     }
 
-    #[cfg(test)]
-    pub fn apply_test_config(&mut self, mut cfg: DesktopConfig) {
+    pub fn apply_config(&mut self, mut cfg: DesktopConfig) {
         let _ = theme::fallback_missing_theme(&mut cfg);
         self.theme = Theme::from_config(&cfg);
         self.config = cfg;
@@ -588,6 +591,11 @@ impl Screen {
         );
         self.background = bg;
         self.blurred_background = blur;
+    }
+
+    #[cfg(test)]
+    pub fn apply_test_config(&mut self, cfg: DesktopConfig) {
+        self.apply_config(cfg);
     }
 
     pub fn topbar_height(&self) -> i32 {

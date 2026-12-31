@@ -465,6 +465,28 @@ impl IconStore {
     }
 }
 
+/// Rasterize an inline SVG document into a premultiplied `width × height` sprite,
+/// preserving aspect ratio and centering inside the target canvas.
+pub fn render_svg_xml(xml: &str, width: u32, height: u32) -> Option<Sprite> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let tree = Tree::from_str(xml, &Options::default()).ok()?;
+    let mut pixmap = Pixmap::new(width, height)?;
+    let ts = tree.size();
+    let sx = width as f32 / ts.width().max(1.0);
+    let sy = height as f32 / ts.height().max(1.0);
+    let scale = sx.min(sy);
+    let tx = (width as f32 - ts.width() * scale) * 0.5;
+    let ty = (height as f32 - ts.height() * scale) * 0.5;
+    resvg::render(
+        &tree,
+        Transform::from_scale(scale, scale).post_translate(tx, ty),
+        &mut pixmap.as_mut(),
+    );
+    Some(Sprite::from_rgba_premul(width, height, pixmap.data()))
+}
+
 fn store() -> &'static Mutex<IconStore> {
     static STORE: OnceLock<Mutex<IconStore>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(IconStore::new()))

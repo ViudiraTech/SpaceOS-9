@@ -15,7 +15,7 @@
 
 use std::io;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_STRING: usize = 4096;
 
@@ -301,5 +301,35 @@ mod tests {
         assert!(parse_frame(&mut buffer).unwrap().is_none());
         buffer.extend_from_slice(&frame[3..]);
         assert_eq!(parse_frame(&mut buffer).unwrap().unwrap(), payload);
+    }
+
+    #[test]
+    fn round_trips_oobe_commit_with_appearance() {
+        let mut writer = Writer::new(Opcode::OobeCommit);
+        writer
+            .string("alice")
+            .string("Alice")
+            .bytes(b"Pass1234!")
+            .string("Asia/Shanghai")
+            .string("zh_CN")
+            .string("us")
+            .string("spaceos")
+            .bool(false)
+            .string("spui-4")
+            .string("dark");
+        let payload = writer.finish();
+        let mut reader = Reader::new(&payload);
+        assert_eq!(reader.opcode().unwrap(), Opcode::OobeCommit);
+        assert_eq!(reader.string().unwrap(), "alice");
+        assert_eq!(reader.string().unwrap(), "Alice");
+        assert_eq!(reader.field().unwrap(), b"Pass1234!");
+        assert_eq!(reader.string().unwrap(), "Asia/Shanghai");
+        assert_eq!(reader.string().unwrap(), "zh_CN");
+        assert_eq!(reader.string().unwrap(), "us");
+        assert_eq!(reader.string().unwrap(), "spaceos");
+        assert!(!reader.bool().unwrap());
+        assert_eq!(reader.string().unwrap(), "spui-4");
+        assert_eq!(reader.string().unwrap(), "dark");
+        reader.finish().unwrap();
     }
 }

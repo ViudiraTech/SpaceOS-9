@@ -36,6 +36,8 @@ pub struct SystemSettings<'a> {
     pub locale: &'a str,
     pub keyboard: &'a str,
     pub auto_login: bool,
+    pub theme_id: &'a str,
+    pub theme_mode: &'a str,
 }
 
 pub fn create_user(
@@ -320,11 +322,7 @@ pub fn apply_settings(settings: &SystemSettings<'_>) -> Result<(), String> {
         }
     }
 
-    let locale = if settings.locale == "en_US" {
-        "en_US.UTF-8"
-    } else {
-        "zh_CN.UTF-8"
-    };
+    let locale = locale_utf8(settings.locale);
     let lang = format!("LANG={locale}");
     if fallback(
         delegate_setting("/usr/bin/localectl", &["set-locale", &lang]),
@@ -335,6 +333,20 @@ pub fn apply_settings(settings: &SystemSettings<'_>) -> Result<(), String> {
             format!("{lang}\n").as_bytes(),
             0o644,
         )?;
+    }
+
+    let sys_dir = uxconf::storage::resolve_system_dir(None);
+    let usr_dir = uxconf::storage::resolve_user_dir(None);
+    match persist_uxconf_settings(&sys_dir, &usr_dir, settings) {
+        Ok(true) => {
+            if let Err(error) = crate::initsys::restart_unit("uxconfd.service") {
+                eprintln!("ddm: restarting uxconfd failed: {error}");
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("ddm: persisting uxconf settings failed: {error}");
+        }
     }
 
     if is_safe_keyboard(settings.keyboard) {
@@ -615,6 +627,117 @@ pub fn is_safe_keyboard(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+pub fn locale_utf8(code: &str) -> &'static str {
+    match code.trim() {
+        "zh_CN" | "zh_CN.UTF-8" => "zh_CN.UTF-8",
+        "zh_TW" | "zh_TW.UTF-8" => "zh_TW.UTF-8",
+        "en_US" | "en_US.UTF-8" => "en_US.UTF-8",
+        "en_GB" | "en_GB.UTF-8" => "en_GB.UTF-8",
+        "ja_JP" | "ja_JP.UTF-8" => "ja_JP.UTF-8",
+        "ko_KR" | "ko_KR.UTF-8" => "ko_KR.UTF-8",
+        "de_DE" | "de_DE.UTF-8" => "de_DE.UTF-8",
+        "fr_FR" | "fr_FR.UTF-8" => "fr_FR.UTF-8",
+        _ => "zh_CN.UTF-8",
+    }
+}
+
+pub fn normalize_locale(value: &str) -> &'static str {
+    let v = value.trim();
+    for (short, full) in [
+        ("zh_CN", "zh_CN.UTF-8"),
+        ("zh_TW", "zh_TW.UTF-8"),
+        ("en_US", "en_US.UTF-8"),
+        ("en_GB", "en_GB.UTF-8"),
+        ("ja_JP", "ja_JP.UTF-8"),
+        ("ko_KR", "ko_KR.UTF-8"),
+        ("de_DE", "de_DE.UTF-8"),
+        ("fr_FR", "fr_FR.UTF-8"),
+    ] {
+        if v == short || v == full || v.starts_with(short) {
+            return short;
+        }
+    }
+    "zh_CN"
+}
+
+pub fn valid_theme_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 48
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+pub fn valid_theme_mode(value: &str) -> bool {
+    matches!(value, "light" | "dark")
+}
+
+/// Persist first-boot appearance and timezone choices into uxconf channel files.
+/// Returns `Ok(true)` if any effective value changed on disk.
+pub fn persist_uxconf_settings(
+    sys_dir: &Path,
+    usr_dir: &Path,
+    settings: &SystemSettings<'_>,
+) -> Result<bool, String> {
+    let mut store =
+        uxconf::storage::ConfigStore::open(sys_dir.to_path_buf(), usr_dir.to_path_buf());
+    let mut changed = false;
+
+    if is_safe_zone(settings.timezone) {
+        changed |= store
+            .set(
+                "datetime",
+                "/timezone",
+                uxconf::Value::String(settings.timezone.to_string()),
+            )
+            .map_err(|e| e.to_string())?
+            .is_some();
+    }
+
+    if !settings.theme_id.is_empty() && valid_theme_id(settings.theme_id) {
+        let style = match settings.theme_id {
+            "vortexglass" => "vortexglass",
+            "spui-4" | "spui" | "spui4" => "spui",
+            "win98" | "windows98" => "win98",
+            _ => "spui",
+        };
+        let canonical_id = match settings.theme_id {
+            "spui" | "spui4" => "spui-4",
+            "windows98" => "win98",
+            other => other,
+        };
+        changed |= store
+            .set(
+                "appearance",
+                "/theme/id",
+                uxconf::Value::String(canonical_id.to_string()),
+            )
+            .map_err(|e| e.to_string())?
+            .is_some();
+        changed |= store
+            .set(
+                "appearance",
+                "/theme/style",
+                uxconf::Value::String(style.to_string()),
+            )
+            .map_err(|e| e.to_string())?
+            .is_some();
+    }
+
+    if !settings.theme_mode.is_empty() && valid_theme_mode(settings.theme_mode) {
+        changed |= store
+            .set(
+                "appearance",
+                "/theme/mode",
+                uxconf::Value::String(settings.theme_mode.to_string()),
+            )
+            .map_err(|e| e.to_string())?
+            .is_some();
+    }
+
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +771,39 @@ mod tests {
         assert!(!is_safe_zone("../../etc"));
         assert!(is_safe_keyboard("us"));
         assert!(!is_safe_keyboard("us;rm"));
+        assert!(valid_theme_id("vortexglass"));
+        assert!(valid_theme_id("spui-4"));
+        assert!(!valid_theme_id("../evil"));
+        assert!(valid_theme_mode("dark"));
+        assert!(!valid_theme_mode("neon"));
+        assert_eq!(locale_utf8("ja_JP"), "ja_JP.UTF-8");
+        assert_eq!(normalize_locale("en_GB.UTF-8"), "en_GB");
+    }
+
+    #[test]
+    fn persists_oobe_uxconf_settings_atomically() {
+        let base = std::env::temp_dir().join(format!("ddm-oobe-uxconf-{}", std::process::id()));
+        let sys_dir = base.join("sys");
+        let usr_dir = base.join("usr");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::create_dir_all(&usr_dir).unwrap();
+        let settings = SystemSettings {
+            hostname: "spaceos",
+            timezone: "Asia/Tokyo",
+            locale: "ja_JP",
+            keyboard: "jp",
+            auto_login: false,
+            theme_id: "spui-4",
+            theme_mode: "dark",
+        };
+        assert!(persist_uxconf_settings(&sys_dir, &usr_dir, &settings).unwrap());
+        assert!(!persist_uxconf_settings(&sys_dir, &usr_dir, &settings).unwrap());
+        let cfg = uxconf::storage::load_desktop_config_from(&sys_dir, &usr_dir);
+        assert_eq!(cfg.theme_id, "spui-4");
+        assert_eq!(cfg.theme_style, uxconf::ThemeStyle::Spui);
+        assert_eq!(cfg.mode, uxconf::ThemeMode::Dark);
+        assert_eq!(cfg.timezone, "Asia/Tokyo");
+        let _ = fs::remove_dir_all(&base);
     }
 }

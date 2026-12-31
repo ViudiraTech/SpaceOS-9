@@ -13,5 +13,7 @@
 
 pub mod greeter;
 pub mod oobe;
+
+pub mod oobe_art;
 pub mod power_splash;
 pub mod session_ui;

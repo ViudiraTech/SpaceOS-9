@@ -1234,10 +1234,20 @@ impl Daemon {
                 let keyboard = reader.string()?;
                 let hostname = reader.string()?;
                 let auto_login = reader.bool()?;
+                let theme_id = reader.string()?;
+                let theme_mode = reader.string()?;
                 reader.finish()?;
                 self.handle_oobe(
-                    &username, &full_name, &password, &timezone, &locale, &keyboard, &hostname,
+                    &username,
+                    &full_name,
+                    &password,
+                    &timezone,
+                    &locale,
+                    &keyboard,
+                    &hostname,
                     auto_login,
+                    &theme_id,
+                    &theme_mode,
                 );
                 wipe(&mut password);
             }
@@ -1382,6 +1392,8 @@ impl Daemon {
         keyboard: &str,
         hostname: &str,
         auto_login: bool,
+        theme_id: &str,
+        theme_mode: &str,
     ) {
         if password.len() > MAX_PASSWORD
             || username.len() > MAX_USERNAME
@@ -1390,8 +1402,16 @@ impl Daemon {
             || locale.len() > 32
             || keyboard.len() > 32
             || hostname.len() > 64
+            || theme_id.len() > 48
+            || theme_mode.len() > 16
         {
             let _ = self.send_error(ErrorCode::FieldInvalid, "输入超出长度限制", 0);
+            return;
+        }
+        if (!theme_id.is_empty() && !accounts::valid_theme_id(theme_id))
+            || (!theme_mode.is_empty() && !accounts::valid_theme_mode(theme_mode))
+        {
+            let _ = self.send_error(ErrorCode::FieldInvalid, "外观设置不合法", 0);
             return;
         }
         let users = auth::human_users(self.config.minimum_uid);
@@ -1412,6 +1432,8 @@ impl Daemon {
             locale,
             keyboard,
             auto_login,
+            theme_id,
+            theme_mode,
         };
         match accounts::create_user(
             AccountSpec {
@@ -1441,7 +1463,10 @@ impl Daemon {
                 self.audit(
                     "OOBE_COMPLETE",
                     &user.name,
-                    &format!("uid={} hostname={hostname}", user.uid),
+                    &format!(
+                        "uid={} hostname={hostname} locale={locale} tz={timezone} theme={theme_id}/{theme_mode}",
+                        user.uid
+                    ),
                 );
                 self.log(&format!("OOBE completed for {}", user.name));
                 let session = self.default_session();
@@ -2012,11 +2037,7 @@ fn read_locale() -> String {
     let text = fs::read_to_string("/etc/locale.conf").unwrap_or_default();
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("LANG=") {
-            let value = value.trim();
-            if value.starts_with("en_US") {
-                return "en_US".to_string();
-            }
-            return "zh_CN".to_string();
+            return accounts::normalize_locale(value).to_string();
         }
     }
     "zh_CN".to_string()

@@ -1,76 +1,314 @@
 /*
  *
  *       user/desktop/src/session/oobe.rs
- *       SPUI out-of-box experience: first-boot account and system setup
+ *       SPUI out-of-box experience: clean matte macOS/Libadwaita setup wizard
  *
- *       2026/11/01 By JiTianYu391
+ *       2026/12/31 By JiTianYu391
  *       Copyright (C) 2026 ViudiraTech, based on the Apache 2.0 license.
  *
  */
 
-//! OOBE runs only while no human account exists and `/var/lib/spaceos/oobe-complete`
-//! is absent.  The wizard collects non-secret choices locally, validates the
-//! account fields, then sends one `OobeCommit` transaction to DDM.  DDM is the
-//! authority: it re-validates every field, creates the account, and writes the
-//! completion marker only after the home directory and shadow entry exist.
+//! First-boot setup wizard presented by DDM when no human account exists and
+//! `/var/lib/spaceos/oobe-complete` is absent.
+//!
+//! Visual style: calm matte neutral surfaces, a single centered column with
+//! hairline-grouped Boxed Lists (inspired by macOS Setup Assistant and
+//! Libadwaita / GNOME Initial Setup), one restrained accent color, and crisp
+//! monoline SVG step icons with gentle fade/slide transitions.
 
-use crate::session::session_ui::{draw_logo, Backend, Message, Screen};
 use crate::ddm::auth::{password_strength_label, validate_password};
 use crate::ddm::config::is_valid_user_name;
 use crate::ddm::wire::ClientKind;
-use crate::draw::Rect;
+use crate::draw::{mix, Canvas, Rect, Sprite};
+use crate::session::oobe_art::{
+    find_keyboard, find_language, find_timezone, zone_time_and_offset, ArtCache, StepIcon,
+    TimezoneEntry, UiGlyph, KEYBOARDS, LANGUAGES, MAP_HEIGHT, MAP_LAT_TOP, TIMEZONES,
+};
+use crate::session::session_ui::{avatar_color, draw_logo, user_initial, Backend, Message, Screen};
 use crate::text::Face;
-use crate::ui;
-use crate::x11::{Key, Result};
+use crate::theme::discover_installed_themes;
+use crate::ui::ease_out_cubic;
+use crate::x11::{CursorKind, Key, Result};
 use spime::client::SpimeClient;
 use spime::proto::DaemonReply;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use uxconf::{ThemeMode, ThemeStyle};
 use x11rb::protocol::Event;
 
-const CARD_WIDTH: i32 = 1080;
-const CARD_HEIGHT: i32 = 640;
-const RAIL_WIDTH: i32 = 292;
+const TOTAL_STEPS: usize = 6;
+const STEP_ANIM_MS: f32 = 240.0;
+const THEME_ANIM_MS: f32 = 220.0;
+const TZ_VISIBLE_ROWS: usize = 3;
+
+const TITLES_ZH: [&str; TOTAL_STEPS] = [
+    "欢迎使用 SpaceOS 9",
+    "语言与键盘",
+    "选择时区",
+    "选择外观",
+    "创建管理员账户",
+    "设置已就绪",
+];
+
+const TITLES_EN: [&str; TOTAL_STEPS] = [
+    "Welcome to SpaceOS 9",
+    "Language & Keyboard",
+    "Select Time Zone",
+    "Choose Appearance",
+    "Create Your Account",
+    "You're All Set",
+];
+
+const SUBTITLES_ZH: [&str; TOTAL_STEPS] = [
+    "几步完成基本设置，即可进入桌面。",
+    "选择系统语言与默认键盘布局。",
+    "点击地图或搜索你所在的城市。",
+    "外观会立即生效，并同步到桌面。",
+    "设置本地账户、密码和计算机名。",
+    "核对以下信息，点击任意行可返回修改。",
+];
+
+const SUBTITLES_EN: [&str; TOTAL_STEPS] = [
+    "A few quick steps and your desktop will be ready.",
+    "Pick your system language and default keyboard layout.",
+    "Click the map or search for your city below.",
+    "Preview light or dark mode and desktop style.",
+    "Set up your local account, password, and computer name.",
+    "Review your choices. Click any row to make changes.",
+];
+
+#[derive(Clone, Debug)]
+struct ThemeOption {
+    id: String,
+    name_zh: String,
+    name_en: String,
+    sub_zh: String,
+    sub_en: String,
+    style: ThemeStyle,
+    accent: u32,
+}
+
+fn available_theme_options() -> Vec<ThemeOption> {
+    let mut list = vec![
+        ThemeOption {
+            id: "vortexglass".to_string(),
+            name_zh: "流光玻璃".to_string(),
+            name_en: "VortexGlass".to_string(),
+            sub_zh: "圆角浮窗与居中程序坞".to_string(),
+            sub_en: "Rounded windows and centered dock".to_string(),
+            style: ThemeStyle::VortexGlass,
+            accent: 0x0071e3,
+        },
+        ThemeOption {
+            id: "spui-4".to_string(),
+            name_zh: "SPUI 4 现代".to_string(),
+            name_en: "SPUI 4".to_string(),
+            sub_zh: "利落边框与经典底部任务栏".to_string(),
+            sub_en: "Crisp layout and classic taskbar".to_string(),
+            style: ThemeStyle::Spui,
+            accent: 0x3584e4,
+        },
+    ];
+    for info in discover_installed_themes() {
+        if info.id.eq_ignore_ascii_case("win98") {
+            continue;
+        }
+        list.push(ThemeOption {
+            id: info.id,
+            name_zh: info.name.clone(),
+            name_en: info.name,
+            sub_zh: info.subtitle.clone(),
+            sub_en: info.subtitle,
+            style: info.base_style,
+            accent: info.accent,
+        });
+    }
+    list.truncate(3);
+    list
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Palette {
+    dark: bool,
+    backdrop: u32,
+    card: u32,
+    card_border: u32,
+    card_border_a: f32,
+    group_bg: u32,
+    group_border: u32,
+    group_border_a: f32,
+    hover: u32,
+    hover_a: f32,
+    hairline: u32,
+    hairline_a: f32,
+    text: u32,
+    text_sec: u32,
+    text_muted: u32,
+    accent: u32,
+    accent_soft_a: f32,
+    btn_sec: u32,
+    btn_sec_hover: u32,
+    ok: u32,
+    warn: u32,
+    err: u32,
+    dot_idle: u32,
+    shadow_a: f32,
+}
+
+impl Palette {
+    fn from_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                dark: true,
+                backdrop: 0x161618,
+                card: 0x222226,
+                card_border: 0xffffff,
+                card_border_a: 0.09,
+                group_bg: 0x2a2a2f,
+                group_border: 0xffffff,
+                group_border_a: 0.08,
+                hover: 0xffffff,
+                hover_a: 0.06,
+                hairline: 0xffffff,
+                hairline_a: 0.08,
+                text: 0xf5f5f7,
+                text_sec: 0xb0b0b8,
+                text_muted: 0x7e7e88,
+                accent: 0x3b82f6,
+                accent_soft_a: 0.16,
+                btn_sec: 0x323238,
+                btn_sec_hover: 0x3d3d44,
+                ok: 0x34d399,
+                warn: 0xfbbf24,
+                err: 0xf87171,
+                dot_idle: 0x45454d,
+                shadow_a: 0.28,
+            }
+        } else {
+            Self {
+                dark: false,
+                backdrop: 0xf2f2f7,
+                card: 0xffffff,
+                card_border: 0x000000,
+                card_border_a: 0.08,
+                group_bg: 0xf8f8fa,
+                group_border: 0x000000,
+                group_border_a: 0.08,
+                hover: 0x000000,
+                hover_a: 0.04,
+                hairline: 0x000000,
+                hairline_a: 0.075,
+                text: 0x111318,
+                text_sec: 0x4b5563,
+                text_muted: 0x868c98,
+                accent: 0x0071e3,
+                accent_soft_a: 0.09,
+                btn_sec: 0xf0f1f5,
+                btn_sec_hover: 0xe4e6ec,
+                ok: 0x059669,
+                warn: 0xd97706,
+                err: 0xdc2626,
+                dot_idle: 0xd4d7de,
+                shadow_a: 0.09,
+            }
+        }
+    }
+
+    fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let lf = |x: f32, y: f32| x + (y - x) * t;
+        Self {
+            dark: if t < 0.5 { a.dark } else { b.dark },
+            backdrop: mix(a.backdrop, b.backdrop, t),
+            card: mix(a.card, b.card, t),
+            card_border: mix(a.card_border, b.card_border, t),
+            card_border_a: lf(a.card_border_a, b.card_border_a),
+            group_bg: mix(a.group_bg, b.group_bg, t),
+            group_border: mix(a.group_border, b.group_border, t),
+            group_border_a: lf(a.group_border_a, b.group_border_a),
+            hover: mix(a.hover, b.hover, t),
+            hover_a: lf(a.hover_a, b.hover_a),
+            hairline: mix(a.hairline, b.hairline, t),
+            hairline_a: lf(a.hairline_a, b.hairline_a),
+            text: mix(a.text, b.text, t),
+            text_sec: mix(a.text_sec, b.text_sec, t),
+            text_muted: mix(a.text_muted, b.text_muted, t),
+            accent: mix(a.accent, b.accent, t),
+            accent_soft_a: lf(a.accent_soft_a, b.accent_soft_a),
+            btn_sec: mix(a.btn_sec, b.btn_sec, t),
+            btn_sec_hover: mix(a.btn_sec_hover, b.btn_sec_hover, t),
+            ok: mix(a.ok, b.ok, t),
+            warn: mix(a.warn, b.warn, t),
+            err: mix(a.err, b.err, t),
+            dot_idle: mix(a.dot_idle, b.dot_idle, t),
+            shadow_a: lf(a.shadow_a, b.shadow_a),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
     None,
+    WelcomeLang(usize),
+    Language(usize),
+    Keyboard(usize),
+    TzSearch,
+    TzPin(usize),
+    TzRow(usize),
+    ModeLight,
+    ModeDark,
+    ThemeRow(usize),
     FullName,
     Username,
     Password,
     Confirm,
-    Show,
+    ShowPassword,
     Hostname,
     AutoLogin,
-    Language(usize),
-    Keyboard(usize),
-    Timezone(usize),
-    Step(usize),
+    SummaryRow(usize),
     Back,
     Next,
-    Finish,
 }
 
 struct Oobe {
     screen: Screen,
     backend: Backend,
+    art: ArtCache,
+    themes: Vec<ThemeOption>,
+
     step: usize,
+    prev_step: usize,
+    anim_dir: i32,
+    step_anim_start: Instant,
+    prev_pal: Option<Palette>,
+    theme_anim_start: Instant,
+
+    language: String,
+    keyboard: String,
+    timezone: String,
+    tz_search: String,
+    tz_scroll: usize,
+    selected_theme_id: String,
+    selected_mode: ThemeMode,
+
     full_name: String,
     username: String,
+    username_edited: bool,
     password: String,
     confirm: String,
-    hostname: String,
-    timezone: String,
-    keyboard: String,
-    language: String,
-    auto_login: bool,
     show_password: bool,
+    hostname: String,
+    auto_login: bool,
+
     focus: Focus,
     hover: Focus,
     error: String,
     waiting: bool,
     caps_lock: bool,
     last_clock: Instant,
-    clock: String,
+    clock_text: String,
+    clock_date: String,
+    unix_now: i64,
+
     ime: SpimeClient,
     ime_preedit: String,
     ime_focus_sent: bool,
@@ -89,32 +327,43 @@ pub fn run(arguments: &[String]) -> Result<()> {
 }
 
 fn socket_argument(arguments: &[String]) -> Option<String> {
-    let mut index = 0;
-    while index < arguments.len() {
-        if arguments[index] == "--socket" {
-            return arguments.get(index + 1).cloned();
+    let mut i = 0;
+    while i < arguments.len() {
+        if arguments[i] == "--socket" {
+            return arguments.get(i + 1).cloned();
         }
-        index += 1;
+        i += 1;
     }
     None
 }
 
 impl Oobe {
     fn new(screen: Screen, backend: Backend) -> Self {
-        let language = if backend.config.locale.starts_with("en") {
+        let themes = available_theme_options();
+        let mut selected_theme_id = screen.config.theme_id.to_ascii_lowercase();
+        if !themes.iter().any(|t| t.id == selected_theme_id) {
+            selected_theme_id = themes
+                .first()
+                .map(|t| t.id.clone())
+                .unwrap_or_else(|| "vortexglass".to_string());
+        }
+        let selected_mode = screen.config.mode;
+        let language = if LANGUAGES.iter().any(|l| l.code == backend.config.locale) {
+            backend.config.locale.clone()
+        } else if backend.config.locale.starts_with("en") {
             "en_US".to_string()
         } else {
             "zh_CN".to_string()
         };
-        let timezone = if backend.config.timezone.is_empty() {
-            "UTC".to_string()
-        } else {
+        let timezone = if TIMEZONES.iter().any(|z| z.zone == backend.config.timezone) {
             backend.config.timezone.clone()
-        };
-        let keyboard = if backend.config.keyboard.is_empty() {
-            "us".to_string()
         } else {
+            "Asia/Shanghai".to_string()
+        };
+        let keyboard = if KEYBOARDS.iter().any(|k| k.code == backend.config.keyboard) {
             backend.config.keyboard.clone()
+        } else {
+            "us".to_string()
         };
         let hostname = if backend.config.hostname.is_empty() {
             "spaceos".to_string()
@@ -122,65 +371,197 @@ impl Oobe {
             backend.config.hostname.clone()
         };
         let username = if backend.config.suggested_user.is_empty() {
-            "user".to_string()
+            "spaceos".to_string()
         } else {
             backend.config.suggested_user.clone()
         };
-        let (clock, _) = clock_string();
+        let unix_now = current_unix_seconds();
+        let (clock_text, clock_date) = format_header_clock(&timezone, unix_now, &language);
         let ime = SpimeClient::new(screen.window);
-        Self {
+        let past = Instant::now() - Duration::from_secs(2);
+        let mut oobe = Self {
             screen,
             backend,
+            art: ArtCache::new(),
+            themes,
             step: 0,
-            full_name: "SpaceOS User".to_string(),
+            prev_step: 0,
+            anim_dir: 1,
+            step_anim_start: past,
+            prev_pal: None,
+            theme_anim_start: past,
+            language,
+            keyboard,
+            timezone,
+            tz_search: String::new(),
+            tz_scroll: 0,
+            selected_theme_id,
+            selected_mode,
+            full_name: String::new(),
             username,
+            username_edited: false,
             password: String::new(),
             confirm: String::new(),
-            hostname,
-            timezone,
-            keyboard,
-            language,
-            auto_login: false,
             show_password: false,
-            focus: Focus::Language(0),
+            hostname,
+            auto_login: false,
+            focus: Focus::Next,
             hover: Focus::None,
             error: String::new(),
             waiting: false,
             caps_lock: false,
             last_clock: Instant::now(),
-            clock,
+            clock_text,
+            clock_date,
+            unix_now,
             ime,
             ime_preedit: String::new(),
             ime_focus_sent: false,
             ime_spot: None,
+        };
+        oobe.scroll_to_selected_tz();
+        oobe
+    }
+
+    fn is_en(&self) -> bool {
+        self.language.starts_with("en")
+    }
+
+    fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        if self.is_en() { en } else { zh }
+    }
+
+    fn palette(&self) -> Palette {
+        let target = Palette::from_mode(self.selected_mode == ThemeMode::Dark);
+        if let Some(prev) = self.prev_pal {
+            let t = self.theme_progress();
+            if t < 1.0 {
+                return Palette::lerp(prev, target, t);
+            }
+        }
+        target
+    }
+
+    fn step_progress(&self) -> f32 {
+        let raw = self.step_anim_start.elapsed().as_secs_f32() * 1000.0 / STEP_ANIM_MS;
+        ease_out_cubic(raw.clamp(0.0, 1.0))
+    }
+
+    fn theme_progress(&self) -> f32 {
+        let raw = self.theme_anim_start.elapsed().as_secs_f32() * 1000.0 / THEME_ANIM_MS;
+        ease_out_cubic(raw.clamp(0.0, 1.0))
+    }
+
+    fn animating(&self) -> bool {
+        self.step_progress() < 1.0 || self.theme_progress() < 1.0
+    }
+
+    fn refresh_clock(&mut self) {
+        self.unix_now = current_unix_seconds();
+        let (clk, dt) = format_header_clock(&self.timezone, self.unix_now, &self.language);
+        if clk != self.clock_text || dt != self.clock_date {
+            self.clock_text = clk;
+            self.clock_date = dt;
+            self.screen.needs_redraw = true;
+        }
+    }
+
+    fn go_to(&mut self, next: usize) {
+        let next = next.min(TOTAL_STEPS - 1);
+        if next == self.step {
+            return;
+        }
+        self.prev_step = self.step;
+        self.anim_dir = if next > self.step { 1 } else { -1 };
+        self.step = next;
+        self.step_anim_start = Instant::now();
+        self.error.clear();
+        self.hover = Focus::None;
+        self.focus = self.first_focus();
+        if next == 2 {
+            self.scroll_to_selected_tz();
+        }
+        self.sync_ime_focus();
+        self.screen.needs_redraw = true;
+    }
+
+    fn set_appearance(&mut self, theme_id: &str, mode: ThemeMode) {
+        if self.selected_theme_id == theme_id && self.selected_mode == mode {
+            return;
+        }
+        if self.selected_mode != mode {
+            self.prev_pal = Some(self.palette());
+            self.theme_anim_start = Instant::now();
+        }
+        self.selected_theme_id = theme_id.to_string();
+        self.selected_mode = mode;
+        self.screen.config.theme_id = self.selected_theme_id.clone();
+        self.screen.config.mode = mode;
+        self.screen.needs_redraw = true;
+    }
+
+    fn filtered_timezones(&self) -> Vec<(usize, &'static TimezoneEntry)> {
+        let raw = self.tz_search.trim();
+        let lower = raw.to_ascii_lowercase();
+        TIMEZONES
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                raw.is_empty()
+                    || e.zone.to_ascii_lowercase().contains(&lower)
+                    || e.city_en.to_ascii_lowercase().contains(&lower)
+                    || e.region_en.to_ascii_lowercase().contains(&lower)
+                    || e.city_zh.contains(raw)
+                    || e.region_zh.contains(raw)
+            })
+            .collect()
+    }
+
+    fn scroll_to_selected_tz(&mut self) {
+        let filtered = self.filtered_timezones();
+        if let Some(pos) = filtered.iter().position(|(_, e)| e.zone == self.timezone) {
+            let max_scroll = filtered.len().saturating_sub(TZ_VISIBLE_ROWS);
+            self.tz_scroll = pos.saturating_sub(1).min(max_scroll);
+        }
+    }
+
+    fn scroll_tz(&mut self, delta: i32) {
+        if self.step != 2 {
+            return;
+        }
+        let max_scroll = self.filtered_timezones().len().saturating_sub(TZ_VISIBLE_ROWS);
+        let next = (self.tz_scroll as i32 + delta).clamp(0, max_scroll as i32) as usize;
+        if next != self.tz_scroll {
+            self.tz_scroll = next;
+            self.screen.needs_redraw = true;
         }
     }
 
     fn loop_until_done(&mut self) -> Result<()> {
         loop {
-            if self.screen.needs_redraw {
+            if self.screen.needs_redraw || self.animating() {
                 self.draw();
                 self.screen.present()?;
+                if self.theme_progress() >= 1.0 {
+                    self.prev_pal = None;
+                }
             }
             if self.last_clock.elapsed() >= Duration::from_secs(1) {
-                let (clock, _) = clock_string();
-                if clock != self.clock {
-                    self.clock = clock;
-                    self.screen.needs_redraw = true;
-                }
+                self.refresh_clock();
                 self.last_clock = Instant::now();
             }
-            let (_, backend_ready) = self.screen.wait(self.backend.fd(), 100);
+            let wait_ms = if self.animating() { 16 } else { 220 };
+            let (_, backend_ready) = self.screen.wait(self.backend.fd(), wait_ms);
             if backend_ready {
                 loop {
                     match self.backend.read_available() {
-                        Ok(Some(message)) => {
-                            if self.handle_message(message)? {
+                        Ok(Some(msg)) => {
+                            if self.handle_message(msg)? {
                                 return Ok(());
                             }
                         }
                         Ok(None) => break,
-                        Err(error) => return Err(error),
+                        Err(err) => return Err(err),
                     }
                 }
             }
@@ -203,33 +584,34 @@ impl Oobe {
                             }
                         }
                     }
-                    Event::ButtonPress(button) => {
+                    Event::ButtonPress(btn) => {
                         let _ = self.screen.x.focus(self.screen.window);
-                        self.handle_click(button.event_x as i32, button.event_y as i32);
+                        if btn.detail == 4 {
+                            self.scroll_tz(-1);
+                        } else if btn.detail == 5 {
+                            self.scroll_tz(1);
+                        } else {
+                            self.handle_click(btn.event_x as i32, btn.event_y as i32);
+                        }
                     }
-                    Event::MotionNotify(motion) => {
-                        self.handle_motion(motion.event_x as i32, motion.event_y as i32);
+                    Event::MotionNotify(m) => {
+                        self.handle_motion(m.event_x as i32, m.event_y as i32);
                     }
-                    Event::DestroyNotify(destroy) if destroy.window == self.screen.window => {
-                        return Ok(());
-                    }
+                    Event::DestroyNotify(d) if d.window == self.screen.window => return Ok(()),
                     _ => {}
                 }
             }
         }
     }
 
-    fn handle_message(&mut self, message: Message) -> Result<bool> {
-        match message {
+    fn handle_message(&mut self, msg: Message) -> Result<bool> {
+        match msg {
             Message::OobeOk { .. } => return Ok(true),
-            Message::Pong | Message::Config(_) => {}
-            Message::Error {
-                message, retry_ms, ..
-            } => {
+            Message::Pong | Message::Config(_) | Message::PowerOk => {}
+            Message::Error { message, retry_ms, .. } => {
                 self.waiting = false;
                 self.error = if retry_ms > 0 {
-                    let seconds = (retry_ms + 999) / 1000;
-                    format!("{message}，{} 秒后可重试", seconds)
+                    format!("{message}（{}s）", (retry_ms + 999) / 1000)
                 } else {
                     message
                 };
@@ -238,19 +620,24 @@ impl Oobe {
             Message::LoginOk { .. } => {
                 return Err("DDM returned a login response to the OOBE client".into())
             }
-            Message::PowerOk => {}
         }
         Ok(false)
     }
 
+    fn ime_active(&self) -> bool {
+        !self.waiting
+            && ((self.step == 4 && self.focus == Focus::FullName)
+                || (self.step == 2 && self.focus == Focus::TzSearch))
+    }
+
     fn sync_ime_focus(&mut self) {
-        let want = !self.waiting && self.focus == Focus::FullName;
+        let want = self.ime_active();
         if want != self.ime_focus_sent {
             self.ime_focus_sent = want;
             if want {
                 self.ime.focus_in(self.screen.window);
-                if let Some((rx, ry, h)) = self.ime_spot {
-                    self.ime.set_spot(rx, ry, h);
+                if let Some((x, y, h)) = self.ime_spot {
+                    self.ime.set_spot(x, y, h);
                 }
             } else {
                 self.ime.focus_out(self.screen.window);
@@ -268,50 +655,57 @@ impl Oobe {
             self.ime_preedit = reply.preedit.text;
             self.screen.needs_redraw = true;
         }
-        if !reply.commit_text.is_empty() && self.focus == Focus::FullName {
-            for ch in reply.commit_text.chars() {
-                if !ch.is_control() && self.full_name.chars().count() < 64 {
-                    self.full_name.push(ch);
-                    self.error.clear();
+        if !reply.commit_text.is_empty() {
+            if self.step == 4 && self.focus == Focus::FullName {
+                for ch in reply.commit_text.chars() {
+                    if !ch.is_control() && self.full_name.chars().count() < 64 {
+                        self.full_name.push(ch);
+                        self.error.clear();
+                    }
                 }
+                self.maybe_suggest_username();
+                self.screen.needs_redraw = true;
+            } else if self.step == 2 && self.focus == Focus::TzSearch {
+                for ch in reply.commit_text.chars() {
+                    if !ch.is_control() && self.tz_search.chars().count() < 40 {
+                        self.tz_search.push(ch);
+                    }
+                }
+                self.tz_scroll = 0;
+                self.screen.needs_redraw = true;
             }
-            self.screen.needs_redraw = true;
         }
     }
 
-    fn handle_key_release(&mut self, event: x11rb::protocol::xproto::KeyReleaseEvent) {
+    fn maybe_suggest_username(&mut self) {
+        if self.username_edited {
+            return;
+        }
+        let s = suggest_username_from_name(&self.full_name);
+        if !s.is_empty() {
+            self.username = s;
+        }
+    }
+
+    fn handle_key_release(&mut self, ev: x11rb::protocol::xproto::KeyReleaseEvent) {
         self.sync_ime_focus();
         if !self.ime_focus_sent {
             return;
         }
-        let state: u16 = event.state.into();
-        let sym = self.screen.x.key_symbol(event.detail, state);
-        if let Some(reply) = self.ime.key_event(
-            self.screen.window,
-            false,
-            sym,
-            state,
-            u16::from(event.detail),
-        ) {
+        let state: u16 = ev.state.into();
+        let sym = self.screen.x.key_symbol(ev.detail, state);
+        if let Some(reply) = self.ime.key_event(self.screen.window, false, sym, state, u16::from(ev.detail)) {
             self.apply_ime_reply(reply);
         }
     }
 
-    fn handle_key(&mut self, event: x11rb::protocol::xproto::KeyPressEvent) {
-        let state: u16 = event.state.into();
-        let sym = self.screen.x.key_symbol(event.detail, state);
-        self.caps_lock = event
-            .state
-            .contains(x11rb::protocol::xproto::KeyButMask::LOCK);
+    fn handle_key(&mut self, ev: x11rb::protocol::xproto::KeyPressEvent) {
+        let state: u16 = ev.state.into();
+        let sym = self.screen.x.key_symbol(ev.detail, state);
+        self.caps_lock = ev.state.contains(x11rb::protocol::xproto::KeyButMask::LOCK);
         self.sync_ime_focus();
         if self.ime_focus_sent {
-            if let Some(reply) = self.ime.key_event(
-                self.screen.window,
-                true,
-                sym,
-                state,
-                u16::from(event.detail),
-            ) {
+            if let Some(reply) = self.ime.key_event(self.screen.window, true, sym, state, u16::from(ev.detail)) {
                 let consumed = reply.consumed;
                 self.apply_ime_reply(reply);
                 if consumed {
@@ -319,16 +713,13 @@ impl Oobe {
                 }
             }
         }
-        let key = Key {
-            code: event.detail,
-            state,
-            sym,
-        };
+        let key = Key { code: ev.detail, state, sym };
         if self.waiting {
             return;
         }
         if key.is_tab() {
             self.cycle_focus(!key.shift());
+            self.sync_ime_focus();
             self.screen.needs_redraw = true;
             return;
         }
@@ -340,10 +731,12 @@ impl Oobe {
             if !self.error.is_empty() {
                 self.error.clear();
                 self.screen.needs_redraw = true;
-            } else if self.step > 0 {
-                self.step -= 1;
-                self.focus = self.first_focus();
+            } else if self.step == 2 && !self.tz_search.is_empty() {
+                self.tz_search.clear();
+                self.scroll_to_selected_tz();
                 self.screen.needs_redraw = true;
+            } else if self.step > 0 {
+                self.go_to(self.step - 1);
             }
             return;
         }
@@ -351,9 +744,11 @@ impl Oobe {
             match self.focus {
                 Focus::FullName => {
                     self.full_name.pop();
+                    self.maybe_suggest_username();
                 }
                 Focus::Username => {
                     self.username.pop();
+                    self.username_edited = true;
                 }
                 Focus::Password => {
                     self.password.pop();
@@ -364,47 +759,68 @@ impl Oobe {
                 Focus::Hostname => {
                     self.hostname.pop();
                 }
-                _ => {}
+                Focus::TzSearch => {
+                    self.tz_search.pop();
+                    self.tz_scroll = 0;
+                }
+                _ => return,
             }
+            self.error.clear();
             self.screen.needs_redraw = true;
             return;
         }
         if key.sym == 0x20 {
-            if self.focus == Focus::AutoLogin {
-                self.auto_login = !self.auto_login;
-                self.screen.needs_redraw = true;
-                return;
+            match self.focus {
+                Focus::AutoLogin => {
+                    self.auto_login = !self.auto_login;
+                    self.screen.needs_redraw = true;
+                    return;
+                }
+                Focus::ShowPassword => {
+                    self.show_password = !self.show_password;
+                    self.screen.needs_redraw = true;
+                    return;
+                }
+                Focus::ModeLight => {
+                    self.set_appearance(&self.selected_theme_id.clone(), ThemeMode::Light);
+                    return;
+                }
+                Focus::ModeDark => {
+                    self.set_appearance(&self.selected_theme_id.clone(), ThemeMode::Dark);
+                    return;
+                }
+                _ => {}
             }
-            if self.focus == Focus::Show {
-                self.show_password = !self.show_password;
-                self.screen.needs_redraw = true;
+        }
+        if self.step == 2 && self.focus != Focus::TzSearch {
+            if key.sym == 0xff54 {
+                self.scroll_tz(1);
+                return;
+            } else if key.sym == 0xff52 {
+                self.scroll_tz(-1);
                 return;
             }
         }
-        if let Some(ch) = key.text().filter(|ch| !ch.is_control()) {
+        if let Some(ch) = key.text().filter(|c| !c.is_control()) {
             match self.focus {
                 Focus::FullName if self.full_name.chars().count() < 64 => {
                     self.full_name.push(ch);
-                    self.error.clear();
+                    self.maybe_suggest_username();
                 }
                 Focus::Username if self.username.chars().count() < 32 => {
                     self.username.push(ch);
-                    self.error.clear();
+                    self.username_edited = true;
                 }
-                Focus::Password if self.password.chars().count() < 128 => {
-                    self.password.push(ch);
-                    self.error.clear();
-                }
-                Focus::Confirm if self.confirm.chars().count() < 128 => {
-                    self.confirm.push(ch);
-                    self.error.clear();
-                }
-                Focus::Hostname if self.hostname.chars().count() < 63 => {
-                    self.hostname.push(ch);
-                    self.error.clear();
+                Focus::Password if self.password.chars().count() < 128 => self.password.push(ch),
+                Focus::Confirm if self.confirm.chars().count() < 128 => self.confirm.push(ch),
+                Focus::Hostname if self.hostname.chars().count() < 63 => self.hostname.push(ch),
+                Focus::TzSearch if self.tz_search.chars().count() < 40 => {
+                    self.tz_search.push(ch);
+                    self.tz_scroll = 0;
                 }
                 _ => return,
             }
+            self.error.clear();
             self.screen.needs_redraw = true;
         }
     }
@@ -414,49 +830,56 @@ impl Oobe {
         if targets.is_empty() {
             return;
         }
-        let current = targets
-            .iter()
-            .position(|focus| *focus == self.focus)
-            .unwrap_or(0);
-        let next = if forward {
-            (current + 1) % targets.len()
+        let cur = targets.iter().position(|f| *f == self.focus).unwrap_or(0);
+        let idx = if forward {
+            (cur + 1) % targets.len()
         } else {
-            (current + targets.len() - 1) % targets.len()
+            (cur + targets.len() - 1) % targets.len()
         };
-        self.focus = targets[next];
+        self.focus = targets[idx];
     }
 
     fn first_focus(&self) -> Focus {
-        self.focus_targets().first().copied().unwrap_or(Focus::Next)
+        match self.step {
+            0 => Focus::Next,
+            1 => Focus::Language(0),
+            2 => Focus::TzSearch,
+            3 => Focus::ModeLight,
+            4 => Focus::FullName,
+            _ => Focus::Next,
+        }
     }
 
     fn focus_targets(&self) -> Vec<Focus> {
         match self.step {
-            0 => {
-                let mut targets = Vec::new();
-                for index in 0..LANGUAGES.len() {
-                    targets.push(Focus::Language(index));
-                }
-                for index in 0..KEYBOARDS.len() {
-                    targets.push(Focus::Keyboard(index));
-                }
-                for index in 0..TIMEZONES.len() {
-                    targets.push(Focus::Timezone(index));
-                }
-                targets.push(Focus::Next);
-                targets
+            0 => vec![Focus::WelcomeLang(0), Focus::WelcomeLang(1), Focus::Next],
+            1 => {
+                let mut v: Vec<Focus> = (0..LANGUAGES.len()).map(Focus::Language).collect();
+                v.extend((0..KEYBOARDS.len()).map(Focus::Keyboard));
+                v.push(Focus::Back);
+                v.push(Focus::Next);
+                v
             }
-            1 => vec![
+            2 => vec![Focus::TzSearch, Focus::Back, Focus::Next],
+            3 => {
+                let mut v = vec![Focus::ModeLight, Focus::ModeDark];
+                v.extend((0..self.themes.len()).map(Focus::ThemeRow));
+                v.push(Focus::Back);
+                v.push(Focus::Next);
+                v
+            }
+            4 => vec![
                 Focus::FullName,
                 Focus::Username,
                 Focus::Password,
                 Focus::Confirm,
-                Focus::Show,
+                Focus::Hostname,
+                Focus::ShowPassword,
+                Focus::AutoLogin,
                 Focus::Back,
                 Focus::Next,
             ],
-            2 => vec![Focus::Hostname, Focus::AutoLogin, Focus::Back, Focus::Next],
-            _ => vec![Focus::Back, Focus::Finish],
+            _ => vec![Focus::Back, Focus::Next],
         }
     }
 
@@ -464,128 +887,210 @@ impl Oobe {
         if self.waiting {
             return;
         }
-        let layout = self.layout();
-        if layout.next.contains(x, y) {
+        let l = self.layout();
+        if l.next.contains(x, y) {
             self.primary_action();
             return;
         }
-        if layout.back.contains(x, y) {
-            if self.step > 0 {
-                self.step -= 1;
-                self.focus = self.first_focus();
-            }
-            self.screen.needs_redraw = true;
+        if self.step > 0 && l.back.contains(x, y) {
+            self.go_to(self.step - 1);
             return;
         }
-        for (index, rect) in layout.step_rows.iter().enumerate() {
-            if rect.contains(x, y) && index < self.step {
-                self.step = index;
-                self.focus = self.first_focus();
-                self.error.clear();
-                self.screen.needs_redraw = true;
+        for (i, dot) in l.dots.iter().enumerate() {
+            let target = i + 1;
+            if target < self.step && dot.expand(5).contains(x, y) {
+                self.go_to(target);
                 return;
             }
         }
         match self.step {
             0 => {
-                for (index, rect) in layout.languages.iter().enumerate() {
-                    if rect.contains(x, y) {
-                        self.language = LANGUAGES[index].0.to_string();
-                        self.focus = Focus::Language(index);
-                        self.screen.needs_redraw = true;
-                        return;
-                    }
-                }
-                for (index, rect) in layout.keyboards.iter().enumerate() {
-                    if rect.contains(x, y) {
-                        self.keyboard = KEYBOARDS[index].0.to_string();
-                        self.focus = Focus::Keyboard(index);
-                        self.screen.needs_redraw = true;
-                        return;
-                    }
-                }
-                for (index, rect) in layout.timezones.iter().enumerate() {
-                    if rect.contains(x, y) {
-                        self.timezone = TIMEZONES[index].0.to_string();
-                        self.focus = Focus::Timezone(index);
+                for (i, r) in l.welcome_langs.iter().enumerate() {
+                    if r.contains(x, y) {
+                        self.language = if i == 0 { "zh_CN" } else { "en_US" }.to_string();
+                        self.refresh_clock();
+                        self.focus = Focus::WelcomeLang(i);
                         self.screen.needs_redraw = true;
                         return;
                     }
                 }
             }
             1 => {
-                if layout.full_name.contains(x, y) {
-                    self.focus = Focus::FullName;
-                } else if layout.username.contains(x, y) {
-                    self.focus = Focus::Username;
-                } else if layout.password.contains(x, y) {
-                    self.focus = Focus::Password;
-                } else if layout.confirm.contains(x, y) {
-                    self.focus = Focus::Confirm;
-                } else if layout.show.contains(x, y) {
-                    self.show_password = !self.show_password;
+                for (i, r) in l.lang_rows.iter().enumerate() {
+                    if r.contains(x, y) {
+                        self.language = LANGUAGES[i].code.to_string();
+                        self.refresh_clock();
+                        self.focus = Focus::Language(i);
+                        self.screen.needs_redraw = true;
+                        return;
+                    }
                 }
-                self.screen.needs_redraw = true;
+                for (i, r) in l.kb_rows.iter().enumerate() {
+                    if r.contains(x, y) {
+                        self.keyboard = KEYBOARDS[i].code.to_string();
+                        self.focus = Focus::Keyboard(i);
+                        self.screen.needs_redraw = true;
+                        return;
+                    }
+                }
             }
             2 => {
-                if layout.hostname.contains(x, y) {
-                    self.focus = Focus::Hostname;
-                } else if layout.auto_login.contains(x, y) {
-                    self.auto_login = !self.auto_login;
+                if l.tz_search.contains(x, y) {
+                    self.focus = Focus::TzSearch;
+                    self.sync_ime_focus();
                     self.screen.needs_redraw = true;
+                    return;
                 }
+                if l.tz_map.contains(x, y) {
+                    let mut best: Option<(usize, i32)> = None;
+                    for (i, &(px, py)) in l.tz_pins.iter().enumerate() {
+                        let d2 = (x - px).pow(2) + (y - py).pow(2);
+                        if d2 <= 20 * 20 && best.map_or(true, |(_, b)| d2 < b) {
+                            best = Some((i, d2));
+                        }
+                    }
+                    if let Some((i, _)) = best {
+                        self.timezone = TIMEZONES[i].zone.to_string();
+                        self.scroll_to_selected_tz();
+                        self.refresh_clock();
+                        self.screen.needs_redraw = true;
+                    }
+                    return;
+                }
+                let filtered = self.filtered_timezones();
+                for (vis, r) in l.tz_rows.iter().enumerate() {
+                    if r.contains(x, y) {
+                        if let Some(&(_, entry)) = filtered.get(self.tz_scroll + vis) {
+                            self.timezone = entry.zone.to_string();
+                            self.refresh_clock();
+                            self.screen.needs_redraw = true;
+                        }
+                        return;
+                    }
+                }
+            }
+            3 => {
+                if l.mode_light.contains(x, y) {
+                    self.set_appearance(&self.selected_theme_id.clone(), ThemeMode::Light);
+                    self.focus = Focus::ModeLight;
+                } else if l.mode_dark.contains(x, y) {
+                    self.set_appearance(&self.selected_theme_id.clone(), ThemeMode::Dark);
+                    self.focus = Focus::ModeDark;
+                } else {
+                    for (i, r) in l.theme_rows.iter().enumerate() {
+                        if r.contains(x, y) {
+                            let id = self.themes[i].id.clone();
+                            let mode = self.selected_mode;
+                            self.set_appearance(&id, mode);
+                            self.focus = Focus::ThemeRow(i);
+                            break;
+                        }
+                    }
+                }
+            }
+            4 => {
+                if l.show_pw.contains(x, y) {
+                    self.show_password = !self.show_password;
+                    self.focus = Focus::ShowPassword;
+                } else if l.full_name.contains(x, y) {
+                    self.focus = Focus::FullName;
+                } else if l.username.contains(x, y) {
+                    self.focus = Focus::Username;
+                } else if l.password.contains(x, y) {
+                    self.focus = Focus::Password;
+                } else if l.confirm.contains(x, y) {
+                    self.focus = Focus::Confirm;
+                } else if l.hostname.contains(x, y) {
+                    self.focus = Focus::Hostname;
+                } else if l.auto_login.contains(x, y) {
+                    self.auto_login = !self.auto_login;
+                    self.focus = Focus::AutoLogin;
+                }
+                self.sync_ime_focus();
                 self.screen.needs_redraw = true;
+            }
+            5 => {
+                for &(target, r) in &l.summary_rows {
+                    if r.contains(x, y) {
+                        self.go_to(target);
+                        return;
+                    }
+                }
             }
             _ => {}
         }
     }
 
     fn handle_motion(&mut self, x: i32, y: i32) {
-        let layout = self.layout();
-        let hover = if layout.next.contains(x, y) {
+        let l = self.layout();
+        let hover = if l.next.contains(x, y) {
             Focus::Next
-        } else if layout.back.contains(x, y) {
+        } else if self.step > 0 && l.back.contains(x, y) {
             Focus::Back
-        } else if self.step == 1 && layout.full_name.contains(x, y) {
-            Focus::FullName
-        } else if self.step == 1 && layout.username.contains(x, y) {
-            Focus::Username
-        } else if self.step == 1 && layout.password.contains(x, y) {
-            Focus::Password
-        } else if self.step == 1 && layout.confirm.contains(x, y) {
-            Focus::Confirm
-        } else if self.step == 1 && layout.show.contains(x, y) {
-            Focus::Show
-        } else if self.step == 2 && layout.hostname.contains(x, y) {
-            Focus::Hostname
-        } else if self.step == 2 && layout.auto_login.contains(x, y) {
-            Focus::AutoLogin
-        } else if self.step == 0 {
-            if let Some(index) = layout.languages.iter().position(|rect| rect.contains(x, y)) {
-                Focus::Language(index)
-            } else if let Some(index) = layout.keyboards.iter().position(|rect| rect.contains(x, y))
-            {
-                Focus::Keyboard(index)
-            } else if let Some(index) = layout.timezones.iter().position(|rect| rect.contains(x, y))
-            {
-                Focus::Timezone(index)
-            } else if let Some(index) = layout.step_rows.iter().position(|rect| rect.contains(x, y))
-            {
-                Focus::Step(index)
-            } else {
-                Focus::None
-            }
-        } else if let Some(index) = layout.step_rows.iter().position(|rect| rect.contains(x, y)) {
-            Focus::Step(index)
         } else {
-            Focus::None
+            match self.step {
+                0 => l.welcome_langs.iter().position(|r| r.contains(x, y)).map(Focus::WelcomeLang).unwrap_or(Focus::None),
+                1 => l
+                    .lang_rows
+                    .iter()
+                    .position(|r| r.contains(x, y))
+                    .map(Focus::Language)
+                    .or_else(|| l.kb_rows.iter().position(|r| r.contains(x, y)).map(Focus::Keyboard))
+                    .unwrap_or(Focus::None),
+                2 => {
+                    if l.tz_search.contains(x, y) {
+                        Focus::TzSearch
+                    } else if l.tz_map.contains(x, y) {
+                        let mut best: Option<(usize, i32)> = None;
+                        for (i, &(px, py)) in l.tz_pins.iter().enumerate() {
+                            let d2 = (x - px).pow(2) + (y - py).pow(2);
+                            if d2 <= 18 * 18 && best.map_or(true, |(_, b)| d2 < b) {
+                                best = Some((i, d2));
+                            }
+                        }
+                        best.map(|(i, _)| Focus::TzPin(i)).unwrap_or(Focus::None)
+                    } else {
+                        l.tz_rows.iter().position(|r| r.contains(x, y)).map(Focus::TzRow).unwrap_or(Focus::None)
+                    }
+                }
+                3 => {
+                    if l.mode_light.contains(x, y) {
+                        Focus::ModeLight
+                    } else if l.mode_dark.contains(x, y) {
+                        Focus::ModeDark
+                    } else {
+                        l.theme_rows.iter().position(|r| r.contains(x, y)).map(Focus::ThemeRow).unwrap_or(Focus::None)
+                    }
+                }
+                4 => {
+                    if l.show_pw.contains(x, y) {
+                        Focus::ShowPassword
+                    } else if l.full_name.contains(x, y) {
+                        Focus::FullName
+                    } else if l.username.contains(x, y) {
+                        Focus::Username
+                    } else if l.password.contains(x, y) {
+                        Focus::Password
+                    } else if l.confirm.contains(x, y) {
+                        Focus::Confirm
+                    } else if l.hostname.contains(x, y) {
+                        Focus::Hostname
+                    } else if l.auto_login.contains(x, y) {
+                        Focus::AutoLogin
+                    } else {
+                        Focus::None
+                    }
+                }
+                5 => l.summary_rows.iter().find(|(_, r)| r.contains(x, y)).map(|(s, _)| Focus::SummaryRow(*s)).unwrap_or(Focus::None),
+                _ => Focus::None,
+            }
         };
         if hover != self.hover {
             self.hover = hover;
             let cursor = if hover == Focus::None {
-                crate::x11::CursorKind::Default
+                CursorKind::Default
             } else {
-                crate::x11::CursorKind::Pointer
+                CursorKind::Pointer
             };
             let _ = self.screen.x.set_cursor(self.screen.window, cursor);
             self.screen.needs_redraw = true;
@@ -597,33 +1102,14 @@ impl Oobe {
             return;
         }
         match self.step {
-            0 => {
-                self.step = 1;
-                self.focus = Focus::FullName;
-                self.error.clear();
-                self.screen.needs_redraw = true;
-            }
-            1 => {
-                if let Err(error) = self.validate_account() {
-                    self.error = error;
+            0..=3 => self.go_to(self.step + 1),
+            4 => {
+                if let Err(err) = self.validate_account().and_then(|_| self.validate_hostname()) {
+                    self.error = err;
                     self.screen.needs_redraw = true;
                     return;
                 }
-                self.step = 2;
-                self.focus = Focus::Hostname;
-                self.error.clear();
-                self.screen.needs_redraw = true;
-            }
-            2 => {
-                if let Err(error) = self.validate_system() {
-                    self.error = error;
-                    self.screen.needs_redraw = true;
-                    return;
-                }
-                self.step = 3;
-                self.focus = Focus::Finish;
-                self.error.clear();
-                self.screen.needs_redraw = true;
+                self.go_to(5);
             }
             _ => self.commit(),
         }
@@ -631,46 +1117,49 @@ impl Oobe {
 
     fn validate_account(&self) -> std::result::Result<(), String> {
         if self.full_name.trim().is_empty() {
-            return Err("请输入显示名称".to_string());
+            return Err(self.tr("请输入显示名称", "Please enter your full name").to_string());
         }
         if !is_valid_user_name(&self.username) {
-            return Err(
-                "用户名需以小写字母或下划线开头，只包含小写字母、数字、下划线和连字符".to_string(),
-            );
+            return Err(self
+                .tr(
+                    "用户名需以小写字母或下划线开头，仅含小写字母、数字、_ 或 -",
+                    "Username must start with a lowercase letter or _",
+                )
+                .to_string());
         }
         if self.password != self.confirm {
-            return Err("两次输入的密码不一致".to_string());
+            return Err(self.tr("两次输入的密码不一致", "Passwords do not match").to_string());
         }
         Ok(())
     }
 
-    fn validate_system(&self) -> std::result::Result<(), String> {
-        if self.hostname.trim().is_empty() {
-            return Err("请输入主机名".to_string());
-        }
-        if !self
-            .hostname
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '.')
+    fn validate_hostname(&self) -> std::result::Result<(), String> {
+        let host = self.hostname.trim();
+        if host.is_empty()
+            || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+            || host.starts_with('-')
+            || host.ends_with('-')
         {
-            return Err("主机名只能包含字母、数字、连字符和点".to_string());
-        }
-        if !TIMEZONES.iter().any(|(zone, _)| *zone == self.timezone) {
-            return Err("请选择有效的时区".to_string());
+            return Err(self
+                .tr(
+                    "计算机名仅支持字母、数字、连字符和点",
+                    "Computer name may only use letters, digits, hyphens, and dots",
+                )
+                .to_string());
         }
         Ok(())
     }
 
     fn commit(&mut self) {
-        if let Err(error) = self.validate_account().and_then(|_| self.validate_system()) {
-            self.error = error;
+        if let Err(err) = self.validate_account().and_then(|_| self.validate_hostname()) {
+            self.error = err;
             self.screen.needs_redraw = true;
             return;
         }
         self.waiting = true;
         self.error.clear();
         self.screen.needs_redraw = true;
-        if let Err(error) = self.backend.oobe_commit(
+        if let Err(err) = self.backend.oobe_commit(
             self.username.trim(),
             self.full_name.trim(),
             self.password.as_bytes(),
@@ -679,820 +1168,1154 @@ impl Oobe {
             &self.keyboard,
             self.hostname.trim(),
             self.auto_login,
+            &self.selected_theme_id,
+            self.selected_mode.as_str(),
         ) {
             self.waiting = false;
-            self.error = error.to_string();
+            self.error = err.to_string();
         }
     }
 
     fn layout(&self) -> Layout {
-        let card = Rect::new(
-            (self.screen.width - CARD_WIDTH) / 2,
-            (self.screen.height - CARD_HEIGHT) / 2,
-            CARD_WIDTH,
-            CARD_HEIGHT,
-        );
-        let content_x = card.x + RAIL_WIDTH + 48;
-        let content_w = card.w - RAIL_WIDTH - 96;
-        let step_rows = (0..STEP_TITLES.len())
-            .map(|index| {
-                Rect::new(
-                    card.x + 28,
-                    card.y + 178 + index as i32 * 62,
-                    RAIL_WIDTH - 56,
-                    50,
-                )
-            })
-            .collect();
-        let mut languages = Vec::new();
-        let mut keyboards = Vec::new();
-        let mut timezones = Vec::new();
-        if self.step == 0 {
-            for index in 0..LANGUAGES.len() {
-                languages.push(Rect::new(
-                    content_x + index as i32 * 160,
-                    card.y + 142,
-                    150,
-                    38,
-                ));
-            }
-            for index in 0..KEYBOARDS.len() {
-                keyboards.push(Rect::new(
-                    content_x + index as i32 * 132,
-                    card.y + 246,
-                    122,
-                    34,
-                ));
-            }
-            for index in 0..TIMEZONES.len() {
-                let row = index / 2;
-                let column = index % 2;
-                timezones.push(Rect::new(
-                    content_x + column as i32 * 270,
-                    card.y + 338 + row as i32 * 42,
-                    258,
-                    34,
-                ));
-            }
-        }
-        Layout {
-            card,
-            content_x,
-            content_w,
-            step_rows,
-            languages,
-            keyboards,
-            timezones,
-            full_name: Rect::new(content_x, card.y + 156, content_w, 38),
-            username: Rect::new(content_x, card.y + 230, content_w, 38),
-            password: Rect::new(content_x, card.y + 304, content_w, 38),
-            confirm: Rect::new(content_x, card.y + 378, content_w, 38),
-            show: Rect::new(content_x + content_w - 50, card.y + 312, 40, 22),
-            hostname: Rect::new(content_x, card.y + 186, content_w, 38),
-            auto_login: Rect::new(content_x, card.y + 302, content_w, 48),
-            back: Rect::new(card.right() - 300, card.bottom() - 62, 108, 38),
-            next: Rect::new(card.right() - 172, card.bottom() - 62, 132, 38),
-        }
+        compute_layout(self.screen.width, self.screen.height, self.step, self.themes.len())
     }
 
     fn draw(&mut self) {
-        let theme = self.screen.theme;
-        let is_win98 = theme.is_win98();
-        let layout = self.layout();
-        self.screen.draw_background();
-        self.screen.draw_topbar_bg();
-        let top_h = self.screen.topbar_height();
-        let (bar_fg, bar_muted) = self.screen.topbar_colors();
-        draw_logo(&mut self.screen, 12, (top_h - 18) / 2, 18);
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "设置 SpaceOS 9",
-            36.0,
-            (top_h / 2 + 4) as f32,
-            11.5,
-            bar_fg,
-            Face::Bold,
-        );
-        let (clk, dt) = self.screen.format_clock();
-        let top_right = if dt.is_empty() {
-            clk
+        let pal = self.palette();
+        let l = self.layout();
+        let sw = self.screen.width;
+
+        // Matte solid neutral background — zero gradients, zero aurora blobs.
+        self.screen.canvas.fill(self.screen.canvas.bounds(), pal.backdrop);
+
+        // Quiet outer top chrome: real SpaceOS 9 logo + single live clock.
+        draw_logo(&mut self.screen, 22, 16, 18);
+        self.screen.text.draw(&mut self.screen.canvas, "SpaceOS 9", 46.0, 29.0, 11.5, pal.text_sec, Face::Bold);
+        let clk = if self.clock_date.is_empty() {
+            self.clock_text.clone()
         } else {
-            format!("{dt}  {clk}")
+            format!("{}  {}", self.clock_date, self.clock_text)
         };
-        self.screen.text.draw_right(
-            &mut self.screen.canvas,
-            &top_right,
-            (self.screen.width - 14) as f32,
-            (top_h / 2 + 4) as f32,
-            10.5,
-            bar_muted,
-            Face::Ui,
-        );
+        self.screen.text.draw_right(&mut self.screen.canvas, &clk, (sw - 24) as f32, 29.0, 11.0, pal.text_muted, Face::Ui);
 
-        let _content = self
-            .screen
-            .draw_themed_card(layout.card, RAIL_WIDTH, "SpaceOS 安装向导");
-        let hdr_offset = self.screen.card_header_height();
-        let rail = Rect::new(
-            layout.card.x,
-            layout.card.y + hdr_offset,
-            RAIL_WIDTH,
-            (layout.card.h - hdr_offset).max(1),
-        );
+        // Solid opaque central Setup Assistant window.
+        draw_soft_shadow(&mut self.screen.canvas, l.card, 14, 16, 4, pal.shadow_a);
+        self.screen.canvas.rounded_rect(l.card, 14, pal.card, 1.0);
+        self.screen.canvas.rounded_border(l.card, 14, pal.card_border, pal.card_border_a, 1);
 
-        draw_logo(&mut self.screen, rail.x + 28, rail.y + 30, 40);
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "SpaceOS 9",
-            (rail.x + 80) as f32,
-            (rail.y + 48) as f32,
-            19.0,
-            theme.text,
-            Face::Bold,
-        );
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "首次设置",
-            (rail.x + 80) as f32,
-            (rail.y + 66) as f32,
-            10.5,
-            theme.text_muted,
-            Face::Ui,
-        );
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "完成以下步骤以创建管理员账户",
-            (rail.x + 28) as f32,
-            (rail.y + 112) as f32,
-            10.5,
-            theme.text_dim,
-            Face::Ui,
-        );
+        let t = self.step_progress();
+        let slide_y = ((1.0 - t) * 8.0).round() as i32;
+        let cx = l.card.x + l.card.w / 2;
 
-        for (index, (title, subtitle)) in STEP_TITLES.iter().enumerate() {
-            let row = layout.step_rows[index];
-            let active = index == self.step;
-            let done = index < self.step;
-            let hovered = self.hover == Focus::Step(index);
-            let row_fg = ui::list_item_bg(&mut self.screen.canvas, &theme, row, active, hovered);
-            let win98_act = active && (is_win98 || theme.skin().is_some());
-            if is_win98 {
-                let b = Rect::new(row.x + 11, row.y + 14, 22, 22);
-                self.screen.canvas.fill(
-                    b,
-                    if active || done {
-                        theme.accent
-                    } else {
-                        theme.panel
-                    },
-                );
-                ui::raised_bevel(&mut self.screen.canvas, &theme, b);
-            } else {
-                self.screen.canvas.circle(
-                    (row.x + 22) as f32,
-                    (row.y + 25) as f32,
-                    15.0,
-                    if active || done {
-                        theme.accent
-                    } else {
-                        theme.panel_high
-                    },
-                    1.0,
-                );
+        if self.step == 0 {
+            self.draw_welcome(&l, &pal, t, slide_y);
+        } else {
+            // Centered monoline step icon with clean fade+glide transition.
+            let icon_cy = l.card.y + 46;
+            self.draw_step_icon(cx, icon_cy, 46, &pal, t);
+
+            let title = if self.is_en() { TITLES_EN[self.step] } else { TITLES_ZH[self.step] };
+            let sub = if self.is_en() { SUBTITLES_EN[self.step] } else { SUBTITLES_ZH[self.step] };
+            self.screen.text.draw_centered(&mut self.screen.canvas, title, cx as f32, (l.card.y + 96 + slide_y / 2) as f32, 23.0, pal.text, Face::Bold);
+            self.screen.text.draw_centered(&mut self.screen.canvas, sub, cx as f32, (l.card.y + 118 + slide_y / 2) as f32, 12.0, pal.text_sec, Face::Ui);
+
+            match self.step {
+                1 => self.draw_locale_keyboard(&l, &pal),
+                2 => self.draw_timezone(&l, &pal),
+                3 => self.draw_appearance(&l, &pal),
+                4 => self.draw_account(&l, &pal),
+                _ => self.draw_ready(&l, &pal),
             }
+
+            if !self.error.is_empty() {
+                self.draw_error_line(&l, &pal);
+            }
+
+            // Bottom action bar with hairline separator.
+            self.screen.canvas.fill_alpha(Rect::new(l.card.x + 1, l.footer_line_y, l.card.w - 2, 1), pal.hairline, pal.hairline_a);
+            self.draw_footer(&l, &pal);
+        }
+    }
+
+    fn draw_step_icon(&mut self, cx: i32, cy: i32, size: u32, pal: &Palette, t: f32) {
+        let dir = self.anim_dir as f32;
+        if t < 0.999 && self.prev_step != self.step {
+            let old = StepIcon::from_step(self.prev_step);
+            if let Some(sp) = self.art.step_icon(old, size, pal.accent, pal.dark) {
+                let dx = (-t * 14.0 * dir).round() as i32;
+                let op = ((1.0 - t) * 255.0).clamp(0.0, 255.0) as u8;
+                self.screen.canvas.blit_sprite_opacity(cx - size as i32 / 2 + dx, cy - size as i32 / 2, sp, op);
+            }
+        }
+        let cur = StepIcon::from_step(self.step);
+        if let Some(sp) = self.art.step_icon(cur, size, pal.accent, pal.dark) {
+            if t < 0.999 && self.prev_step != self.step {
+                let dx = ((1.0 - t) * 14.0 * dir).round() as i32;
+                let op = (t * 255.0).clamp(0.0, 255.0) as u8;
+                self.screen.canvas.blit_sprite_opacity(cx - size as i32 / 2 + dx, cy - size as i32 / 2, sp, op);
+            } else {
+                self.screen.canvas.blit_sprite(cx - size as i32 / 2, cy - size as i32 / 2, sp);
+            }
+        }
+    }
+
+    fn draw_welcome(&mut self, l: &Layout, pal: &Palette, t: f32, slide_y: i32) {
+        let cx = l.card.x + l.card.w / 2;
+        let icon_y = l.card.y + l.card.h / 2 - 92;
+        self.draw_step_icon(cx, icon_y, 72, pal, t);
+
+        let title = self.tr("欢迎使用 SpaceOS 9", "Welcome to SpaceOS 9");
+        let sub = self.tr("几步完成基本设置，即可进入桌面。", "A few quick steps and your desktop will be ready.");
+        self.screen.text.draw_centered(&mut self.screen.canvas, title, cx as f32, (icon_y + 68 + slide_y) as f32, 30.0, pal.text, Face::Bold);
+        self.screen.text.draw_centered(&mut self.screen.canvas, sub, cx as f32, (icon_y + 98 + slide_y) as f32, 13.0, pal.text_sec, Face::Ui);
+
+        // Clean segmented language selector.
+        let seg = Rect::new(l.welcome_langs[0].x - 3, l.welcome_langs[0].y - 3, l.welcome_langs[1].right() - l.welcome_langs[0].x + 6, l.welcome_langs[0].h + 6);
+        self.screen.canvas.rounded_rect(seg, 9, pal.group_bg, 1.0);
+        self.screen.canvas.rounded_border(seg, 9, pal.group_border, pal.group_border_a, 1);
+        for (i, &r) in l.welcome_langs.iter().enumerate() {
+            let active = if i == 0 { !self.is_en() } else { self.is_en() };
+            let hovered = self.hover == Focus::WelcomeLang(i);
+            if active {
+                self.screen.canvas.rounded_rect(r, 7, pal.card, 1.0);
+                self.screen.canvas.rounded_border(r, 7, pal.card_border, pal.card_border_a, 1);
+            } else if hovered {
+                self.screen.canvas.rounded_rect(r, 7, pal.hover, pal.hover_a);
+            }
+            let lbl = if i == 0 { "简体中文" } else { "English" };
             self.screen.text.draw_centered(
                 &mut self.screen.canvas,
-                &format!("{}", index + 1),
-                (row.x + 22) as f32,
-                (row.y + 30) as f32,
-                11.0,
-                if active || done {
-                    0xffffff
-                } else {
-                    theme.text_muted
-                },
-                Face::Bold,
-            );
-            self.screen.text.draw(
-                &mut self.screen.canvas,
-                title,
-                (row.x + 46) as f32,
-                (row.y + 21) as f32,
-                12.0,
-                row_fg,
-                Face::Bold,
-            );
-            self.screen.text.draw(
-                &mut self.screen.canvas,
-                subtitle,
-                (row.x + 46) as f32,
-                (row.y + 37) as f32,
-                9.5,
-                if win98_act { row_fg } else { theme.text_muted },
-                Face::Ui,
-            );
-        }
-
-        let title = STEP_TITLES[self.step].0;
-        let subtitle = STEP_SUBTITLES[self.step];
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            title,
-            layout.content_x as f32,
-            (layout.card.y + 56) as f32,
-            24.0,
-            theme.text,
-            Face::Bold,
-        );
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            subtitle,
-            layout.content_x as f32,
-            (layout.card.y + 80) as f32,
-            11.5,
-            theme.text_muted,
-            Face::Ui,
-        );
-
-        match self.step {
-            0 => self.draw_language(&layout),
-            1 => self.draw_account(&layout),
-            2 => self.draw_system(&layout),
-            _ => self.draw_finish(&layout),
-        }
-
-        if !self.error.is_empty() {
-            let error =
-                self.screen
-                    .text
-                    .truncate(&self.error, layout.content_w as f32, 11.5, Face::Ui);
-            self.screen.text.draw(
-                &mut self.screen.canvas,
-                &error,
-                layout.content_x as f32,
-                (layout.card.bottom() - 92) as f32,
+                lbl,
+                (r.x + r.w / 2) as f32,
+                (r.y + r.h / 2 + 4) as f32,
                 11.5,
-                theme.danger,
-                Face::Ui,
+                if active { pal.text } else { pal.text_sec },
+                if active { Face::Bold } else { Face::Ui },
             );
         }
 
-        if self.step > 0 {
-            ui::button(
-                &mut self.screen.canvas,
-                &mut self.screen.text,
-                &theme,
-                layout.back,
-                "上一步",
-                None,
-                false,
-                self.hover == Focus::Back || self.focus == Focus::Back,
-            );
+        let btn_lbl = self.tr("继续", "Continue");
+        self.draw_primary_btn(l.next, btn_lbl, self.hover == Focus::Next || self.focus == Focus::Next, pal);
+    }
+
+    fn draw_locale_keyboard(&mut self, l: &Layout, pal: &Palette) {
+        let lbl_lang = self.tr("系统语言", "Language");
+        let lbl_kb = self.tr("键盘布局", "Keyboard Layout");
+        let lang_box = Rect::new(
+            l.lang_rows[0].x,
+            l.lang_rows[0].y,
+            l.lang_rows[0].w,
+            l.lang_rows.last().unwrap().bottom() - l.lang_rows[0].y,
+        );
+        let kb_box = Rect::new(
+            l.kb_rows[0].x,
+            l.kb_rows[0].y,
+            l.kb_rows[0].w,
+            l.kb_rows.last().unwrap().bottom() - l.kb_rows[0].y,
+        );
+
+        self.screen.text.draw(&mut self.screen.canvas, lbl_lang, (lang_box.x + 4) as f32, (lang_box.y - 8) as f32, 10.5, pal.text_muted, Face::Bold);
+        self.screen.text.draw(&mut self.screen.canvas, lbl_kb, (kb_box.x + 4) as f32, (kb_box.y - 8) as f32, 10.5, pal.text_muted, Face::Bold);
+
+        self.draw_boxed_group(lang_box, pal);
+        for (i, &r) in l.lang_rows.iter().enumerate() {
+            let entry = &LANGUAGES[i];
+            let active = self.language == entry.code;
+            let hovered = self.hover == Focus::Language(i) || self.focus == Focus::Language(i);
+            self.draw_group_row_bg(r, i, l.lang_rows.len(), active, hovered, pal);
+            self.screen.text.draw(&mut self.screen.canvas, entry.native, (r.x + 14) as f32, (r.y + r.h / 2 + 4) as f32, 12.0, pal.text, if active { Face::Bold } else { Face::Ui });
+            if active {
+                self.draw_check(r.right() - 24, r.y + (r.h - 14) / 2, pal.accent);
+            } else {
+                self.screen.text.draw_right(&mut self.screen.canvas, entry.tag, (r.right() - 14) as f32, (r.y + r.h / 2 + 4) as f32, 10.0, pal.text_muted, Face::Mono);
+            }
+            if i + 1 < l.lang_rows.len() {
+                self.draw_hairline(r.x + 14, r.bottom(), r.w - 28, pal);
+            }
         }
-        let next_label = if self.step == 3 {
-            "开始使用"
-        } else {
-            "下一步"
+
+        self.draw_boxed_group(kb_box, pal);
+        for (i, &r) in l.kb_rows.iter().enumerate() {
+            let entry = &KEYBOARDS[i];
+            let active = self.keyboard == entry.code;
+            let hovered = self.hover == Focus::Keyboard(i) || self.focus == Focus::Keyboard(i);
+            self.draw_group_row_bg(r, i, l.kb_rows.len(), active, hovered, pal);
+            let name = if self.is_en() { entry.label_en } else { entry.label_zh };
+            self.screen.text.draw(&mut self.screen.canvas, name, (r.x + 14) as f32, (r.y + r.h / 2 + 4) as f32, 12.0, pal.text, if active { Face::Bold } else { Face::Ui });
+            if active {
+                self.draw_check(r.right() - 24, r.y + (r.h - 14) / 2, pal.accent);
+            } else {
+                self.screen.text.draw_right(&mut self.screen.canvas, entry.badge, (r.right() - 14) as f32, (r.y + r.h / 2 + 4) as f32, 10.0, pal.text_muted, Face::Mono);
+            }
+            if i + 1 < l.kb_rows.len() {
+                self.draw_hairline(r.x + 14, r.bottom(), r.w - 28, pal);
+            }
+        }
+    }
+
+    fn draw_timezone(&mut self, l: &Layout, pal: &Palette) {
+        // Edge-to-edge flat neutral world map matching 360:129 aspect (zero letterboxing).
+        if let Some(sp) = self.art.world_map(l.tz_map.w.max(1) as u32, l.tz_map.h.max(1) as u32, pal.dark) {
+            let mut masked = sp.clone();
+            apply_rounded_mask(&mut masked, 10.0);
+            self.screen.canvas.blit_sprite(l.tz_map.x, l.tz_map.y, &masked);
+        }
+        self.screen.canvas.rounded_border(l.tz_map, 10, pal.group_border, pal.group_border_a, 1);
+
+        let hovered_pin = match self.hover {
+            Focus::TzPin(i) => Some(i),
+            _ => None,
         };
-        ui::button(
-            &mut self.screen.canvas,
-            &mut self.screen.text,
-            &theme,
-            layout.next,
-            next_label,
-            None,
-            true,
-            self.hover == Focus::Next || self.focus == Focus::Next,
-        );
-        if self.waiting {
-            self.screen.text.draw(
-                &mut self.screen.canvas,
-                "正在创建账户并应用系统设置…",
-                (layout.next.x - 280) as f32,
-                (layout.next.y + 25) as f32,
-                11.0,
-                theme.text_muted,
-                Face::Ui,
-            );
+        for (i, entry) in TIMEZONES.iter().enumerate() {
+            let (px, py) = l.tz_pins[i];
+            let selected = entry.zone == self.timezone;
+            let hovered = hovered_pin == Some(i);
+            if selected {
+                self.screen.canvas.ring(px as f32, py as f32, 7.5, 1.5, pal.accent, 0.90);
+                self.screen.canvas.circle(px as f32, py as f32, 4.0, pal.accent, 1.0);
+                self.screen.canvas.circle(px as f32, py as f32, 1.7, 0xffffff, 1.0);
+            } else if hovered {
+                self.screen.canvas.circle(px as f32, py as f32, 3.8, pal.text, 0.85);
+            } else {
+                self.screen.canvas.circle(px as f32, py as f32, 2.2, if pal.dark { 0x9ca3af } else { 0x64748b }, 0.72);
+            }
         }
-        self.screen.text.draw_right(
-            &mut self.screen.canvas,
-            &self.clock,
-            (layout.card.right() - 24) as f32,
-            (layout.card.y + 56) as f32,
-            12.0,
-            theme.text_muted,
-            Face::Mono,
-        );
-    }
 
-    fn draw_language(&mut self, layout: &Layout) {
-        let theme = self.screen.theme;
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "语言",
-            layout.content_x as f32,
-            (layout.card.y + 124) as f32,
-            11.0,
-            theme.text_muted,
-            Face::Ui,
+        // Single clean Boxed List combining search input + 3 visible city rows.
+        let list_box = Rect::new(
+            l.tz_search.x,
+            l.tz_search.y,
+            l.tz_search.w,
+            l.tz_rows.last().unwrap().bottom() - l.tz_search.y,
         );
-        for (index, (_, label)) in LANGUAGES.iter().enumerate() {
-            let rect = layout.languages[index];
-            let active = self.language == LANGUAGES[index].0;
-            choice(
-                &mut self.screen,
-                rect,
-                label,
-                active,
-                self.hover == Focus::Language(index),
-            );
-        }
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "键盘布局",
-            layout.content_x as f32,
-            (layout.card.y + 228) as f32,
-            11.0,
-            theme.text_muted,
-            Face::Ui,
-        );
-        for (index, (_, label)) in KEYBOARDS.iter().enumerate() {
-            let rect = layout.keyboards[index];
-            let active = self.keyboard == KEYBOARDS[index].0;
-            choice(
-                &mut self.screen,
-                rect,
-                label,
-                active,
-                self.hover == Focus::Keyboard(index),
-            );
-        }
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "时区",
-            layout.content_x as f32,
-            (layout.card.y + 320) as f32,
-            11.0,
-            theme.text_muted,
-            Face::Ui,
-        );
-        for (index, (_, label)) in TIMEZONES.iter().enumerate() {
-            let rect = layout.timezones[index];
-            let active = self.timezone == TIMEZONES[index].0;
-            choice(
-                &mut self.screen,
-                rect,
-                label,
-                active,
-                self.hover == Focus::Timezone(index),
-            );
-        }
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "这些选择会写入系统区域设置；桌面界面当前使用简体中文。",
-            layout.content_x as f32,
-            (layout.card.y + 528) as f32,
-            10.5,
-            theme.text_muted,
-            Face::Ui,
-        );
-    }
+        self.draw_boxed_group(list_box, pal);
 
-    fn draw_account(&mut self, layout: &Layout) {
-        let theme = self.screen.theme;
-        field_label(&mut self.screen, layout.full_name, "显示名称");
-        let caret = ui::text_input_ime(
-            &mut self.screen.canvas,
-            &mut self.screen.text,
-            &theme,
-            layout.full_name,
-            &self.full_name,
-            &self.ime_preedit,
-            "例如：SpaceOS User",
-            self.focus == Focus::FullName,
+        let sv = self.tz_search.clone();
+        let sp = if self.focus == Focus::TzSearch { self.ime_preedit.clone() } else { String::new() };
+        let sph = self.tr("搜索城市或时区（如 Shanghai、Tokyo、UTC）", "Search city or zone…").to_string();
+        let caret = self.draw_inline_input(
+            l.tz_search,
+            &sv,
+            &sp,
+            &sph,
+            self.focus == Focus::TzSearch,
+            Some(UiGlyph::Search),
             None,
+            None,
+            pal,
         );
         self.sync_ime_focus();
-        if self.ime_focus_sent {
+        if self.ime_focus_sent && self.focus == Focus::TzSearch {
             let spot = (caret.x, caret.y, caret.h.max(1));
             if self.ime_spot != Some(spot) {
                 self.ime_spot = Some(spot);
                 self.ime.set_spot(spot.0, spot.1, spot.2);
             }
         }
-        field_label(&mut self.screen, layout.username, "用户名");
-        ui::text_input(
-            &mut self.screen.canvas,
-            &mut self.screen.text,
-            &theme,
-            layout.username,
-            &self.username,
-            "小写字母、数字、下划线",
-            self.focus == Focus::Username,
-            None,
-        );
-        field_label(&mut self.screen, layout.password, "密码");
-        let password_display = if self.show_password {
-            self.password.clone()
-        } else {
-            "•".repeat(self.password.chars().count().min(24))
-        };
-        ui::text_input(
-            &mut self.screen.canvas,
-            &mut self.screen.text,
-            &theme,
-            layout.password,
-            &password_display,
-            "至少 8 个字符",
-            self.focus == Focus::Password,
-            None,
-        );
-        ui::button(
-            &mut self.screen.canvas,
-            &mut self.screen.text,
-            &theme,
-            layout.show,
-            if self.show_password {
-                "隐藏"
-            } else {
-                "显示"
-            },
-            None,
-            false,
-            self.hover == Focus::Show,
-        );
-        field_label(&mut self.screen, layout.confirm, "确认密码");
-        let confirm_display = if self.show_password {
-            self.confirm.clone()
-        } else {
-            "•".repeat(self.confirm.chars().count().min(24))
-        };
-        ui::text_input(
-            &mut self.screen.canvas,
-            &mut self.screen.text,
-            &theme,
-            layout.confirm,
-            &confirm_display,
-            "再次输入密码",
-            self.focus == Focus::Confirm,
-            None,
-        );
+        self.draw_hairline(list_box.x, l.tz_search.bottom(), list_box.w, pal);
 
-        let (score, label) = if self.password.is_empty() {
-            (0, "未设置密码")
-        } else {
-            match validate_password(&self.password, &self.username, &self.full_name) {
-                Ok(score) => (score, password_strength_label(score)),
-                Err(_) => (1, "密码较简单"),
-            }
-        };
-        let bar = Rect::new(layout.content_x, layout.card.y + 438, layout.content_w, 5);
-        ui::progress_bar(
-            &mut self.screen.canvas,
-            &theme,
-            bar,
-            score as f32 / 4.0,
-            Some(match score {
-                0 => theme.danger,
-                1 => theme.warning,
-                2 => theme.warning,
-                _ => theme.success,
-            }),
-        );
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            &format!("密码强度：{label}"),
-            layout.content_x as f32,
-            (layout.card.y + 462) as f32,
-            10.5,
-            theme.text_muted,
-            Face::Ui,
-        );
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "密码使用 SHA-512 crypt 哈希保存；空密码账户首次 sudo/doas 授权会收到一次性安全提示。",
-            layout.content_x as f32,
-            (layout.card.y + 486) as f32,
-            10.0,
-            theme.text_muted,
-            Face::Ui,
-        );
-        if self.caps_lock {
-            self.screen.text.draw(
-                &mut self.screen.canvas,
-                "大写锁定已开启",
-                (layout.content_x + layout.content_w - 120) as f32,
-                (layout.card.y + 420) as f32,
-                10.5,
-                theme.warning,
-                Face::Ui,
-            );
+        let filtered = self.filtered_timezones();
+        let max_scroll = filtered.len().saturating_sub(TZ_VISIBLE_ROWS);
+        if self.tz_scroll > max_scroll {
+            self.tz_scroll = max_scroll;
         }
-    }
-
-    fn draw_system(&mut self, layout: &Layout) {
-        let theme = self.screen.theme;
-        field_label(&mut self.screen, layout.hostname, "计算机名");
-        ui::text_input(
-            &mut self.screen.canvas,
-            &mut self.screen.text,
-            &theme,
-            layout.hostname,
-            &self.hostname,
-            "例如：spaceos",
-            self.focus == Focus::Hostname,
-            None,
-        );
-        let auto = layout.auto_login;
-        if self.hover == Focus::AutoLogin || self.focus == Focus::AutoLogin {
-            self.screen
-                .canvas
-                .rounded_rect(auto, theme.radius_control(), theme.panel_hover, 0.8);
-        }
-        ui::toggle_switch(
-            &mut self.screen.canvas,
-            &theme,
-            Rect::new(auto.right() - 50, auto.y + 13, 42, 22),
-            self.auto_login,
-            self.focus == Focus::AutoLogin || self.hover == Focus::AutoLogin,
-        );
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "自动登录",
-            (auto.x + 12) as f32,
-            (auto.y + 21) as f32,
-            12.5,
-            theme.text,
-            Face::Bold,
-        );
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "启动后直接进入该账户的桌面；公共或共享设备不建议开启。",
-            (auto.x + 12) as f32,
-            (auto.y + 38) as f32,
-            10.5,
-            theme.text_muted,
-            Face::Ui,
-        );
-        let note = Rect::new(layout.content_x, layout.card.y + 382, layout.content_w, 118);
-        ui::card(&mut self.screen.canvas, &theme, note);
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "隐私与安全",
-            (note.x + 16) as f32,
-            (note.y + 24) as f32,
-            12.5,
-            theme.text,
-            Face::Bold,
-        );
-        for (index, line) in [
-            "SpaceOS 9 不上传使用统计或遥测数据。",
-            "root 账户不能通过图形登录；管理员操作请使用 doas。",
-            "首次设置完成后，OOBE 将不再出现。",
-        ]
-        .iter()
-        .enumerate()
-        {
-            self.screen.text.draw(
+        if filtered.is_empty() {
+            let msg = self.tr("未找到匹配的时区", "No matching time zone");
+            self.screen.text.draw_centered(
                 &mut self.screen.canvas,
-                line,
-                (note.x + 16) as f32,
-                (note.y + 48 + index as i32 * 20) as f32,
-                10.5,
-                theme.text_dim,
-                Face::Ui,
-            );
-        }
-    }
-
-    fn draw_finish(&mut self, layout: &Layout) {
-        let theme = self.screen.theme;
-        let summary = Rect::new(layout.content_x, layout.card.y + 132, layout.content_w, 300);
-        ui::card(&mut self.screen.canvas, &theme, summary);
-        let rows = [
-            ("显示名称", self.full_name.trim().to_string()),
-            ("用户名", self.username.trim().to_string()),
-            ("计算机名", self.hostname.trim().to_string()),
-            ("时区", timezone_label(&self.timezone).to_string()),
-            ("键盘", keyboard_label(&self.keyboard).to_string()),
-            (
-                "系统语言",
-                if self.language == "en_US" {
-                    "English (US)"
-                } else {
-                    "简体中文"
-                }
-                .to_string(),
-            ),
-            (
-                "自动登录",
-                if self.auto_login {
-                    "已开启"
-                } else {
-                    "关闭"
-                }
-                .to_string(),
-            ),
-        ];
-        for (index, (label, value)) in rows.iter().enumerate() {
-            let y = summary.y + 28 + index as i32 * 36;
-            self.screen.text.draw(
-                &mut self.screen.canvas,
-                label,
-                (summary.x + 18) as f32,
-                (y + 14) as f32,
-                11.0,
-                theme.text_muted,
-                Face::Ui,
-            );
-            self.screen.text.draw(
-                &mut self.screen.canvas,
-                value,
-                (summary.x + 150) as f32,
-                (y + 14) as f32,
+                msg,
+                (list_box.x + list_box.w / 2) as f32,
+                (l.tz_search.bottom() + 56) as f32,
                 11.5,
-                theme.text,
+                pal.text_muted,
+                Face::Ui,
+            );
+            return;
+        }
+
+        for (vis, &r) in l.tz_rows.iter().enumerate() {
+            let Some(&(_, entry)) = filtered.get(self.tz_scroll + vis) else {
+                break;
+            };
+            let active = entry.zone == self.timezone;
+            let hovered = self.hover == Focus::TzRow(vis);
+            if active {
+                self.screen.canvas.fill_alpha(r.inset(1), pal.accent, pal.accent_soft_a);
+            } else if hovered {
+                self.screen.canvas.fill_alpha(r.inset(1), pal.hover, pal.hover_a);
+            }
+            let (lt, off) = zone_time_and_offset(entry.zone, self.unix_now);
+            let city = if self.is_en() { entry.city_en } else { entry.city_zh };
+            let reg = if self.is_en() { entry.region_en } else { entry.region_zh };
+            self.screen.text.draw(&mut self.screen.canvas, city, (r.x + 14) as f32, (r.y + r.h / 2 + 4) as f32, 12.0, pal.text, if active { Face::Bold } else { Face::Ui });
+            self.screen.text.draw(&mut self.screen.canvas, reg, (r.x + 132) as f32, (r.y + r.h / 2 + 4) as f32, 10.5, pal.text_muted, Face::Ui);
+            let tm = format!("{:02}:{:02}  {off}", lt.hour, lt.minute);
+            self.screen.text.draw_right(
+                &mut self.screen.canvas,
+                &tm,
+                (r.right() - if active { 38 } else { 18 }) as f32,
+                (r.y + r.h / 2 + 4) as f32,
+                10.5,
+                if active { pal.accent } else { pal.text_sec },
                 Face::Mono,
             );
-            if index + 1 < rows.len() {
-                self.screen.canvas.fill(
-                    Rect::new(summary.x + 18, y + 27, summary.w - 36, 1),
-                    theme.window_border,
+            if active {
+                self.draw_check(r.right() - 28, r.y + (r.h - 14) / 2, pal.accent);
+            }
+            if vis + 1 < TZ_VISIBLE_ROWS && self.tz_scroll + vis + 1 < filtered.len() {
+                self.draw_hairline(r.x + 14, r.bottom(), r.w - 28, pal);
+            }
+        }
+
+        // Subtle scrollbar thumb inside right edge when list overflows.
+        if filtered.len() > TZ_VISIBLE_ROWS {
+            let ty = l.tz_rows[0].y + 4;
+            let th = (l.tz_rows.last().unwrap().bottom() - ty - 4).max(16);
+            let tx = list_box.right() - 7;
+            let thumb_h = ((th as f32 * TZ_VISIBLE_ROWS as f32 / filtered.len() as f32).round() as i32).clamp(18, th);
+            let thumb_y = ty + (((th - thumb_h) as f32 * self.tz_scroll as f32) / max_scroll.max(1) as f32).round() as i32;
+            self.screen.canvas.rounded_rect(Rect::new(tx, thumb_y, 3, thumb_h), 2, pal.text_muted, 0.38);
+        }
+    }
+
+    fn draw_appearance(&mut self, l: &Layout, pal: &Palette) {
+        self.draw_mode_tile(l.mode_light, false, self.selected_mode == ThemeMode::Light, self.hover == Focus::ModeLight || self.focus == Focus::ModeLight, pal);
+        self.draw_mode_tile(l.mode_dark, true, self.selected_mode == ThemeMode::Dark, self.hover == Focus::ModeDark || self.focus == Focus::ModeDark, pal);
+
+        let style_lbl = self.tr("桌面风格", "Desktop Style");
+        let tbox = Rect::new(
+            l.theme_rows[0].x,
+            l.theme_rows[0].y,
+            l.theme_rows[0].w,
+            l.theme_rows.last().unwrap().bottom() - l.theme_rows[0].y,
+        );
+        self.screen.text.draw(&mut self.screen.canvas, style_lbl, (tbox.x + 4) as f32, (tbox.y - 8) as f32, 10.5, pal.text_muted, Face::Bold);
+        self.draw_boxed_group(tbox, pal);
+
+        for i in 0..l.theme_rows.len() {
+            let r = l.theme_rows[i];
+            let opt = self.themes[i].clone();
+            let active = self.selected_theme_id == opt.id;
+            let hovered = self.hover == Focus::ThemeRow(i) || self.focus == Focus::ThemeRow(i);
+            self.draw_group_row_bg(r, i, l.theme_rows.len(), active, hovered, pal);
+
+            // Crisp miniature style swatch reflecting active light/dark mode.
+            let sw = Rect::new(r.x + 14, r.y + (r.h - 38) / 2, 60, 38);
+            self.draw_style_swatch(sw, opt.id == "vortexglass" || opt.style == ThemeStyle::VortexGlass, pal.dark, opt.accent, pal);
+
+            let name = if self.is_en() { &opt.name_en } else { &opt.name_zh };
+            let sub = if self.is_en() { &opt.sub_en } else { &opt.sub_zh };
+            self.screen.text.draw(&mut self.screen.canvas, name, (sw.right() + 14) as f32, (r.y + 24) as f32, 12.5, pal.text, Face::Bold);
+            self.screen.text.draw(&mut self.screen.canvas, sub, (sw.right() + 14) as f32, (r.y + 42) as f32, 10.5, pal.text_muted, Face::Ui);
+            if active {
+                self.draw_check(r.right() - 28, r.y + (r.h - 14) / 2, pal.accent);
+            }
+            if i + 1 < l.theme_rows.len() {
+                self.draw_hairline(r.x + 14, r.bottom(), r.w - 28, pal);
+            }
+        }
+    }
+
+    fn draw_mode_tile(&mut self, rect: Rect, dark_preview: bool, active: bool, hovered: bool, pal: &Palette) {
+        let preview = Rect::new(rect.x, rect.y, rect.w, rect.h - 28);
+        let bg = if dark_preview { 0x1e2028 } else { 0xe9edf3 };
+        let win = if dark_preview { 0x2d303b } else { 0xffffff };
+        let bar = if dark_preview { 0x14151b } else { 0xf4f6f9 };
+        let ln1 = if dark_preview { 0x4f5565 } else { 0xcbd2dd };
+        let ln2 = if dark_preview { 0x3b404e } else { 0xe2e6ee };
+
+        let mut buf = Canvas::new(preview.w.max(1) as usize, preview.h.max(1) as usize, bg);
+        let w = Rect::new(26, 16, preview.w - 52, preview.h - 32);
+        buf.rounded_rect(w, 6, win, 1.0);
+        buf.rounded_border(w, 6, if dark_preview { 0xffffff } else { 0x000000 }, 0.08, 1);
+        buf.rounded_rect_corners(Rect::new(w.x, w.y, w.w, 12), [6, 6, 0, 0], bar, 1.0);
+        buf.circle((w.x + 9) as f32, (w.y + 6) as f32, 2.2, 0xf43f5e, 0.9);
+        buf.circle((w.x + 16) as f32, (w.y + 6) as f32, 2.2, 0xfbbf24, 0.9);
+        buf.circle((w.x + 23) as f32, (w.y + 6) as f32, 2.2, 0x22c55e, 0.9);
+        buf.rounded_rect(Rect::new(w.x + 10, w.y + 22, 42, 5), 2, pal.accent, 0.95);
+        buf.rounded_rect(Rect::new(w.x + 10, w.y + 33, (w.w - 28).max(20), 4), 2, ln1, 1.0);
+        buf.rounded_rect(Rect::new(w.x + 10, w.y + 42, (w.w - 52).max(16), 4), 2, ln2, 1.0);
+        buf.fill(Rect::new(0, preview.h - 10, preview.w, 10), bar);
+
+        let rgba: Vec<u8> = buf
+            .pixels()
+            .iter()
+            .flat_map(|&px| [((px >> 16) & 0xff) as u8, ((px >> 8) & 0xff) as u8, (px & 0xff) as u8, 255])
+            .collect();
+        let mut sp = Sprite::from_rgba_premul(preview.w as u32, preview.h as u32, &rgba);
+        apply_rounded_mask(&mut sp, 10.0);
+        self.screen.canvas.blit_sprite(preview.x, preview.y, &sp);
+
+        if active {
+            self.screen.canvas.rounded_border(preview, 10, pal.accent, 1.0, 2);
+        } else if hovered {
+            self.screen.canvas.rounded_border(preview, 10, pal.text_muted, 0.6, 1);
+        } else {
+            self.screen.canvas.rounded_border(preview, 10, pal.group_border, pal.group_border_a * 1.4, 1);
+        }
+
+        let lbl = if dark_preview { self.tr("深色", "Dark") } else { self.tr("浅色", "Light") };
+        self.screen.text.draw_centered(
+            &mut self.screen.canvas,
+            lbl,
+            (rect.x + rect.w / 2) as f32,
+            (preview.bottom() + 20) as f32,
+            12.0,
+            if active { pal.accent } else { pal.text_sec },
+            if active { Face::Bold } else { Face::Ui },
+        );
+    }
+
+    fn draw_style_swatch(&mut self, sw: Rect, is_glass: bool, dark: bool, accent: u32, pal: &Palette) {
+        let bg = if dark { 0x1d2028 } else { 0xe4e9f2 };
+        let win = if dark { 0x2f3441 } else { 0xffffff };
+        let bar = if dark { 0x12141a } else { 0xf8fafc };
+        let line = if dark { 0x4b5563 } else { 0xcbd5e1 };
+        self.screen.canvas.rounded_rect(sw, 6, bg, 1.0);
+        let r = if is_glass { 5 } else { 1 };
+        let w = Rect::new(sw.x + 9, sw.y + 6, sw.w - 18, sw.h - 17);
+        self.screen.canvas.rounded_rect(w, r, win, 1.0);
+        self.screen.canvas.rounded_rect(Rect::new(w.x + 5, w.y + 5, 16, 3), 1, accent, 0.95);
+        self.screen.canvas.rounded_rect(Rect::new(w.x + 5, w.y + 11, w.w - 14, 2), 1, line, 0.9);
+        if is_glass {
+            // Detached floating pill dock with tiny app dots.
+            let dock = Rect::new(sw.x + 15, sw.bottom() - 8, sw.w - 30, 5);
+            self.screen.canvas.rounded_rect(dock, 3, bar, 0.96);
+            self.screen.canvas.rounded_border(dock, 3, if dark { 0xffffff } else { 0x000000 }, 0.14, 1);
+            for d in 0..3 {
+                self.screen.canvas.circle((dock.x + 8 + d * 7) as f32, (dock.y + 2) as f32 + 0.5, 1.3, if d == 0 { accent } else { line }, 1.0);
+            }
+        } else {
+            // Full-width crisp taskbar anchored edge-to-edge on bottom.
+            let tb = Rect::new(sw.x + 1, sw.bottom() - 8, sw.w - 2, 7);
+            self.screen.canvas.rounded_rect_corners(tb, [0, 0, 5, 5], bar, 1.0);
+            self.screen.canvas.fill(Rect::new(tb.x + 4, tb.y + 2, 10, 3), accent);
+            self.screen.canvas.fill(Rect::new(tb.x + 17, tb.y + 2, 8, 3), line);
+            self.screen.canvas.fill(Rect::new(tb.right() - 12, tb.y + 2, 8, 3), line);
+        }
+        self.screen.canvas.rounded_border(sw, 6, pal.group_border, pal.group_border_a * 1.4, 1);
+    }
+
+    fn draw_account(&mut self, l: &Layout, pal: &Palette) {
+        let form_box = Rect::new(
+            l.full_name.x,
+            l.full_name.y,
+            l.full_name.w,
+            l.hostname.bottom() - l.full_name.y,
+        );
+        self.draw_boxed_group(form_box, pal);
+
+        let lbl_w = 104;
+        let rows: [(Rect, &str, Focus); 5] = [
+            (l.full_name, self.tr("显示名称", "Full Name"), Focus::FullName),
+            (l.username, self.tr("用户名", "Username"), Focus::Username),
+            (l.password, self.tr("密码", "Password"), Focus::Password),
+            (l.confirm, self.tr("确认密码", "Verify"), Focus::Confirm),
+            (l.hostname, self.tr("计算机名", "Computer"), Focus::Hostname),
+        ];
+
+        let pw_masked = if self.show_password { self.password.clone() } else { "•".repeat(self.password.chars().count()) };
+        let cf_masked = if self.show_password { self.confirm.clone() } else { "•".repeat(self.confirm.chars().count()) };
+        let un_ok = !self.username.is_empty() && is_valid_user_name(&self.username);
+        let host_ok = !self.hostname.trim().is_empty() && self.validate_hostname().is_ok();
+
+        for (i, &(row, label, fk)) in rows.iter().enumerate() {
+            let focused = self.focus == fk;
+            if focused {
+                self.screen.canvas.fill_alpha(row.inset(1), pal.accent, if pal.dark { 0.10 } else { 0.05 });
+            }
+            self.screen.text.draw(&mut self.screen.canvas, label, (row.x + 16) as f32, (row.y + row.h / 2 + 4) as f32, 11.5, pal.text_sec, Face::Bold);
+
+            let input_rect = Rect::new(row.x + lbl_w, row.y, row.w - lbl_w, row.h);
+            match fk {
+                Focus::FullName => {
+                    let v = self.full_name.clone();
+                    let p = if focused { self.ime_preedit.clone() } else { String::new() };
+                    let ph = self.tr("例如：林知夏", "Alex Chen").to_string();
+                    let st = (!self.full_name.trim().is_empty()).then_some((UiGlyph::Check, pal.ok));
+                    let caret = self.draw_inline_input(input_rect, &v, &p, &ph, focused, None, st, None, pal);
+                    self.sync_ime_focus();
+                    if self.ime_focus_sent && focused {
+                        let spot = (caret.x, caret.y, caret.h.max(1));
+                        if self.ime_spot != Some(spot) {
+                            self.ime_spot = Some(spot);
+                            self.ime.set_spot(spot.0, spot.1, spot.2);
+                        }
+                    }
+                }
+                Focus::Username => {
+                    let v = self.username.clone();
+                    let ph = self.tr("小写字母、数字、_ 或 -", "lowercase, digits, _ or -").to_string();
+                    let st = (!self.username.is_empty()).then_some(if un_ok { (UiGlyph::Check, pal.ok) } else { (UiGlyph::Alert, pal.err) });
+                    self.draw_inline_input(input_rect, &v, "", &ph, focused, None, st, None, pal);
+                }
+                Focus::Password => {
+                    let ph = self.tr("可留空，建议 8 位以上", "Optional (8+ chars recommended)").to_string();
+                    let eye = if self.show_password { UiGlyph::EyeOff } else { UiGlyph::Eye };
+                    let hov = self.hover == Focus::ShowPassword || self.focus == Focus::ShowPassword;
+                    self.draw_inline_input(input_rect, &pw_masked, "", &ph, focused, None, None, Some((eye, hov)), pal);
+                }
+                Focus::Confirm => {
+                    let ph = self.tr("再次输入密码", "Re-enter password").to_string();
+                    let st = (!self.confirm.is_empty()).then_some(if self.confirm == self.password { (UiGlyph::Check, pal.ok) } else { (UiGlyph::Alert, pal.err) });
+                    self.draw_inline_input(input_rect, &cf_masked, "", &ph, focused, None, st, None, pal);
+                }
+                _ => {
+                    let v = self.hostname.clone();
+                    let ph = self.tr("spaceos", "spaceos").to_string();
+                    let st = (!self.hostname.trim().is_empty()).then_some(if host_ok { (UiGlyph::Check, pal.ok) } else { (UiGlyph::Alert, pal.err) });
+                    self.draw_inline_input(input_rect, &v, "", &ph, focused, None, st, None, pal);
+                }
+            }
+            if i + 1 < rows.len() {
+                self.draw_hairline(row.x + 16, row.bottom(), row.w - 32, pal);
+            }
+        }
+
+        // Thin password strength meter right beneath the grouped form.
+        let (score, s_zh, s_en) = if self.password.is_empty() {
+            (0, "账户默认加入管理员组，无远程遥测。", "Admin account · Local only, zero telemetry.")
+        } else {
+            match validate_password(&self.password, &self.username, &self.full_name) {
+                Ok(s) => (
+                    s.max(1),
+                    password_strength_label(s),
+                    match s {
+                        0 => "Weak password",
+                        1 => "Fair password",
+                        2 => "Good password",
+                        _ => "Strong password",
+                    },
+                ),
+                Err(_) => (1, "密码强度较弱", "Weak password"),
+            }
+        };
+        let bar_y = form_box.bottom() + 12;
+        let sc = match score {
+            1 => pal.err,
+            2 => pal.warn,
+            3 => mix(pal.warn, pal.ok, 0.6),
+            _ => pal.ok,
+        };
+        if score > 0 {
+            let gap = 5;
+            let sw = (form_box.w - gap * 3) / 4;
+            for i in 0..4 {
+                self.screen.canvas.rounded_rect(
+                    Rect::new(form_box.x + i * (sw + gap), bar_y, sw, 3),
+                    2,
+                    if i < score as i32 { sc } else { pal.dot_idle },
+                    1.0,
                 );
             }
         }
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "点击“开始使用”创建账户并进入桌面。",
-            layout.content_x as f32,
-            (layout.card.y + 462) as f32,
-            11.0,
-            theme.text_muted,
-            Face::Ui,
-        );
-        self.screen.text.draw(
-            &mut self.screen.canvas,
-            "请妥善保管密码；忘记密码需要通过控制台中的管理员账户重置。",
-            layout.content_x as f32,
-            (layout.card.y + 486) as f32,
-            10.0,
-            theme.text_muted,
-            Face::Ui,
-        );
-    }
-}
-
-fn choice(screen: &mut Screen, rect: Rect, label: &str, active: bool, hover: bool) {
-    let theme = screen.theme;
-    let fg = if theme.is_win98() {
-        screen.canvas.fill(
-            rect,
-            if active {
-                theme.selection_bg
-            } else if hover {
-                theme.panel_hover
-            } else {
-                theme.panel
-            },
-        );
-        if active {
-            ui::sunken_bevel(&mut screen.canvas, &theme, rect);
-            theme.selection_text
-        } else {
-            ui::raised_bevel(&mut screen.canvas, &theme, rect);
-            theme.text
+        let note = self.tr(s_zh, s_en);
+        let note_col = if score == 0 { pal.text_muted } else { sc };
+        self.screen.text.draw(&mut self.screen.canvas, note, (form_box.x + 2) as f32, (bar_y + if score > 0 { 18 } else { 12 }) as f32, 10.5, note_col, Face::Ui);
+        if self.caps_lock {
+            let cap = self.tr("大写锁定已开启", "Caps Lock is on");
+            self.screen.text.draw_right(&mut self.screen.canvas, cap, form_box.right() as f32, (bar_y + if score > 0 { 18 } else { 12 }) as f32, 10.5, pal.warn, Face::Bold);
         }
-    } else if theme.skin().is_some() {
-        let fg = ui::list_item_bg(&mut screen.canvas, &theme, rect, active, hover);
-        if !active && !hover {
-            if let Some(skin) = theme.skin() {
-                let r = skin.controls.list_item_radius.clamp(2, 8);
-                skin.controls
-                    .button_normal
-                    .paint(&mut screen.canvas, rect, [r; 4]);
+
+        // Single clean auto-login row.
+        self.draw_boxed_group(l.auto_login, pal);
+        if self.hover == Focus::AutoLogin || self.focus == Focus::AutoLogin {
+            self.screen.canvas.rounded_rect(l.auto_login.inset(1), 9, pal.hover, pal.hover_a);
+        }
+        let auto_lbl = self.tr("启动后自动登录此账户", "Sign in automatically on startup");
+        self.screen.text.draw(&mut self.screen.canvas, auto_lbl, (l.auto_login.x + 16) as f32, (l.auto_login.y + l.auto_login.h / 2 + 4) as f32, 11.5, pal.text, Face::Ui);
+        self.draw_toggle(Rect::new(l.auto_login.right() - 52, l.auto_login.y + (l.auto_login.h - 22) / 2, 38, 22), self.auto_login, pal);
+    }
+
+    fn draw_ready(&mut self, l: &Layout, pal: &Palette) {
+        let sbox = Rect::new(
+            l.summary_rows[0].1.x,
+            l.summary_rows[0].1.y,
+            l.summary_rows[0].1.w,
+            l.summary_rows.last().unwrap().1.bottom() - l.summary_rows[0].1.y,
+        );
+        self.draw_boxed_group(sbox, pal);
+
+        let lang = find_language(&self.language);
+        let kb = find_keyboard(&self.keyboard);
+        let tz = find_timezone(&self.timezone);
+        let (_, off) = zone_time_and_offset(tz.zone, self.unix_now);
+        let theme_name = self
+            .themes
+            .iter()
+            .find(|t| t.id == self.selected_theme_id)
+            .map(|t| if self.is_en() { t.name_en.as_str() } else { t.name_zh.as_str() })
+            .unwrap_or("VortexGlass");
+        let mode_lbl = if self.selected_mode == ThemeMode::Dark { self.tr("深色", "Dark") } else { self.tr("浅色", "Light") };
+        let login_suffix = if self.auto_login { self.tr(" · 自动登录", " · Auto sign-in") } else { "" };
+
+        let rows: [(&str, String); 6] = [
+            (self.tr("账户", "Account"), format!("{}  (@{})", self.full_name.trim(), self.username.trim())),
+            (self.tr("语言", "Language"), lang.native.to_string()),
+            (self.tr("键盘", "Keyboard"), format!("{} ({})", if self.is_en() { kb.label_en } else { kb.label_zh }, kb.badge)),
+            (self.tr("时区", "Time Zone"), format!("{} ({off})", if self.is_en() { tz.city_en } else { tz.city_zh })),
+            (self.tr("外观", "Appearance"), format!("{mode_lbl} · {theme_name}")),
+            (self.tr("设备", "Computer"), format!("{}.local{login_suffix}", self.hostname.trim())),
+        ];
+
+        for (i, &(target, r)) in l.summary_rows.iter().enumerate() {
+            let (label, value) = &rows[i];
+            let hovered = self.hover == Focus::SummaryRow(target);
+            if hovered {
+                self.screen.canvas.fill_alpha(r.inset(1), pal.hover, pal.hover_a);
+            }
+            self.screen.text.draw(&mut self.screen.canvas, label, (r.x + 16) as f32, (r.y + r.h / 2 + 4) as f32, 11.5, pal.text_muted, Face::Ui);
+            let shown = self.screen.text.truncate(value, (r.w - 150) as f32, 12.0, Face::Ui);
+            if i == 0 {
+                let vw = self.screen.text.measure(&shown, 12.0, Face::Ui) as i32;
+                self.draw_mini_avatar(r.right() - 32 - vw - 18, r.y + r.h / 2, 10, pal);
+            }
+            self.screen.text.draw_right(&mut self.screen.canvas, &shown, (r.right() - 32) as f32, (r.y + r.h / 2 + 4) as f32, 12.0, pal.text, Face::Ui);
+            if let Some(ch) = self.art.glyph(UiGlyph::ChevronRight, 13, pal.text_muted) {
+                self.screen.canvas.blit_sprite(r.right() - 24, r.y + (r.h - 13) / 2, ch);
+            }
+            if i + 1 < l.summary_rows.len() {
+                self.draw_hairline(r.x + 16, r.bottom(), r.w - 32, pal);
             }
         }
-        fg
-    } else {
-        screen.canvas.rounded_rect(
-            rect,
-            6,
-            if active {
-                theme.accent_soft
-            } else if hover {
-                theme.panel_hover
-            } else {
-                theme.panel_high
-            },
-            1.0,
-        );
-        if active {
-            screen.canvas.rounded_border(rect, 6, theme.accent, 0.9, 1);
-        }
-        if active {
-            theme.text
-        } else {
-            theme.text_dim
-        }
-    };
-    let shown = screen
-        .text
-        .truncate(label, (rect.w - 16) as f32, 10.5, Face::Ui);
-    screen.text.draw(
-        &mut screen.canvas,
-        &shown,
-        (rect.x + 8) as f32,
-        (rect.y + 22) as f32,
-        10.5,
-        fg,
-        Face::Ui,
-    );
-}
+    }
 
-fn field_label(screen: &mut Screen, rect: Rect, label: &str) {
-    let theme = screen.theme;
-    screen.text.draw(
-        &mut screen.canvas,
-        label,
-        rect.x as f32,
-        (rect.y - 10) as f32,
-        10.5,
-        theme.text_muted,
-        Face::Ui,
-    );
+    fn draw_footer(&mut self, l: &Layout, pal: &Palette) {
+        let back_hov = self.hover == Focus::Back || self.focus == Focus::Back;
+        self.screen.canvas.rounded_rect(l.back, 8, if back_hov { pal.btn_sec_hover } else { pal.btn_sec }, 1.0);
+        self.screen.canvas.rounded_border(l.back, 8, pal.group_border, pal.group_border_a, 1);
+        if let Some(g) = self.art.glyph(UiGlyph::ChevronLeft, 13, pal.text_sec) {
+            self.screen.canvas.blit_sprite(l.back.x + 10, l.back.y + (l.back.h - 13) / 2, g);
+        }
+        let back_lbl = self.tr("上一步", "Back");
+        self.screen.text.draw_centered(&mut self.screen.canvas, back_lbl, (l.back.x + l.back.w / 2 + 5) as f32, (l.back.y + l.back.h / 2 + 4) as f32, 11.5, pal.text, Face::Bold);
+
+        for (i, &dot) in l.dots.iter().enumerate() {
+            let s = i + 1;
+            let active = s == self.step;
+            let done = s < self.step;
+            self.screen.canvas.rounded_rect(
+                dot,
+                dot.h / 2,
+                if active { pal.accent } else if done { mix(pal.accent, pal.dot_idle, 0.45) } else { pal.dot_idle },
+                1.0,
+            );
+        }
+
+        let lbl = if self.waiting {
+            self.tr("正在保存…", "Saving…")
+        } else if self.step == TOTAL_STEPS - 1 {
+            self.tr("开始使用", "Start")
+        } else {
+            self.tr("继续", "Continue")
+        };
+        self.draw_primary_btn(l.next, lbl, self.hover == Focus::Next || self.focus == Focus::Next, pal);
+    }
+
+    fn draw_primary_btn(&mut self, rect: Rect, label: &str, hovered: bool, pal: &Palette) {
+        let color = if hovered { mix(pal.accent, 0xffffff, 0.12) } else { pal.accent };
+        self.screen.canvas.rounded_rect(rect, 8, color, 1.0);
+        self.screen.text.draw_centered(&mut self.screen.canvas, label, (rect.x + rect.w / 2) as f32, (rect.y + rect.h / 2 + 4) as f32, 12.0, 0xffffff, Face::Bold);
+    }
+
+    fn draw_boxed_group(&mut self, rect: Rect, pal: &Palette) {
+        self.screen.canvas.rounded_rect(rect, 10, pal.group_bg, 1.0);
+        self.screen.canvas.rounded_border(rect, 10, pal.group_border, pal.group_border_a, 1);
+    }
+
+    fn draw_group_row_bg(&mut self, rect: Rect, idx: usize, len: usize, active: bool, hovered: bool, pal: &Palette) {
+        if !active && !hovered {
+            return;
+        }
+        let radii = [
+            if idx == 0 { 9 } else { 0 },
+            if idx == 0 { 9 } else { 0 },
+            if idx + 1 == len { 9 } else { 0 },
+            if idx + 1 == len { 9 } else { 0 },
+        ];
+        if active {
+            self.screen.canvas.rounded_rect_corners(rect.inset(1), radii, pal.accent, pal.accent_soft_a);
+        } else {
+            self.screen.canvas.rounded_rect_corners(rect.inset(1), radii, pal.hover, pal.hover_a);
+        }
+    }
+
+    fn draw_hairline(&mut self, x: i32, y: i32, w: i32, pal: &Palette) {
+        self.screen.canvas.fill_alpha(Rect::new(x, y, w.max(0), 1), pal.hairline, pal.hairline_a);
+    }
+
+    fn draw_check(&mut self, x: i32, y: i32, color: u32) {
+        if let Some(g) = self.art.glyph(UiGlyph::Check, 14, color) {
+            self.screen.canvas.blit_sprite(x, y, g);
+        }
+    }
+
+    fn draw_toggle(&mut self, rect: Rect, on: bool, pal: &Palette) {
+        self.screen.canvas.rounded_rect(rect, rect.h / 2, if on { pal.accent } else { pal.dot_idle }, 1.0);
+        let r = rect.h as f32 * 0.5 - 2.5;
+        let cx = if on { rect.right() as f32 - rect.h as f32 * 0.5 } else { rect.x as f32 + rect.h as f32 * 0.5 };
+        self.screen.canvas.circle(cx, rect.y as f32 + rect.h as f32 * 0.5, r, 0xffffff, 1.0);
+    }
+
+    fn draw_mini_avatar(&mut self, cx: i32, cy: i32, radius: i32, pal: &Palette) {
+        let seed = if self.full_name.trim().is_empty() { self.username.trim() } else { self.full_name.trim() };
+        let col = avatar_color(seed, &self.screen.theme);
+        self.screen.canvas.circle(cx as f32, cy as f32, radius as f32, col, 1.0);
+        self.screen.canvas.ring(cx as f32, cy as f32, radius as f32, 1.0, pal.card, 0.55);
+        let ch = user_initial(&self.full_name, &self.username);
+        self.screen.text.draw_centered(&mut self.screen.canvas, &ch, cx as f32, (cy + radius / 3) as f32, radius as f32 * 0.92, 0xffffff, Face::Bold);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inline_input(
+        &mut self,
+        rect: Rect,
+        value: &str,
+        preedit: &str,
+        placeholder: &str,
+        focused: bool,
+        left_icon: Option<UiGlyph>,
+        right_status: Option<(UiGlyph, u32)>,
+        right_btn: Option<(UiGlyph, bool)>,
+        pal: &Palette,
+    ) -> Rect {
+        let left_pad = if let Some(kind) = left_icon {
+            if let Some(g) = self.art.glyph(kind, 14, pal.text_muted) {
+                self.screen.canvas.blit_sprite(rect.x + 14, rect.y + (rect.h - 14) / 2, g);
+            }
+            36
+        } else {
+            8
+        };
+        let mut right_pad = 14;
+        if let Some((kind, hov)) = right_btn {
+            let b = Rect::new(rect.right() - 34, rect.y + (rect.h - 24) / 2, 24, 24);
+            if hov {
+                self.screen.canvas.rounded_rect(b, 6, pal.hover, pal.hover_a * 2.0);
+            }
+            if let Some(g) = self.art.glyph(kind, 15, if hov { pal.text } else { pal.text_sec }) {
+                self.screen.canvas.blit_sprite(b.x + 4, b.y + 4, g);
+            }
+            right_pad = 40;
+        } else if let Some((kind, col)) = right_status {
+            if let Some(g) = self.art.glyph(kind, 14, col) {
+                self.screen.canvas.blit_sprite(rect.right() - 28, rect.y + (rect.h - 14) / 2, g);
+            }
+            right_pad = 36;
+        }
+
+        let inner_w = (rect.w - left_pad - right_pad).max(16) as f32;
+        let tx = rect.x + left_pad;
+        let base_y = (rect.y + rect.h / 2 + 4) as f32;
+        let combined = format!("{value}{preedit}");
+        let clip = Rect::new(tx - 2, rect.y + 2, (rect.w - left_pad - right_pad + 4).max(1), rect.h - 4);
+        let mut caret_x = tx;
+        if combined.is_empty() {
+            let ph = self.screen.text.truncate(placeholder, inner_w, 11.5, Face::Ui);
+            self.screen.canvas.with_clip(clip, |c| {
+                self.screen.text.draw(c, &ph, tx as f32, base_y, 11.5, pal.text_muted, Face::Ui);
+            });
+        } else {
+            let full_w = self.screen.text.measure(&combined, 12.0, Face::Ui);
+            let scroll = if full_w > inner_w { full_w - inner_w } else { 0.0 };
+            let dx = tx as f32 - scroll;
+            let pre_x = dx + self.screen.text.measure(value, 12.0, Face::Ui);
+            let end_x = dx + full_w;
+            self.screen.canvas.with_clip(clip, |c| {
+                self.screen.text.draw(c, value, dx, base_y, 12.0, pal.text, Face::Ui);
+                if !preedit.is_empty() {
+                    let pw = self.screen.text.measure(preedit, 12.0, Face::Ui);
+                    self.screen.text.draw(c, preedit, pre_x, base_y, 12.0, pal.accent, Face::Ui);
+                    c.fill(Rect::new(pre_x as i32, (base_y + 2.0) as i32, pw.max(2.0) as i32, 1), pal.accent);
+                }
+                if focused {
+                    c.fill(Rect::new(end_x as i32 + 1, rect.y + 10, 1, rect.h - 20), pal.accent);
+                }
+            });
+            caret_x = end_x as i32;
+        }
+        Rect::new(caret_x, rect.y + 6, 1, rect.h - 12)
+    }
+
+    fn draw_error_line(&mut self, l: &Layout, pal: &Palette) {
+        let msg = self.screen.text.truncate(&self.error, (l.col_w - 24) as f32, 11.0, Face::Ui);
+        let cx = l.card.x + l.card.w / 2;
+        self.screen.text.draw_centered(&mut self.screen.canvas, &msg, cx as f32, (l.footer_line_y - 12) as f32, 11.0, pal.err, Face::Ui);
+    }
 }
 
 struct Layout {
     card: Rect,
-    content_x: i32,
-    content_w: i32,
-    step_rows: Vec<Rect>,
-    languages: Vec<Rect>,
-    keyboards: Vec<Rect>,
-    timezones: Vec<Rect>,
+    col_w: i32,
+    footer_line_y: i32,
+    back: Rect,
+    next: Rect,
+    dots: Vec<Rect>,
+    welcome_langs: [Rect; 2],
+    lang_rows: Vec<Rect>,
+    kb_rows: Vec<Rect>,
+    tz_map: Rect,
+    tz_pins: Vec<(i32, i32)>,
+    tz_search: Rect,
+    tz_rows: Vec<Rect>,
+    mode_light: Rect,
+    mode_dark: Rect,
+    theme_rows: Vec<Rect>,
     full_name: Rect,
     username: Rect,
     password: Rect,
     confirm: Rect,
-    show: Rect,
     hostname: Rect,
+    show_pw: Rect,
     auto_login: Rect,
-    back: Rect,
-    next: Rect,
+    summary_rows: Vec<(usize, Rect)>,
 }
 
-const STEP_TITLES: [(&str, &str); 4] = [
-    ("语言与区域", "选择系统语言、键盘和时区"),
-    ("创建账户", "建立第一个管理员账户"),
-    ("系统选项", "设置计算机名和登录行为"),
-    ("完成", "确认设置并进入桌面"),
-];
+fn compute_layout(sw: i32, sh: i32, step: usize, theme_count: usize) -> Layout {
+    let card_w = (sw - 120).clamp(660, 740).min((sw - 32).max(600));
+    let card_h = (sh - 104).clamp(536, 610).min((sh - 64).max(480));
+    let card = Rect::new((sw - card_w) / 2, ((sh - card_h) / 2 + 12).max(44), card_w, card_h);
+    let col_w = (card.w - 112).min(612);
+    let col_x = card.x + (card.w - col_w) / 2;
+    let footer_line_y = card.bottom() - 60;
 
-const STEP_SUBTITLES: [&str; 4] = [
-    "以后可以在“设置”中更改。",
-    "该账户将加入 wheel 组，可通过 doas 执行管理员命令。",
-    "root 账户默认锁定，不能通过图形登录。",
-    "首次设置完成后会自动进入新账户的桌面。",
-];
+    let back = Rect::new(card.x + 28, footer_line_y + 13, 96, 34);
+    // Step 0 Welcome: keep emblem, title, subtitle, switcher, and button tightly centered.
+    let center_y = card.y + card.h / 2;
+    let next = if step == 0 {
+        Rect::new(card.x + card.w / 2 - 84, center_y + 82, 168, 38)
+    } else {
+        Rect::new(card.right() - 134, footer_line_y + 13, 106, 34)
+    };
 
-const LANGUAGES: [(&str, &str); 2] = [("zh_CN", "简体中文"), ("en_US", "English")];
+    let dot_count = TOTAL_STEPS - 1;
+    let active_w = 18;
+    let dot_w = 6;
+    let gap = 7;
+    let total_dw = (dot_count as i32 - 1) * (dot_w + gap) + active_w;
+    let mut dx = card.x + (card.w - total_dw) / 2;
+    let dy = footer_line_y + 27;
+    let mut dots = Vec::with_capacity(dot_count);
+    for i in 0..dot_count {
+        let w = if i + 1 == step { active_w } else { dot_w };
+        dots.push(Rect::new(dx, dy, w, 6));
+        dx += w + gap;
+    }
 
-const KEYBOARDS: [(&str, &str); 4] = [
-    ("us", "美式英语"),
-    ("de", "德语"),
-    ("fr", "法语"),
-    ("jp", "日语"),
-];
+    let welcome_langs = [
+        Rect::new(card.x + card.w / 2 - 96, center_y + 34, 94, 28),
+        Rect::new(card.x + card.w / 2 + 2, center_y + 34, 94, 28),
+    ];
 
-const TIMEZONES: [(&str, &str); 8] = [
-    ("UTC", "UTC 协调世界时"),
-    ("Asia/Shanghai", "中国标准时间"),
-    ("Asia/Tokyo", "日本标准时间"),
-    ("Asia/Singapore", "新加坡时间"),
-    ("Europe/London", "伦敦时间"),
-    ("Europe/Berlin", "柏林时间"),
-    ("America/New_York", "纽约时间"),
-    ("America/Los_Angeles", "洛杉矶时间"),
-];
+    // Step 1: Two side-by-side Boxed Lists inside `col_w`.
+    let c_gap = 18;
+    let half_w = (col_w - c_gap) / 2;
+    let row_h = 38;
+    let list_y = card.y + 158;
+    let lang_rows: Vec<Rect> = (0..LANGUAGES.len())
+        .map(|i| Rect::new(col_x, list_y + i as i32 * row_h, half_w, row_h))
+        .collect();
+    let kb_rows: Vec<Rect> = (0..KEYBOARDS.len())
+        .map(|i| Rect::new(col_x + half_w + c_gap, list_y + i as i32 * row_h, half_w, row_h))
+        .collect();
 
-fn timezone_label(zone: &str) -> &'static str {
-    TIMEZONES
+    // Step 2: World map strictly matching `render_svg_xml` aspect-fit projection
+    // so every city pin lands exactly on its SVG continent coordinate at any resolution.
+    let map_h = ((col_w as f32 * MAP_HEIGHT / 360.0).round() as i32).clamp(160, 224);
+    let tz_map = Rect::new(col_x, card.y + 140, col_w, map_h);
+    let map_scale = (tz_map.w as f32 / 360.0).min(tz_map.h as f32 / MAP_HEIGHT);
+    let map_ox = (tz_map.w as f32 - 360.0 * map_scale) * 0.5;
+    let map_oy = (tz_map.h as f32 - MAP_HEIGHT * map_scale) * 0.5;
+    let tz_pins = TIMEZONES
         .iter()
-        .find(|(value, _)| *value == zone)
-        .map(|(_, label)| *label)
-        .unwrap_or("UTC 协调世界时")
+        .map(|e| {
+            let sx = e.lon + 180.0;
+            let sy = MAP_LAT_TOP - e.lat;
+            (
+                tz_map.x + (map_ox + sx * map_scale).round() as i32,
+                tz_map.y + (map_oy + sy * map_scale).round() as i32,
+            )
+        })
+        .collect();
+    let tz_search = Rect::new(col_x, tz_map.bottom() + 14, col_w, 38);
+    let tz_rows: Vec<Rect> = (0..TZ_VISIBLE_ROWS)
+        .map(|i| Rect::new(col_x, tz_search.bottom() + i as i32 * 36, col_w, 36))
+        .collect();
+
+    // Step 3: Light / Dark preview tiles + desktop style Boxed List.
+    let m_w = col_w.min(540);
+    let m_x = card.x + (card.w - m_w) / 2;
+    let t_gap = 20;
+    let tw = (m_w - t_gap) / 2;
+    let mode_light = Rect::new(m_x, card.y + 144, tw, 152);
+    let mode_dark = Rect::new(m_x + tw + t_gap, card.y + 144, tw, 152);
+    let theme_top = mode_light.bottom() + 34;
+    let theme_rows: Vec<Rect> = (0..theme_count)
+        .map(|i| Rect::new(m_x, theme_top + i as i32 * 56, m_w, 56))
+        .collect();
+
+    // Step 4: One clean grouped form Boxed List + auto-login toggle row.
+    let f_w = col_w.min(520);
+    let f_x = card.x + (card.w - f_w) / 2;
+    let f_top = card.y + 146;
+    let f_h = 44;
+    let full_name = Rect::new(f_x, f_top, f_w, f_h);
+    let username = Rect::new(f_x, f_top + f_h, f_w, f_h);
+    let password = Rect::new(f_x, f_top + f_h * 2, f_w, f_h);
+    let confirm = Rect::new(f_x, f_top + f_h * 3, f_w, f_h);
+    let hostname = Rect::new(f_x, f_top + f_h * 4, f_w, f_h);
+    let show_pw = Rect::new(password.right() - 36, password.y + 8, 28, 28);
+    let auto_login = Rect::new(f_x, hostname.bottom() + 40, f_w, 46);
+
+    // Step 5: One centered clickable Boxed List summary.
+    let s_w = col_w.min(500);
+    let s_x = card.x + (card.w - s_w) / 2;
+    let s_top = card.y + 152;
+    let s_h = 46;
+    let targets = [4, 1, 1, 2, 3, 4];
+    let summary_rows = targets
+        .into_iter()
+        .enumerate()
+        .map(|(i, target)| (target, Rect::new(s_x, s_top + i as i32 * s_h, s_w, s_h)))
+        .collect();
+
+    Layout {
+        card,
+        col_w,
+        footer_line_y,
+        back,
+        next,
+        dots,
+        welcome_langs,
+        lang_rows,
+        kb_rows,
+        tz_map,
+        tz_pins,
+        tz_search,
+        tz_rows,
+        mode_light,
+        mode_dark,
+        theme_rows,
+        full_name,
+        username,
+        password,
+        confirm,
+        hostname,
+        show_pw,
+        auto_login,
+        summary_rows,
+    }
 }
 
-fn keyboard_label(layout: &str) -> &'static str {
-    KEYBOARDS
-        .iter()
-        .find(|(value, _)| *value == layout)
-        .map(|(_, label)| *label)
-        .unwrap_or("美式英语")
+/// Subtle neutral multi-layer filled drop shadow (no hollow offset lip).
+fn draw_soft_shadow(canvas: &mut Canvas, rect: Rect, radius: i32, spread: i32, y_offset: i32, max_alpha: f32) {
+    let layers = 7;
+    for i in (1..=layers).rev() {
+        let t = i as f32 / layers as f32;
+        let pad = (spread as f32 * t).round() as i32;
+        let oy = (y_offset as f32 * (0.3 + 0.7 * t)).round() as i32;
+        let a = max_alpha * (1.0 - t * 0.70) / (layers as f32 * 0.48);
+        let r = Rect::new(rect.x - pad, rect.y - pad + oy, rect.w + pad * 2, rect.h + pad * 2);
+        canvas.rounded_rect(r, radius + pad, 0x000000, a.clamp(0.0, 0.16));
+    }
 }
 
-fn clock_string() -> (String, ()) {
-    let t = uxconf::localtime::now();
-    (format!("{:02}:{:02}", t.hour, t.minute), ())
+fn suggest_username_from_name(full_name: &str) -> String {
+    let mut out = String::new();
+    for ch in full_name.chars() {
+        let lc = ch.to_ascii_lowercase();
+        if lc.is_ascii_lowercase() || (lc.is_ascii_digit() && !out.is_empty()) {
+            out.push(lc);
+        } else if (ch == ' ' || ch == '_' || ch == '-') && !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if is_valid_user_name(&out) { out } else { String::new() }
+}
+
+fn apply_rounded_mask(sprite: &mut Sprite, radius: f32) {
+    let w = sprite.width as i32;
+    let h = sprite.height as i32;
+    let r = radius.max(1.0).min((w.min(h) as f32) * 0.5);
+    for y in 0..h {
+        let fy = y as f32 + 0.5;
+        let dy = if fy < r { r - fy } else if fy > h as f32 - r { fy - (h as f32 - r) } else { 0.0 };
+        if dy <= 0.0 {
+            continue;
+        }
+        let row = y as usize * w as usize;
+        for x in 0..w {
+            let fx = x as f32 + 0.5;
+            let dx = if fx < r { r - fx } else if fx > w as f32 - r { fx - (w as f32 - r) } else { 0.0 };
+            if dx <= 0.0 {
+                continue;
+            }
+            let cov = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+            if cov >= 1.0 {
+                continue;
+            }
+            let px = sprite.pixels[row + x as usize];
+            sprite.pixels[row + x as usize] = if cov <= 0.0 {
+                0
+            } else {
+                let scale = |s: u32| ((((px >> s) & 0xff) as f32) * cov).round() as u32;
+                (scale(24) << 24) | (scale(16) << 16) | (scale(8) << 8) | scale(0)
+            };
+        }
+    }
+}
+
+fn current_unix_seconds() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+fn format_header_clock(timezone: &str, unix: i64, language: &str) -> (String, String) {
+    let (lt, _) = zone_time_and_offset(timezone, unix);
+    let clk = format!("{:02}:{:02}", lt.hour, lt.minute);
+    let date = if language.starts_with("en") {
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let wd = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        format!("{}, {} {}", wd.get(lt.weekday.clamp(0, 6) as usize).unwrap_or(&""), months.get((lt.month - 1).clamp(0, 11) as usize).unwrap_or(&""), lt.day)
+    } else {
+        let wd = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+        format!("{}月{}日 {}", lt.month, lt.day, wd.get(lt.weekday.clamp(0, 6) as usize).unwrap_or(&""))
+    };
+    (clk, date)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::session_ui::UiConfig;
+    use std::path::PathBuf;
+
+    #[test]
+    fn suggests_clean_usernames() {
+        assert_eq!(suggest_username_from_name("Alex Chen"), "alex-chen");
+        assert_eq!(suggest_username_from_name("  Lin99  "), "lin99");
+        assert_eq!(suggest_username_from_name("林知夏"), "");
+    }
+
+    #[test]
+    fn all_timezones_and_icons_render() {
+        for entry in TIMEZONES {
+            let (lt, off) = zone_time_and_offset(entry.zone, 1_767_225_600);
+            assert!((0..=23).contains(&lt.hour));
+            assert!(off.starts_with("UTC"));
+        }
+        let mut cache = ArtCache::new();
+        for step in 0..TOTAL_STEPS {
+            for dark in [false, true] {
+                let sp = cache.step_icon(StepIcon::from_step(step), 48, 0x0071e3, dark).unwrap();
+                assert_eq!((sp.width, sp.height), (48, 48));
+            }
+        }
+        assert!(cache.world_map(360, 129, false).is_some());
+        assert!(cache.world_map(360, 129, true).is_some());
+    }
+
+    #[test]
+    fn layouts_fit_without_overlap() {
+        for (sw, sh) in [(1024, 768), (1280, 720), (1280, 800), (1920, 1080)] {
+            for step in 0..TOTAL_STEPS {
+                let l = compute_layout(sw, sh, step, 2);
+                assert!(l.card.x >= 0 && l.card.right() <= sw);
+                assert!(l.card.y >= 40 && l.card.bottom() <= sh);
+                match step {
+                    1 => assert!(l.lang_rows.last().unwrap().bottom() <= l.footer_line_y - 12),
+                    2 => assert!(l.tz_rows.last().unwrap().bottom() <= l.footer_line_y - 12),
+                    3 => assert!(l.theme_rows.last().unwrap().bottom() <= l.footer_line_y - 12),
+                    4 => assert!(l.auto_login.bottom() <= l.footer_line_y - 12),
+                    5 => assert!(l.summary_rows.last().unwrap().1.bottom() <= l.footer_line_y - 12),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn save_png(canvas: &Canvas, path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = std::fs::File::create(path).expect("create png");
+        let w = std::io::BufWriter::new(file);
+        let mut enc = png::Encoder::new(w, canvas.width as u32, canvas.height as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("write header");
+        let mut rgb = Vec::with_capacity(canvas.width * canvas.height * 3);
+        for &px in canvas.pixels() {
+            rgb.push(((px >> 16) & 0xFF) as u8);
+            rgb.push(((px >> 8) & 0xFF) as u8);
+            rgb.push((px & 0xFF) as u8);
+        }
+        writer.write_image_data(&rgb).expect("write image data");
+    }
+
+    #[test]
+    #[ignore]
+    fn oobe_render_step_screenshots() {
+        let out_dir = PathBuf::from(
+            std::env::var("OOBE_SHOT_DIR").unwrap_or_else(|_| "/tmp/oobe_shots".to_string()),
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+        let ui_cfg = UiConfig {
+            mode: ClientKind::Oobe,
+            hostname: "spaceos-dev".to_string(),
+            last_user: String::new(),
+            last_session: "spui".to_string(),
+            allow_power: true,
+            sessions: Vec::new(),
+            users: Vec::new(),
+            locale: "zh_CN".to_string(),
+            timezone: "Asia/Shanghai".to_string(),
+            keyboard: "us".to_string(),
+            version: "9.0".to_string(),
+            suggested_user: "spaceos".to_string(),
+            wallpaper: String::new(),
+        };
+        let screen = Screen::new("").expect("connect to Xvfb");
+        let mut oobe = Oobe::new(screen, Backend::for_test(ui_cfg));
+        oobe.full_name = "林知夏".to_string();
+        oobe.username = "zhixia".to_string();
+        oobe.password = "SpaceOS#2026!".to_string();
+        oobe.confirm = "SpaceOS#2026!".to_string();
+        oobe.unix_now = 1_767_225_600;
+        let (c, d) = format_header_clock(&oobe.timezone, oobe.unix_now, &oobe.language);
+        oobe.clock_text = c;
+        oobe.clock_date = d;
+
+        let settle = |o: &mut Oobe| {
+            let past = Instant::now() - Duration::from_secs(2);
+            o.step_anim_start = past;
+            o.theme_anim_start = past;
+            o.prev_pal = None;
+        };
+
+        oobe.set_appearance("vortexglass", ThemeMode::Light);
+        settle(&mut oobe);
+        for step in 0..TOTAL_STEPS {
+            oobe.step = step;
+            oobe.prev_step = step;
+            oobe.focus = oobe.first_focus();
+            oobe.draw();
+            save_png(&oobe.screen.canvas, &out_dir.join(format!("light_step{step}.png")));
+        }
+
+        oobe.set_appearance("spui-4", ThemeMode::Dark);
+        settle(&mut oobe);
+        for step in [0, 1, 2, 3, 4, 5] {
+            oobe.step = step;
+            oobe.prev_step = step;
+            oobe.focus = oobe.first_focus();
+            oobe.draw();
+            save_png(&oobe.screen.canvas, &out_dir.join(format!("dark_step{step}.png")));
+        }
+    }
 }
