@@ -1144,3 +1144,12 @@ pub const SYS_MSEAL: u64 = 462;
 pub const SYS_USERFAULTFD: u64 = 323;
 #[cfg(not(target_arch = "x86_64"))]
 pub const SYS_USERFAULTFD: u64 = 282;
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SCHED_SETATTR: u64 = 314;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SCHED_GETATTR: u64 = 315;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_SCHED_SETATTR: u64 = 274;
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYS_SCHED_GETATTR: u64 = 275;

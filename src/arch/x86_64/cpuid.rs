@@ -92,6 +92,24 @@ pub fn detect(index: usize) -> CpuInfo {
     name[4..8].copy_from_slice(&vendor.edx.to_le_bytes());
     name[8..].copy_from_slice(&vendor.ecx.to_le_bytes());
     info.vendor.set(&name);
+    // Intel SDM Vol. 4: IA32_PM_ENABLE and IA32_HWP_CAPABILITIES.
+    // HWP performance levels are comparable across a hybrid package. Never
+    // infer capacity from a core type or access unadvertised guest MSRs.
+    if &name == b"GenuineIntel"
+        && query(1, 0).is_some_and(|r| r.ecx & (1 << 31) == 0)
+        && query(7, 0).is_some_and(|r| r.edx & (1 << 15) != 0)
+        && query(6, 0).is_some_and(|r| r.eax & (1 << 7) != 0)
+    {
+        // SAFETY: native Intel HWP is enumerated above. Read capabilities
+        // only when firmware already enabled HWP. Do not change power policy.
+        unsafe {
+            use x86_64::registers::model_specific::Msr;
+            if Msr::new(0x770).read() & 1 != 0 {
+                let perf = Msr::new(0x771).read() as u8;
+                info.highest_perf = (perf != 0).then_some(perf);
+            }
+        }
+    }
     if query(0x8000_0004, 0).is_some() {
         let mut brand = [0u8; 48];
         for i in 0..3 {

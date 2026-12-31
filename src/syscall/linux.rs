@@ -499,6 +499,132 @@ fn policy_task(pid: u64) -> Option<sched::TaskRef> {
     }
 }
 
+const ATTR_V0: usize = 48;
+const ATTR_V1: usize = 56;
+const RESET_ON_FORK: u32 = 0x4000_0000;
+
+pub fn sched_getattr(pid: u64, ptr: u64, size: u64, flags: u64) -> i64 {
+    let size = size as u32 as usize;
+    if ptr == 0 || (pid as i32) < 0 || flags as u32 != 0 || !(ATTR_V0..=4096).contains(&size) {
+        return -abi::EINVAL;
+    }
+    let Some(task) = policy_task(pid as u32 as u64) else {
+        return -abi::ESRCH;
+    };
+    let mut buf = [0u8; ATTR_V1];
+    let len = size.min(ATTR_V1);
+    {
+        let t = task.lock();
+        buf[..4].copy_from_slice(&(len as u32).to_ne_bytes());
+        buf[4..8].copy_from_slice(&(t.policy & !RESET_ON_FORK).to_ne_bytes());
+        buf[8..16].copy_from_slice(&u64::from(t.policy & RESET_ON_FORK != 0).to_ne_bytes());
+        buf[16..20].copy_from_slice(&t.nice.to_ne_bytes());
+        buf[24..32].copy_from_slice(&sched::fair_slice_ns(t.requested_ns).to_ne_bytes());
+    }
+    if size > len {
+        let Some(tail) = ptr.checked_add(len as u64) else {
+            return -abi::EFAULT;
+        };
+        static ZERO: [u8; 4096] = [0; 4096];
+        if let Err(e) = uaccess::write(tail, &ZERO[..size - len]) {
+            return e.to_errno();
+        }
+    }
+    status(uaccess::write(ptr, &buf[..len]))
+}
+
+pub fn sched_setattr(pid: u64, ptr: u64, flags: u64) -> i64 {
+    const KEEP_POLICY: u64 = 8;
+    const KEEP_PARAMS: u64 = 16;
+    if ptr == 0 || (pid as i32) < 0 || flags as u32 != 0 {
+        return -abi::EINVAL;
+    }
+    let size = match uaccess::read_value::<u32>(ptr) {
+        Ok(0) => ATTR_V0,
+        Ok(n) => n as usize,
+        Err(e) => return e.to_errno(),
+    };
+    let bad_size = || {
+        let _ = uaccess::write_value(ptr, &(ATTR_V1 as u32));
+        -abi::E2BIG
+    };
+    if !(ATTR_V0..=4096).contains(&size) {
+        return bad_size();
+    }
+    let buf = match uaccess::read_vec(ptr, size, 4096) {
+        Ok(v) => v,
+        Err(e) => return e.to_errno(),
+    };
+    if buf.iter().skip(ATTR_V1).any(|&b| b != 0) {
+        return bad_size();
+    }
+    let mut policy = u32::from_ne_bytes(buf[4..8].try_into().unwrap());
+    let attr_flags = u64::from_ne_bytes(buf[8..16].try_into().unwrap());
+    let mut nice = i32::from_ne_bytes(buf[16..20].try_into().unwrap()).clamp(-20, 19);
+    let mut priority = u32::from_ne_bytes(buf[20..24].try_into().unwrap());
+    let mut runtime = u64::from_ne_bytes(buf[24..32].try_into().unwrap());
+    if (policy as i32) < 0 || attr_flags & !0x7f != 0 {
+        return -abi::EINVAL;
+    }
+    if attr_flags & 0x60 != 0 {
+        return if size < ATTR_V1 {
+            -abi::EINVAL
+        } else {
+            -abi::EOPNOTSUPP
+        };
+    }
+    let Some(task) = policy_task(pid as u32 as u64) else {
+        return -abi::ESRCH;
+    };
+    let Some(caller) = sched::current() else {
+        return -abi::ESRCH;
+    };
+    let owner = task.credentials();
+    let privileged = sched::cap::ns_capable(&task.ns_proxy().user, sched::cap::CAP_SYS_NICE);
+    let euid = caller.credentials().euid;
+    let tgid = task.lock().tgid;
+    let rlimit = LIMITS.lock().get(&tgid).map_or(0, |table| table[13][0]);
+    {
+        let mut t = task.lock();
+        if attr_flags & KEEP_POLICY != 0 {
+            policy = t.policy & !RESET_ON_FORK;
+        }
+        if attr_flags & KEEP_PARAMS != 0 {
+            nice = t.nice;
+            runtime = t.requested_ns;
+            priority = 0;
+        }
+        match policy {
+            SCHED_OTHER | SCHED_BATCH | SCHED_IDLE if priority == 0 => {}
+            1 | 2 | 6 => return -abi::EPERM,
+            _ => return -abi::EINVAL,
+        }
+        if !privileged
+            && (![owner.uid, owner.euid].contains(&euid)
+                || (t.policy & RESET_ON_FORK != 0 && attr_flags & 1 == 0)
+                || ((nice < t.nice
+                    || (t.policy & !RESET_ON_FORK == SCHED_IDLE && policy != SCHED_IDLE))
+                    && (20 - nice) as u64 > rlimit))
+        {
+            return -abi::EPERM;
+        }
+        t.policy = policy
+            | if attr_flags & 1 != 0 {
+                RESET_ON_FORK
+            } else {
+                0
+            };
+        t.nice = nice;
+        t.requested_ns = if runtime == 0 {
+            0
+        } else {
+            sched::fair_slice_ns(runtime)
+        };
+    }
+    sched::refresh_policy(&task);
+    0
+}
+
 pub fn sched_getscheduler(pid: u64) -> i64 {
     policy_task(pid).map_or(-abi::ESRCH, |task| i64::from(task.lock().policy))
 }
@@ -534,8 +660,9 @@ pub fn sched_setscheduler(pid: u64, policy: u32, param: u64) -> i64 {
             return -abi::EPERM;
         }
         t.policy = policy;
+        t.requested_ns = 0;
     }
-    sched::kick_task(&task);
+    sched::refresh_policy(&task);
     0
 }
 
@@ -577,7 +704,11 @@ pub fn sched_rr_get_interval(pid: u64, pointer: u64) -> i64 {
     if pid != 0 && sched::find_by_ltid(pid).is_none() {
         return -abi::ESRCH;
     }
-    status(uaccess::write_value(pointer, &[0u64, 4_000_000u64]))
+    let Some(task) = policy_task(pid) else {
+        return -abi::ESRCH;
+    };
+    let slice = sched::fair_slice_ns(task.lock().requested_ns);
+    status(uaccess::write_value(pointer, &[0u64, slice]))
 }
 
 pub fn getcpu(cpu: u64, node: u64) -> i64 {
@@ -666,6 +797,7 @@ pub fn setpriority(which: u32, who: u64, value: i32) -> i64 {
             return -abi::EACCES;
         }
         task.set_nice(nice);
+        sched::refresh_policy(&task);
     }
     0
 }

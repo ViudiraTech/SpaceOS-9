@@ -406,14 +406,16 @@ fn wait(
         if waiter.woken() {
             return 0;
         }
-        let now = if realtime {
-            crate::time::realtime_micros()
-        } else {
-            crate::time::uptime_micros()
-        };
+        let now = deadline.map(|_| {
+            if realtime {
+                crate::time::realtime_micros()
+            } else {
+                crate::time::uptime_micros()
+            }
+        });
         // A wake that races the timeout or signal still counts as success, so
         // the waker's wakeup is not lost.
-        if deadline.is_some_and(|end| now >= end) {
+        if deadline.zip(now).is_some_and(|(end, now)| now >= end) {
             return if waiter.unqueue() { -abi::ETIMEDOUT } else { 0 };
         }
         if crate::signal::pending_for_current() {
@@ -421,8 +423,9 @@ fn wait(
         }
         // Re-read a settable clock at least once a second.
         let park_until = if realtime {
-            deadline
-                .map(|end| crate::time::uptime_micros().saturating_add((end - now).min(1_000_000)))
+            deadline.zip(now).map(|(end, now)| {
+                crate::time::uptime_micros().saturating_add((end - now).min(1_000_000))
+            })
         } else {
             deadline
         };

@@ -21,10 +21,13 @@ use alloc::{collections::BTreeMap, vec};
 
 pub fn run() {
     randomized_tree();
+    delayed_dequeue();
+    slice_preemption();
+    utilization_estimation();
     weighted_service();
     placement();
     current_accounting();
-    assert_eq!(contested_tick_us(SLICE_NS), 1_000);
+    assert_eq!(contested_tick_us(SLICE_NS), 700);
     assert_eq!(contested_tick_us(250_001), 251);
     assert_eq!(contested_tick_us(1), 50);
     pelt_model();
@@ -173,7 +176,7 @@ fn current_accounting() {
     queue.update_minimum(Some(&current));
     assert_eq!(queue.minimum, 0); // Monotonic minimum never follows only current.
     let deadline = current.deadline;
-    RunQueue::account(&mut current, 1_000_000);
+    RunQueue::account(&mut current, SLICE_NS / 2);
     assert_eq!(
         current.deadline, deadline,
         "preemption renewed an unfinished request"
@@ -318,4 +321,87 @@ fn load_balancer_model() {
     // Wake-affine prefers idle waker CPU, refuses overloaded waker CPU.
     assert!(wake_affine_check(0, 0, 1, 900, 300, false));
     assert!(!wake_affine_check(2, 950, 1, 400, 300, false));
+}
+
+fn delayed_dequeue() {
+    // Two equal-weight entities. A sleeps ahead of B, then wakes halfway
+    // through B's catch-up or after the delayed entity wins selection.
+    for early in [true, false] {
+        let mut q = RunQueue::new();
+        let mut a = Node::runnable(1, (), 1024);
+        let mut b = Node::runnable(2, (), 1024);
+        a.vruntime = 400_000;
+        RunQueue::renew(&mut a);
+        RunQueue::renew(&mut b);
+        q.ready.insert(b);
+        q.sleep(&mut a);
+        assert_eq!(q.weight(None), 2048);
+        assert_eq!(q.virtual_time(None), 200_000);
+        let mut b = q.pick_next().unwrap();
+        assert_eq!(b.key.1, 2);
+        RunQueue::account(&mut b, if early { 200_000 } else { 800_000 });
+        if early {
+            q.wake(&mut a, Some(&b));
+            assert_eq!(a.lag, -100_000);
+        } else {
+            q.ready.insert(b);
+            b = q.pick_next().unwrap();
+            assert_eq!(b.key.1, 2);
+            assert_eq!(q.weight(Some(&b)), 1024);
+            q.wake(&mut a, Some(&b));
+            assert_eq!(a.lag, 0);
+        }
+        assert!(a.shadow.is_some());
+        q.place(&mut a, Some(&b), false);
+        let expected = a.lag;
+        let v = a.vruntime;
+        q.ready.insert(a);
+        assert_eq!(q.virtual_time(Some(&b)) - v, expected);
+    }
+}
+
+fn slice_preemption() {
+    use super::eevdf::requested_slice;
+    assert_eq!(requested_slice(1, 0), 700_000);
+    assert_eq!(requested_slice(16, 0), 2_800_000);
+    assert_eq!(requested_slice(2, 1), 100_000);
+    assert_eq!(requested_slice(2, u64::MAX), 100_000_000);
+    for (slice, v, should) in [
+        (100_000, 0, true),
+        (100_000, 1, false),
+        (SLICE_NS, 0, false),
+    ] {
+        let mut q = RunQueue::new();
+        let mut current = Node::new(1, (), 1024);
+        RunQueue::renew(&mut current);
+        current.protected = true;
+        let mut waking = Node::new(2, (), 1024);
+        waking.slice_ns = slice;
+        waking.vruntime = v;
+        RunQueue::renew(&mut waking);
+        q.ready.insert(waking);
+        assert_eq!(q.preempts(q.ready.first().unwrap(), &mut current), should);
+        assert_eq!(current.protected, !should);
+    }
+}
+
+fn utilization_estimation() {
+    use super::{lb_model::fits_capacity, pelt::UtilEst};
+    let mut est = UtilEst::default();
+    let mut p = LoadAvg::new();
+    for (util, runnable, changed, expected) in [
+        (800, 800, true, 800),
+        (400, 400, false, 800),
+        (400, 800, true, 800),
+        (400, 400, true, 700),
+        (696, 696, true, 700),
+    ] {
+        p.util_avg = util;
+        p.runnable_avg = runnable;
+        est.changed = changed;
+        est.sleep(&p);
+        assert_eq!(est.ewma, expected);
+    }
+    assert!(fits_capacity(600, 1024));
+    assert!(!fits_capacity(600, 640));
 }

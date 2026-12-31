@@ -24,6 +24,7 @@ use core::{
 };
 const SYSTEM: &[&str] = &[
     "bootlog",
+    "sched_trace",
     "cpuinfo",
     "meminfo",
     "swaps",
@@ -49,6 +50,8 @@ const PROCESS: &[&str] = &[
     "status",
     "stat",
     "statm",
+    "schedstat",
+    "sched",
     "syscall",
     "comm",
     "cmdline",
@@ -451,6 +454,20 @@ impl Node {
                             stats.involuntary_switches
                         )
                     }
+                    "schedstat" => format!(
+                        "{} {} {}\n",
+                        stats.runtime_ns, stats.run_delay_ns, stats.switches
+                    ),
+                    "sched" => format!(
+                        "se.sum_exec_runtime_ns : {}\nse.nr_migrations : {}\nnr_switches : {}\nse.statistics.wait_sum_ns : {}\nse.statistics.nr_wakeups : {}\nwakeup_to_run_sum_ns : {}\nwakeup_to_run_max_ns : {}\n",
+                        stats.runtime_ns,
+                        stats.migrations,
+                        stats.switches,
+                        stats.run_delay_ns,
+                        stats.wakeups,
+                        stats.wake_delay_ns,
+                        stats.max_wake_delay_ns
+                    ),
                     "statm" => format!("{} {} 0 0 0 0 0\n", virtual_pages, pages),
                     "stat" => {
                         let (tty_nr, tpgid) = crate::tty::stat(stats.sid);
@@ -843,6 +860,12 @@ impl Inode for MemoryFile {
 
 fn system(name: &str) -> Result<String, VfsError> {
     Ok(match name {
+        "sched_trace" => {
+            if !sched::cap::current_capable(sched::cap::CAP_SYS_ADMIN) {
+                return Err(VfsError::PermissionDenied);
+            }
+            sched::trace_snapshot()
+        }
         "bootlog" => crate::tty::bootlog::snapshot(),
         "version" => crate::spk::version_line(),
         "cmdline" => format!("{}\n", boot::cmdline()),
@@ -1292,7 +1315,9 @@ impl Inode for Node {
             } else {
                 1
             };
-            stat.nlink = stat.nlink.saturating_add(u32::try_from(threads).unwrap_or(u32::MAX));
+            stat.nlink = stat
+                .nlink
+                .saturating_add(u32::try_from(threads).unwrap_or(u32::MAX));
         }
         // `task_dump_owner`: what a program that changed its identity has open
         // or in memory does not belong to its user.

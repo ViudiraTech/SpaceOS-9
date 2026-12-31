@@ -813,9 +813,22 @@ fn clone_inner(
     } else {
         parent.mount_namespace()
     };
-    let (inherited_policy, inherited_landlock) = {
+    let (inherited_policy, inherited_nice, requested_ns, inherited_landlock) = {
         let p = parent.lock();
-        (p.policy & !0x4000_0000, p.landlock.clone())
+        (
+            p.policy & !0x4000_0000,
+            if p.policy & 0x4000_0000 != 0 {
+                p.nice.max(0)
+            } else {
+                p.nice
+            },
+            if p.policy & 0x4000_0000 == 0 {
+                p.requested_ns
+            } else {
+                0
+            },
+            p.landlock.clone(),
+        )
     };
     let spec = crate::sched::UserTaskSpec {
         fpu: parent.fork_fpu(),
@@ -838,7 +851,7 @@ fn clone_inner(
         sid: parent_stats.sid,
         exit_signal,
         clear_child_tid: cleared_tid,
-        nice: parent_stats.nice,
+        nice: inherited_nice,
         io_context: parent.io_context().and_then(|context| {
             if flags & CLONE_IO != 0 {
                 Some(context)
@@ -864,6 +877,7 @@ fn clone_inner(
         mount_ns,
         seccomp: parent.seccomp(),
         policy: inherited_policy,
+        requested_ns,
         landlock: inherited_landlock,
         signals,
         thread_signals,
@@ -896,8 +910,8 @@ fn clone_inner(
             // context; it never returns to kernel mode here.
             unsafe { crate::arch::syscall::enter_user_context(&ctx) }
         },
-        0,
-        crate::sched::CpuMask::all(),
+        inherited_nice,
+        parent_stats.affinity,
         spec,
     );
     match result {

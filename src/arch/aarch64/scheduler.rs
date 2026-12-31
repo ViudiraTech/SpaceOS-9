@@ -41,6 +41,10 @@ pub fn init_scheduler_cpu(_cpu: usize) -> Result<(), irq::IrqError> {
     super::gic::configure_local(super::gic::timer::TIMER_INTID, false)?;
     super::gic::configure_local(IPI, true)
 }
+pub fn cancel_scheduler_timer() {
+    super::gic::timer::cancel();
+}
+
 pub fn arm_scheduler_tick() -> Result<(), irq::IrqError> {
     super::gic::timer::arm_after_micros(1000)
 }

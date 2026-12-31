@@ -17,7 +17,20 @@ use super::rbtree::{Node, RBTree};
 use alloc::boxed::Box;
 
 pub const NICE_0_WEIGHT: u32 = 1024;
-pub const SLICE_NS: u64 = 4_000_000;
+pub const SLICE_NS: u64 = 700_000;
+
+/// Linux SCHED_TUNABLESCALING_LOG, capped at eight CPUs.
+pub fn base_slice(cpus: usize) -> u64 {
+    SLICE_NS * u64::from(1 + cpus.clamp(1, 8).ilog2())
+}
+
+pub fn requested_slice(cpus: usize, runtime: u64) -> u64 {
+    if runtime == 0 {
+        base_slice(cpus)
+    } else {
+        runtime.clamp(100_000, 100_000_000)
+    }
+}
 
 /// Recheck a contended queue at the end of the current request, or at
 /// the normal 1 ms tick if sooner. Bound timer overhead for tiny remainders.
@@ -28,24 +41,31 @@ pub fn contested_tick_us(remaining_ns: u64) -> u64 {
 pub struct RunQueue<V> {
     pub ready: RBTree<V>,
     pub minimum: i128,
+    delayed: RBTree<()>,
+    // Return the preallocated record to its owner on wake, without
+    // allocating, freeing or acquiring a task lock in pick_next.
+    completed: RBTree<()>,
 }
 impl<V> RunQueue<V> {
     pub const fn new() -> Self {
         Self {
             ready: RBTree::new(),
             minimum: 0,
+            delayed: RBTree::new(),
+            completed: RBTree::new(),
         }
     }
     pub fn weight(&self, current: Option<&Node<V>>) -> u64 {
-        self.ready.weight() + current.map_or(0, |n| u64::from(n.weight))
+        self.ready.weight() + self.delayed.weight() + current.map_or(0, |n| u64::from(n.weight))
     }
     pub fn virtual_time(&self, current: Option<&Node<V>>) -> i128 {
         let weight = self.weight(current);
         if weight == 0 {
             return self.minimum;
         }
-        let sum =
-            self.ready.weighted_sum() + current.map_or(0, |n| n.vruntime * i128::from(n.weight));
+        let sum = self.ready.weighted_sum()
+            + self.delayed.weighted_sum()
+            + current.map_or(0, |n| n.vruntime * i128::from(n.weight));
         sum.div_euclid(i128::from(weight))
     }
     pub fn update_minimum(&mut self, current: Option<&Node<V>>) {
@@ -55,12 +75,17 @@ impl<V> RunQueue<V> {
             (None, Some(n)) => n.vruntime,
             (None, None) => return,
         };
-        self.minimum = self.minimum.max(value);
+        self.minimum = self.minimum.max(
+            self.delayed
+                .minimum_vruntime()
+                .map_or(value, |v| v.min(value)),
+        );
     }
     pub fn renew(node: &mut Node<V>) {
-        node.remaining_ns = SLICE_NS;
+        node.protected = false;
+        node.remaining_ns = node.slice_ns;
         node.deadline = node.vruntime
-            + i128::from(SLICE_NS) * i128::from(NICE_0_WEIGHT) / i128::from(node.weight);
+            + i128::from(node.slice_ns) * i128::from(NICE_0_WEIGHT) / i128::from(node.weight);
         node.key.0 = node.deadline;
     }
     pub fn account(node: &mut Node<V>, delta_ns: u64) {
@@ -76,9 +101,11 @@ impl<V> RunQueue<V> {
         // Include the departing entity even if the caller has detached current.
         let weight = self.weight(other_current) + u64::from(node.weight);
         let sum = self.ready.weighted_sum()
+            + self.delayed.weighted_sum()
             + other_current.map_or(0, |n| n.vruntime * i128::from(n.weight))
             + node.vruntime * i128::from(node.weight);
-        let bound = i128::from(2 * SLICE_NS) * i128::from(NICE_0_WEIGHT) / i128::from(node.weight);
+        let bound = i128::from((2 * node.slice_ns).max(1_000_000)) * i128::from(NICE_0_WEIGHT)
+            / i128::from(node.weight);
         node.lag = (sum.div_euclid(i128::from(weight)) - node.vruntime).clamp(-bound, bound);
     }
     pub fn place(&self, node: &mut Node<V>, current: Option<&Node<V>>, fresh: bool) {
@@ -99,19 +126,67 @@ impl<V> RunQueue<V> {
             node.key.0 = node.deadline;
         }
     }
-    /// Linux `check_preempt_wakeup_fair`: whether the entity just queued under
-    /// `key` is what EEVDF would now pick over the running `current`.
-    pub fn preempts(&self, key: (i128, u64), current: &Node<V>) -> bool {
-        let virtual_time = self.virtual_time(Some(current));
-        self.ready.eligible(virtual_time).is_some_and(|best| {
-            best.key == key && (current.vruntime > virtual_time || best.deadline < current.deadline)
-        })
+    /// Delay only negative-lag sleepers. The shadow contributes to V but
+    /// never to runnable load, migration candidates or the runnable count.
+    pub fn sleep(&mut self, node: &mut Node<V>) {
+        self.save_lag(node, None);
+        if node.lag >= 0 {
+            return;
+        }
+        let mut shadow = node.shadow.take().expect("missing sleep record");
+        shadow.key = (node.deadline, node.key.1);
+        shadow.vruntime = node.vruntime;
+        shadow.weight = node.weight;
+        self.delayed.insert(shadow);
     }
+
+    pub fn wake(&mut self, node: &mut Node<V>, current: Option<&Node<V>>) {
+        let key = (node.deadline, node.key.1);
+        let v = self.virtual_time(current);
+        if let Some(record) = self.delayed.remove(key) {
+            // DELAY_ZERO: an early wake retains debt but never earns
+            // positive credit while waiting for final dequeue.
+            node.lag = (v - node.vruntime).clamp(node.lag, 0);
+            node.shadow = Some(record);
+        } else {
+            node.lag = 0;
+            node.shadow = Some(self.completed.remove(key).expect("lost sleep record"));
+        }
+    }
+
+    pub fn preempts(&self, waking: &Node<V>, current: &mut Node<V>) -> bool {
+        let v = self.virtual_time(Some(current));
+        if waking.vruntime > v {
+            return false;
+        }
+        if waking.slice_ns < current.slice_ns
+            && (waking.deadline < current.deadline || current.vruntime > v)
+        {
+            current.protected = false;
+        }
+        (current.vruntime > v || (!current.protected && waking.deadline < current.deadline))
+            && self
+                .ready
+                .eligible(v)
+                .is_some_and(|best| best.key == waking.key)
+    }
+
     pub fn pick_next(&mut self) -> Option<Box<Node<V>>> {
-        let virtual_time = self.virtual_time(None);
-        // A weighted average always has at least one eligible member.
-        let key = self.ready.eligible(virtual_time)?.key;
-        self.ready.remove(key)
+        loop {
+            let v = self.virtual_time(None);
+            let live = self.ready.eligible(v).map(|n| n.key);
+            let delayed = self.delayed.eligible(v).map(|n| n.key);
+            if let Some(key) = delayed
+                && live.is_none_or(|k| key < k)
+            {
+                let record = self.delayed.remove(key).unwrap();
+                self.completed.insert(record);
+                continue;
+            }
+            let mut next = self.ready.remove(live?)?;
+            next.protected = true;
+            return Some(next);
+        }
     }
 }
 

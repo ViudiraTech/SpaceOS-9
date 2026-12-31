@@ -39,6 +39,10 @@ pub fn init_scheduler_cpu(cpu: usize) -> Result<(), irq::IrqError> {
     }
     super::clint::init_cpu(hart)
 }
+pub fn cancel_scheduler_timer() {
+    super::clint::cancel();
+}
+
 pub fn arm_scheduler_tick() -> Result<(), irq::IrqError> {
     super::clint::arm_after_micros(1000)
 }

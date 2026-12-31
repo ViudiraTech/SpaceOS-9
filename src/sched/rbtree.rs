@@ -22,14 +22,21 @@ type Link<V> = Option<Box<Node<V>>>;
 pub struct Node<V> {
     pub key: Key,
     pub value: V,
+    pub wake_next: Option<Box<Node<V>>>,
     pub vruntime: i128,
     pub deadline: i128,
     pub weight: u32,
+    pub slice_ns: u64,
+    pub protected: bool,
+    // The task itself can be owned by a timer or wait queue while its
+    // accounting record remains in the source EEVDF timeline.
+    pub shadow: Option<Box<Node<()>>>,
     pub remaining_ns: u64,
     pub remainder: u64,
     pub lag: i128,
     pub last_run_us: u64,
     pub pelt: LoadAvg,
+    pub estimate: super::pelt::UtilEst,
     red: bool,
     left: Link<V>,
     right: Link<V>,
@@ -40,18 +47,29 @@ pub struct Node<V> {
 }
 
 impl<V> Node<V> {
+    pub fn runnable(tid: u64, value: V, weight: u32) -> Box<Self> {
+        let mut node = Self::new(tid, value, weight);
+        node.shadow = Some(Node::new(tid, (), weight));
+        node
+    }
+
     pub fn new(tid: u64, value: V, weight: u32) -> Box<Self> {
         let mut node = Box::new(Self {
             key: (0, tid),
             value,
+            wake_next: None,
             vruntime: 0,
             deadline: 0,
             weight,
+            slice_ns: super::eevdf::SLICE_NS,
+            protected: false,
+            shadow: None,
             remaining_ns: 0,
             remainder: 0,
             lag: 0,
             last_run_us: 0,
             pelt: LoadAvg::new(),
+            estimate: Default::default(),
             red: true,
             left: None,
             right: None,

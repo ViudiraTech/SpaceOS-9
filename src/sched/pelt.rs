@@ -124,14 +124,23 @@ impl LoadAvg {
 
     /// Initialize a newly created task with realistic post-fork estimates so initial
     /// placement spreads work instead of treating newly spawned tasks as zero-load.
-    pub fn seed_new(&mut self, weight: u32, now_us: u64) {
+    pub fn seed_new(&mut self, weight: u32, now_us: u64, used: u32, load: u64) {
+        // post_init_entity_util_avg: successive forks share the remaining
+        // capacity geometrically, bounded by the parent's rq service ratio.
+        let cap = (1024 - used) / 2;
+        let initial = if used == 0 {
+            cap
+        } else {
+            (u64::from(used) * u64::from(weight) / load.saturating_add(1)).min(u64::from(cap))
+                as u32
+        };
         let div = get_pelt_divider(0);
         self.last_update_us = now_us;
         self.period_contrib = 0;
         self.runnable_avg = 1024;
-        self.util_avg = 512;
+        self.util_avg = initial;
         self.runnable_sum = 1024 * div;
-        self.util_sum = 512 * div;
+        self.util_sum = u64::from(initial) * div;
         self.load_avg = u64::from(weight);
     }
 
@@ -209,5 +218,31 @@ impl LoadAvg {
         }
 
         self.recompute_averages(weight)
+    }
+}
+
+/// Linux UTIL_EST with fast ramp-up. Only a completed activation supplies
+/// a sample; migrating or preempting a runnable task does not.
+#[derive(Default)]
+pub struct UtilEst {
+    pub ewma: u32,
+    pub changed: bool,
+}
+
+impl UtilEst {
+    pub fn demand(&self, avg: &LoadAvg) -> u32 {
+        self.ewma.max(avg.util_avg)
+    }
+    pub fn sleep(&mut self, avg: &LoadAvg) {
+        if !core::mem::take(&mut self.changed) {
+            return;
+        }
+        let sample = avg.util_avg;
+        const MARGIN: u32 = 1024 / 100;
+        if sample >= self.ewma {
+            self.ewma = sample;
+        } else if self.ewma - sample >= MARGIN && sample + MARGIN >= avg.runnable_avg {
+            self.ewma = (3 * self.ewma + sample) >> 2;
+        }
     }
 }

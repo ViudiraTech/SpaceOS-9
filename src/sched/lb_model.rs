@@ -331,3 +331,8 @@ pub fn wake_affine_check(
     }
     waker_nr + 1 < prev_nr && waker_util + task_util <= prev_util.saturating_add(128)
 }
+
+/// Linux fits_capacity() leaves roughly 20% utilization headroom.
+pub fn fits_capacity(util: u64, capacity: u64) -> bool {
+    util * 1280 < capacity * 1024
+}

@@ -187,6 +187,7 @@ pub struct CpuInfo {
     pub caches: [Option<Cache>; 16],
     pub cache_count: usize,
     pub counter_hz: Option<u64>,
+    pub highest_perf: Option<u8>,
 }
 
 impl CpuInfo {
@@ -209,6 +210,7 @@ impl CpuInfo {
             caches: [None; 16],
             cache_count: 0,
             counter_hz: None,
+            highest_perf: None,
         }
     }
 }

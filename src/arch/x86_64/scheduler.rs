@@ -278,6 +278,10 @@ pub fn init_scheduler_cpu(cpu: usize) -> Result<(), irq::IrqError> {
     }
     Ok(())
 }
+pub fn cancel_scheduler_timer() {
+    super::apic::timer::cancel();
+}
+
 pub fn arm_scheduler_tick() -> Result<(), irq::IrqError> {
     if crate::cpuid::has(crate::cpuid::Feature::TscDeadline) {
         super::apic::timer::arm_after_micros(1000)

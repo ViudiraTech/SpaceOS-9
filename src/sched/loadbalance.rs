@@ -35,7 +35,6 @@ const MIGRATION_BUDGET: usize = 4;
 #[derive(Clone, Copy)]
 struct SchedGroup {
     cpus: CpuMask,
-    weight: usize,
     capacity: u64,
 }
 
@@ -44,6 +43,7 @@ struct SchedDomain {
     params: DomainParams,
     span: CpuMask,
     groups: Vec<SchedGroup>,
+    stats: Vec<GroupStats>,
     local_group: usize,
     last_balance_us: u64,
     balance_interval_us: u64,
@@ -62,7 +62,6 @@ impl Domains {
         let params = DomainParams::for_level(DomainLevel::Sys, true);
         let group = SchedGroup {
             cpus: span,
-            weight: 1,
             capacity: 1024,
         };
         let mut levels = Vec::with_capacity(1);
@@ -70,6 +69,7 @@ impl Domains {
             params,
             span,
             groups: alloc::vec![group],
+            stats: Vec::with_capacity(1),
             local_group: 0,
             last_balance_us: 0,
             balance_interval_us: params.min_interval_us,
@@ -91,13 +91,35 @@ fn topology_masks(sched: &Scheduler, cpu: usize) -> (CpuMask, CpuMask, CpuMask, 
     let Some(topo) = smp::cpu_info(cpu).and_then(|info| info.topology) else {
         return (CpuMask::one(cpu), system, system, false);
     };
+    // Deterministic x86 cache leaves encode the maximum number of APIC
+    // IDs sharing a cache. The highest unified/data cache defines the LLC.
+    let cache_id = |c| {
+        let info = smp::cpu_info(c)?;
+        let cache = info
+            .caches
+            .iter()
+            .flatten()
+            .filter(|c| c.kind != 2 && c.sharing > 0)
+            .max_by_key(|c| c.level)?;
+        Some((
+            cache.level,
+            info.hardware_id >> cache.sharing.next_power_of_two().ilog2(),
+        ))
+    };
+    let llc = if cfg!(target_arch = "x86_64") {
+        cache_id(cpu)
+    } else {
+        None
+    };
     let mut smt = CpuMask::empty();
     let mut mc = CpuMask::empty();
     for other in 0..sched.cpus.len() {
         if let Some(peer) = smp::cpu_info(other).and_then(|info| info.topology)
             && peer.package_id == topo.package_id
         {
-            mc.insert(other);
+            if llc.is_none() || llc == cache_id(other) || peer.core_id == topo.core_id {
+                mc.insert(other);
+            }
             if peer.core_id == topo.core_id {
                 smt.insert(other);
             }
@@ -110,8 +132,11 @@ fn topology_masks(sched: &Scheduler, cpu: usize) -> (CpuMask, CpuMask, CpuMask, 
     (smt, mc, system, has_smt)
 }
 
-fn build_groups_for_span(span: CpuMask, child_spans: &[CpuMask], has_smt: bool) -> Vec<SchedGroup> {
-    let per_cpu_cap = if has_smt { 768 } else { 1024 };
+fn build_groups_for_span(
+    sched: &Scheduler,
+    span: CpuMask,
+    child_spans: &[CpuMask],
+) -> Vec<SchedGroup> {
     let mut seen = CpuMask::empty();
     let mut groups = Vec::new();
     for cpu in span.cpus() {
@@ -131,8 +156,7 @@ fn build_groups_for_span(span: CpuMask, child_spans: &[CpuMask], has_smt: bool) 
         if weight != 0 {
             groups.push(SchedGroup {
                 cpus: clipped,
-                weight,
-                capacity: (weight as u64) * per_cpu_cap,
+                capacity: clipped.cpus().map(|c| capacity(sched, c)).sum(),
             });
         }
     }
@@ -161,6 +185,18 @@ fn load_mask(src: &[core::sync::atomic::AtomicU64; 4]) -> CpuMask {
 /// discovered CPU topology, partitioning each level into `SchedGroup`s.
 pub(super) fn build_domains(sched: &Scheduler) {
     let n = sched.cpus.len();
+    let perf: Option<Vec<u8>> = (0..n).map(|cpu| smp::cpu_info(cpu)?.highest_perf).collect();
+    if let Some(perf) = perf {
+        let max = u64::from(*perf.iter().max().unwrap());
+        sched.asymmetric.store(
+            perf.iter().any(|&level| u64::from(level) < max),
+            Ordering::Relaxed,
+        );
+        for (cpu, level) in sched.cpus.iter().zip(perf) {
+            cpu.capacity
+                .store(u64::from(level) * 1024 / max, Ordering::Relaxed);
+        }
+    }
     let mut smt_spans = Vec::with_capacity(n);
     let mut mc_spans = Vec::with_capacity(n);
     let mut any_smt = false;
@@ -185,7 +221,7 @@ pub(super) fn build_domains(sched: &Scheduler) {
 
         if smt.cpus().count() > 1 {
             let params = DomainParams::for_level(DomainLevel::Smt, flat_cluster);
-            let groups = build_groups_for_span(smt, &single_spans, true);
+            let groups = build_groups_for_span(sched, smt, &single_spans);
             let local_group = groups
                 .iter()
                 .position(|g| g.cpus.contains(cpu))
@@ -193,6 +229,7 @@ pub(super) fn build_domains(sched: &Scheduler) {
             levels.push(SchedDomain {
                 params,
                 span: smt,
+                stats: Vec::with_capacity(groups.len()),
                 groups,
                 local_group,
                 last_balance_us: base_us.saturating_add(cpu as u64 * 250),
@@ -204,7 +241,7 @@ pub(super) fn build_domains(sched: &Scheduler) {
         if mc.cpus().count() > 1 && mc != smt {
             let params = DomainParams::for_level(DomainLevel::Mc, flat_cluster);
             let child = if any_smt { &smt_spans } else { &single_spans };
-            let groups = build_groups_for_span(mc, child, any_smt);
+            let groups = build_groups_for_span(sched, mc, child);
             let local_group = groups
                 .iter()
                 .position(|g| g.cpus.contains(cpu))
@@ -212,6 +249,7 @@ pub(super) fn build_domains(sched: &Scheduler) {
             levels.push(SchedDomain {
                 params,
                 span: mc,
+                stats: Vec::with_capacity(groups.len()),
                 groups,
                 local_group,
                 last_balance_us: base_us.saturating_add(cpu as u64 * 500),
@@ -227,7 +265,7 @@ pub(super) fn build_domains(sched: &Scheduler) {
             } else {
                 &mc_spans
             };
-            let groups = build_groups_for_span(system, child, any_smt);
+            let groups = build_groups_for_span(sched, system, child);
             let local_group = groups
                 .iter()
                 .position(|g| g.cpus.contains(cpu))
@@ -235,6 +273,7 @@ pub(super) fn build_domains(sched: &Scheduler) {
             levels.push(SchedDomain {
                 params,
                 span: system,
+                stats: Vec::with_capacity(groups.len()),
                 groups,
                 local_group,
                 last_balance_us: base_us.saturating_add(cpu as u64 * 750),
@@ -269,23 +308,26 @@ pub(super) fn build_domains(sched: &Scheduler) {
 }
 
 #[inline]
-fn locality(a: usize, b: usize) -> u8 {
+fn locality(sched: &Scheduler, a: usize, b: usize) -> u8 {
     if a == b {
         return 0;
     }
-    match (
-        smp::cpu_info(a).and_then(|i| i.topology),
-        smp::cpu_info(b).and_then(|i| i.topology),
-    ) {
-        (Some(x), Some(y)) if x.package_id == y.package_id => {
-            if x.core_id == y.core_id {
-                1
-            } else {
-                2
-            }
-        }
-        _ => 3,
+    if load_mask(&sched.cpus[a].siblings_words).contains(b) {
+        1
+    } else if load_mask(&sched.cpus[a].llc_words).contains(b) {
+        2
+    } else {
+        3
     }
+}
+
+fn capacity(sched: &Scheduler, cpu: usize) -> u64 {
+    sched.cpus[cpu].capacity.load(Ordering::Relaxed)
+}
+
+fn nr_running(sched: &Scheduler, cpu: usize) -> usize {
+    sched.cpus[cpu].runnable.load(Ordering::Acquire)
+        + sched.cpus[cpu].pending_wakes.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -297,12 +339,12 @@ fn cpu_load_metric(sched: &Scheduler, cpu: usize) -> u64 {
 
 #[inline]
 fn is_idle_core(sched: &Scheduler, cpu: usize, siblings: CpuMask) -> bool {
-    if !smp::online(cpu) || sched.cpus[cpu].runnable.load(Ordering::Acquire) != 0 {
+    if !smp::online(cpu) || nr_running(sched, cpu) != 0 {
         return false;
     }
     siblings
         .cpus()
-        .all(|peer| !smp::online(peer) || sched.cpus[peer].runnable.load(Ordering::Acquire) == 0)
+        .all(|peer| !smp::online(peer) || nr_running(sched, peer) == 0)
 }
 
 /// Linux `select_task_rq_fair`: wake-affine check -> idle physical core / idle LLC
@@ -320,6 +362,38 @@ pub(super) fn select_task_rq_fair(
         0
     };
 
+    // Linux fits_capacity: prefer an allowed CPU with 20% headroom.
+    // If none fits, preserve affinity and prefer the greatest capacity.
+    let mut mask = mask;
+    if let Some((_, util)) = waker
+        && util != 0
+        && sched.asymmetric.load(Ordering::Relaxed)
+    {
+        let mut fitting = CpuMask::empty();
+        let mut largest = CpuMask::empty();
+        let mut best = 0;
+        for c in mask
+            .cpus()
+            .filter(|&c| c < sched.cpus.len() && smp::online(c))
+        {
+            let cap = capacity(sched, c);
+            if super::lb_model::fits_capacity(util, cap) {
+                fitting.insert(c);
+            }
+            if cap > best {
+                best = cap;
+                largest = CpuMask::empty();
+            }
+            if cap == best {
+                largest.insert(c);
+            }
+        }
+        mask = if fitting.cpus().next().is_some() {
+            fitting
+        } else {
+            largest
+        };
+    }
     // Read cached topology masks lock-free (no domains.lock() on wakeup).
     let prev_siblings = load_mask(&sched.cpus[previous].siblings_words);
     let prev_llc = load_mask(&sched.cpus[previous].llc_words);
@@ -332,9 +406,9 @@ pub(super) fn select_task_rq_fair(
         && mask.contains(waker_cpu)
         && wake_affine_span.contains(waker_cpu)
     {
-        let waker_nr = sched.cpus[waker_cpu].runnable.load(Ordering::Acquire);
+        let waker_nr = nr_running(sched, waker_cpu);
         let waker_util = sched.cpus[waker_cpu].util_avg.load(Ordering::Relaxed);
-        let prev_nr = sched.cpus[previous].runnable.load(Ordering::Acquire);
+        let prev_nr = nr_running(sched, previous);
         let prev_util = sched.cpus[previous].util_avg.load(Ordering::Relaxed);
         if wake_affine_check(
             waker_nr, waker_util, prev_nr, prev_util, task_util, sync_wake,
@@ -358,6 +432,20 @@ pub(super) fn select_task_rq_fair(
         load_mask(&sched.cpus[target_bias].siblings_words)
     };
 
+    // WF_SYNC: the sole runnable waker is about to block. Hand off
+    // its CPU directly when the task fits and the previous CPU is busy.
+    if sync_wake
+        && waker.is_some_and(|(cpu, util)| {
+            cpu == target_bias
+                && mask.contains(cpu)
+                && nr_running(sched, cpu) == 1
+                && nr_running(sched, previous) != 0
+                && super::lb_model::fits_capacity(util, capacity(sched, cpu))
+        })
+    {
+        return Some(target_bias);
+    }
+
     // 1. Fast path: `target_bias` itself is an idle physical core.
     if mask.contains(target_bias) && is_idle_core(sched, target_bias, target_sibs) {
         return Some(target_bias);
@@ -371,7 +459,7 @@ pub(super) fn select_task_rq_fair(
         && (target_bias == previous || target_llc.contains(previous))
         && mask.contains(previous)
         && smp::online(previous)
-        && sched.cpus[previous].runnable.load(Ordering::Acquire) == 0
+        && nr_running(sched, previous) == 0
     {
         return Some(previous);
     }
@@ -395,10 +483,10 @@ pub(super) fn select_task_rq_fair(
     if let Some(idle_llc) = target_llc
         .cpus()
         .filter(|&cpu| mask.contains(cpu) && smp::online(cpu))
-        .filter(|&cpu| sched.cpus[cpu].runnable.load(Ordering::Acquire) == 0)
+        .filter(|&cpu| nr_running(sched, cpu) == 0)
         .min_by_key(|&cpu| {
             (
-                locality(target_bias, cpu),
+                locality(sched, target_bias, cpu),
                 sched.cpus[cpu].util_avg.load(Ordering::Relaxed),
                 usize::from(cpu != previous),
             )
@@ -409,8 +497,8 @@ pub(super) fn select_task_rq_fair(
 
     // 5. Hierarchical top-down `find_idlest_group` -> `find_idlest_cpu` on forks / saturated LLC.
     if waker.is_none() {
-        let levels = sched.cpus[target_bias].domains.lock().levels.clone();
-        if let Some(top) = levels.last() {
+        let domains = sched.cpus[target_bias].domains.lock();
+        if let Some(top) = domains.levels.last() {
             let best_group = top
                 .groups
                 .iter()
@@ -421,7 +509,7 @@ pub(super) fn select_task_rq_fair(
                     let mut nr_sum = 0usize;
                     let mut idle_cnt = 0usize;
                     for c in g.cpus.cpus().filter(|&c| smp::online(c)) {
-                        let nr = sched.cpus[c].runnable.load(Ordering::Acquire);
+                        let nr = nr_running(sched, c);
                         nr_sum += nr;
                         if nr == 0 {
                             idle_cnt += 1;
@@ -448,19 +536,19 @@ pub(super) fn select_task_rq_fair(
                     .cpus()
                     .filter(|&c| mask.contains(c) && smp::online(c))
                     .min_by_key(|&cpu| {
-                        let nr = sched.cpus[cpu].runnable.load(Ordering::Acquire);
+                        let nr = nr_running(sched, cpu);
                         let sibs = load_mask(&sched.cpus[cpu].siblings_words);
                         let smt_busy = sibs
                             .cpus()
                             .filter(|&p| p != cpu && smp::online(p))
-                            .filter(|&p| sched.cpus[p].runnable.load(Ordering::Acquire) != 0)
+                            .filter(|&p| nr_running(sched, p) != 0)
                             .count();
                         (
                             nr,
                             smt_busy,
-                            cpu_load_metric(sched, cpu),
+                            cpu_load_metric(sched, cpu).saturating_mul(1024) / capacity(sched, cpu),
                             sched.cpus[cpu].util_avg.load(Ordering::Relaxed),
-                            locality(target_bias, cpu),
+                            locality(sched, target_bias, cpu),
                         )
                     })
                 {
@@ -474,18 +562,18 @@ pub(super) fn select_task_rq_fair(
     (0..sched.cpus.len())
         .filter(|&cpu| mask.contains(cpu) && smp::online(cpu))
         .min_by_key(|&cpu| {
-            let nr = sched.cpus[cpu].runnable.load(Ordering::Acquire);
+            let nr = nr_running(sched, cpu);
             let sibs = load_mask(&sched.cpus[cpu].siblings_words);
             let smt_busy = sibs
                 .cpus()
                 .filter(|&peer| peer != cpu && smp::online(peer))
-                .filter(|&peer| sched.cpus[peer].runnable.load(Ordering::Acquire) != 0)
+                .filter(|&peer| nr_running(sched, peer) != 0)
                 .count();
             (
                 nr,
                 smt_busy,
-                cpu_load_metric(sched, cpu),
-                locality(target_bias, cpu),
+                cpu_load_metric(sched, cpu).saturating_mul(1024) / capacity(sched, cpu),
+                locality(sched, target_bias, cpu),
                 usize::from(cpu != previous),
             )
         })
@@ -497,8 +585,8 @@ pub(super) fn select_cpu(sched: &Scheduler, mask: CpuMask, previous: usize) -> O
     select_task_rq_fair(sched, mask, previous, None, false)
 }
 
-fn collect_group_stats(sched: &Scheduler, groups: &[SchedGroup]) -> Vec<(GroupStats, bool)> {
-    let mut out = Vec::with_capacity(groups.len());
+fn collect_group_stats(sched: &Scheduler, groups: &[SchedGroup], out: &mut Vec<GroupStats>) {
+    out.clear();
     for (idx, group) in groups.iter().enumerate() {
         let mut stats = GroupStats {
             group_idx: idx,
@@ -506,7 +594,7 @@ fn collect_group_stats(sched: &Scheduler, groups: &[SchedGroup]) -> Vec<(GroupSt
             group_capacity: 0,
             ..GroupStats::default()
         };
-        let per_cpu_cap = group.capacity / (group.weight.max(1) as u64);
+
         let mut min_nr = usize::MAX;
         for c in group.cpus.cpus().filter(|&c| smp::online(c)) {
             let nr = sched.cpus[c].runnable.load(Ordering::Acquire);
@@ -519,7 +607,7 @@ fn collect_group_stats(sched: &Scheduler, groups: &[SchedGroup]) -> Vec<(GroupSt
             stats.sum_load_avg += cpu_load_metric(sched, c);
             stats.sum_util_avg += sched.cpus[c].util_avg.load(Ordering::Relaxed);
             stats.group_weight += 1;
-            stats.group_capacity += per_cpu_cap.max(1);
+            stats.group_capacity += capacity(sched, c);
         }
         if stats.group_weight == 0 {
             stats.group_weight = 1;
@@ -527,9 +615,8 @@ fn collect_group_stats(sched: &Scheduler, groups: &[SchedGroup]) -> Vec<(GroupSt
         }
         let imbalanced_hint = stats.group_weight > 1 && min_nr == 0 && stats.max_cpu_nr >= 2;
         stats.classify(imbalanced_hint);
-        out.push((stats, imbalanced_hint));
+        out.push(stats);
     }
-    out
 }
 
 fn find_busiest_queue(
@@ -590,7 +677,7 @@ pub(super) fn balance(sched: &Scheduler, cpu: usize, idle: bool) {
     let mut moved_total = 0usize;
 
     for dom_idx in 0..domain_count {
-        let (params, groups, local_group, failed_count) = {
+        let (params, plan, failed_count) = {
             let mut dom = sched.cpus[cpu].domains.lock();
             let Some(sd) = dom.levels.get_mut(dom_idx) else {
                 break;
@@ -608,26 +695,17 @@ pub(super) fn balance(sched: &Scheduler, cpu: usize, idle: bool) {
             // Stamp before the attempt so lock contention or an empty busiest
             // group does not leave the deadline in the past.
             sd.last_balance_us = now;
-            (
-                sd.params,
-                sd.groups.clone(),
+            collect_group_stats(sched, &sd.groups, &mut sd.stats);
+            let plan = find_busiest_and_imbalance(
+                &sd.stats,
                 sd.local_group,
-                sd.nr_balance_failed,
+                idle || nr_running(sched, cpu) == 0,
+                sd.params.imbalance_pct,
             )
+            .map(|p| (sd.groups[p.busiest_group], p));
+            (sd.params, plan, sd.nr_balance_failed)
         };
-
-        let local_nr = sched.cpus[cpu].runnable.load(Ordering::Acquire);
-        let local_is_idle = idle || local_nr == 0;
-        let group_stats_raw = collect_group_stats(sched, &groups);
-        let group_stats: Vec<GroupStats> = group_stats_raw.iter().map(|(s, _)| *s).collect();
-
-        let plan = find_busiest_and_imbalance(
-            &group_stats,
-            local_group,
-            local_is_idle,
-            params.imbalance_pct,
-        );
-        let Some(plan) = plan else {
+        let Some((group, plan)) = plan else {
             let mut dom = sched.cpus[cpu].domains.lock();
             if let Some(sd) = dom.levels.get_mut(dom_idx) {
                 sd.last_balance_us = now;
@@ -640,9 +718,7 @@ pub(super) fn balance(sched: &Scheduler, cpu: usize, idle: bool) {
             continue;
         };
 
-        let Some(donor) =
-            find_busiest_queue(sched, &groups[plan.busiest_group], cpu, plan.mig_type)
-        else {
+        let Some(donor) = find_busiest_queue(sched, &group, cpu, plan.mig_type) else {
             continue;
         };
 
@@ -696,8 +772,16 @@ pub(super) fn balance(sched: &Scheduler, cpu: usize, idle: bool) {
                 {
                     return false;
                 }
+                if capacity(sched, cpu) < capacity(sched, donor)
+                    && !super::lb_model::fits_capacity(
+                        u64::from(node.estimate.demand(&node.pelt)),
+                        capacity(sched, cpu),
+                    )
+                {
+                    return false;
+                }
                 let tload = node.pelt.load_avg.max(u64::from(node.weight));
-                let tutil = u64::from(node.pelt.util_avg).max(64);
+                let tutil = u64::from(node.estimate.demand(&node.pelt));
                 task_fits_imbalance(
                     plan.mig_type,
                     remaining_amount,
@@ -713,7 +797,7 @@ pub(super) fn balance(sched: &Scheduler, cpu: usize, idle: bool) {
 
             let mut node = source.fair.ready.remove(key).unwrap();
             let node_load = node.pelt.load_avg.max(u64::from(node.weight));
-            let node_util = u64::from(node.pelt.util_avg).max(64);
+            let node_util = u64::from(node.estimate.demand(&node.pelt));
             source.detach_pelt(&mut node, now, true);
             source.fair.save_lag(&mut node, source.fair_current());
             node.value.lock().migrations += 1;
