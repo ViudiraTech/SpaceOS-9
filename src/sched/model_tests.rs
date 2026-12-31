@@ -9,7 +9,7 @@
  */
 
 use super::{
-    eevdf::{RunQueue, SLICE_NS, nice_to_weight},
+    eevdf::{RunQueue, SLICE_NS, contested_tick_us, nice_to_weight},
     lb_model::{
         GroupStats, GroupType, MigrationType, find_busiest_and_imbalance, task_fits_imbalance,
         wake_affine_check,
@@ -24,6 +24,9 @@ pub fn run() {
     weighted_service();
     placement();
     current_accounting();
+    assert_eq!(contested_tick_us(SLICE_NS), 1_000);
+    assert_eq!(contested_tick_us(250_001), 251);
+    assert_eq!(contested_tick_us(1), 50);
     pelt_model();
     load_balancer_model();
 }

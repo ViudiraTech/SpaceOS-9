@@ -28,6 +28,12 @@ AP 不重复初始化共享 I/O APIC、GIC distributor 或 PLIC 路由。启动�
 
 就绪队列采用 2-3 左倾红黑树，完整实现旋转、颜色翻转、top-down 删除和黑高修复。每个子树维护最小 vruntime、加权和、总权重及节点数，eligible 选择、插入和删除均为 O(log n)。节点在创建任务时预先分配，调度、等待、睡眠及迁移复用同一节点，不在 IRQ 中分配树节点。
 
+## 调度定时器
+
+同一 CPU 上有任务竞争时，调度器按当前任务剩余的实际时间片设置下一次检查，间隔限制在 50 微秒到 1 毫秒之间。切换任务时只允许提前已有的定时器，避免空闲时设置的长间隔延迟抢占，也不会推迟已登记的睡眠唤醒。没有竞争的运行任务仍按 4 毫秒检查。
+
+x86_64 缺少 TSC deadline 时，内核根据每核校准的 LAPIC 频率，把距离目标时刻的微秒数向上换算成一次性倒计时。相关实现可对照 Linux 6.12 的 [hrtick_start_fair](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/fair.c) 和 [lapic_next_event](https://github.com/torvalds/linux/blob/v6.12/arch/x86/kernel/apic/apic.c)。
+
 ## 切换、等待与生命周期
 
 锁顺序是 CPU 编号递增的运行队列锁 → 等待/定时队列锁 → 任务元数据锁。唤醒者先取出等待节点并释放等待锁，再与源运行队列同步，之后根据亲和性和负载选择目标 CPU。

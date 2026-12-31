@@ -289,7 +289,12 @@ pub fn arm_timer_at_micros(deadline_us: u64) -> Result<(), irq::IrqError> {
     if crate::cpuid::has(crate::cpuid::Feature::TscDeadline) {
         super::apic::timer::arm_at_micros(deadline_us)
     } else {
-        super::apic::timer::arm_apic_ticks(TICKS[crate::smp::current_cpu()].load(Ordering::Acquire))
+        // TICKS is calibrated per millisecond. Program the one-shot LAPIC
+        // for the requested delta, including sub-millisecond wakeups.
+        let per_ms = TICKS[crate::smp::current_cpu()].load(Ordering::Acquire);
+        let delta_us = deadline_us.saturating_sub(time::uptime_micros()).max(1);
+        let ticks = u64::from(per_ms).saturating_mul(delta_us).div_ceil(1_000);
+        super::apic::timer::arm_apic_ticks(ticks.min(u64::from(u32::MAX)) as u32)
     }
 }
 pub fn send_reschedule(cpu: usize) -> Result<(), irq::IrqError> {

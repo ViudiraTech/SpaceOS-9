@@ -894,12 +894,12 @@ fn rearm_cpu_timer(
     cpu: usize,
     now: u64,
     ready_len: usize,
-    has_current: bool,
+    remaining_ns: Option<u64>,
     earliest: Option<u64>,
 ) {
     let tick_interval = if ready_len > 0 {
-        1_000
-    } else if has_current || cpu == 0 {
+        remaining_ns.map_or(1_000, eevdf::contested_tick_us)
+    } else if remaining_ns.is_some() || cpu == 0 {
         4_000
     } else {
         10_000
@@ -1112,6 +1112,14 @@ fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntar
         .or_else(|| rq.idle.take())
         .expect("missing idle context");
     if next.weight != 0 {
+        // Do not carry a long idle tick into a busy runqueue. Preserve
+        // any earlier sleeper deadline already programmed on this CPU.
+        let interval = if rq.fair.ready.len() > 0 {
+            eevdf::contested_tick_us(next.remaining_ns)
+        } else {
+            4_000
+        };
+        maybe_arm_earlier_timer(cpu, now, now.saturating_add(interval));
         let delta = next.pelt.update(rq.clock_us, next.weight, true, false);
         rq.apply_pelt_delta(delta);
     }
@@ -1368,7 +1376,7 @@ pub fn tick() {
     let mut expired_timers = [const { None }; 16];
     let mut expired_len = 0usize;
     let mut expired_overflow = Vec::new();
-    let (ready_len, has_current, earliest) = {
+    let (ready_len, remaining_ns, earliest) = {
         let mut rq = sched.cpus[cpu].queue.lock();
         let expired = rq.account();
         let virtual_time = rq.fair.virtual_time(rq.fair_current());
@@ -1400,9 +1408,13 @@ pub fn tick() {
             }
         }
         let earliest = rq.timers.first().map(|node| node.key.0.max(0) as u64);
-        (rq.fair.ready.len(), rq.fair_current().is_some(), earliest)
+        (
+            rq.fair.ready.len(),
+            rq.fair_current().map(|n| n.remaining_ns),
+            earliest,
+        )
     };
-    rearm_cpu_timer(cpu, now, ready_len, has_current, earliest);
+    rearm_cpu_timer(cpu, now, ready_len, remaining_ns, earliest);
     if cpu == 0 {
         time::tick_update_vdso();
         let last = LAST_LOAD_US.load(Ordering::Relaxed);

@@ -19,6 +19,12 @@ use alloc::boxed::Box;
 pub const NICE_0_WEIGHT: u32 = 1024;
 pub const SLICE_NS: u64 = 4_000_000;
 
+/// Recheck a contended queue at the end of the current request, or at
+/// the normal 1 ms tick if sooner. Bound timer overhead for tiny remainders.
+pub fn contested_tick_us(remaining_ns: u64) -> u64 {
+    remaining_ns.div_ceil(1_000).clamp(50, 1_000)
+}
+
 pub struct RunQueue<V> {
     pub ready: RBTree<V>,
     pub minimum: i128,
