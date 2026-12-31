@@ -41,6 +41,7 @@
 
 mod format;
 mod journal;
+mod quota;
 
 use self::format::*;
 use self::journal::{Journal, JournalMap};
@@ -156,6 +157,7 @@ fn free_run(bitmap: &[u8], count: usize, begin: usize, want: u32) -> Option<(usi
     best
 }
 
+#[derive(Clone)]
 struct CacheEntry {
     block: u64,
     data: alloc::boxed::Box<[u8]>,
@@ -183,6 +185,7 @@ struct BlockCache {
     misses: u64,
 }
 
+#[derive(Clone)]
 struct MemInode {
     /// The on-disk record, up to date except for the checksum. Its size leaves
     /// out appended data that has no blocks yet, so that a crash does not turn
@@ -298,6 +301,8 @@ impl Drop for OrderedWrite {
 }
 
 struct State {
+    quotas: [Option<quota::Attachment>; 3],
+    undo: Option<alloc::boxed::Box<quota::Undo>>,
     dev_id: u64,
     device: Arc<dyn BlockDevice>,
     geometry: Geometry,
@@ -561,6 +566,9 @@ impl State {
     /// Drop blocks until the cache is back under its limit, writing dirty file
     /// data out where necessary. Metadata pinned by the journal stays.
     fn evict(&mut self) -> Result<(), VfsError> {
+        if self.undo.is_some() {
+            return Ok(());
+        }
         while self.cache.len() > self.cache.limit.max(self.cache.retry_at) {
             let Some(block) = self.cache.victim() else {
                 self.cache.retry_at = self.cache.len() + 64;
@@ -622,6 +630,7 @@ impl State {
             return Err(VfsError::ReadOnlyFs);
         }
         self.load(block)?;
+        self.remember_block(block);
         self.pin(block);
         Ok(&mut self.cache.entry(block).data)
     }
@@ -632,6 +641,7 @@ impl State {
             return Err(VfsError::ReadOnlyFs);
         }
         self.check_block(block)?;
+        self.remember_block(block);
         self.cache.remove(block);
         let data = vec![0u8; self.geometry.block_size].into_boxed_slice();
         self.cache.insert_clean(block, data);
@@ -905,6 +915,7 @@ impl State {
         self.super_dirty = true;
         let block = geometry.group_first_block(group) + bit as u64;
         for block in block..block + u64::from(run) {
+            self.remember_block(block);
             self.cache.remove(block);
             self.ordered.remove(&block);
         }
@@ -951,6 +962,7 @@ impl State {
             self.super_dirty = true;
             for index in 0..here {
                 let target = block + index;
+                self.remember_block(target);
                 self.pending_free.insert(target);
                 self.ordered.remove(&target);
                 self.tx_blocks.remove(&target);
@@ -1076,6 +1088,7 @@ impl State {
             let raw = self.read_block(block)?[offset..offset + size].to_vec();
             self.inodes.insert(ino, MemInode::new(raw, None));
         }
+        self.remember_inode(ino);
         Ok(self.inodes.get_mut(&ino).expect("just inserted"))
     }
 
@@ -1118,6 +1131,7 @@ impl State {
 
     /// Put an inode's record into its inode table block.
     fn inode_store(&mut self, ino: u32) -> Result<(), VfsError> {
+        self.remember_inode(ino);
         self.dirty_inodes.remove(&ino);
         let geometry = self.geometry.clone();
         let (block, offset) = self.inode_location(ino)?;
@@ -1608,6 +1622,7 @@ impl State {
 
     /// Take back the space reserved for blocks in `from..to`.
     fn undelay(&mut self, ino: u32, from: u32, to: u32) {
+        self.remember_inode(ino);
         if let Some(memory) = self.inodes.get_mut(&ino) {
             self.reserved -= memory.undelay(from, to);
         }
@@ -1697,7 +1712,7 @@ impl State {
             }
             let available = self.available_blocks();
             if u64::from(count) > available {
-                if !committed && !self.pending_free.is_empty() {
+                if self.undo.is_none() && !committed && !self.pending_free.is_empty() {
                     // Freed blocks become usable with the commit.
                     committed = true;
                     self.commit()?;
@@ -1887,6 +1902,7 @@ impl State {
                 let (block, _) = self.map_block(ino, logical)?;
                 let block = block.ok_or(VfsError::IoError)?;
                 self.evict()?;
+                self.remember_block(block);
                 self.cache
                     .insert_clean(block, vec![0u8; block_size].into_boxed_slice());
                 self.cache.entry(block).data_dirty = true;
@@ -1941,11 +1957,13 @@ impl State {
             let physical = physical.ok_or(VfsError::IoError)?;
             if chunk == block_size && !self.cache.contains(physical) {
                 self.evict()?;
+                self.remember_block(physical);
                 self.cache
                     .insert_clean(physical, vec![0u8; block_size].into_boxed_slice());
             } else {
                 self.load(physical)?;
             }
+            self.remember_block(physical);
             let entry = self.cache.entry(physical);
             entry.data[within..within + chunk].copy_from_slice(&buffer[done..done + chunk]);
             entry.data_dirty = true;
@@ -2639,6 +2657,8 @@ impl State {
             put32(&mut raw, 0x90, now as u32);
             put32(&mut raw, 0x94, (now >> 32) as u32 & 3);
         }
+        self.inherit_project(parent, &mut raw, directory)?;
+        self.remember_new(ino);
         self.inodes
             .insert(ino, MemInode::new(raw, Some(Vec::new())));
         Ok(ino)
@@ -3110,7 +3130,10 @@ impl State {
         while cursor != 0 && count < 1_000_000 {
             let next = le32(self.inode_raw(cursor)?, 0x14);
             if self.links(cursor)? == 0 {
+                self.protect(cursor)?;
+                self.savepoint();
                 self.destroy_inode(cursor)?;
+                self.operation_end()?;
             } else {
                 self.orphan_remove(cursor)?;
                 put32(&mut self.inode_mut(cursor)?.raw, 0x14, 0);
@@ -3205,6 +3228,7 @@ impl State {
     fn write_data_blocks(&mut self, blocks: &[u64]) -> Result<(), VfsError> {
         self.write_home(blocks)?;
         for &block in blocks {
+            self.remember_block(block);
             self.cache.entry(block).data_dirty = false;
             self.ordered.remove(&block);
         }
@@ -3280,6 +3304,8 @@ impl State {
             self.write_home(&blocks)?;
             self.device.flush().map_err(|_| VfsError::IoError)?;
         }
+        // A later checkpoint failure cannot undo a durable transaction.
+        self.undo = None;
         for &block in &blocks {
             if let Some(entry) = self.cache.get_mut(block) {
                 entry.running = false;
@@ -3377,7 +3403,9 @@ impl State {
 
     /// Commit at operation boundaries once the transaction is big or old.
     fn operation_end(&mut self) -> Result<(), VfsError> {
+        self.charge()?;
         if self.read_only || self.aborted {
+            self.undo = None;
             return Ok(());
         }
         let limit = self
@@ -3390,6 +3418,7 @@ impl State {
         {
             self.commit()?;
         }
+        self.undo = None;
         Ok(())
     }
 
@@ -3415,6 +3444,12 @@ impl Ext4Fs {
         Ok(state)
     }
 
+    fn change(&self, ino: u32) -> Result<quota::Change<'_>, VfsError> {
+        let state = self.begin()?;
+        state.protect(ino)?;
+        Ok(quota::Change::new(state))
+    }
+
     /// Delete the unlinked inodes whose last user is gone.
     fn reap(&self) -> Result<(), VfsError> {
         let mut candidates = core::mem::take(&mut *self.reap.lock());
@@ -3427,7 +3462,8 @@ impl Ext4Fs {
             let handles = self.handles.lock();
             candidates.retain(|ino| !handles.get(ino).is_some_and(|weak| weak.strong_count() > 0));
         }
-        for ino in candidates {
+        let mut candidates = candidates.into_iter();
+        while let Some(ino) = candidates.next() {
             {
                 let mut state = self.state.lock();
                 // Most were not unlinked at all. Taking it off the set makes
@@ -3437,9 +3473,16 @@ impl Ext4Fs {
                 }
             }
             page_cache::destroy(self.dev_id, u64::from(ino));
-            let mut state = self.state.lock();
-            state.destroy_inode(ino)?;
-            state.operation_end()?;
+            let mut state = quota::Change::new(self.state.lock());
+            if let Err(error) = state.destroy_inode(ino).and_then(|_| state.operation_end()) {
+                state.rollback();
+                if state.inodes.contains(&ino) {
+                    state.orphans.insert(ino);
+                    self.reap.lock().push(ino);
+                }
+                self.reap.lock().extend(candidates);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -3532,6 +3575,8 @@ impl Ext4Fs {
             completed: AtomicU64::new(0),
         });
         let mut state = State {
+            quotas: [None, None, None],
+            undo: None,
             dev_id,
             device: device.clone(),
             geometry: geometry.clone(),
@@ -3567,6 +3612,7 @@ impl Ext4Fs {
             state.free_blocks += u64::from(state.free_blocks_of(&record));
             state.free_inodes += state.free_inodes_of(&record);
         }
+        state.open_quotas()?;
         if !read_only {
             let orphans = state.process_orphans()?;
             if orphans != 0 {
@@ -3855,6 +3901,7 @@ impl Ext4Inode {
     /// Cached page of the file at `offset`, for mapping it. Disk I/O can sleep,
     /// so call this without the address space lock.
     pub(crate) fn cached_page(&self, offset: u64) -> Result<CachedPage, VfsError> {
+        self.fs.state.lock().protect(self.ino)?;
         let size = self.size()?;
         if offset >= size {
             return Err(VfsError::Fault);
@@ -3864,6 +3911,7 @@ impl Ext4Inode {
     }
 
     fn read(&self, offset: u64, to: &IoBuffer<'_>, length: usize) -> Result<usize, VfsError> {
+        self.fs.state.lock().protect(self.ino)?;
         self.size()?;
         // Known now, and it stays so.
         self.mapping()
@@ -3881,6 +3929,16 @@ impl Ext4Inode {
         let size = self.size()?;
         let granted = {
             let mut state = self.fs.begin()?;
+            state.protect(self.ino)?;
+            // Reclaim pending frees before taking the operation savepoint.
+            if state.quotas.iter().any(Option::is_some)
+                && !state.pending_free.is_empty()
+                && state.available_blocks()
+                    <= (length as u64).div_ceil(state.geometry.block_size as u64) + 1
+            {
+                state.commit()?;
+            }
+            let mut state = quota::Change::new(state);
             let granted = state.prepare_write(self.ino, offset, length)?;
             state.operation_end()?;
             granted
@@ -3902,11 +3960,12 @@ impl Ext4Inode {
             let first = (offset + written as u64).div_ceil(PAGE);
             let end = (offset + granted as u64).div_ceil(PAGE);
             let first = if written == 0 { offset / PAGE } else { first };
-            let mut state = self.fs.state.lock();
+            let mut state = quota::Change::new(self.fs.state.lock());
             for page in (first..end).filter(|&page| !mapping.has_dirty(page)) {
                 let block = page * blocks;
                 state.undelay(self.ino, block as u32, (block + blocks) as u32);
             }
+            state.operation_end()?;
         }
         result
     }
@@ -3919,14 +3978,21 @@ impl Ext4Inode {
             return Err(VfsError::HookErrno(crate::vfs::abi::EFBIG as u16));
         }
         if size >= old {
-            let mut state = self.fs.begin()?;
+            let mut state = self.fs.change(self.ino)?;
             state.truncate_file(self.ino, size, false)?;
+            state.operation_end()?;
             self.size.store(size, Ordering::Release);
-            return state.operation_end();
+            return Ok(());
         }
         let mapping = self.mapping();
+        let accounted = self.fs.state.lock().quotas.iter().any(Option::is_some);
+        if accounted {
+            // A failed quota update must leave discarded pages reloadable.
+            mapping.sync()?;
+        }
         let boundary = {
             let mut state = self.fs.begin()?;
+            state.protect(self.ino)?;
             if state.read_only || state.aborted {
                 return Err(VfsError::ReadOnlyFs);
             }
@@ -3946,20 +4012,32 @@ impl Ext4Inode {
         } else {
             None
         };
-        {
+        let previous = {
             // From here on nobody reads or writes past the new end. The disk
             // keeps the old size until the blocks are freed.
             let mut state = self.fs.state.lock();
-            state.inode_mut(self.ino)?.size = Some(size);
+            let previous = state.inode_mut(self.ino)?.size.replace(size);
             self.size.store(size, Ordering::Release);
-        }
+            previous
+        };
         mapping.truncate(size);
+        let mut state = quota::Change::new(self.fs.state.lock());
+        let result = state
+            .truncate_file(self.ino, size, true)
+            .and_then(|_| state.operation_end());
+        if result.is_err() && accounted && state.undo.is_some() {
+            state.rollback();
+            state.inode_mut(self.ino)?.size = previous;
+            drop(state);
+            mapping.truncate(size / PAGE * PAGE);
+            self.size.store(old, Ordering::Release);
+            return result;
+        }
+        drop(state);
         if boundary.is_some() {
             mapping.mark_dirty(size / PAGE, 1);
         }
-        let mut state = self.fs.begin()?;
-        state.truncate_file(self.ino, size, true)?;
-        state.operation_end()
+        result
     }
 
     fn name_ok(name: &str) -> Result<(), VfsError> {
@@ -3990,7 +4068,7 @@ impl Ext4Inode {
     ) -> Result<Arc<dyn Inode>, VfsError> {
         self.as_directory()?;
         Self::name_ok(name)?;
-        let mut state = self.fs.begin()?;
+        let mut state = self.fs.change(self.ino)?;
         if state.read_only {
             return Err(VfsError::ReadOnlyFs);
         }
@@ -4106,6 +4184,7 @@ impl Inode for Ext4Inode {
         if self.kind != InodeKind::Regular || prot & crate::user::address_space::PROT_WRITE != 0 {
             return Err(VfsError::NoDevice);
         }
+        self.fs.state.lock().protect(self.ino)?;
         let owner = self.fs.handle(self.ino, self.kind);
         space.map_lazy(address, length, prot, 5, Some(owner), offset, true)
     }
@@ -4120,7 +4199,7 @@ impl Inode for Ext4Inode {
     }
 
     fn chmod(&self, mode: u32) -> Result<(), VfsError> {
-        let mut state = self.fs.begin()?;
+        let mut state = self.fs.change(self.ino)?;
         let now = now_seconds();
         let memory = state.inode_mut(self.ino)?;
         let current = le16(&memory.raw, 0);
@@ -4135,7 +4214,7 @@ impl Inode for Ext4Inode {
     }
 
     fn chown(&self, uid: u32, gid: u32) -> Result<(), VfsError> {
-        let mut state = self.fs.begin()?;
+        let mut state = self.fs.change(self.ino)?;
         let now = now_seconds();
         let memory = state.inode_mut(self.ino)?;
         if uid != u32::MAX {
@@ -4156,7 +4235,7 @@ impl Inode for Ext4Inode {
         atime: Option<(i64, i64)>,
         mtime: Option<(i64, i64)>,
     ) -> Result<(), VfsError> {
-        let mut state = self.fs.begin()?;
+        let mut state = self.fs.change(self.ino)?;
         let now = now_seconds();
         let memory = state.inode_mut(self.ino)?;
         let raw = &mut memory.raw;
@@ -4198,7 +4277,7 @@ impl Inode for Ext4Inode {
             InodeKind::Directory => Err(VfsError::IsADirectory),
             InodeKind::Regular => self.write(offset, &IoBuffer::input(buffer), buffer.len()),
             _ => {
-                let mut state = self.fs.begin()?;
+                let mut state = self.fs.change(self.ino)?;
                 let written = state.write_file(self.ino, offset, buffer)?;
                 state.operation_end()?;
                 Ok(written)
@@ -4296,10 +4375,11 @@ impl Inode for Ext4Inode {
 
     fn unlink(&self, name: &str) -> Result<(), VfsError> {
         self.as_directory()?;
-        let mut state = self.fs.begin()?;
+        let mut state = self.fs.change(self.ino)?;
         let (ino, _) = state
             .dir_lookup(self.ino, name)?
             .ok_or(VfsError::NotFound)?;
+        state.protect(ino)?;
         let mode = le16(state.inode_raw(ino)?, 0);
         if mode & S_IFMT == S_IFDIR {
             return Err(VfsError::IsADirectory);
@@ -4324,7 +4404,7 @@ impl Inode for Ext4Inode {
 
     fn rmdir(&self, name: &str) -> Result<(), VfsError> {
         self.as_directory()?;
-        let mut state = self.fs.begin()?;
+        let mut state = self.fs.change(self.ino)?;
         let (ino, _) = state
             .dir_lookup(self.ino, name)?
             .ok_or(VfsError::NotFound)?;
@@ -4360,10 +4440,11 @@ impl Inode for Ext4Inode {
         if target.kind == InodeKind::Directory {
             return Err(VfsError::NotPermitted);
         }
-        let mut state = self.fs.begin()?;
+        let mut state = self.fs.change(self.ino)?;
         if state.dir_lookup(self.ino, name)?.is_some() {
             return Err(VfsError::AlreadyExists);
         }
+        state.check_link(self.ino, target.ino)?;
         let links = state.links(target.ino)?;
         if links >= 65000 {
             return Err(VfsError::TooManyLinks);
@@ -4400,10 +4481,11 @@ impl Inode for Ext4Inode {
             return Err(VfsError::CrossDevice);
         }
         destination.as_directory()?;
-        let mut state = self.fs.begin()?;
+        let mut state = self.fs.change(self.ino)?;
         let (ino, ftype) = state
             .dir_lookup(self.ino, old_name)?
             .ok_or(VfsError::NotFound)?;
+        state.check_link(destination.ino, ino)?;
         let moving_dir = le16(state.inode_raw(ino)?, 0) & S_IFMT == S_IFDIR;
         if moving_dir {
             // A directory may not move underneath itself.
@@ -4429,6 +4511,7 @@ impl Inode for Ext4Inode {
             if no_replace {
                 return Err(VfsError::AlreadyExists);
             }
+            state.protect(existing)?;
             let existing_dir = le16(state.inode_raw(existing)?, 0) & S_IFMT == S_IFDIR;
             match (moving_dir, existing_dir) {
                 (true, false) => return Err(VfsError::NotADirectory),
@@ -4567,7 +4650,7 @@ impl Inode for Ext4Inode {
         } else {
             value
         };
-        let mut state = self.fs.begin()?;
+        let mut state = self.fs.change(self.ino)?;
         state.xattr_set(self.ino, name, value, flags)?;
         state.operation_end()
     }
@@ -4578,7 +4661,7 @@ impl Inode for Ext4Inode {
     }
 
     fn removexattr(&self, name: &str) -> Result<(), VfsError> {
-        let mut state = self.fs.begin()?;
+        let mut state = self.fs.change(self.ino)?;
         state.xattr_remove(self.ino, name)?;
         state.operation_end()
     }
@@ -4654,10 +4737,13 @@ impl Ext4Fs {
                 return Ok(());
             }
             let (first, last) = ((start / block_size) as u32, end.div_ceil(block_size) as u32);
+            state.protect(ino)?;
+            let mut state = quota::Change::new(state);
             let fresh = match state.allocate_range(ino, first, last) {
                 Err(VfsError::NoSpace) if !committed && !state.pending_free.is_empty() => {
                     // Freed blocks become usable with the commit.
                     committed = true;
+                    state.rollback();
                     state.commit()?;
                     continue;
                 }
@@ -4665,6 +4751,17 @@ impl Ext4Fs {
             };
             state.raise_disk_size(ino, end)?;
             let runs = state.map_range(ino, first, last)?;
+            state.charge()?;
+            if fresh && state.undo.is_some() {
+                // Keep new allocations private until ordered data reaches the
+                // device. On error Drop restores the reservation and quota.
+                let result = block::write_runs(&self.device, &runs, frames);
+                self.writes.completed.fetch_add(1, Ordering::AcqRel);
+                result.map_err(|_| VfsError::IoError)?;
+                state.undo = None;
+                return Ok(());
+            }
+            state.undo = None;
             break (runs, fresh.then(|| self.writes.begin()));
         };
         // Writers may modify the frames meanwhile; the cache writes them again
@@ -4677,6 +4774,17 @@ impl Ext4Fs {
 }
 
 impl FileSystem for Ext4Fs {
+    fn quota_types(&self) -> u8 {
+        0b111
+    }
+    fn quota(
+        &self,
+        kind: usize,
+        op: crate::vfs::quota::Op,
+    ) -> Result<crate::vfs::quota::Reply, VfsError> {
+        self.quota_op(kind, op)
+    }
+
     fn fs_type(&self) -> &'static str {
         "ext4"
     }

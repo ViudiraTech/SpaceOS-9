@@ -26,6 +26,7 @@ pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
 pub const EACCES: i64 = 13;
 pub const EFAULT: i64 = 14;
+pub const ENOTBLK: i64 = 15;
 pub const EBUSY: i64 = 16;
 pub const EEXIST: i64 = 17;
 pub const EXDEV: i64 = 18;
@@ -74,6 +75,7 @@ pub const EALREADY: i64 = 114;
 pub const EINPROGRESS: i64 = 115;
 pub const ETIMEDOUT: i64 = 110;
 pub const ESTALE: i64 = 116;
+pub const EDQUOT: i64 = 122;
 
 // Open Flags (O_*)
 pub const O_RDONLY: u32 = 0;

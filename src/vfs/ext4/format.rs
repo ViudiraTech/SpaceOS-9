@@ -35,6 +35,8 @@ pub const RO_HUGE_FILE: u32 = 0x8;
 pub const RO_GDT_CSUM: u32 = 0x10;
 pub const RO_DIR_NLINK: u32 = 0x20;
 pub const RO_EXTRA_ISIZE: u32 = 0x40;
+pub const RO_QUOTA: u32 = 0x100;
+pub const RO_PROJECT: u32 = 0x2000;
 pub const RO_METADATA_CSUM: u32 = 0x400;
 pub const RO_SUPPORTED: u32 = RO_SPARSE_SUPER
     | RO_LARGE_FILE
@@ -42,6 +44,8 @@ pub const RO_SUPPORTED: u32 = RO_SPARSE_SUPER
     | RO_GDT_CSUM
     | RO_DIR_NLINK
     | RO_EXTRA_ISIZE
+    | RO_QUOTA
+    | RO_PROJECT
     | RO_METADATA_CSUM;
 
 pub const COMPAT_HAS_JOURNAL: u32 = 0x4;

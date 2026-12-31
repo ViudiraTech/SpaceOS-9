@@ -663,6 +663,11 @@ fn dispatch_inner(
         SYS_TRUNCATE => linux::truncate(arg0, arg1),
         SYS_FDATASYNC => linux::fdatasync(arg0 as i32),
         SYS_SYNCFS => linux::syncfs(arg0 as i32),
+        SYS_QUOTACTL => vfs::quota::quotactl(arg0 as u32, arg1, arg2 as u32, arg3)
+            .map_or_else(|e| e.to_errno(), |_| 0),
+        SYS_QUOTACTL_FD => get_open_file(arg0 as i32)
+            .and_then(|entry| vfs::quota::quotactl_fd(&entry.file, arg1 as u32, arg2 as u32, arg3))
+            .map_or_else(|e| e.to_errno(), |_| 0),
         SYS_FLOCK => linux::flock(arg0 as i32, arg1 as u32),
         SYS_PREADV => linux::preadv(arg0 as i32, arg1, arg2, arg3),
         SYS_PWRITEV => linux::pwritev(arg0 as i32, arg1, arg2, arg3),
@@ -805,7 +810,7 @@ fn sys_openat(dirfd: i32, path_ptr: *const u8, flags: u32, mode: u32) -> i64 {
             if flags & (abi::O_CREAT | abi::O_EXCL) == (abi::O_CREAT | abi::O_EXCL) {
                 return Err(vfs::VfsError::AlreadyExists);
             }
-            vfs::open_inode(entry.file.inode.clone(), entry.file.abs_path.clone(), flags)
+            vfs::reopen_file(&entry.file, flags)
         })
     } else {
         vfs::open_abs(&abs_path, flags, mode)

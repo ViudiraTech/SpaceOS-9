@@ -34,6 +34,7 @@ pub mod procfs;
 #[cfg(feature = "boot-self-test")]
 pub mod pseudo_test;
 pub mod pseudofs;
+pub mod quota;
 pub mod ramfs;
 pub mod rootfs;
 pub mod special;
@@ -184,6 +185,10 @@ pub struct MountEntry {
 /// dropped with the last mount.
 pub struct Superblock {
     pub id: u64,
+    /// Device and SB_RDONLY belong to the superblock, not a particular bind.
+    block_dev: Option<u64>,
+    quota_lock: crate::sync::Mutex<()>,
+    read_only: core::sync::atomic::AtomicBool,
 }
 
 impl Drop for Superblock {
@@ -253,6 +258,12 @@ impl FileSystem for BindFs {
     fn statfs(&self) -> Result<StatFs, VfsError> {
         self.source_fs.statfs()
     }
+    fn quota_types(&self) -> u8 {
+        self.source_fs.quota_types()
+    }
+    fn quota(&self, kind: usize, op: quota::Op) -> Result<quota::Reply, VfsError> {
+        self.source_fs.quota(kind, op)
+    }
     fn sync(&self) -> Result<(), VfsError> {
         self.source_fs.sync()
     }
@@ -280,11 +291,18 @@ static NEXT_SUPERBLOCK_ID: AtomicU64 = AtomicU64::new(1);
 /// filesystem (e.g. udevd writing /run/udev/data inside its PrivateMounts
 /// namespace) is visible through every other mount at once. Keying by mount
 /// would leave the other mounts' negative dentries stale forever.
-fn superblock(fs: &Arc<dyn FileSystem>) -> Arc<Superblock> {
+fn superblock(fs: &Arc<dyn FileSystem>, device: &str, flags: u64) -> Arc<Superblock> {
     let mut fs = fs.clone();
     while let Some(next) = fs.backing_fs() {
         fs = next;
     }
+    let block_dev = match fs.fs_type() {
+        "ext4" | "ext3" | "ext2" | "vfat" | "fat32" | "msdos" => {
+            block::find_device(device.strip_prefix("/dev/").unwrap_or(device))
+                .map(|(index, _)| abi::makedev(8, index as u64))
+        }
+        _ => None,
+    };
     let mut table = SUPERBLOCKS.lock();
     table.retain(|(_, sb)| sb.strong_count() != 0);
     let pointer = Arc::as_ptr(&fs) as *const ();
@@ -297,6 +315,9 @@ fn superblock(fs: &Arc<dyn FileSystem>) -> Arc<Superblock> {
     }
     let sb = Arc::new(Superblock {
         id: NEXT_SUPERBLOCK_ID.fetch_add(1, Ordering::Relaxed),
+        block_dev,
+        quota_lock: crate::sync::Mutex::new(()),
+        read_only: core::sync::atomic::AtomicBool::new(flags & abi::MS_RDONLY != 0),
     });
     table.push((Arc::downgrade(&fs), Arc::downgrade(&sb)));
     sb
@@ -398,7 +419,7 @@ fn mount_fs_rooted(
     root: &str,
 ) -> Result<(), VfsError> {
     let mp = normalize_path("/", mount_point);
-    let sb = superblock(&fs);
+    let sb = superblock(&fs, device, flags);
     let root_dir = if fs.cache_mode() == CacheMode::Stable {
         let inode = fs.root_inode();
         let ino = inode.metadata()?.ino;
@@ -589,6 +610,10 @@ pub fn remount(target: &str, flags: u64) -> Result<(), VfsError> {
         let mask = abi::MS_RDONLY | abi::MS_NOSUID | abi::MS_NODEV | abi::MS_NOEXEC;
         let mount = Arc::make_mut(mount);
         mount.flags = (mount.flags & !mask) | (flags & mask);
+        mount
+            .sb
+            .read_only
+            .store(flags & abi::MS_RDONLY != 0, Ordering::Release);
         Ok(())
     })
 }
@@ -793,6 +818,7 @@ pub fn set_superblock_readonly(fs: &Arc<dyn FileSystem>, readonly: bool) {
         for m in &mut ns.mounts {
             if Arc::ptr_eq(&m.fs, fs) {
                 let m = Arc::make_mut(m);
+                m.sb.read_only.store(readonly, Ordering::Release);
                 if readonly {
                     m.flags |= abi::MS_RDONLY;
                 } else {
@@ -1717,6 +1743,18 @@ pub fn open_inode(
     )
 }
 
+/// Keep the original mount for openat(dirfd, "."), even after detach.
+pub fn reopen_file(file: &OpenFile, flags: u32) -> Result<Arc<OpenFile>, VfsError> {
+    open_inode_inner(
+        file.inode.clone(),
+        file.abs_path.clone(),
+        flags,
+        Opening::Existing,
+        file.mount.clone(),
+        fd::FileCharge::reserve()?,
+    )
+}
+
 /// Open a program to execute it (Linux `do_open_execat`): it need not be
 /// readable for that.
 pub fn open_exec(path: &str) -> Result<Arc<OpenFile>, VfsError> {
@@ -1809,12 +1847,9 @@ fn open_inode_inner(
     let meta = inode.metadata()?;
     if meta.kind == InodeKind::Symlink {
         if path_op && nofollow {
-            return Ok(Arc::new(OpenFile::with_charge(
-                inode,
-                final_path,
-                flags,
-                Some(charge),
-            )));
+            let mut file = OpenFile::with_charge(inode, final_path, flags, Some(charge));
+            file.mount = mount;
+            return Ok(Arc::new(file));
         }
         if nofollow || excl {
             return Err(VfsError::TooManySymlinks);

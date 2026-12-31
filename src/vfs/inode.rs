@@ -27,6 +27,9 @@ pub enum VfsError {
     NotPermitted,
     ReadOnlyFs,
     NoSpace,
+    QuotaExceeded,
+    NoSys,
+    NotBlockDevice,
     IoError,
     NotSupported,
     TooManySymlinks,
@@ -97,6 +100,9 @@ impl VfsError {
             Self::NotPermitted => -abi::EPERM,
             Self::ReadOnlyFs => -abi::EROFS,
             Self::NoSpace => -abi::ENOSPC,
+            Self::QuotaExceeded => -abi::EDQUOT,
+            Self::NoSys => -abi::ENOSYS,
+            Self::NotBlockDevice => -abi::ENOTBLK,
             Self::IoError => -abi::EIO,
             Self::NotSupported => -95,
             Self::TooManySymlinks => -abi::ELOOP,
@@ -504,6 +510,17 @@ pub trait FileSystem: Send + Sync {
     fn fs_type(&self) -> &'static str;
     fn root_inode(&self) -> Arc<dyn Inode>;
     fn statfs(&self) -> Result<StatFs, VfsError>;
+    /// Supported quota classes (user/group/project), not the active set.
+    fn quota_types(&self) -> u8 {
+        0
+    }
+    fn quota(
+        &self,
+        _kind: usize,
+        _op: crate::vfs::quota::Op,
+    ) -> Result<crate::vfs::quota::Reply, VfsError> {
+        Err(VfsError::NoSys)
+    }
     fn sync(&self) -> Result<(), VfsError> {
         Ok(())
     }
