@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define CHECK(x)                                                               \
@@ -79,6 +80,7 @@ static void uff_test(void) {
 
 #include <errno.h>
 #include <linux/landlock.h>
+#include <linux/mempolicy.h>
 #include <sys/prctl.h>
 static void landlock_test(void) {
   pid_t pid = fork();
@@ -127,10 +129,77 @@ static void landlock_test(void) {
     printf("LANDLOCK_FAIL %d\n", status);
 }
 
+static void wait_usage_test(void) {
+  int gate[2], status = -1;
+  struct rusage before, peek, actual, after;
+  siginfo_t info = {.si_signo = -1};
+  CHECK(getrusage(RUSAGE_CHILDREN, &before) == 0);
+  CHECK(pipe(gate) == 0);
+  pid_t pid = fork();
+  if (!pid) {
+    char byte;
+    close(gate[1]);
+    _exit(read(gate[0], &byte, 1) == 0 ? 37 : 1);
+  }
+  CHECK(pid > 0);
+  close(gate[0]);
+  peek.ru_maxrss = -1;
+  long rc = syscall(SYS_waitid, P_PID, pid, &info, WEXITED | WNOHANG, &peek);
+  close(gate[1]);
+  CHECK(!rc && !info.si_signo && !info.si_pid && peek.ru_maxrss == -1);
+  CHECK(!syscall(SYS_waitid, P_PID, pid, &info, WEXITED | WNOWAIT, &peek));
+  CHECK(info.si_pid == pid && info.si_code == CLD_EXITED && info.si_status == 37);
+  CHECK(peek.ru_maxrss > 0 && peek.ru_nvcsw > 0);
+  CHECK(!syscall(SYS_waitid, P_PID, pid, NULL, WEXITED | WNOWAIT, &actual));
+  CHECK(!memcmp(&peek, &actual, sizeof peek));
+  CHECK(!getrusage(RUSAGE_CHILDREN, &after));
+  CHECK(after.ru_nvcsw == before.ru_nvcsw);
+  CHECK(wait4(pid, &status, 0, &actual) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 37);
+  CHECK(!memcmp(&peek, &actual, sizeof peek));
+  CHECK(!getrusage(RUSAGE_CHILDREN, &after));
+  CHECK(after.ru_nvcsw == before.ru_nvcsw + actual.ru_nvcsw);
+  CHECK(after.ru_maxrss >= actual.ru_maxrss);
+  puts("WAIT_USAGE_PASS");
+done:
+  return;
+}
+
 static void memory_test(void) {
   char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   CHECK(p != MAP_FAILED);
+  int mode = -1;
+  unsigned long nodes[3] = {~0UL, ~0UL, ~0UL};
+  unsigned char resident;
+  CHECK(syscall(SYS_get_mempolicy, &mode, nodes, 65UL, NULL, 0UL) == 0);
+  CHECK(mode == MPOL_DEFAULT && !nodes[0] && nodes[1] == ~0UL);
+  CHECK(syscall(SYS_get_mempolicy, NULL, nodes, 66UL, p, MPOL_F_MEMS_ALLOWED) == 0);
+  CHECK(nodes[0] == 1 && !nodes[1] && nodes[2] == ~0UL);
+  CHECK(syscall(SYS_get_mempolicy, NULL, nodes, 1UL, NULL, 0UL) == 0);
+  CHECK(nodes[0] == 1);
+  CHECK(syscall(SYS_get_mempolicy, NULL, nodes, 0UL, NULL, 0UL) == -1 &&
+        errno == EINVAL);
+  CHECK(syscall(SYS_get_mempolicy, NULL, nodes, 32770UL, NULL, 0UL) == -1 &&
+        errno == EINVAL);
+  CHECK(syscall(SYS_get_mempolicy, NULL, NULL, 0UL, NULL, MPOL_F_NODE) == -1 &&
+        errno == EINVAL);
+  CHECK(syscall(SYS_get_mempolicy, NULL, NULL, 0UL, p, 0UL) == -1 && errno == EINVAL);
+  CHECK(syscall(SYS_get_mempolicy, NULL, NULL, 0UL, p,
+                MPOL_F_MEMS_ALLOWED | MPOL_F_ADDR) == -1 && errno == EINVAL);
+  CHECK(syscall(SYS_get_mempolicy, (void *)-1, NULL, 0UL, NULL, 0UL) == -1 &&
+        errno == EFAULT);
+  CHECK(mprotect(p, 4096, PROT_NONE) == 0);
+  CHECK(syscall(SYS_get_mempolicy, &mode, NULL, 0UL, p + 1, MPOL_F_ADDR) == 0 &&
+        mode == MPOL_DEFAULT);
+  CHECK(syscall(SYS_get_mempolicy, &mode, NULL, 0UL, p,
+                MPOL_F_ADDR | MPOL_F_NODE) == -1 && errno == EFAULT);
+  CHECK(mprotect(p, 4096, PROT_READ | PROT_WRITE) == 0);
+  CHECK(mincore(p, 4096, &resident) == 0 && !resident);
+  mode = -1;
+  CHECK(syscall(SYS_get_mempolicy, &mode, NULL, 0UL, p + 1,
+                MPOL_F_ADDR | MPOL_F_NODE) == 0 && mode == 0);
+  CHECK(mincore(p, 4096, &resident) == 0 && resident == 1);
   p[0] = 3;
   p[4096] = 4;
   CHECK(mlock(p, 4096) == 0);
@@ -261,6 +330,7 @@ int main(void) {
 done:
   uff_test();
   landlock_test();
+  wait_usage_test();
   memory_test();
   options_test();
   sync();

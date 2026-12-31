@@ -62,6 +62,7 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
     let entry_va = loaded.initial_pc;
     let tls_tp = loaded.tls_tp;
     let spec = sched::UserTaskSpec {
+        usage: Arc::new(SpinLock::new(Default::default())),
         fpu: None,
         vfork_done: None,
         oom: Arc::new(SpinLock::new(Default::default())),
@@ -149,6 +150,7 @@ pub(super) fn spawn_image(
     let tls_tp = loaded.tls_tp;
     let pid = sched::alloc_pid();
     let spec = sched::UserTaskSpec {
+        usage: Arc::new(SpinLock::new(Default::default())),
         fpu: None,
         vfork_done: None,
         oom: Arc::new(SpinLock::new(Default::default())),

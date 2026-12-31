@@ -106,16 +106,25 @@ pub fn resolve_user_fault(
     let page = address & !4095;
     loop {
         let fault = space.lock().missing_fault(page, write, exec);
-        let Some(queue) = fault else {
-            let result = resolve_fault(space, address, write, exec);
-            // Return through the architecture's signal path instead of
-            // replacing an OOM kill with a synchronous segmentation fault.
-            if result == Err(VfsError::NoMemory) && kill_pending() {
-                return Ok(true);
-            }
+        if let Some(queue) = fault {
+            queue.sleep(page)?;
+            continue;
+        }
+        let result = try_resolve_fault(space, address, write, exec);
+        if result != Err(VfsError::NoMemory) {
             return result;
-        };
-        queue.sleep(page)?;
+        }
+        // Unlike a kernel copy, a hardware fault can retry the instruction
+        // after signal delivery. Never turn exhausted retries into SIGSEGV.
+        if kill_pending() {
+            return Ok(true);
+        }
+        let reclaimed = crate::mm::page_cache::under_pressure()
+            && crate::mm::page_cache::reclaim_or_oom(32) != 0;
+        if !reclaimed && !kill_pending() {
+            sched::sleep_micros(10_000);
+        }
+        return Ok(true);
     }
 }
 

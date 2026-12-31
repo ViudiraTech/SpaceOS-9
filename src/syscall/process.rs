@@ -190,6 +190,9 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     }
     let closed = task.files().write().close_on_exec();
     drop(closed);
+    if let Some(space) = &old {
+        task.record_peak(space.lock().peak_resident_pages());
+    }
     let mut oom = Arc::new(crate::sync::SpinLock::new(Default::default()));
     arch::disable_interrupts();
     {
@@ -383,13 +386,22 @@ const __WNOTHREAD: u32 = 0x2000_0000;
 const __WCLONE: u32 = 0x8000_0000;
 const __WALL: u32 = 0x4000_0000;
 
-/// Linux wait4.  rusage accounting is not implemented yet and is rejected
-/// rather than filled with fabricated values; stopped/continued states are
-/// reported for WUNTRACED/WCONTINUED.
-pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
-    if rusage != 0 {
-        return -abi::ENOSYS;
+/// Only a successful reap charges the parent, even when copyout later fails.
+fn wait_usage(
+    parent: &sched::TaskRef,
+    child: &sched::TaskRef,
+    exited: bool,
+    reap: bool,
+) -> [u64; 18] {
+    let usage = child.wait_usage(exited);
+    if reap {
+        parent.account_child(usage);
     }
+    usage.linux_rusage()
+}
+
+/// Linux wait4 copies status before the optional resource usage.
+pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
     if options & !(WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WCLONE | __WALL) != 0 {
         return -abi::EINVAL;
     }
@@ -413,6 +425,19 @@ pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
     let ns = current.ns_proxy().pid.clone();
     let parent = current.stats().tgid;
     let pgid = current.stats().pgid;
+    let report = |child: &sched::TaskRef, pid: u64, encoded: i32, exited: bool| {
+        let usage = (exited || rusage != 0).then(|| wait_usage(&current, child, exited, exited));
+        if status != 0 && uaccess::write_value(status, &encoded).is_err() {
+            return -abi::EFAULT;
+        }
+        if rusage != 0
+            && let Some(usage) = usage
+            && uaccess::write_value(rusage, &usage).is_err()
+        {
+            return -abi::EFAULT;
+        }
+        ns.nr(pid) as i64
+    };
     let matches = |child: u64, child_pgid: u64| -> bool {
         if pid == -1 {
             true
@@ -444,13 +469,7 @@ pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
             let Some(zombie) = crate::sched::take_zombie(stats.tgid) else {
                 continue;
             };
-            let encoded = zombie.stats().exit_code;
-            if status != 0
-                && let Err(error) = uaccess::write_value(status, &encoded)
-            {
-                return error.to_errno();
-            }
-            return ns.nr(stats.tgid) as i64;
+            return report(&zombie, stats.tgid, stats.exit_code, true);
         }
         if options & WUNTRACED != 0 {
             for task in crate::sched::tasks() {
@@ -475,12 +494,7 @@ pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
                 };
                 if let Some(signal) = stopped {
                     let encoded = ((signal as i32) << 8) | 0x7f;
-                    if status != 0
-                        && let Err(error) = uaccess::write_value(status, &encoded)
-                    {
-                        return error.to_errno();
-                    }
-                    return ns.nr(stats.tgid) as i64;
+                    return report(&task, stats.tgid, encoded, false);
                 }
             }
         }
@@ -502,12 +516,7 @@ pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
                 };
                 if continued {
                     let encoded = 0xffffi32;
-                    if status != 0
-                        && let Err(error) = uaccess::write_value(status, &encoded)
-                    {
-                        return error.to_errno();
-                    }
-                    return ns.nr(stats.tgid) as i64;
+                    return report(&task, stats.tgid, encoded, false);
                 }
             }
         }
@@ -810,6 +819,11 @@ fn clone_inner(
     };
     let spec = crate::sched::UserTaskSpec {
         fpu: parent.fork_fpu(),
+        usage: if thread {
+            parent.lock().usage.clone()
+        } else {
+            Arc::new(SpinLock::new(Default::default()))
+        },
         oom: if thread || flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM {
             parent.lock().oom.clone()
         } else {
@@ -1210,30 +1224,30 @@ const WSTOPPED: u32 = 2;
 const WEXITED: u32 = 4;
 const WNOWAIT: u32 = 0x0100_0000;
 
-fn write_waitid_info(pointer: u64, code: i32, pid: u64, status: i32) -> Result<(), VfsError> {
-    let mut info = [0u8; 128];
-    info[0..4].copy_from_slice(&(crate::signal::SIGCHLD as i32).to_le_bytes());
-    info[8..12].copy_from_slice(&code.to_le_bytes());
-    info[16..20].copy_from_slice(&(pid as u32).to_le_bytes());
-    info[20..24].copy_from_slice(&0u32.to_le_bytes());
-    info[24..28].copy_from_slice(&status.to_le_bytes());
-    uaccess::write(pointer, &info)
+fn write_waitid_info(pointer: u64, code: i32, pid: u64, uid: u32, status: i32) -> i64 {
+    if pointer == 0 {
+        return 0;
+    }
+    let signo = if code == 0 { 0 } else { crate::signal::SIGCHLD };
+    // Leave siginfo padding and fields outside the waitid ABI untouched.
+    let header = [signo, 0, code as u32];
+    let child = [pid as u32, uid, status as u32];
+    if uaccess::write_value(pointer, &header).is_err()
+        || uaccess::write_value(pointer.wrapping_add(16), &child).is_err()
+    {
+        return -abi::EFAULT;
+    }
+    0
 }
 
 /// Linux waitid(2): idtype/id select the child, WEXITED/WSTOPPED/WCONTINUED
 /// select event classes and WNOWAIT reports without consuming the event.
 pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64 {
-    if rusage != 0 {
-        return -abi::ENOSYS;
-    }
     if options & !(WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT) != 0
         || options & (WSTOPPED | WEXITED | WCONTINUED) == 0
         || idtype > P_PIDFD
     {
         return -abi::EINVAL;
-    }
-    if info == 0 {
-        return -abi::EFAULT;
     }
     let Some(current) = crate::sched::current() else {
         return -abi::ESRCH;
@@ -1241,6 +1255,22 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
     let ns = current.ns_proxy().pid.clone();
     let parent = current.stats().tgid;
     let caller_pgid = current.stats().pgid;
+    let report = |child: &sched::TaskRef, pid: u64, code: i32, status: i32, exited: bool| {
+        let reap = exited && options & WNOWAIT == 0;
+        if reap || rusage != 0 {
+            let usage = wait_usage(&current, child, exited, reap);
+            if rusage != 0 && uaccess::write_value(rusage, &usage).is_err() {
+                return -abi::EFAULT;
+            }
+        }
+        write_waitid_info(
+            info,
+            code,
+            ns.nr(pid),
+            uid_to_user(child.credentials().uid),
+            status,
+        )
+    };
     let selector_pid = if idtype == P_PID {
         ns.vpid_to_global(id as u64).unwrap_or(0)
     } else if idtype == P_PIDFD {
@@ -1296,10 +1326,7 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
                 if options & WNOWAIT == 0 && crate::sched::take_zombie(stats.tgid).is_none() {
                     continue;
                 }
-                if let Err(error) = write_waitid_info(info, code, ns.nr(stats.tgid), status) {
-                    return error.to_errno();
-                }
-                return 0;
+                return report(&zombie, stats.tgid, code, status, true);
             }
         }
         if options & WSTOPPED != 0 {
@@ -1325,15 +1352,13 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
                     }
                 };
                 if let Some(signal) = stopped {
-                    if let Err(error) = write_waitid_info(
-                        info,
+                    return report(
+                        &task,
+                        stats.tgid,
                         crate::signal::CLD_STOPPED,
-                        ns.nr(stats.tgid),
                         signal as i32,
-                    ) {
-                        return error.to_errno();
-                    }
-                    return 0;
+                        false,
+                    );
                 }
             }
         }
@@ -1360,15 +1385,13 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
                     }
                 };
                 if continued {
-                    if let Err(error) = write_waitid_info(
-                        info,
+                    return report(
+                        &task,
+                        stats.tgid,
                         crate::signal::CLD_CONTINUED,
-                        ns.nr(stats.tgid),
                         crate::signal::SIGCONT as i32,
-                    ) {
-                        return error.to_errno();
-                    }
-                    return 0;
+                        false,
+                    );
                 }
             }
         }
@@ -1376,7 +1399,7 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
             return -abi::ECHILD;
         }
         if options & WNOHANG != 0 {
-            return 0;
+            return write_waitid_info(info, 0, 0, 0, 0);
         }
         if crate::signal::pending_for_current() {
             if !rechecked {

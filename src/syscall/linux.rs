@@ -240,12 +240,14 @@ pub fn times(pointer: u64) -> i64 {
         let Some(task) = sched::current() else {
             return -abi::ESRCH;
         };
-        let stats = task.stats();
+        sched::sync_accounting();
+        let usage = task.process_usage();
+        let children = task.child_usage();
         let tms = [
-            stats.user_ns / 10_000_000,
-            stats.system_ns / 10_000_000,
-            0,
-            0,
+            usage.user_ns / 10_000_000,
+            usage.system_ns / 10_000_000,
+            children.user_ns / 10_000_000,
+            children.system_ns / 10_000_000,
         ];
         if let Err(error) = uaccess::write_value(pointer, &tms) {
             return error.to_errno();
@@ -261,23 +263,16 @@ pub fn getrusage(who: i32, pointer: u64) -> i64 {
     if !matches!(who, RUSAGE_SELF | RUSAGE_CHILDREN | RUSAGE_THREAD) {
         return -abi::EINVAL;
     }
-    let mut usage = [0u64; 18];
-    if who != RUSAGE_CHILDREN {
-        let Some(task) = sched::current() else {
-            return -abi::ESRCH;
-        };
-        let stats = task.stats();
-        usage[0] = stats.user_ns / 1_000_000_000;
-        usage[1] = stats.user_ns % 1_000_000_000 / 1000;
-        usage[2] = stats.system_ns / 1_000_000_000;
-        usage[3] = stats.system_ns % 1_000_000_000 / 1000;
-        if let Some(space) = task.address_space() {
-            usage[4] = space.lock().peak_resident_pages() as u64 * 4;
-        }
-        usage[16] = stats.voluntary_switches;
-        usage[17] = stats.involuntary_switches;
-    }
-    status(uaccess::write_value(pointer, &usage))
+    let Some(task) = sched::current() else {
+        return -abi::ESRCH;
+    };
+    sched::sync_accounting();
+    let usage = match who {
+        RUSAGE_CHILDREN => task.child_usage(),
+        RUSAGE_THREAD => task.thread_usage(),
+        _ => task.process_usage(),
+    };
+    status(uaccess::write_value(pointer, &usage.linux_rusage()))
 }
 
 pub fn sysinfo(pointer: u64) -> i64 {

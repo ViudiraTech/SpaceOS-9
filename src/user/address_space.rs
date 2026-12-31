@@ -1158,6 +1158,16 @@ impl UserAddressSpace {
         self.entry(page) != 0
     }
 
+    /// Node of a readable RAM page, or None if it still needs faulting in.
+    pub fn page_node(&self, page: u64) -> Result<Option<i32>, VfsError> {
+        let (_, vma) = self.vma(page).ok_or(VfsError::Fault)?;
+        if vma.prot & PROT_READ == 0 || matches!(vma.backing, Backing::Device { .. }) {
+            return Err(VfsError::Fault);
+        }
+        // All physical memory belongs to node zero in the current allocator.
+        Ok(self.page_present(page).then_some(0))
+    }
+
     pub fn contains(&self, address: u64) -> bool {
         self.vma(address).is_some()
     }

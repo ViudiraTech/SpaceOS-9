@@ -324,7 +324,9 @@ struct State {
     dirty_inode_bitmaps: BTreeSet<u32>,
     dirty_groups: BTreeSet<u32>,
     super_dirty: bool,
-    inodes: HashMap<u32, MemInode>,
+    // The kernel heap needs physically contiguous pages for large allocations.
+    // Grow by tree nodes instead of reallocating every cached inode at once.
+    inodes: BTreeMap<u32, MemInode>,
     /// Inodes whose record has to be stored before the commit.
     dirty_inodes: BTreeSet<u32>,
     /// Unlinked inodes on the orphan list that wait for their last user.
@@ -1080,12 +1082,20 @@ impl State {
         ))
     }
 
+    fn inode_buffer(&self) -> Result<Vec<u8>, VfsError> {
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(self.geometry.inode_size)
+            .map_err(|_| VfsError::NoMemory)?;
+        Ok(raw)
+    }
+
     fn inode_mut(&mut self, ino: u32) -> Result<&mut MemInode, VfsError> {
-        if !self.inodes.contains(&ino) {
+        if !self.inodes.contains_key(&ino) {
             let (block, offset) = self.inode_location(ino)?;
             self.load_inode_table(ino, block)?;
             let size = self.geometry.inode_size;
-            let raw = self.read_block(block)?[offset..offset + size].to_vec();
+            let mut raw = self.inode_buffer()?;
+            raw.extend_from_slice(&self.read_block(block)?[offset..offset + size]);
             self.inodes.insert(ino, MemInode::new(raw, None));
         }
         self.remember_inode(ino);
@@ -2628,11 +2638,11 @@ impl State {
         permissions: u32,
     ) -> Result<u32, VfsError> {
         let directory = kind == InodeKind::Directory;
-        let ino = self.alloc_inode(parent, directory)?;
         let size = self.geometry.inode_size;
         let now = now_seconds();
         let (uid, gid) = crate::syscall::identity::fs_ids();
-        let mut raw = vec![0u8; size];
+        let mut raw = self.inode_buffer()?;
+        raw.resize(size, 0);
         let mode = mode_type(kind) | (permissions & 0o7777) as u16;
         put16(&mut raw, 0x00, mode);
         put16(&mut raw, 0x02, uid as u16);
@@ -2642,7 +2652,6 @@ impl State {
         if size > 128 {
             put16(&mut raw, 0x80, 32);
         }
-        put32(&mut raw, 0x64, (crate::time::uptime_micros() as u32) ^ ino);
         let uses_extents = matches!(
             kind,
             InodeKind::Regular | InodeKind::Directory | InodeKind::Symlink
@@ -2658,6 +2667,8 @@ impl State {
             put32(&mut raw, 0x94, (now >> 32) as u32 & 3);
         }
         self.inherit_project(parent, &mut raw, directory)?;
+        let ino = self.alloc_inode(parent, directory)?;
+        put32(&mut raw, 0x64, (crate::time::uptime_micros() as u32) ^ ino);
         self.remember_new(ino);
         self.inodes
             .insert(ino, MemInode::new(raw, Some(Vec::new())));
@@ -3476,7 +3487,7 @@ impl Ext4Fs {
             let mut state = quota::Change::new(self.state.lock());
             if let Err(error) = state.destroy_inode(ino).and_then(|_| state.operation_end()) {
                 state.rollback();
-                if state.inodes.contains(&ino) {
+                if state.inodes.contains_key(&ino) {
                     state.orphans.insert(ino);
                     self.reap.lock().push(ino);
                 }
@@ -3593,7 +3604,7 @@ impl Ext4Fs {
             dirty_inode_bitmaps: BTreeSet::new(),
             dirty_groups: BTreeSet::new(),
             super_dirty: false,
-            inodes: HashMap::new(),
+            inodes: BTreeMap::new(),
             dirty_inodes: BTreeSet::new(),
             orphans: BTreeSet::new(),
             reserved: 0,

@@ -622,6 +622,7 @@ fn dispatch_inner(
         SYS_MREMAP => memory::mremap(arg0, arg1, arg2, arg3 as u32, arg4),
         SYS_MADVISE => memory::madvise(arg0, arg1, arg2 as u32),
         SYS_MSYNC => memory::msync(arg0, arg1, arg2 as u32),
+        SYS_GET_MEMPOLICY => memory::get_mempolicy(arg0, arg1, arg2, arg3, arg4),
         SYS_MINCORE => memory::mincore(arg0, arg1, arg2),
         SYS_MLOCK | SYS_MUNLOCK => memory::mlock(arg0, arg1, num == SYS_MLOCK, 0),
         SYS_MLOCK2 => memory::mlock(arg0, arg1, true, arg2 as u32),

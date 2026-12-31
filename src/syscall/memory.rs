@@ -7,7 +7,7 @@
 
 use crate::{
     user::{
-        address_space::{UserAddressSpace, align_up},
+        address_space::{PAGE_SIZE, UserAddressSpace, align_up},
         uaccess,
     },
     vfs::{VfsError, abi},
@@ -333,6 +333,67 @@ pub fn msync(address: u64, length: u64, flags: u32) -> i64 {
         }
     }
     if mapped { 0 } else { -abi::ENOMEM }
+}
+
+/// Query the default task/VMA policy or the node backing a user page.
+/// Only a node lookup faults in memory; policy queries also cover PROT_NONE.
+pub fn get_mempolicy(mode: u64, mask: u64, maxnode: u64, address: u64, flags: u64) -> i64 {
+    const MPOL_DEFAULT: i32 = 0;
+    const MPOL_F_NODE: u64 = 1;
+    const MPOL_F_ADDR: u64 = 2;
+    const MPOL_F_MEMS_ALLOWED: u64 = 4;
+    const NODE_AT_ADDR: u64 = MPOL_F_NODE | MPOL_F_ADDR;
+
+    let result = (|| -> Result<(), VfsError> {
+        if mask != 0 && maxnode < 1 {
+            return Err(VfsError::InvalidArgument);
+        }
+        // No task or VMA has an explicit policy. NODE without ADDR would
+        // require an interleave policy; MEMS_ALLOWED ignores the address.
+        let (value, nodes) = match flags {
+            0 if address == 0 => (MPOL_DEFAULT, 0u64),
+            MPOL_F_MEMS_ALLOWED => (0, 1),
+            MPOL_F_ADDR => {
+                if !uaccess::current_space()?.lock().contains(address) {
+                    return Err(VfsError::Fault);
+                }
+                (MPOL_DEFAULT, 0)
+            }
+            NODE_AT_ADDR => {
+                let space = uaccess::current_space()?;
+                let page = address & !(PAGE_SIZE - 1);
+                loop {
+                    if let Some(node) = space.lock().page_node(page)? {
+                        break (node, 0);
+                    }
+                    if !uaccess::resolve_fault(&space, page, false, false)? {
+                        return Err(VfsError::Fault);
+                    }
+                }
+            }
+            _ => return Err(VfsError::InvalidArgument),
+        };
+        if mode != 0 {
+            uaccess::write_value(mode, &value).map_err(|_| VfsError::Fault)?;
+        }
+        if mask != 0 {
+            // Linux copy_nodes_to_user rounds maxnode - 1 to whole words
+            // and clears the excess before copying the native bitmap.
+            let bytes = (maxnode - 1).wrapping_add(63) / 64 * 8;
+            if bytes > PAGE_SIZE {
+                return Err(VfsError::InvalidArgument);
+            }
+            if bytes > 8 {
+                let tail = mask.checked_add(8).ok_or(VfsError::Fault)?;
+                uaccess::clear_user(tail, (bytes - 8) as usize).map_err(|_| VfsError::Fault)?;
+            }
+            if bytes != 0 {
+                uaccess::write_value(mask, &nodes).map_err(|_| VfsError::Fault)?;
+            }
+        }
+        Ok(())
+    })();
+    result.map_or_else(|e| e.to_errno(), |()| 0)
 }
 
 /// `mincore`: this kernel has no swap, so a page is resident or reserved.

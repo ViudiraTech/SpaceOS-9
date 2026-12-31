@@ -766,6 +766,9 @@ pub fn exit(exit_code: i32) -> ! {
             let space = task.take_address_space();
             (closed_fds, space)
         };
+        if let Some(space) = &space {
+            current_task.record_peak(space.lock().peak_resident_pages());
+        }
         // A vfork parent may continue once this task stops using its memory.
         current_task.complete_vfork();
         drop(closed_fds);

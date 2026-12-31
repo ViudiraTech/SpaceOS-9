@@ -830,6 +830,122 @@ impl CpuMask {
 /// The lock-wrapped task a `TaskRef` points to.
 pub(crate) type TaskLock = SpinLock<Task>;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Usage {
+    pub user_ns: u64,
+    pub system_ns: u64,
+    peak_pages: usize,
+    voluntary: u64,
+    involuntary: u64,
+}
+
+impl Usage {
+    pub fn merge(&mut self, other: Self) {
+        self.user_ns += other.user_ns;
+        self.system_ns += other.system_ns;
+        self.peak_pages = self.peak_pages.max(other.peak_pages);
+        self.voluntary += other.voluntary;
+        self.involuntary += other.involuntary;
+    }
+
+    /// Linux LP64 struct rusage, with two timeval fields and RSS in KiB.
+    pub fn linux_rusage(self) -> [u64; 18] {
+        let mut ru = [0; 18];
+        ru[0] = self.user_ns / 1_000_000_000;
+        ru[1] = self.user_ns % 1_000_000_000 / 1000;
+        ru[2] = self.system_ns / 1_000_000_000;
+        ru[3] = self.system_ns % 1_000_000_000 / 1000;
+        ru[4] = self.peak_pages as u64 * 4;
+        ru[16] = self.voluntary;
+        ru[17] = self.involuntary;
+        ru
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct GroupUsage {
+    exited: Usage,
+    children: Usage,
+    exits: u64,
+}
+
+impl Task {
+    fn thread_usage(&self) -> Usage {
+        Usage {
+            user_ns: self.user_ns,
+            system_ns: self.system_ns,
+            peak_pages: 0,
+            voluntary: self.voluntary_switches,
+            involuntary: self.involuntary_switches,
+        }
+    }
+}
+
+impl TaskRef {
+    pub(crate) fn record_peak(&self, pages: usize) {
+        let group = self.lock().usage.clone();
+        let mut usage = group.lock();
+        usage.exited.peak_pages = usage.exited.peak_pages.max(pages);
+    }
+
+    pub(crate) fn child_usage(&self) -> Usage {
+        self.lock().usage.lock().children
+    }
+
+    pub(crate) fn account_child(&self, child: Usage) {
+        self.lock().usage.lock().children.merge(child);
+    }
+
+    pub(crate) fn thread_usage(&self) -> Usage {
+        let mut usage = self.lock().thread_usage();
+        if let Some(space) = self.address_space() {
+            usage.peak_pages = space.lock().peak_resident_pages();
+        }
+        usage
+    }
+
+    pub(crate) fn process_usage(&self) -> Usage {
+        let group = self.lock().usage.clone();
+        loop {
+            // Never acquire task locks under the group lock. Retry if a live
+            // thread moved into the exited total while we sampled the group.
+            let (mut usage, exits) = {
+                let g = group.lock();
+                (g.exited, g.exits)
+            };
+            for task in all() {
+                let space = {
+                    let t = task.lock();
+                    if !Arc::ptr_eq(&t.usage, &group)
+                        || matches!(t.state, TaskState::Zombie | TaskState::Dead)
+                    {
+                        continue;
+                    }
+                    usage.merge(t.thread_usage());
+                    t.address_space()
+                };
+                if let Some(space) = space {
+                    usage.peak_pages = usage.peak_pages.max(space.lock().peak_resident_pages());
+                }
+            }
+            if group.lock().exits == exits {
+                return usage;
+            }
+        }
+    }
+
+    pub(crate) fn wait_usage(&self, exited: bool) -> Usage {
+        // A reapable group has no live threads, even if the leader exited first.
+        let mut usage = if exited {
+            self.lock().usage.lock().exited
+        } else {
+            self.process_usage()
+        };
+        usage.merge(self.child_usage());
+        usage
+    }
+}
+
 pub(crate) struct Task {
     pub tid: u64,
     pub tgid: u64,
@@ -904,6 +1020,7 @@ pub(crate) struct Task {
     pub(crate) policy: u32,
     pub(crate) landlock: Option<Arc<crate::syscall::landlock::Domain>>,
     pub(crate) seccomp: crate::seccomp::Seccomp,
+    pub(crate) usage: Arc<SpinLock<GroupUsage>>,
     pub(crate) oom: Arc<SpinLock<OomPolicy>>,
     pub(crate) signals: Arc<SignalState>,
     pub(crate) thread_signals: Arc<SpinLock<ThreadSignals>>,
@@ -1029,6 +1146,9 @@ impl Task {
         self.address_space.clone()
     }
     pub(crate) fn become_zombie(&mut self, code: i32) {
+        let mut group = self.usage.lock();
+        group.exited.merge(self.thread_usage());
+        group.exits += 1;
         self.state = TaskState::Zombie;
         self.exit_code = code;
     }
@@ -1136,6 +1256,7 @@ impl Task {
             policy: 0,
             landlock: None,
             seccomp: crate::seccomp::Seccomp::Disabled,
+            usage: Arc::new(SpinLock::new(GroupUsage::default())),
             oom: Arc::new(SpinLock::new(OomPolicy::default())),
             signals: Arc::new(SignalState::new()),
             thread_signals: Arc::new(SpinLock::new(ThreadSignals::new())),
@@ -1246,6 +1367,7 @@ impl Task {
             policy: spec.policy,
             landlock: spec.landlock,
             seccomp: spec.seccomp,
+            usage: spec.usage,
             oom: spec.oom,
             signals: spec.signals,
             thread_signals: spec.thread_signals,
@@ -1283,6 +1405,7 @@ pub(crate) struct UserTaskSpec {
     pub policy: u32,
     pub landlock: Option<Arc<crate::syscall::landlock::Domain>>,
     pub seccomp: crate::seccomp::Seccomp,
+    pub usage: Arc<SpinLock<GroupUsage>>,
     pub oom: Arc<SpinLock<OomPolicy>>,
     pub signals: Arc<SignalState>,
     pub thread_signals: Arc<SpinLock<ThreadSignals>>,
