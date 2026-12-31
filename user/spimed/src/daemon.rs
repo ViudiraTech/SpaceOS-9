@@ -169,6 +169,14 @@ impl Daemon {
     fn reset_compose(&mut self) {
         self.sess.clear();
         self.popup.hide(&self.x);
+        if let ActiveTarget::Xim {
+            server_comm,
+            im_id,
+            ic_id,
+        } = self.active
+        {
+            self.xim.update_preedit(&self.x, server_comm, im_id, ic_id, "");
+        }
     }
 
     fn scheme_badge(&self) -> &'static str {
@@ -318,8 +326,7 @@ impl Daemon {
         }
         self.chinese_mode = !self.chinese_mode;
         self.publish_status();
-        let consumed = !commit.is_empty();
-        self.reply_snapshot(consumed, commit)
+        self.reply_snapshot(true, commit)
     }
 
     fn notify_active_target_of_external_toggle(
@@ -340,7 +347,9 @@ impl Daemon {
                 if !rep.commit_text.is_empty() {
                     self.punct.note_committed(&rep.commit_text);
                     self.xim
-                        .commit_text(&self.x, server_comm, im_id, ic_id, 0, &rep.commit_text);
+                        .update_preedit(&self.x, server_comm, im_id, ic_id, "");
+                    self.xim
+                        .commit_text(0, &self.x, server_comm, im_id, ic_id, &rep.commit_text);
                 }
             }
             ActiveTarget::Socket {
@@ -615,7 +624,14 @@ impl Daemon {
             } => {
                 if let Some(text) = commit_opt {
                     self.punct.note_committed(&text);
-                    self.xim.commit_text(&self.x, server_comm, im_id, ic_id, 0, &text);
+                    let remaining = if self.sess.is_active() {
+                        self.sess.snapshot.preedit_display.clone()
+                    } else {
+                        String::new()
+                    };
+                    self.xim
+                        .update_preedit(&self.x, server_comm, im_id, ic_id, &remaining);
+                    self.xim.commit_text(0, &self.x, server_comm, im_id, ic_id, &text);
                 }
             }
             ActiveTarget::Socket {
@@ -768,16 +784,19 @@ impl Daemon {
                 }
             }
         }
-        if let Some(xim_act) = self.xim.handle_event(&self.x, &ev) {
+        let mut action = self.xim.handle_event(&self.x, &ev);
+        while let Some(xim_act) = action.or_else(|| self.xim.next_ready(&self.x)) {
+            action = None;
             match xim_act {
                 XimAction::FocusIn {
                     conn_idx,
+                    im_id,
                     ic_id,
                     spot,
                 } => {
                     let next = ActiveTarget::Xim {
                         server_comm: conn_idx,
-                        im_id: 1,
+                        im_id,
                         ic_id,
                     };
                     if self.active != next {
@@ -813,7 +832,47 @@ impl Daemon {
                         }
                     }
                 }
-                XimAction::ResetIc { .. } => self.reset_compose(),
+                XimAction::ResetIc {
+                    conn_idx,
+                    im_id,
+                    ic_id,
+                } => {
+                    let pending = if matches!(
+                        self.active,
+                        ActiveTarget::Xim { server_comm, ic_id: cur_ic, .. }
+                        if server_comm == conn_idx && cur_ic == ic_id
+                    ) && self.sess.is_active()
+                    {
+                        let text = format!("{}{}", self.sess.committed_prefix, self.sess.raw);
+                        self.reset_compose();
+                        text
+                    } else {
+                        String::new()
+                    };
+                    self.xim
+                        .send_reset_reply(&self.x, conn_idx, im_id, ic_id, &pending);
+                }
+                XimAction::IcDestroyed { conn_idx, ic_id } => {
+                    if matches!(
+                        self.active,
+                        ActiveTarget::Xim { server_comm, ic_id: cur_ic, .. }
+                        if server_comm == conn_idx && cur_ic == ic_id
+                    ) {
+                        self.sess.clear();
+                        self.popup.hide(&self.x);
+                        self.active = ActiveTarget::None;
+                    }
+                }
+                XimAction::ConnClosed { conn_idx } => {
+                    if matches!(
+                        self.active,
+                        ActiveTarget::Xim { server_comm, .. } if server_comm == conn_idx
+                    ) {
+                        self.sess.clear();
+                        self.popup.hide(&self.x);
+                        self.active = ActiveTarget::None;
+                    }
+                }
                 XimAction::ForwardKey {
                     conn_idx,
                     im_id,
@@ -842,16 +901,16 @@ impl Daemon {
                             serial,
                             &wire_event,
                         );
-                    } else if !rep.commit_text.is_empty() {
-                        self.xim.commit_text(
-                            &self.x,
-                            conn_idx,
-                            im_id,
-                            ic_id,
-                            sync_flag,
-                            &rep.commit_text,
-                        );
-                    } else if sync_flag != 0 {
+                    } else {
+                        self.xim
+                            .update_preedit(&self.x, conn_idx, im_id, ic_id, &rep.preedit.text);
+                        if !rep.commit_text.is_empty() {
+                            self.xim.commit_text(sync_flag, &self.x, conn_idx, im_id, ic_id, &rep.commit_text);
+                        }
+                    }
+                    // XIM BackEnd synchronous flow: acknowledge only after all
+                    // output, including any returned event or commit, is sent.
+                    if sync_flag != 0 {
                         self.xim.send_sync_reply(&self.x, conn_idx, im_id, ic_id);
                     }
                 }
@@ -895,12 +954,14 @@ impl Daemon {
                                     im_id,
                                     ic_id,
                                 } => {
+                                    self.xim
+                                        .update_preedit(&self.x, server_comm, im_id, ic_id, "");
                                     self.xim.commit_text(
+                                        0,
                                         &self.x,
                                         server_comm,
                                         im_id,
                                         ic_id,
-                                        0,
                                         &rep.commit_text,
                                     );
                                 }
