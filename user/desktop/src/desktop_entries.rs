@@ -40,6 +40,8 @@ pub struct ResolvedApp {
     pub subtitle: String,
     pub keywords: String,
     pub icon: Icon,
+    icon_key: Option<String>,
+    pub sprite: Option<std::sync::Arc<crate::draw::Sprite>>,
     /// Program path followed by its fixed arguments.
     pub exec: Vec<String>,
     pub actions: Vec<AppAction>,
@@ -284,6 +286,8 @@ pub fn parse_desktop_entry(
         subtitle,
         keywords,
         icon,
+        icon_key: fields.get("Icon").cloned(),
+        sprite: None,
         exec,
         actions,
         desktop_shortcut,
@@ -313,7 +317,14 @@ pub fn discover_applications() -> Vec<ResolvedApp> {
         .into_iter()
         .flatten()
         .collect();
-    discover_applications_in(&dirs, true)
+    let mut apps = discover_applications_in(&dirs, true);
+    let mut icons = BTreeMap::new();
+    for app in &mut apps {
+        if let Some(key) = app.icon_key.as_ref().filter(|key| Icon::from_prop_name(key).is_none()) {
+            app.sprite = icons.entry(key).or_insert_with(|| crate::shell::desktop_asset(key).map(std::sync::Arc::new)).clone();
+        }
+    }
+    apps
 }
 
 pub fn discover_applications_in(dirs: &[PathBuf], check_exec_exists: bool) -> Vec<ResolvedApp> {
@@ -432,6 +443,7 @@ X-SpaceOS-DesktopShortcut=true
         assert_eq!(app.name, "Space 商店");
         assert_eq!(app.subtitle, "浏览与安装软件包");
         assert_eq!(app.icon, Icon::Store);
+        assert_eq!(app.icon_key.as_deref(), Some("store"));
         assert!(app.desktop_shortcut);
         assert_eq!(
             app.exec,

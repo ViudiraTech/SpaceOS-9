@@ -1434,6 +1434,7 @@ pub enum ShellLayer {
 #[derive(Clone, Copy)]
 pub struct GpuWindowItem {
     pub window: u32,
+    pub frame: Option<(u32, [Rect; 4])>,
     pub rect: Rect,
     pub is_max: bool,
     pub active: bool,
@@ -2572,6 +2573,15 @@ impl DirectCompositor {
         inner_a: f32,
         opacity: f32,
     ) {
+        self.emit_aero_glass_anchored(blur_sview, rect, rect.y, corner_r, tint_rgb, tint_a,
+            sheen_opacity, gloss_strength, outer_rgb, outer_a, inner_rgb, inner_a, opacity);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_aero_glass_anchored(&mut self, blur_sview: u32, rect: Rect, reflection_top: i32,
+        corner_r: f32, tint_rgb: u32, tint_a: f32, sheen_opacity: f32, gloss_strength: f32,
+        outer_rgb: u32, outer_a: f32, inner_rgb: u32, inner_a: f32, opacity: f32,
+    ) {
         if rect.is_empty() || opacity <= 0.005 {
             return;
         }
@@ -2596,7 +2606,7 @@ impl DirectCompositor {
         let cx = rect.x as f32 + rect.w as f32 * 0.5;
         let hh = rect.h as f32 * 0.5;
         let refl_u_origin = cx / rw;
-        let refl_v_origin = hh / rh;
+        let refl_v_origin = ((rect.y - reflection_top) as f32 + hh) / rh;
         let eff_sheen = if self.has_reflection_img {
             sheen_opacity.clamp(0.0, 1.0)
         } else {
@@ -2828,7 +2838,25 @@ impl DirectCompositor {
                     }
                 }
 
-                if w.has_vortex_glass {
+                if scene.is_vortex && let Some((_, rects)) = w.frame {
+                    let outer = rects.iter().filter(|r| !r.is_empty()).fold(w.rect, |a, r| a.union(*r));
+                    let has_lower = scene.windows[..idx].iter().any(|prev| {
+                        let bounds = prev.frame.map_or(prev.rect, |(_, strips)| {
+                            strips.iter().filter(|r| !r.is_empty()).fold(prev.rect, |a,r| a.union(*r))
+                        });
+                        !prev.peeking_out && !bounds.expand(44).intersect(outer).is_empty()
+                    });
+                    let blur = if has_lower {
+                        self.emit_kawase_pyramid(back_sview, half_b_surf, outer, back_surf);
+                        half_b_sview
+                    } else { desk_blur_sview };
+                    if !w.is_max { self.emit_shadow(outer, 4.0, 14.0, 3, 0.28 * w.opacity); }
+                    let (tint, alpha) = scene.theme.glass_tint(w.active);
+                    for r in rects {
+                        self.emit_aero_glass_anchored(blur, r, outer.y, 0.0, tint, f32::from(alpha)/255.0,
+                            if w.active {0.45} else {0.25}, 0.12, scene.theme.window_border, 0.55, 0xffffff, 0.32, w.opacity);
+                    }
+                } else if w.has_vortex_glass {
                     let frame_rect = if w.is_max {
                         Rect::new(0, w.rect.y, sw as i32, w.rect.h)
                     } else {
@@ -2927,6 +2955,16 @@ impl DirectCompositor {
                     let force_opaque = w.depth != 32;
                     let needs_blend = w.depth == 32 || w.opacity < 0.995;
                     self.emit_textured_quad(sv, w.rect, w.opacity, force_opaque, needs_blend);
+                }
+                if let Some((id, rects)) = w.frame {
+                    if !scene.is_vortex {
+                        for &r in &rects[1..] {
+                            if !r.is_empty() { self.emit_solid_round(r, 0.0, 0.0, scene.theme.window_border, w.opacity, 0, 0.0); }
+                        }
+                    }
+                    if let Some(sv) = self.win_textures.get(&id).map(|t|t.sview) {
+                        self.emit_textured_quad(sv,rects[0],w.opacity,!scene.is_vortex,scene.is_vortex || w.opacity<0.995);
+                    }
                 }
             }
 

@@ -919,7 +919,7 @@ impl StartScreenState {
         if hover_t > 0.0 {
             hover_surface(canvas, theme, r, hover_t);
         }
-        icons::draw(canvas, app.icon, r.x + (r.w - 48) / 2, r.y + 14, 48, None);
+        crate::shell::paint_client_icon(canvas, app.icon, app.sprite.as_deref(), r.x + (r.w - 48) / 2, r.y + 14, 48);
         let name = text.truncate(&app.name, (r.w - 12) as f32, 12.5, Face::Ui);
         let ink = if hover_t > 0.0 && theme.is_win98() {
             theme.text
@@ -979,7 +979,7 @@ impl StartScreenState {
                 } else {
                     Icon::NetworkOffline
                 };
-                draw_icon_tile(canvas, text, theme, icon, title, &detail, tile);
+                draw_icon_tile(canvas, text, theme, icon, title, &detail, tile, None);
                 if tile.size.grid_span().0 >= 4 && net.connected() {
                     let right = (r.right() - 14) as f32;
                     let rates = [("下载", self.rx_kbps), ("上传", self.tx_kbps)];
@@ -1005,7 +1005,7 @@ impl StartScreenState {
                 } else {
                     format!("{volume}%")
                 };
-                draw_icon_tile(canvas, text, theme, icon, &value, "", tile);
+                draw_icon_tile(canvas, text, theme, icon, &value, "", tile, None);
                 if tile.size != StartTileSize::Small {
                     let level = if muted { 0 } else { volume };
                     draw_meter(canvas, theme, meter_rect(r), level as f32 / 100.0);
@@ -1032,7 +1032,7 @@ impl StartScreenState {
                     } else {
                         ""
                     };
-                    draw_icon_tile(canvas, text, theme, app.icon, &app.name, detail, tile);
+                    draw_icon_tile(canvas, text, theme, app.icon, &app.name, detail, tile, app.sprite.as_deref());
                 }
             }
         }
@@ -1047,7 +1047,7 @@ impl StartScreenState {
         tile: &PlacedTile,
     ) {
         if tile.size == StartTileSize::Small {
-            draw_icon_tile(canvas, text, theme, Icon::Monitor, "", "", tile);
+            draw_icon_tile(canvas, text, theme, Icon::Monitor, "", "", tile, None);
             return;
         }
         let r = tile.rect;
@@ -1157,7 +1157,13 @@ impl StartScreenState {
                 target == selected,
                 self.hover == Some(target),
             );
-            icons::draw(canvas, icon, r.x + 12, r.y + 11, 32, icon_tint(theme, icon));
+            let sprite = match target {
+                StartHit::App(i) => self.apps[i].sprite.as_deref(),
+                StartHit::AppAction(i, a) if self.apps[i].actions[a].icon.is_none() => self.apps[i].sprite.as_deref(),
+                _ => None,
+            };
+            if sprite.is_some() { crate::shell::paint_client_icon(canvas,icon,sprite,r.x+12,r.y+11,32); }
+            else { icons::draw(canvas, icon, r.x + 12, r.y + 11, 32, icon_tint(theme, icon)); }
             let text_x = (r.x + 58) as f32;
             let max_w = (r.w - 74) as f32;
             let title = text.truncate(title, max_w, 13.5, Face::Bold);
@@ -1473,13 +1479,17 @@ fn draw_icon_tile(
     title: &str,
     detail: &str,
     tile: &PlacedTile,
+    sprite: Option<&crate::draw::Sprite>,
 ) {
     let r = tile.rect;
-    let tint = icon_tint(theme, icon);
+    let draw = |canvas: &mut Canvas, x, y, size| {
+        if sprite.is_some() { crate::shell::paint_client_icon(canvas,icon,sprite,x,y,size); }
+        else { icons::draw(canvas,icon,x,y,size as u32,icon_tint(theme,icon)); }
+    };
     if tile.size == StartTileSize::Small {
         let size = 32.min(r.w - 12);
         let (x, y) = (r.x + (r.w - size) / 2, r.y + (r.h - size) / 2);
-        icons::draw(canvas, icon, x, y, size as u32, tint);
+        draw(canvas,x,y,size);
         return;
     }
     let status = is_status_tile(&tile.id);
@@ -1488,7 +1498,7 @@ fn draw_icon_tile(
         (false, StartTileSize::Large) => 72,
         (false, _) => 40,
     };
-    icons::draw(canvas, icon, r.x + 14, r.y + 14, size, tint);
+    draw(canvas,r.x + 14,r.y + 14,size);
     let max_w = (r.w - 28) as f32;
     let x = (r.x + 14) as f32;
     let title_y = if tile.id == "status-audio" {

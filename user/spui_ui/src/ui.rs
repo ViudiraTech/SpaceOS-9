@@ -13,7 +13,7 @@
 //! 1px-bordered surfaces, buttons, switches, segmented controls, color swatches,
 //! text inputs and scrollbars.
 
-use crate::draw::{mix, Canvas, Rect};
+use crate::draw::{mix, Canvas, Rect, Sprite};
 use crate::icons::{self, Icon};
 use crate::text::{Face, TextRenderer};
 use crate::theme::{Theme, RADIUS_CONTROL, TITLEBAR_HEIGHT, VORTEX_TITLEBAR_HEIGHT};
@@ -705,6 +705,22 @@ pub fn titlebar(
     buttons_left: bool,
     hover: CaptionHit,
 ) {
+    titlebar_with_icon(canvas,text,theme,width,app_icon,title,active,maximized,buttons_left,hover,None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn titlebar_with_icon(canvas: &mut Canvas, text: &mut TextRenderer, theme: &Theme, width: i32,
+    app_icon: Icon, title: &str, active: bool, maximized: bool, buttons_left: bool, hover: CaptionHit,
+    sprite: Option<&Sprite>,
+) {
+    let draw_icon = |canvas: &mut Canvas, x, y| {
+        if let Some(sprite) = sprite {
+            let side = sprite.width.max(sprite.height).max(1);
+            let w = ((sprite.width * 16) / side).max(1) as i32;
+            let h = ((sprite.height * 16) / side).max(1) as i32;
+            canvas.blit_sprite_stretched_tint(Rect::new(x+(16-w)/2,y+(16-h)/2,w,h),sprite,None,255);
+        } else { icons::draw(canvas,app_icon,x,y,16,None); }
+    };
     if let Some(skin) = theme.skin() {
         let th = skin.titlebar.height;
         let top_r = if maximized { 0 } else { skin.window.top_radius };
@@ -758,7 +774,7 @@ pub fn titlebar(
                 let shown = text.truncate(title, max_title_w, 12.5, Face::Bold);
                 (ix, tx, shown)
             };
-        icons::draw(canvas, app_icon, icon_x, (th - 16) / 2, 16, None);
+        draw_icon(canvas, icon_x, (th - 16) / 2);
         if active {
             if let Some(sh_col) = skin.titlebar.text_shadow {
                 text.draw(
@@ -883,7 +899,7 @@ pub fn titlebar(
         } else {
             (bar.x + 4, (bar.x + 24) as f32)
         };
-        icons::draw(canvas, app_icon, icon_x, bar.y + (bar.h - 16) / 2, 16, None);
+        draw_icon(canvas, icon_x, bar.y + (bar.h - 16) / 2);
         let max_title_w = (bar.w - WIN98_CAPTION_BTN_W * 3 - 36).max(32) as f32;
         let shown = text.truncate(title, max_title_w, 12.0, Face::Bold);
         let fg = if active {
@@ -957,14 +973,7 @@ pub fn titlebar(
         } else {
             (10, 32.0)
         };
-        icons::draw(
-            canvas,
-            app_icon,
-            icon_x,
-            (VORTEX_TITLEBAR_HEIGHT - 16) / 2,
-            16,
-            None,
-        );
+        draw_icon(canvas, icon_x, (VORTEX_TITLEBAR_HEIGHT - 16) / 2);
 
         let max_title_w = (width - 108 - 38).max(40) as f32;
         let shown = text.truncate(title, max_title_w, 12.5, Face::Ui);
@@ -1034,14 +1043,7 @@ pub fn titlebar(
     } else {
         (11, 34.0)
     };
-    icons::draw(
-        canvas,
-        app_icon,
-        icon_x,
-        (TITLEBAR_HEIGHT - 16) / 2,
-        16,
-        None,
-    );
+    draw_icon(canvas, icon_x, (TITLEBAR_HEIGHT - 16) / 2);
 
     let max_title_w = (width - CAPTION_BTN_W * 3 - 48).max(40) as f32;
     let shown = text.truncate(title, max_title_w, 12.5, Face::Ui);

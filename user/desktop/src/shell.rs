@@ -13,6 +13,11 @@
 //! menu, top- or bottom-docked panel, XShape-clipped Start Menu (with live
 //! search) and notification toasts, synchronized live with `uxconfd`.
 
+mod client_frame;
+mod client_icon;
+pub(crate) use client_frame::paint_icon as paint_client_icon;
+pub(crate) use client_icon::desktop_asset;
+
 use crate::compositor::{
     active_aero_blur_radius, attach_window_pixmap, blit_scaled_window, blit_window_pixels_split,
     capture_dirty_windows, capture_one_window, composite_shell_layer, compute_thumb_popup,
@@ -148,6 +153,8 @@ struct Managed {
     title: String,
     icon: Icon,
     minimized: bool,
+    app_icon: Option<Sprite>,
+    frame: Option<client_frame::Frame>,
     x: i16,
     y: i16,
     width: u16,
@@ -1889,6 +1896,7 @@ impl Shell {
             }
         }
         self.theme = Theme::from_config(&self.config);
+        self.invalidate_client_frames();
         if prev.font_ui_family != self.config.font_ui_family
             || prev.font_document_family != self.config.font_document_family
             || prev.font_mono_family != self.config.font_mono_family
@@ -2127,6 +2135,8 @@ impl Shell {
             self.x.atoms.net_client_list,
             self.x.atoms.net_active_window,
             self.x.atoms.net_wm_moveresize,
+            self.x.atoms.net_wm_icon,
+            self.x.atoms.net_frame_extents,
             self.x.atoms.net_wm_state,
             self.x.atoms.net_wm_state_hidden,
             self.x.atoms.net_supporting_wm_check,
@@ -2226,6 +2236,7 @@ impl Shell {
             self.apply_live_config_diff(prev)?;
         } else {
             self.theme = Theme::from_config(&self.config);
+        self.invalidate_client_frames();
             self.text.set_ui_scale(self.theme.ui_scale());
             self.sync_menu_window()?;
             self.reload_wallpaper(true);
@@ -2811,6 +2822,7 @@ impl Shell {
                     if let Some(d) = dirty_move {
                         self.comp.mark_dirty(d);
                     }
+                    self.sync_frame(e.window, false)?;
                 }
             }
             Event::DamageNotify(e) => {
@@ -3122,6 +3134,16 @@ impl Shell {
                         self.comp.mark_dirty(dirty);
                     }
                 } else if self.windows.iter().any(|w| w.window == e.window) {
+                    let atoms = &self.x.atoms;
+                    let update_icon = [atoms.net_wm_icon, atoms.wm_class, atoms.spui_icon, AtomEnum::WM_HINTS.into()].contains(&e.atom);
+                    let update_frame = [atoms.wm_class, atoms.net_wm_type, atoms.spui_glass_extents, atoms.motif_wm_hints, atoms.gtk_frame_extents].contains(&e.atom);
+                    if update_icon {
+                        let icon = self.client_icon(e.window);
+                        if let Some(m) = self.windows.iter_mut().find(|m| m.window == e.window) {
+                            m.app_icon = icon;
+                        }
+                    }
+                    if update_frame { self.update_frame_policy(e.window)?; }
                     let title = self.window_title(e.window);
                     let icon = self.window_icon(e.window, &title);
                     if e.atom == self.x.atoms.spui_glass_extents {
@@ -3141,9 +3163,10 @@ impl Shell {
                         }
                     }
                     if let Some(managed) = self.windows.iter_mut().find(|w| w.window == e.window) {
-                        if managed.title != title || managed.icon != icon {
+                        if managed.title != title || managed.icon != icon || update_icon {
                             managed.icon = icon;
                             managed.title = title;
+                            self.sync_frame(e.window, true)?;
                             self.draw_taskbar();
                             self.present_taskbar()?;
                         }
@@ -3151,6 +3174,10 @@ impl Shell {
                 }
             }
             Event::Expose(e) => {
+                if let Some((window, _)) = self.frame_owner(e.window) {
+                    if !self.comp.active && e.count == 0 { self.sync_frame(window, true)?; }
+                    return Ok(());
+                }
                 let area = Rect::new(
                     i32::from(e.x),
                     i32::from(e.y),
@@ -3180,6 +3207,10 @@ impl Shell {
                 }
             }
             Event::LeaveNotify(e) => {
+                if self.wm_drag.is_none() && let Some((window, _)) = self.frame_owner(e.event) {
+                    self.set_frame_hover(window, ui::CaptionHit::None)?;
+                    return Ok(());
+                }
                 ui::notify_pointer_leave();
                 if e.event == self.menu
                     && self.menu_open
@@ -3282,6 +3313,9 @@ impl Shell {
                 }
             }
             Event::ButtonPress(e) => {
+                if let Some((window, part)) = self.frame_owner(e.event) {
+                    return self.frame_press(window, part, e);
+                }
                 if self.windows.iter().any(|w| w.window == e.event) {
                     // Release the synchronous passive grab even if the client
                     // disappears. Replay delivers the original click to its child.
@@ -3530,6 +3564,9 @@ impl Shell {
                 }
             }
             Event::MotionNotify(e) => {
+                if self.wm_drag.is_none() && let Some((window, part)) = self.frame_owner(e.event) {
+                    return self.frame_motion(window, part, i32::from(e.event_x), i32::from(e.event_y));
+                }
                 let (x, y) = (e.event_x as i32, e.event_y as i32);
                 let btn1_held = u16::from(e.state) & (1 << 8) != 0;
                 ui::notify_pointer_motion(x, y, btn1_held);
@@ -3989,10 +4026,12 @@ impl Shell {
             16
         };
 
+        let decorated = client_frame::wanted(&self.x, window);
+        let frame_top = if decorated { self.theme.titlebar_height() } else { 0 };
         let (wx, wy, win_w, win_h) = place_window_in_work_area(
             i32::from(self.x.width),
-            top_y,
-            usable_h,
+            top_y + frame_top,
+            usable_h - frame_top,
             min_x,
             geometry.width,
             geometry.height,
@@ -4009,11 +4048,14 @@ impl Shell {
         self.raise_chrome_above_clients()?;
         self.x.focus_client(window, x11rb::CURRENT_TIME)?;
         self.active = Some(window);
+        let app_icon = self.client_icon(window);
         self.windows.push(Managed {
             window,
             title,
             icon,
             minimized: false,
+            app_icon,
+            frame: None,
             x: wx as i16,
             y: wy as i16,
             width: win_w,
@@ -4033,6 +4075,7 @@ impl Shell {
                 window_damage_bounds(open_rect, self.theme.is_vortexglass(), false).expand(24),
             );
         }
+        if decorated { self.update_frame_policy(window)?; }
         self.publish_client_list()?;
         self.publish_active()?;
         self.draw_taskbar();
@@ -4083,6 +4126,7 @@ impl Shell {
             self.comp.mark_dirty(m_rect.union(btn_screen).expand(28));
         }
         self.windows[win_idx].minimized = true;
+        self.sync_frame(window, false)?;
         self.x.unmap(window)?;
         if self.active == Some(window) {
             self.active = self
@@ -4123,7 +4167,8 @@ impl Shell {
         let Some(idx) = pos else {
             return false;
         };
-        let m = self.windows.remove(idx);
+        let mut m = self.windows.remove(idx);
+        if let Some(frame) = m.frame.take() { self.drop_frame(frame); }
         let _ = self.x.conn.ungrab_button(ButtonIndex::ANY, window, ModMask::ANY);
         self.z_stack.retain(|&w| w != window);
         self.all_minimized_backup.retain(|&w| w != window);
@@ -4303,12 +4348,14 @@ impl Shell {
         };
         let scr_w = i32::from(self.x.width);
         let (work_top, work_h) = self.work_area_vertical();
+        let min_y = work_top + self.windows.iter().find(|m| m.window == drag.window)
+            .filter(|m| m.frame.is_some()).map_or(0, |_| self.theme.titlebar_height());
         let dx = rx - drag.press_rx;
         let dy = ry - drag.press_ry;
 
         if drag.mode == 0 {
             drag.pending_x = drag.orig_x + dx;
-            drag.pending_y = (drag.orig_y + dy).max(work_top);
+            drag.pending_y = (drag.orig_y + dy).max(min_y);
             drag.has_pending = true;
             let zone = if ry <= work_top + 6 {
                 SnapZone::Maximize
@@ -4344,7 +4391,7 @@ impl Shell {
                 }
                 2 => {
                     nh = (drag.orig_h - dy).max(min_h);
-                    ny = (drag.orig_y + (drag.orig_h - nh)).max(work_top);
+                    ny = (drag.orig_y + (drag.orig_h - nh)).max(min_y);
                 }
                 5 => {
                     nw = (drag.orig_w + dx).max(min_w);
@@ -4358,13 +4405,13 @@ impl Shell {
                 3 => {
                     nw = (drag.orig_w + dx).max(min_w);
                     nh = (drag.orig_h - dy).max(min_h);
-                    ny = (drag.orig_y + (drag.orig_h - nh)).max(work_top);
+                    ny = (drag.orig_y + (drag.orig_h - nh)).max(min_y);
                 }
                 1 => {
                     nw = (drag.orig_w - dx).max(min_w);
                     nx = drag.orig_x + (drag.orig_w - nw);
                     nh = (drag.orig_h - dy).max(min_h);
-                    ny = (drag.orig_y + (drag.orig_h - nh)).max(work_top);
+                    ny = (drag.orig_y + (drag.orig_h - nh)).max(min_y);
                 }
                 _ => {}
             }
@@ -4498,7 +4545,7 @@ impl Shell {
             if zone != SnapZone::None {
                 let scr_w = i32::from(self.x.width);
                 let (work_top, work_h) = self.work_area_vertical();
-                let (sx, sy, sw, sh, zone_code) = match zone {
+                let (mut sx, mut sy, mut sw, mut sh, zone_code) = match zone {
                     SnapZone::Maximize => {
                         (0i16, work_top as i16, scr_w as u16, work_h as u16, 3u32)
                     }
@@ -4518,6 +4565,16 @@ impl Shell {
                     }
                     SnapZone::None => (0, 0, 0, 0, 0),
                 };
+                if let Some(f) = self.windows.iter_mut().find(|m|m.window==drag.window).and_then(|m|m.frame.as_mut()) {
+                    let border = if zone == SnapZone::Maximize {
+                        f.restore = Some(Rect::new(drag.orig_x,drag.orig_y,drag.orig_w,drag.orig_h));
+                        0
+                    } else { client_frame::BORDER as u16 };
+                    let title = self.theme.titlebar_height() as u16;
+                    sx += border as i16; sy += title as i16;
+                    sw = sw.saturating_sub(2*border).max(1);
+                    sh = sh.saturating_sub(title+border).max(1);
+                }
                 let packed_xy = (u32::from(drag.orig_x as i16 as u16) << 16)
                     | u32::from(drag.orig_y as i16 as u16);
                 let packed_wh =
@@ -4600,7 +4657,7 @@ impl Shell {
         Ok(())
     }
 
-    fn publish_active(&self) -> Result<()> {
+    fn publish_active(&mut self) -> Result<()> {
         let window = self.active.unwrap_or(x11rb::NONE);
         for client in &self.windows {
             let id = client.window;
@@ -4653,6 +4710,9 @@ impl Shell {
         let prev_top = self.z_stack.last().copied();
         self.z_stack.retain(|&w| w != window);
         self.z_stack.push(window);
+        if let Some(frame) = self.windows.iter().find(|m| m.window == window).and_then(|m| m.frame.as_ref()) {
+            let _ = Self::stack_frame(&self.x, window, frame);
+        }
         if self.comp.active {
             let is_vortex = self.theme.is_vortexglass();
             let mut dirty: Option<Rect> = None;
@@ -6220,14 +6280,8 @@ impl Shell {
                     );
                 }
             }
-            icons::draw(
-                canvas,
-                managed.icon,
-                rect.x + 8 + win_shift,
-                rect.y + (rect.h - 18) / 2 + win_shift,
-                18,
-                None,
-            );
+            client_frame::paint_icon(canvas, managed.icon, managed.app_icon.as_ref(),
+                rect.x + 8 + win_shift, rect.y + (rect.h - 18) / 2 + win_shift, 18);
             let max_w = (rect.w - 38).max(20) as f32;
             let label = self.text.truncate(&managed.title, max_w, 12.0, Face::Ui);
             let fg = if let Some(skin) = skin_opt {
@@ -6782,7 +6836,7 @@ impl Shell {
                     hits.push((clipped, Hit::MenuRow(app_idx)));
                     let hovered = hover == Hit::MenuRow(app_idx) || (slot == 0 && has_query);
                     let fg = ui::list_item_bg(canvas, theme, row, hovered, false);
-                    icons::draw(canvas, app.icon, row.x + 8, row.y + 9, 32, None);
+                    paint_client_icon(canvas, app.icon, app.sprite.as_deref(), row.x + 8, row.y + 9, 32);
                     let max_tw = (row.w - 54).max(40) as f32;
                     let name = text.truncate(&app.name, max_tw, 12.5, Face::Bold);
                     let sub = text.truncate(&app.subtitle, max_tw, 10.5, Face::Ui);
@@ -7108,7 +7162,7 @@ impl Shell {
                     } else {
                         sm.left_subtext
                     };
-                    icons::draw(canvas, app.icon, row.x + 6, row.y + 6, 30, None);
+                    paint_client_icon(canvas, app.icon, app.sprite.as_deref(), row.x + 6, row.y + 6, 30);
                     let max_title = (row.w - 46).max(30) as f32;
                     let name_shown = text.truncate(&app.name, max_title, 12.0, Face::Bold);
                     text.draw(
@@ -7394,7 +7448,7 @@ impl Shell {
                     } else {
                         theme.text_muted
                     };
-                    icons::draw(canvas, app.icon, row.x + 10, row.y + 8, 32, None);
+                    paint_client_icon(canvas, app.icon, app.sprite.as_deref(), row.x + 10, row.y + 8, 32);
                     let max_tw = (row.w - 60).max(40) as f32;
                     let name = text.truncate(&app.name, max_tw, 13.0, Face::Bold);
                     let sub = text.truncate(&app.subtitle, max_tw, 11.0, Face::Ui);
@@ -7663,6 +7717,7 @@ impl Shell {
     }
 
     fn present_taskbar(&mut self) -> Result<()> {
+        self.refresh_frames()?;
         let dirty = self.taskbar_canvas.take_dirty();
         let area = if dirty.is_empty() {
             self.taskbar_canvas.bounds()
@@ -7989,7 +8044,8 @@ impl Shell {
     }
 
     fn is_internal_window(&self, w: Window) -> bool {
-        w == self.x.root
+        self.frame_owner(w).is_some()
+            || w == self.x.root
             || w == self.desktop
             || w == self.taskbar
             || w == self.thumb_window
@@ -8460,8 +8516,17 @@ impl Shell {
                 0
             };
             let has_vortex_glass = is_vortex && !is_anim && cw.depth == 32 && eff_op > 0.995;
+            let frame = self.windows.iter().find(|m|m.window==w).and_then(|m|m.frame.as_ref()).and_then(|f| {
+                let c=f.title.as_ref()?;
+                let direct=self.comp.direct.as_mut()?;
+                if !direct.has_window_tex(f.strips[0]) {
+                    direct.upload_window_rect(f.strips[0],c.pixels(),c.width,c.height,c.bounds());
+                }
+                Some((f.strips[0], f.rects))
+            });
             gpu_windows.push(GpuWindowItem {
                 window: w,
+                frame,
                 rect: draw_rect,
                 is_max,
                 active: self.active == Some(w),
@@ -8720,7 +8785,7 @@ impl Shell {
                         let mut c = Canvas::new(badge.w as usize, badge.h as usize, 0);
                         c.set_argb(true);
                         c.pixels_mut().fill(0);
-                        icons::draw(&mut c, front.icon, 12, 7, 24, None);
+                        paint_client_icon(&mut c, front.icon, front.app_icon.as_ref(), 12, 7, 24);
                         let title = self.text.truncate(&front.title, 336.0, 13.5, Face::Bold);
                         self.text
                             .draw(&mut c, &title, 44.0, 24.0, 13.5, 0xf4f8fc, Face::Bold);
@@ -8779,7 +8844,7 @@ impl Shell {
                         } else {
                             c.rounded_rect(cell, 6, 0x000000, 0.14);
                         }
-                        icons::draw(&mut c, m.icon, cell.x + 8, cell.bottom() - 22, 16, None);
+                        paint_client_icon(&mut c, m.icon, m.app_icon.as_ref(), cell.x + 8, cell.bottom() - 22, 16);
                         let label =
                             self.text
                                 .truncate(&m.title, (cell.w - 32) as f32, 11.5, Face::Ui);
@@ -8885,7 +8950,7 @@ impl Shell {
                     let mut c = Canvas::new(r.w as usize, r.h as usize, 0);
                     c.set_argb(true);
                     c.pixels_mut().fill(0);
-                    icons::draw(&mut c, m.icon, 10, 8, 16, None);
+                    paint_client_icon(&mut c, m.icon, m.app_icon.as_ref(), 10, 8, 16);
                     let fg = if self.theme.is_dark() {
                         0xf4f8fc
                     } else {
@@ -9152,11 +9217,14 @@ impl Shell {
                 }
                 None => (base_rect, 255, false),
             };
-            let cull_bounds = if is_anim {
+            let mut cull_bounds = if is_anim {
                 draw_rect.expand(16)
             } else {
                 window_damage_bounds(draw_rect, is_vortex, is_max)
             };
+            if let Some(frame) = self.windows.iter().find(|m| m.window == w).and_then(|m| m.frame.as_ref()) {
+                cull_bounds = frame.rects.iter().fold(cull_bounds, |a, r| a.union(*r));
+            }
             let peeking_out = peek_factor > 0.01 && peek_target != Some(w);
             let eff_op = if peeking_out {
                 ((base_op as f32) * (1.0 - peek_factor))
@@ -9212,7 +9280,14 @@ impl Shell {
             p.cw_pw = cw.pw;
             p.cw_ph = cw.ph;
             p.cw_depth = cw.depth;
-            if has_vortex_glass {
+            if is_vortex && let Some(frame) = self.windows.iter().find(|m| m.window == w).and_then(|m| m.frame.as_ref()) {
+                for &rect in &frame.rects {
+                    if !rect.is_empty() {
+                        p.glass_strips[p.glass_count] = rect;
+                        p.glass_count += 1;
+                    }
+                }
+            } else if has_vortex_glass {
                 let glass_x = if is_max { 0 } else { draw_rect.x - 4 };
                 let glass_w = if is_max { scr_w } else { draw_rect.w + 8 };
                 if glass_top > 1 {
@@ -9274,7 +9349,7 @@ impl Shell {
                 }
             }
 
-            if p.has_vortex_glass {
+            if !p.glass_vis.is_empty() {
                 for &(gr, has_lower) in &p.glass_vis {
                     frost_clip_from_dst(
                         dst,
@@ -9288,6 +9363,8 @@ impl Shell {
                         0,
                     );
                 }
+            }
+            if p.has_vortex_glass {
                 let mut fc = self
                     .comps
                     .get_mut(&p.window)
@@ -9358,6 +9435,30 @@ impl Shell {
                                 p.cw_depth == 32,
                                 split_y,
                             );
+                        }
+                    });
+                }
+            }
+            if let Some(f) = self.windows.iter().find(|m|m.window==p.window).and_then(|m|m.frame.as_ref()) {
+                for &vr in &p.win_vis {
+                    dst.with_clip(vr, |d| {
+                        if is_vortex {
+                            let (tint, alpha) = self.theme.glass_tint(p.active);
+                            let outer = f.rects.iter().filter(|r| !r.is_empty()).fold(p.draw_rect, |a, r| a.union(*r));
+                            for &r in &f.rects {
+                                if r.is_empty() { continue; }
+                                d.fill_u8(r, tint, alpha);
+                                if with_sheen {
+                                    let clip = d.clip_rect(r);
+                                    d.with_clip(clip, |d| spui_ui::vortex::blit_aero_sheen(d, outer, outer.x, outer.y, None, if p.active { 0.45 } else { 0.25 }));
+                                }
+                                d.border_1px(r, self.theme.window_border);
+                            }
+                        } else {
+                            for r in f.rects.iter().skip(1) { d.fill(*r,self.theme.window_border); }
+                        }
+                        if let Some(c) = &f.title {
+                            blit_scaled_window(d,c.pixels(),c.width,c.height,f.rects[0],p.eff_op);
                         }
                     });
                 }
@@ -9600,6 +9701,7 @@ impl Shell {
                             &thumb,
                             &m.title,
                             m.icon,
+                            m.app_icon.as_ref(),
                             cw.map(|c| c.pixels.as_slice()),
                             cw.map_or(0, |c| c.pw),
                             cw.map_or(0, |c| c.ph),
@@ -9762,6 +9864,7 @@ fn build_switcher_entries<'a>(
             SwitcherEntry {
                 title: &m.title,
                 icon: m.icon,
+                sprite: m.app_icon.as_ref(),
                 pixels: cw.map(|c| c.pixels.as_slice()),
                 pw: cw.map_or(0, |c| c.pw),
                 ph: cw.map_or(0, |c| c.ph),
@@ -9788,7 +9891,7 @@ fn plan_window_occlusion(
             continue;
         }
         need.intersect_rect_into(plans[i].cull_bounds, &mut plans[i].win_vis);
-        if plans[i].has_vortex_glass {
+        if plans[i].glass_count != 0 {
             for s_idx in 0..plans[i].glass_count {
                 let strip = plans[i].glass_strips[s_idx];
                 need.intersect_rect_into(strip, strip_scratch);

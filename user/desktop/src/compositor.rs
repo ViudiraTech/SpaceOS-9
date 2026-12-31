@@ -1326,6 +1326,7 @@ pub fn blit_perspective_card(
 pub struct SwitcherEntry<'a> {
     pub title: &'a str,
     pub icon: Icon,
+    pub sprite: Option<&'a crate::draw::Sprite>,
     pub pixels: Option<&'a [u32]>,
     pub pw: usize,
     pub ph: usize,
@@ -1400,18 +1401,12 @@ pub fn draw_alt_tab_hud(
             );
         } else {
             dst.rounded_rect(thumb_r, 4, mix(theme.panel, theme.accent, 0.12), 0.75);
-            icons::draw(
-                dst,
-                ent.icon,
-                thumb_r.x + (thumb_r.w - 32) / 2,
-                thumb_r.y + (thumb_r.h - 32) / 2,
-                32,
-                None,
-            );
+            crate::shell::paint_client_icon(dst, ent.icon, ent.sprite,
+                thumb_r.x + (thumb_r.w - 32) / 2, thumb_r.y + (thumb_r.h - 32) / 2, 32);
         }
 
         let fg = if theme.is_dark() { 0xffffff } else { 0x101824 };
-        icons::draw(dst, ent.icon, cell.x + 8, cell.bottom() - 22, 16, None);
+        crate::shell::paint_client_icon(dst, ent.icon, ent.sprite, cell.x + 8, cell.bottom() - 22, 16);
         let label = text.truncate(ent.title, (cell.w - 32) as f32, 11.5, Face::Ui);
         text.draw(
             dst,
@@ -1528,7 +1523,7 @@ pub fn draw_flip3d_scene(
         let badge = Rect::new(sw / 2 - 200, sh - 72, 400, 38);
         dst.rounded_rect(badge, 8, 0x0b1624, 0.72 * open_t);
         dst.rounded_border(badge, 8, 0xa8d8ff, 0.45 * open_t, 1);
-        icons::draw(dst, front.icon, badge.x + 12, badge.y + 7, 24, None);
+        crate::shell::paint_client_icon(dst, front.icon, front.sprite, badge.x + 12, badge.y + 7, 24);
         let title = text.truncate(front.title, 336.0, 13.5, Face::Bold);
         text.draw(
             dst,
@@ -1551,6 +1546,7 @@ pub fn draw_thumb_preview(
     thumb: &ThumbPopupState,
     title: &str,
     icon: Icon,
+    sprite: Option<&crate::draw::Sprite>,
     pixels: Option<&[u32]>,
     pw: usize,
     ph: usize,
@@ -1561,7 +1557,7 @@ pub fn draw_thumb_preview(
     dst.rounded_border(r, 8, theme.aero_hover_border(), 0.78, 1);
     dst.rounded_border(r.inset(1), 7, 0xffffff, 0.46, 1);
 
-    icons::draw(dst, icon, r.x + 10, r.y + 8, 16, None);
+    crate::shell::paint_client_icon(dst, icon, sprite, r.x + 10, r.y + 8, 16);
     let fg = if theme.is_dark() { 0xf4f8fc } else { 0x0f1a28 };
     let shown = text.truncate(title, (r.w - 66) as f32, 11.5, Face::Bold);
     let glow = TextGlow::aero_compact(theme.is_dark(), true);

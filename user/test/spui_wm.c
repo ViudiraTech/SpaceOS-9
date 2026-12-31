@@ -210,8 +210,18 @@ int main(void) {
   XMoveWindow(dpy, w1, 100, 100);
   XMoveWindow(dpy, w2, sw - 320, 100);
   XSync(dpy, False);
-  usleep(200000);
-  if (!XGetWindowAttributes(dpy, w1, &original)) return fail("cannot read geometry");
+  int placed = 0;
+  for (int i = 0; i < 400; i++) {
+    XWindowAttributes other;
+    if (XGetWindowAttributes(dpy, w1, &original) &&
+        XGetWindowAttributes(dpy, w2, &other) &&
+        original.x == 100 && original.y == 100 && other.x == sw - 320) {
+      placed = 1;
+      break;
+    }
+    usleep(10000);
+  }
+  if (!placed) return fail("window placement did not settle");
   message(w1, a_active, 1, CurrentTime, 0);
   if (!wait_active(w1, 1500)) return fail("cannot activate first client");
   while (XPending(dpy)) { XEvent event; XNextEvent(dpy, &event); }
@@ -252,6 +262,49 @@ int main(void) {
   XTestFakeButtonEvent(dpy, 1, False, 0);
   XFlush(dpy);
   if (!wait_geometry(w1, &original, 1, 1200)) return fail("release did not commit move");
+  Atom extents = XInternAtom(dpy, "_NET_FRAME_EXTENTS", False);
+  Atom actual;
+  int format;
+  unsigned long count, after;
+  unsigned char *data = NULL;
+  if (XGetWindowProperty(dpy, w1, extents, 0, 4, False, XA_CARDINAL,
+                         &actual, &format, &count, &after, &data) != Success ||
+      actual != XA_CARDINAL || format != 32 || count != 4 ||
+      ((unsigned long *)data)[2] < 10)
+    return fail("missing server-side frame extents");
+  int title_height = ((unsigned long *)data)[2];
+  XFree(data);
+  if (!XGetWindowAttributes(dpy, w1, &original)) return fail("cannot read framed client");
+  int tx = original.x + 35, ty = original.y - title_height / 2;
+  XTestFakeMotionEvent(dpy, -1, tx, ty, 0);
+  XTestFakeButtonEvent(dpy, 1, True, 0);
+  XFlush(dpy);
+  usleep(120000);
+  XTestFakeMotionEvent(dpy, -1, tx + 55, ty + 35, 0);
+  XTestFakeButtonEvent(dpy, 1, False, 0);
+  XFlush(dpy);
+  if (!wait_geometry(w1, &original, 1, 1500) ||
+      !XGetWindowAttributes(dpy, w1, &moved) ||
+      moved.x != original.x + 55 || moved.y != original.y + 35)
+    return fail("server-side titlebar drag had no effect");
+
+  // GTK CSD clients may advertise custom extents after mapping.
+  Atom gtk_frame = XInternAtom(dpy, "_GTK_FRAME_EXTENTS", False);
+  unsigned long csd[] = {5, 5, 5, 5};
+  XChangeProperty(dpy, w1, gtk_frame, XA_CARDINAL, 32, PropModeReplace,
+                  (unsigned char *)csd, 4);
+  int removed = 0;
+  for (int i = 0; i < 150; i++) {
+    data = NULL;
+    if (XGetWindowProperty(dpy, w1, extents, 0, 4, False, XA_CARDINAL,
+                           &actual, &format, &count, &after, &data) == Success &&
+        format == 32 && count == 4)
+      removed = !((unsigned long *)data)[2];
+    if (data) XFree(data);
+    if (removed) break;
+    usleep(10000);
+  }
+  if (!removed) return fail("GTK CSD retained a duplicate frame");
   XDestroyWindow(dpy, w1);
   XDestroyWindow(dpy, w2);
   XCloseDisplay(dpy);
