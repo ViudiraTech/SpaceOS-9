@@ -19,8 +19,8 @@
 //! task that wants a page for the cache has to free some itself.
 
 use super::{
-    Arc, BTreeMap, CACHED_PAGES, Mapping, NODE_PAGES, RECLAIMED_PAGES, SHARDS, TABLE, Vec,
-    VfsError, release, worker, writeback,
+    Arc, CACHED_PAGES, Mapping, NODE_PAGES, RECLAIMED_PAGES, SHARDS, TABLE, Vec, VfsError, release,
+    worker, writeback,
 };
 use crate::{
     mm::pmm,
@@ -31,6 +31,9 @@ use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static OOM_KILLS: AtomicU64 = AtomicU64::new(0);
+// Serialize selection and let the previous victim exit before killing another.
+// A weak reference must not keep the victim's memory alive.
+static VICTIM: crate::sync::Mutex<Option<sched::TaskWeak>> = crate::sync::Mutex::new(None);
 /// Shard that the clock hand visits next.
 static HAND: AtomicUsize = AtomicUsize::new(0);
 /// A `Work::Reclaim` is queued or running.
@@ -71,6 +74,19 @@ pub(super) fn usable_frames() -> u64 {
 /// Whether readahead should leave the remaining frames alone.
 pub(super) fn is_low() -> bool {
     pmm::stats().free < watermarks().low
+}
+
+/// Leave the minimum watermark for kernel allocations, including reclaim,
+/// signal delivery and exit. Never enter reclaim with the mm locked.
+pub(crate) fn alloc_user_frame() -> Result<u64, VfsError> {
+    if under_pressure() {
+        return Err(VfsError::NoMemory);
+    }
+    pmm::alloc(1).ok_or(VfsError::NoMemory)
+}
+
+pub(crate) fn under_pressure() -> bool {
+    pmm::stats().free <= watermarks().min
 }
 
 /// A frame for the cache. May sleep.
@@ -179,8 +195,7 @@ pub fn reclaim_pages(target: usize) -> usize {
     freed + scan(target - freed)
 }
 
-/// Compute a Linux-like OOM badness score (`0..=1000`) for `task` based on its
-/// resident user address-space pages.
+/// Scale signed badness as in Linux fs/proc/base.c:proc_oom_score.
 ///
 /// Must NOT be called while holding `task`'s `UserAddressSpace` lock.
 pub fn oom_score(task: &TaskRef) -> u64 {
@@ -195,18 +210,27 @@ pub fn oom_score(task: &TaskRef) -> u64 {
         return 0;
     }
     let total_pages = pmm::stats().frames.max(1) as u64;
-    let rss_pages = task
-        .address_space()
-        .map(|space| space.lock().resident_pages() as u64)
-        .unwrap_or(0);
-    if rss_pages == 0 {
-        return 1;
-    }
-    rss_pages
-        .saturating_mul(1000)
-        .checked_div(total_pages)
-        .unwrap_or(1000)
-        .clamp(1, 1000)
+    badness(task, total_pages).map_or(0, |(points, _)| {
+        ((1000 + points * 1000 / total_pages as i64) * 2 / 3) as u64
+    })
+}
+
+// Keep page precision for victim selection, including negative scores. The
+// address space currently accounts resident pages, not swap or page tables.
+fn badness(task: &TaskRef, total_pages: u64) -> Option<(i64, u64)> {
+    let (space, adjustment) = {
+        let t = task.lock();
+        let adjustment = t.oom.lock().adjustment;
+        if adjustment == -1000 || t.vfork_done.is_some() {
+            return None;
+        }
+        (t.address_space()?, adjustment)
+    };
+    let rss = space.lock().resident_pages() as u64;
+    Some((
+        rss as i64 + i64::from(adjustment) * (total_pages / 1000) as i64,
+        rss,
+    ))
 }
 
 /// Invoke the kernel OOM killer to terminate the highest-scoring user process.
@@ -220,9 +244,20 @@ pub fn oom_kill() -> Option<u64> {
     let init_pid = sched::init_pid();
     let total_pages = pmm::stats().frames.max(1) as u64;
 
-    // Deduplicate by `tgid` because threads in a group share one address space.
-    let mut candidates: BTreeMap<u64, (u64, u64, [u8; 16])> = BTreeMap::new();
-    for task in sched::all_tasks() {
+    let mut victim = VICTIM.try_lock()?;
+    if !under_pressure()
+        || victim
+            .as_ref()
+            .and_then(sched::TaskWeak::upgrade)
+            .is_some_and(|t| t.address_space().is_some())
+    {
+        return None;
+    }
+    // A streaming maximum needs no allocation per thread group. Repeated
+    // threads of one group compare equal and only one SIGKILL is sent.
+    let tasks = sched::all_tasks();
+    let mut best = None;
+    for task in &tasks {
         let st = task.stats();
         if !st.user
             || st.tgid == 0
@@ -236,31 +271,34 @@ pub fn oom_kill() -> Option<u64> {
         if task.thread_signals().lock().pending_mask() & SIGKILL_MASK != 0 {
             continue;
         }
-        if candidates.contains_key(&st.tgid) {
+        let Some((score, rss_pages)) = badness(task, total_pages) else {
             continue;
-        }
-        let rss_pages = task
-            .address_space()
-            .map(|space| space.lock().resident_pages() as u64)
-            .unwrap_or(0);
-        let score = if rss_pages == 0 {
-            1
-        } else {
-            rss_pages
-                .saturating_mul(1000)
-                .checked_div(total_pages)
-                .unwrap_or(1000)
-                .clamp(1, 1000)
         };
-        candidates.insert(st.tgid, (score, rss_pages, st.comm));
+        let rank = (score, rss_pages, st.tgid);
+        if best.is_none_or(|(old, _, _)| rank > old) {
+            best = Some((rank, task, st.comm));
+        }
     }
-
-    let (&victim_tgid, &(victim_score, victim_rss, victim_comm_raw)) = candidates
-        .iter()
-        .max_by_key(|&(&tgid, &(score, rss, _))| (score, rss, tgid))?;
-
-    if !signal::send_to_process(victim_tgid, Signal::kernel(SIGKILL)) {
+    let ((victim_score, victim_rss, victim_tgid), chosen, victim_comm_raw) = best?;
+    let mm = chosen.address_space()?;
+    if !under_pressure() || !signal::send_to_process(victim_tgid, Signal::kernel(SIGKILL)) {
         return None;
+    }
+    *victim = Some(chosen.downgrade());
+    // Linux __oom_kill_process: independent CLONE_VM peers also pin the mm.
+    for peer in &tasks {
+        let st = peer.stats();
+        if st.user
+            && st.tgid != victim_tgid
+            && st.tgid != init_pid
+            && st.tgid > 1
+            && peer.lock().vfork_done.is_none()
+            && peer
+                .address_space()
+                .is_some_and(|space| Arc::ptr_eq(&space, &mm))
+        {
+            signal::send_to_thread(peer, Signal::kernel(SIGKILL));
+        }
     }
 
     OOM_KILLS.fetch_add(1, Ordering::Relaxed);
@@ -271,7 +309,7 @@ pub fn oom_kill() -> Option<u64> {
         .unwrap_or(victim_comm_raw.len());
     let victim_comm = String::from_utf8_lossy(&victim_comm_raw[..comm_len]);
     crate::kwarn!(
-        "oom: killed process {} ({}) rss={} kB oom_score={}",
+        "oom: killed process {} ({}) rss={} kB badness={}",
         victim_tgid,
         victim_comm,
         victim_rss.saturating_mul(4),

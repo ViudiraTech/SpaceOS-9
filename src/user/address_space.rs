@@ -470,7 +470,7 @@ impl UserAddressSpace {
 
     /// Map a zeroed frame at `page`.
     fn install_zeroed(&mut self, page: u64, prot: u32) -> Result<(), VfsError> {
-        let frame = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
+        let frame = crate::mm::page_cache::alloc_user_frame()?;
         // SAFETY: a fresh frame.
         unsafe { core::ptr::write_bytes(pmm::phys_to_virt(frame) as *mut u8, 0, 4096) };
         self.install(page, pte::new(frame, prot, true, false))
@@ -772,7 +772,7 @@ impl UserAddressSpace {
             arch::flush_spurious_fault(page);
             return Ok(());
         }
-        let fresh = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
+        let fresh = crate::mm::page_cache::alloc_user_frame()?;
         // SAFETY: `fresh` is ours alone, and the entry keeps `old` alive. No
         // CPU can write to it, as all its users map it read-only.
         unsafe {

@@ -69,6 +69,7 @@ const PROCESS: &[&str] = &[
     "uid_map",
     "gid_map",
     "setgroups",
+    "oom_score",
     "oom_score_adj",
     "loginuid",
     "sessionid",
@@ -256,6 +257,38 @@ struct Node {
     id: u64,
     view: View,
 }
+// Linux fs/proc/base.c: PROC_NUMBUF includes space for a terminating NUL.
+fn parse_oom_adjustment(bytes: &[u8]) -> Result<(i16, usize), VfsError> {
+    let count = bytes.len().min(12);
+    let field = bytes[..count].split(|&b| b == 0).next().unwrap_or_default();
+    let text = core::str::from_utf8(field.trim_ascii()).map_err(|_| VfsError::InvalidArgument)?;
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (digits, radix) = if let Some(hex) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if unsigned.starts_with('0') {
+        (unsigned, 8)
+    } else {
+        (unsigned, 10)
+    };
+    if digits.starts_with(['+', '-']) {
+        return Err(VfsError::InvalidArgument);
+    }
+    let magnitude = i64::from_str_radix(digits, radix).map_err(|_| VfsError::InvalidArgument)?;
+    let value = if text.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    };
+    let value = i32::try_from(value).map_err(|_| VfsError::Range)?;
+    if !(-1000..=1000).contains(&value) {
+        return Err(VfsError::InvalidArgument);
+    }
+    Ok((value as i16, count))
+}
+
 impl Node {
     fn make(&self, view: View, id: u64) -> Arc<dyn Inode> {
         Arc::new(Self {
@@ -518,7 +551,11 @@ impl Node {
                         .user
                         .format_gid_map(&sched::ns::current_ns_proxy().user),
                     "setgroups" => format!("{}\n", task.ns_proxy().user.format_setgroups()),
-                    "oom_score_adj" => String::from("0\n"),
+                    "oom_score" => format!("{}\n", crate::mm::page_cache::oom_score(&task)),
+                    "oom_score_adj" => {
+                        let value = task.lock().oom.lock().adjustment;
+                        format!("{value}\n")
+                    }
                     "loginuid" | "sessionid" => String::from("4294967295\n"),
                     "limits" => crate::syscall::format_proc_limits(stats.tgid),
                     _ if name.starts_with("fdinfo/") => {
@@ -1214,6 +1251,11 @@ impl Inode for Node {
                 space: task.address_space(),
             })));
         }
+        // OOM state is sampled on read, including after a seek on an open fd.
+        if matches!(&self.view, View::File(Some(_), n) if matches!(n.as_str(), "oom_score_adj" | "oom_score"))
+        {
+            return Ok(None);
+        }
         if (flags & 3) == super::abi::O_RDONLY
             && matches!(
                 self.view,
@@ -1362,9 +1404,21 @@ impl Inode for Node {
             View::SysFsInotifyFile(name) if name == "max_queued_events" => MAX_QUEUED_EVENTS.set(b),
             View::SysFsFile(name) if name == "file-max" => Err(VfsError::NotSupported),
             View::SysFsInotifyFile(_) | View::SysVmFile(_) => Err(VfsError::NotSupported),
-            View::File(Some(_), name) if matches!(name.as_str(), "oom_score_adj" | "loginuid") => {
-                Err(VfsError::NotSupported)
+            View::File(Some(w), name) if name == "oom_score_adj" => {
+                let (value, count) = parse_oom_adjustment(b)?;
+                let privileged = sched::cap::current_capable(sched::cap::CAP_SYS_RESOURCE);
+                let task = w.upgrade().ok_or(VfsError::NoSuchProcess)?;
+                let target = task.lock();
+                let mut policy = target.oom.lock();
+                if privileged {
+                    policy.minimum = value;
+                } else if value < policy.minimum {
+                    return Err(VfsError::PermissionDenied);
+                }
+                policy.adjustment = value;
+                Ok(count)
             }
+            View::File(Some(_), name) if name == "loginuid" => Err(VfsError::NotSupported),
             _ => Err(VfsError::InvalidArgument),
         }
     }

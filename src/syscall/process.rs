@@ -185,9 +185,12 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     }
     let closed = task.files().write().close_on_exec();
     drop(closed);
+    let mut oom = Arc::new(crate::sync::SpinLock::new(Default::default()));
     arch::disable_interrupts();
     {
         let mut t = task.lock();
+        *oom.lock() = *t.oom.lock();
+        core::mem::swap(&mut t.oom, &mut oom);
         t.set_address_space(space.clone());
         if let Some(top) = t.kernel_stack_top() {
             arch::set_kernel_stack(crate::smp::current_cpu(), top as u64);
@@ -205,6 +208,7 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     task.complete_vfork();
     task.set_syscall_frame(0);
     drop(old);
+    drop(oom);
     // enter_user_mode never returns, so anything still owned by this frame would
     // never be dropped; a leaked space would keep every page of this image alive.
     drop(space);
@@ -801,6 +805,12 @@ fn clone_inner(
     };
     let spec = crate::sched::UserTaskSpec {
         fpu: parent.fork_fpu(),
+        oom: if thread || flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM {
+            parent.lock().oom.clone()
+        } else {
+            let policy = *parent.lock().oom.lock();
+            Arc::new(crate::sync::SpinLock::new(policy))
+        },
         vfork_done: vfork_done.clone(),
         tgid,
         ltid,

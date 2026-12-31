@@ -61,6 +61,7 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
     let spec = sched::UserTaskSpec {
         fpu: None,
         vfork_done: None,
+        oom: Arc::new(SpinLock::new(Default::default())),
         tgid: 1,
         ltid: 1,
         ppid: 0,
@@ -147,6 +148,7 @@ pub(super) fn spawn_image(
     let spec = sched::UserTaskSpec {
         fpu: None,
         vfork_done: None,
+        oom: Arc::new(SpinLock::new(Default::default())),
         tgid: pid,
         ltid: pid,
         ppid: 1,

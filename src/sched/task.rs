@@ -26,6 +26,14 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering},
 };
 
+/// Linux signal_struct OOM policy. CLONE_VM peers share updates until exec;
+/// a vfork child borrows the mapping but not the policy.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OomPolicy {
+    pub adjustment: i16,
+    pub minimum: i16,
+}
+
 pub const PARKED_NONE: u8 = 0;
 pub const PARKED_UNTIMED: u8 = 1;
 pub const PARKED_TIMED: u8 = 2;
@@ -896,6 +904,7 @@ pub(crate) struct Task {
     pub(crate) policy: u32,
     pub(crate) landlock: Option<Arc<crate::syscall::landlock::Domain>>,
     pub(crate) seccomp: crate::seccomp::Seccomp,
+    pub(crate) oom: Arc<SpinLock<OomPolicy>>,
     pub(crate) signals: Arc<SignalState>,
     pub(crate) thread_signals: Arc<SpinLock<ThreadSignals>>,
 }
@@ -1127,6 +1136,7 @@ impl Task {
             policy: 0,
             landlock: None,
             seccomp: crate::seccomp::Seccomp::Disabled,
+            oom: Arc::new(SpinLock::new(OomPolicy::default())),
             signals: Arc::new(SignalState::new()),
             thread_signals: Arc::new(SpinLock::new(ThreadSignals::new())),
         })));
@@ -1236,6 +1246,7 @@ impl Task {
             policy: spec.policy,
             landlock: spec.landlock,
             seccomp: spec.seccomp,
+            oom: spec.oom,
             signals: spec.signals,
             thread_signals: spec.thread_signals,
         })));
@@ -1272,6 +1283,7 @@ pub(crate) struct UserTaskSpec {
     pub policy: u32,
     pub landlock: Option<Arc<crate::syscall::landlock::Domain>>,
     pub seccomp: crate::seccomp::Seccomp,
+    pub oom: Arc<SpinLock<OomPolicy>>,
     pub signals: Arc<SignalState>,
     pub thread_signals: Arc<SpinLock<ThreadSignals>>,
     pub address_space: Arc<Mutex<crate::user::UserAddressSpace>>,

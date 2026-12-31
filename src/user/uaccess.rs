@@ -107,10 +107,23 @@ pub fn resolve_user_fault(
     loop {
         let fault = space.lock().missing_fault(page, write, exec);
         let Some(queue) = fault else {
-            return resolve_fault(space, address, write, exec);
+            let result = resolve_fault(space, address, write, exec);
+            // Return through the architecture's signal path instead of
+            // replacing an OOM kill with a synchronous segmentation fault.
+            if result == Err(VfsError::NoMemory) && kill_pending() {
+                return Ok(true);
+            }
+            return result;
         };
         queue.sleep(page)?;
     }
+}
+
+fn kill_pending() -> bool {
+    sched::current().is_some_and(|task| {
+        let local = task.thread_signals().lock().pending_mask();
+        (local | task.signals().shared_pending_mask()) & crate::signal::SIGKILL_MASK != 0
+    })
 }
 
 pub fn resolve_fault(
@@ -119,19 +132,20 @@ pub fn resolve_fault(
     write: bool,
     exec: bool,
 ) -> Result<bool, VfsError> {
-    /// Fewer free frames than this mean the failure was for lack of memory.
-    const LOW_FRAMES: usize = 64;
     let mut attempts = 0;
     loop {
         let result = try_resolve_fault(space, address, write, exec);
-        if result != Err(VfsError::NoMemory) || pmm::stats().free > LOW_FRAMES || attempts == 16 {
+        if result != Err(VfsError::NoMemory)
+            || !crate::mm::page_cache::under_pressure()
+            || attempts == 16
+        {
             return result;
         }
         attempts += 1;
         // Linux `out_of_memory`: if nothing can be reclaimed, a victim is
         // killed; give it time to exit, unless it is this task.
         if crate::mm::page_cache::reclaim_or_oom(32) == 0 {
-            if crate::signal::pending_for_current() {
+            if kill_pending() {
                 return result;
             }
             sched::sleep_micros(10_000);

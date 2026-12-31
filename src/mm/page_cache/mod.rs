@@ -36,7 +36,8 @@ mod self_test;
 mod worker;
 mod writeback;
 
-pub use reclaim::reclaim_or_oom;
+pub(crate) use reclaim::{alloc_user_frame, under_pressure};
+pub use reclaim::{oom_score, reclaim_or_oom};
 #[cfg(feature = "boot-self-test")]
 pub use self_test::self_test;
 pub use writeback::{flush_device, sync_all, sync_device};
