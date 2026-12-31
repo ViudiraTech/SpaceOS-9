@@ -1707,7 +1707,14 @@ pub fn open_inode(
     final_path: String,
     flags: u32,
 ) -> Result<Arc<OpenFile>, VfsError> {
-    open_inode_inner(inode, final_path, flags, Opening::Existing, None)
+    open_inode_inner(
+        inode,
+        final_path,
+        flags,
+        Opening::Existing,
+        None,
+        fd::FileCharge::reserve()?,
+    )
 }
 
 /// Open a program to execute it (Linux `do_open_execat`): it need not be
@@ -1719,7 +1726,14 @@ pub fn open_exec(path: &str) -> Result<Arc<OpenFile>, VfsError> {
     {
         return Err(VfsError::PermissionDenied);
     }
-    open_inode_inner(inode, resolved, abi::O_RDONLY, Opening::Program, None)
+    open_inode_inner(
+        inode,
+        resolved,
+        abi::O_RDONLY,
+        Opening::Program,
+        None,
+        fd::FileCharge::reserve()?,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1777,6 +1791,7 @@ fn open_inode_inner(
     flags: u32,
     opening: Opening,
     mount: Option<Arc<MountEntry>>,
+    charge: fd::FileCharge,
 ) -> Result<Arc<OpenFile>, VfsError> {
     let mount = mount.or_else(|| find_mount(&final_path).ok().map(|(m, _)| m));
     let path_op = (flags & abi::O_PATH) != 0;
@@ -1794,7 +1809,12 @@ fn open_inode_inner(
     let meta = inode.metadata()?;
     if meta.kind == InodeKind::Symlink {
         if path_op && nofollow {
-            return Ok(Arc::new(OpenFile::new(inode, final_path, flags)));
+            return Ok(Arc::new(OpenFile::with_charge(
+                inode,
+                final_path,
+                flags,
+                Some(charge),
+            )));
         }
         if nofollow || excl {
             return Err(VfsError::TooManySymlinks);
@@ -1886,7 +1906,7 @@ fn open_inode_inner(
     } else {
         inode.open(flags)?.unwrap_or(inode)
     };
-    let mut file = OpenFile::new(inode, final_path, flags);
+    let mut file = OpenFile::with_charge(inode, final_path, flags, Some(charge));
     file.mount = mount;
     let file = Arc::new(match writer.filter(|_| writes) {
         Some(writer) => file.writing(writer),
@@ -1925,6 +1945,8 @@ pub fn open_abs_opts<'a>(
     mode: u32,
     opts: &LookupOptions,
 ) -> Result<Arc<OpenFile>, VfsError> {
+    // Reserve before lookup, creation, truncation or driver open side effects.
+    let charge = fd::FileCharge::reserve()?;
     let mut opts_owned;
     let opts = if opts.root.is_empty() {
         opts_owned = opts.clone();
@@ -2017,7 +2039,7 @@ pub fn open_abs_opts<'a>(
     {
         return Err(VfsError::ReadOnlyFs);
     }
-    open_inode_inner(inode, final_path, flags, opening, Some(mount))
+    open_inode_inner(inode, final_path, flags, opening, Some(mount), charge)
 }
 
 /// Create a persistent filesystem entry for a pathname socket.
@@ -2475,6 +2497,7 @@ pub fn start_services() {
 }
 
 pub fn init() {
+    fd::init_file_max();
     if init_disk_root() {
         return;
     }

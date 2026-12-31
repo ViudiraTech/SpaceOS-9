@@ -28,6 +28,65 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+// System-wide open descriptions, independent of fd numbers and RLIMIT_NOFILE.
+static NR_FILES: AtomicUsize = AtomicUsize::new(0);
+static FILE_MAX: AtomicUsize = AtomicUsize::new(8192);
+static REPORTED_FILES: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn init_file_max() {
+    // Linux files_maxfiles_init: 10% of available memory at 1 KiB per file.
+    let s = crate::mm::pmm::stats();
+    let reserve = ((s.frames - s.free) * 3 / 2).min(s.frames.saturating_sub(1));
+    set_file_max(((s.frames - reserve) * 4 / 10).max(8192));
+}
+
+pub(super) fn nr_files() -> usize {
+    NR_FILES.load(Ordering::Relaxed)
+}
+
+pub(super) fn file_max() -> usize {
+    FILE_MAX.load(Ordering::Relaxed)
+}
+
+pub(super) fn set_file_max(value: usize) {
+    FILE_MAX.store(value, Ordering::Relaxed);
+}
+
+/// One reservation per OpenFile, released on open failure or final Arc drop.
+pub(super) struct FileCharge;
+
+impl FileCharge {
+    pub(super) fn reserve() -> Result<Self, VfsError> {
+        use crate::sched::cap;
+        let mut nr = nr_files();
+        loop {
+            let limit = file_max();
+            if nr >= limit && !cap::current_capable(cap::CAP_SYS_ADMIN) {
+                if nr > REPORTED_FILES.fetch_max(nr, Ordering::Relaxed) {
+                    crate::kinfo!("VFS: file-max limit {} reached", limit);
+                }
+                return Err(VfsError::FileTableFull);
+            }
+            match NR_FILES.compare_exchange_weak(nr, nr + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Ok(Self),
+                Err(actual) => nr = actual,
+            }
+        }
+    }
+
+    // Bootstrap consoles are created even for kernel tasks, without a caller.
+    fn console() -> Self {
+        NR_FILES.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for FileCharge {
+    fn drop(&mut self) {
+        NR_FILES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// `fs.nr_open`: the most descriptors a table may hold and the ceiling for
 /// `RLIMIT_NOFILE` (Linux fs/file.c, default 1024 * 1024).
 static NR_OPEN: AtomicUsize = AtomicUsize::new(1024 * 1024);
@@ -353,6 +412,7 @@ pub struct OpenFile {
     _writer: Option<super::WriteAccess>,
     /// For `permission::remove_privileges`.
     unprivileged: AtomicU64,
+    charge: Option<FileCharge>,
 }
 
 const KINDS: [InodeKind; 7] = [
@@ -396,7 +456,19 @@ impl OpenFile {
     }
 
     pub fn new(inode: Arc<dyn Inode>, abs_path: String, flags: u32) -> Self {
+        // Anonymous-file producers have an infallible constructor. Defer the
+        // ENFILE result (not the reservation) to descriptor installation.
+        Self::with_charge(inode, abs_path, flags, FileCharge::reserve().ok())
+    }
+
+    pub(super) fn with_charge(
+        inode: Arc<dyn Inode>,
+        abs_path: String,
+        flags: u32,
+        charge: Option<FileCharge>,
+    ) -> Self {
         Self {
+            charge,
             socket_net: None,
             inode,
             abs_path,
@@ -815,20 +887,23 @@ impl FileDescriptorTable {
 
     pub fn new_with_stdio() -> Self {
         let console: Arc<dyn Inode> = Arc::new(ConsoleInode::new());
-        let stdin = Arc::new(OpenFile::new(
+        let stdin = Arc::new(OpenFile::with_charge(
             console.clone(),
             String::from("/dev/console"),
             abi::O_RDONLY,
+            Some(FileCharge::console()),
         ));
-        let stdout = Arc::new(OpenFile::new(
+        let stdout = Arc::new(OpenFile::with_charge(
             console.clone(),
             String::from("/dev/console"),
             abi::O_WRONLY,
+            Some(FileCharge::console()),
         ));
-        let stderr = Arc::new(OpenFile::new(
+        let stderr = Arc::new(OpenFile::with_charge(
             console,
             String::from("/dev/console"),
             abi::O_WRONLY,
+            Some(FileCharge::console()),
         ));
 
         let mut table = Self::empty();
@@ -865,6 +940,9 @@ impl FileDescriptorTable {
 
     /// Put `entry` at `fd` and return what was there.
     fn store(&mut self, fd: usize, entry: FdEntry) -> Result<Option<FdEntry>, VfsError> {
+        if entry.file.charge.is_none() {
+            return Err(VfsError::FileTableFull);
+        }
         if fd >= self.entries.len() {
             let words = fd / 64 + 1;
             self.used

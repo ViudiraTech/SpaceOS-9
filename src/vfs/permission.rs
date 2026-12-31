@@ -155,6 +155,9 @@ impl Subject {
 
     /// `generic_permission` for `want`, which is a set of `MAY_*`.
     pub fn check(&self, inode: &dyn Inode, meta: &Stat, want: u32) -> Result<(), VfsError> {
+        if let Some(result) = inode.check_permission(want) {
+            return result;
+        }
         if self.permitted(inode, meta, want)? || inode.permits_anyway() {
             return Ok(());
         }

@@ -36,6 +36,7 @@ pub enum VfsError {
     WouldBlock,
     IllegalSeek,
     TooManyOpenFiles,
+    FileTableFull,
     NotATty,
     NoSuchProcess,
     BrokenPipe,
@@ -105,6 +106,7 @@ impl VfsError {
             Self::WouldBlock => -abi::EAGAIN,
             Self::IllegalSeek => -abi::ESPIPE,
             Self::TooManyOpenFiles => -abi::EMFILE,
+            Self::FileTableFull => -abi::ENFILE,
             Self::NoSuchProcess => -abi::ESRCH,
             Self::NotATty => -abi::ENOTTY,
             Self::BrokenPipe => -abi::EPIPE,
@@ -229,6 +231,11 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// A fresh open-file session; dup() retains the returned session.
     fn open(&self, _flags: u32) -> Result<Option<Arc<dyn Inode>>, VfsError> {
         Ok(None)
+    }
+
+    /// Filesystem-specific permission check instead of generic DAC and its overrides.
+    fn check_permission(&self, _want: u32) -> Option<Result<(), VfsError>> {
+        None
     }
 
     /// Whether the current task may access the file in spite of its mode, as a

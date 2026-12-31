@@ -90,6 +90,7 @@ const SYS_FS: &[&str] = &[
     "inode-nr",
     "inode-state",
     "file-max",
+    "file-nr",
     "nr_open",
     "overflowuid",
     "overflowgid",
@@ -1026,7 +1027,8 @@ fn sys_fs(name: &str) -> Result<String, VfsError> {
         // Linux /proc/sys/fs/inode-state:
         // nr_inodes nr_free_inodes preshrink nr_unused
         "inode-state" => format!("{} 0 0 0\n", stats.inodes),
-        "file-max" => String::from("1048576\n"),
+        "file-max" => format!("{}\n", super::fd::file_max()),
+        "file-nr" => format!("{}\t0\t{}\n", super::fd::nr_files(), super::fd::file_max()),
         "overflowuid" | "overflowgid" => {
             let ids = &FS_OVERFLOW_IDS[usize::from(name == "overflowgid")];
             format!("{}\n", ids.load(Ordering::Relaxed))
@@ -1146,7 +1148,74 @@ fn sys_kernel_random(name: &str) -> Result<String, VfsError> {
     })
 }
 
+// proc_sys_permission uses the effective global uid, not fsuid or DAC overrides.
+fn file_max_writable() -> bool {
+    sched::current().is_none_or(|t| t.credentials().euid == 0)
+}
+
+// One unsigned long, as in proc_doulongvec_minmax with strict sysctl writes.
+fn write_file_max(offset: u64, bytes: &[u8]) -> Result<usize, VfsError> {
+    if !file_max_writable() {
+        return Err(VfsError::NotPermitted);
+    }
+    if offset != 0 || bytes.is_empty() {
+        return Ok(bytes.len());
+    }
+    let space = |b: &u8| b.is_ascii_whitespace() || *b == 0x0b;
+    let input = &bytes[..bytes.len().min(4095)];
+    let field = &input[input.iter().take_while(|b| space(b)).count()..];
+    let end = field
+        .iter()
+        .position(|b| matches!(b, b' ' | b'\t' | b'\n'))
+        .unwrap_or(field.len());
+    // proc_get_long needs room for a delimiter and the terminating NUL.
+    if end >= 21 || !field.first().is_some_and(u8::is_ascii_digit) {
+        return Err(VfsError::InvalidArgument);
+    }
+    let text = core::str::from_utf8(&field[..end]).map_err(|_| VfsError::InvalidArgument)?;
+    let (digits, radix) =
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (hex, 16)
+        } else if text.starts_with('0') {
+            (text, 8)
+        } else {
+            (text, 10)
+        };
+    if digits.starts_with('+') {
+        return Err(VfsError::InvalidArgument);
+    }
+    let value = usize::from_str_radix(digits, radix).map_err(|_| VfsError::InvalidArgument)?;
+    if value > isize::MAX as usize {
+        return Err(VfsError::InvalidArgument);
+    }
+    super::fd::set_file_max(value);
+    let tail = &field[end..];
+    Ok(bytes.len() - (tail.len() - tail.iter().take_while(|b| space(b)).count()))
+}
+
+impl Node {
+    fn file_table_sysctl(&self) -> bool {
+        matches!(&self.view, View::SysFsFile(n) if matches!(n.as_str(), "file-max" | "file-nr"))
+    }
+}
+
 impl Inode for Node {
+    fn check_permission(&self, want: u32) -> Option<Result<(), VfsError>> {
+        use super::permission::{MAY_EXEC, MAY_WRITE};
+        if !self.file_table_sysctl() {
+            return None;
+        }
+        let writable =
+            matches!(&self.view, View::SysFsFile(n) if n == "file-max") && file_max_writable();
+        Some(
+            if want & MAY_EXEC != 0 || (want & MAY_WRITE != 0 && !writable) {
+                Err(VfsError::PermissionDenied)
+            } else {
+                Ok(())
+            },
+        )
+    }
+
     fn metadata(&self) -> Result<Stat, VfsError> {
         let kind = match &self.view {
             View::Root(_)
@@ -1251,6 +1320,10 @@ impl Inode for Node {
                 space: task.address_space(),
             })));
         }
+        // A seek back to zero must resample both the count and the limit.
+        if self.file_table_sysctl() {
+            return Ok(None);
+        }
         // OOM state is sampled on read, including after a seek on an open fd.
         if matches!(&self.view, View::File(Some(_), n) if matches!(n.as_str(), "oom_score_adj" | "oom_score"))
         {
@@ -1277,9 +1350,12 @@ impl Inode for Node {
         Ok(())
     }
     fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize, VfsError> {
+        if o != 0 && self.file_table_sysctl() {
+            return Ok(0);
+        }
         Ok(tree::read_slice(&self.bytes()?, o, b))
     }
-    fn write_at(&self, _o: u64, b: &[u8]) -> Result<usize, VfsError> {
+    fn write_at(&self, o: u64, b: &[u8]) -> Result<usize, VfsError> {
         match &self.view {
             View::SysKernelFile(name)
                 if name == "core_pattern"
@@ -1402,7 +1478,8 @@ impl Inode for Node {
                 Ok(b.len())
             }
             View::SysFsInotifyFile(name) if name == "max_queued_events" => MAX_QUEUED_EVENTS.set(b),
-            View::SysFsFile(name) if name == "file-max" => Err(VfsError::NotSupported),
+            View::SysFsFile(name) if name == "file-max" => write_file_max(o, b),
+            View::SysFsFile(name) if name == "file-nr" => Err(VfsError::NotPermitted),
             View::SysFsInotifyFile(_) | View::SysVmFile(_) => Err(VfsError::NotSupported),
             View::File(Some(w), name) if name == "oom_score_adj" => {
                 let (value, count) = parse_oom_adjustment(b)?;

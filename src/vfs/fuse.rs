@@ -1067,6 +1067,7 @@ fn errno_to_vfs_error(error: i32) -> VfsError {
         abi::EAGAIN => VfsError::WouldBlock,
         abi::ESPIPE => VfsError::IllegalSeek,
         abi::EMFILE => VfsError::TooManyOpenFiles,
+        abi::ENFILE => VfsError::FileTableFull,
         abi::ENOTTY => VfsError::NotATty,
         abi::EPIPE => VfsError::BrokenPipe,
         abi::ENOMEM => VfsError::NoMemory,
