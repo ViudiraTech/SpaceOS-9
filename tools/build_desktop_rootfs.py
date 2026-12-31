@@ -19,6 +19,7 @@ its SHA-1 control checksum and size.
 
 import argparse
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -1228,6 +1229,23 @@ def configure_systemg_units() -> None:
     ))
 
 
+def generate_desktop_locales() -> None:
+    # Use the target glibc's compiler and locale sources, not host locale data.
+    usr = STAGE / "usr"
+    lib = usr / "lib"
+    i18n = usr / "share/i18n"
+    compiler = [lib / "ld-linux-x86-64.so.2", "--library-path", lib, usr / "bin/localedef"]
+    env = dict(os.environ, LC_ALL="C", I18NPATH=str(i18n))
+    with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
+        charmap = pathlib.Path(tmp) / "UTF-8"
+        with gzip.open(i18n / "charmaps/UTF-8.gz") as src:
+            charmap.write_bytes(src.read())
+        for language in ("zh_CN", "zh_TW", "en_US", "en_GB", "ja_JP", "ko_KR", "de_DE", "fr_FR"):
+            output = lib / "locale" / f"{language}.utf8"
+            subprocess.run([*compiler, "--no-archive", "-i", language, "-f", charmap, output],
+                           env=env, check=True)
+
+
 def configure(arch_packages: dict[str, dict] | None = None) -> None:
     for directory in (
         "dev", "proc", "sys", "tmp", "run", "root", "home", "etc/X11/xorg.conf.d",
@@ -1559,6 +1577,7 @@ EndSection
         os.chmod(session_script, 0o755)
 
     install_spui_assets(arch_packages)
+    generate_desktop_locales()
     generate_misc_font_index()
     install_font_symlinks()
 

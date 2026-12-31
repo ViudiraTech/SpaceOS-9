@@ -697,7 +697,9 @@ impl Daemon {
                 return Err(error);
             }
         };
-        let locale = read_locale();
+        // The greeter uses short language IDs, but Xlib maps e.g. bare
+        // zh_CN to GB2312, not the UTF-8 codeset used by the desktop.
+        let locale = accounts::locale_utf8(&read_locale()).to_string();
         let desktop_names = session
             .desktop_names
             .split(';')
