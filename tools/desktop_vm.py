@@ -17,11 +17,14 @@
   move X Y     move the absolute pointer to a screen coordinate
   click [BTN]  press and release left, right or middle
   drag X Y X2 Y2  drag with the left button held
+  paste --secret  type a hidden single line into the focused guest window
   log [N]      print the last N lines of the serial log
 """
 
 import argparse
 import base64
+import getpass
+import warnings
 import json
 import os
 import pathlib
@@ -335,6 +338,32 @@ def drag(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def paste_secret(arguments: argparse.Namespace) -> int:
+    if not sys.stdin.isatty():
+        raise SystemExit("A terminal is required for hidden input.")
+    qmp = Qmp()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            line = getpass.getpass("Paste one line (hidden; guest must use US layout): ")
+        except getpass.GetPassWarning:
+            raise SystemExit("Hidden input unavailable.") from None
+    if not line or not line.isascii() or not line.isprintable():
+        raise SystemExit("Expected printable ASCII. Nothing sent.")
+    names = dict(zip(" `-=[]\\;',./", "spc grave_accent minus equal bracket_left bracket_right backslash semicolon apostrophe comma dot slash".split(), strict=True))
+    shifted = dict(zip('~!@#$%^&*()_+{}|:"<>?', "`1234567890-=[]\\;',./", strict=True))
+    for char in line:
+        base = shifted.get(char, char.lower())
+        keys = ["shift"] if char != base else []
+        keys.append(names.get(base, base))
+        reply = qmp.call("send-key", keys=[{"type": "qcode", "data": k} for k in keys],
+                         **{"hold-time": 25})
+        if "error" in reply:
+            raise SystemExit("QMP rejected input. Clear any partial text in the guest.")
+        time.sleep(0.06)
+    return 0
+
+
 def text(arguments: argparse.Namespace) -> int:
     qmp = Qmp()
     names = {" ": "spc", "\n": "ret", "-": "minus", ".": "dot", "/": "slash", "=": "equal"}
@@ -406,6 +435,9 @@ def main() -> int:
     text_parser = commands.add_parser("text")
     text_parser.add_argument("text", nargs="+")
     text_parser.set_defaults(handler=text)
+    paste_parser = commands.add_parser("paste")
+    paste_parser.add_argument("--secret", action="store_true", required=True)
+    paste_parser.set_defaults(handler=paste_secret)
     log_parser = commands.add_parser("log")
     log_parser.add_argument("lines", nargs="?", type=int, default=40)
     log_parser.set_defaults(handler=show_log)
