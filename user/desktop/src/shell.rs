@@ -45,7 +45,7 @@ use uxconf::{
     BackdropStyle, CompositorQuality, DesktopConfig, FocusMode, PanelPosition, WindowPlacement,
 };
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConfigWindow, ConfigureNotifyEvent, ConfigureWindowAux,
+    Allow, AtomEnum, ButtonIndex, ChangeWindowAttributesAux, ConfigWindow, ConfigureNotifyEvent, ConfigureWindowAux, GrabMode,
     ConnectionExt, EventMask, ModMask, NotifyDetail, NotifyMode, PropMode, StackMode, Window,
 };
 use x11rb::protocol::Event;
@@ -201,6 +201,8 @@ impl WinCompPlan {
 #[derive(Clone, Copy)]
 struct WmDrag {
     window: Window,
+    button: u8,
+    keyboard_grab: bool,
     mode: u32,
     orig_x: i32,
     orig_y: i32,
@@ -2124,6 +2126,7 @@ impl Shell {
             self.x.atoms.net_wm_type,
             self.x.atoms.net_client_list,
             self.x.atoms.net_active_window,
+            self.x.atoms.net_wm_moveresize,
             self.x.atoms.net_wm_state,
             self.x.atoms.net_wm_state_hidden,
             self.x.atoms.net_supporting_wm_check,
@@ -2984,7 +2987,9 @@ impl Shell {
                     }
                     return Ok(());
                 }
-                if self.config.wm_focus_mode == FocusMode::Sloppy
+                if e.mode == NotifyMode::NORMAL
+                    && self.wm_drag.is_none()
+                    && self.config.wm_focus_mode == FocusMode::Sloppy
                     && !self.menu_open
                     && !self.ctx_open
                     && !self.vol_open
@@ -3000,7 +3005,7 @@ impl Shell {
                         self.raise_z(e.event);
                         self.raise_chrome_above_clients()?;
                     }
-                    self.x.focus(e.event)?;
+                    self.x.focus_client(e.event, e.time)?;
                     self.active = Some(e.event);
                     if self.comp.active {
                         if let Some(prev) = prev_active {
@@ -3067,9 +3072,7 @@ impl Shell {
             Event::PropertyNotify(e) => {
                 if e.window == self.x.root && e.atom == self.x.atoms.net_active_window {
                     let active = self.x.get_active_window();
-                    let top_desync =
-                        active.is_some_and(|w| self.z_stack.last().copied() != Some(w));
-                    if active != self.active || top_desync {
+                    if active != self.active {
                         let prev_active = self.active;
                         self.active = active;
                         if active.is_some() && self.vol_open {
@@ -3087,7 +3090,7 @@ impl Shell {
                             self.x.raise(window)?;
                             self.raise_z(window);
                             self.raise_chrome_above_clients()?;
-                            self.x.focus(window)?;
+                            self.x.focus_client(window, e.time)?;
                             self.x.flush()?;
                             if self.comp.active {
                                 self.mark_window_dirty(window);
@@ -3279,6 +3282,16 @@ impl Shell {
                 }
             }
             Event::ButtonPress(e) => {
+                if self.windows.iter().any(|w| w.window == e.event) {
+                    // Release the synchronous passive grab even if the client
+                    // disappears. Replay delivers the original click to its child.
+                    let result = if self.active != Some(e.event) || self.z_stack.last() != Some(&e.event) {
+                        self.activate_at(e.event, e.time)
+                    } else { Ok(()) };
+                    self.x.conn.allow_events(Allow::REPLAY_POINTER, e.time)?;
+                    self.x.flush()?;
+                    return result;
+                }
                 let (x, y) = (e.event_x as i32, e.event_y as i32);
                 ui::notify_pointer_button(x, y, e.detail, true);
                 if self.comp.flip3d.is_some() || self.comp.alt_tab.is_some() {
@@ -3488,7 +3501,8 @@ impl Shell {
             }
             Event::ButtonRelease(e) => {
                 ui::notify_pointer_button(e.event_x as i32, e.event_y as i32, e.detail, false);
-                if e.detail == 1 && self.wm_drag.is_some() {
+                if self.wm_drag.is_some_and(|d| d.button == e.detail) {
+                    self.update_wm_drag_motion(i32::from(e.root_x), i32::from(e.root_y));
                     self.finish_wm_drag()?;
                     return Ok(());
                 }
@@ -3519,8 +3533,8 @@ impl Shell {
                 let (x, y) = (e.event_x as i32, e.event_y as i32);
                 let btn1_held = u16::from(e.state) & (1 << 8) != 0;
                 ui::notify_pointer_motion(x, y, btn1_held);
-                if self.wm_drag.is_some() {
-                    if btn1_held {
+                if let Some(drag) = self.wm_drag {
+                    if drag.button == 0 || u16::from(e.state) & (1 << (7 + drag.button)) != 0 {
                         self.update_wm_drag_motion(i32::from(e.root_x), i32::from(e.root_y));
                     } else {
                         self.finish_wm_drag()?;
@@ -3668,6 +3682,24 @@ impl Shell {
                     state,
                     sym: self.x.key_symbol(e.detail, state),
                 };
+                if let Some(drag) = self.wm_drag {
+                    let (dx, dy) = match key.sym {
+                        0xff1b => return self.abort_wm_drag(),
+                        0xff0d | 0xff8d => return self.finish_wm_drag(),
+                        0xff51 => (-10, 0),
+                        0xff52 => (0, -10),
+                        0xff53 => (10, 0),
+                        0xff54 => (0, 10),
+                        _ => return Ok(()),
+                    };
+                    let (x, y) = if drag.mode == 0 {
+                        (drag.pending_x - drag.orig_x, drag.pending_y - drag.orig_y)
+                    } else {
+                        (drag.pending_w - drag.orig_w, drag.pending_h - drag.orig_h)
+                    };
+                    self.update_wm_drag_motion(drag.press_rx + x + dx, drag.press_ry + y + dy);
+                    return Ok(());
+                }
                 if self.menu_open && self.menu_confirm_power.is_none() {
                     let wants_ime =
                         !self.config.panel_start_fullscreen || self.start_screen.wants_ime();
@@ -3792,9 +3824,21 @@ impl Shell {
                             break;
                         }
                     }
-                } else if e.type_ == self.x.atoms.net_active_window {
-                    let window = e.data.as_data32()[0];
-                    self.activate(window)?;
+                } else if e.type_ == self.x.atoms.net_active_window && e.format == 32 {
+                    self.activate_at(e.window, e.data.as_data32()[1])?;
+                } else if e.type_ == self.x.atoms.net_wm_moveresize && e.format == 32 {
+                    let [x, y, direction, button, _] = e.data.as_data32();
+                    if direction == 11 && self.wm_drag.is_some_and(|d| d.window == e.window) {
+                        return self.abort_wm_drag();
+                    }
+                    let (mode, button) = match direction {
+                        0..=7 if button <= 5 => (direction + 1, button as u8),
+                        8 if button <= 5 => (0, button as u8),
+                        9 => (5, 0),
+                        10 => (0, 0),
+                        _ => return Ok(()),
+                    };
+                    self.start_wm_drag(e.window, mode, x as i32, y as i32, None, button)?;
                 } else if e.type_ == self.x.atoms.spui_window_cmd {
                     let data = e.data.as_data32();
                     match data[0] {
@@ -3829,7 +3873,7 @@ impl Shell {
                             let mode = data[1];
                             let press_rx = i32::from((data[2] as u16) as i16);
                             let press_ry = i32::from((data[3] as u16) as i16);
-                            self.start_wm_drag(e.window, mode, press_rx, press_ry, data[4])?;
+                            self.start_wm_drag(e.window, mode, press_rx, press_ry, Some(data[4]), 1)?;
                         }
                         22 => {
                             if self.comp.active {
@@ -3963,7 +4007,7 @@ impl Shell {
         self.x.raise(window)?;
         self.raise_z(window);
         self.raise_chrome_above_clients()?;
-        self.x.focus(window)?;
+        self.x.focus_client(window, x11rb::CURRENT_TIME)?;
         self.active = Some(window);
         self.windows.push(Managed {
             window,
@@ -4060,7 +4104,7 @@ impl Shell {
                 let _ = self.x.raise(next);
                 self.raise_z(next);
                 let _ = self.raise_chrome_above_clients();
-                let _ = self.x.focus(next);
+                let _ = self.x.focus_client(next, x11rb::CURRENT_TIME);
             } else {
                 let _ = self.x.focus(self.x.root);
             }
@@ -4080,6 +4124,7 @@ impl Shell {
             return false;
         };
         let m = self.windows.remove(idx);
+        let _ = self.x.conn.ungrab_button(ButtonIndex::ANY, window, ModMask::ANY);
         self.z_stack.retain(|&w| w != window);
         self.all_minimized_backup.retain(|&w| w != window);
         if self
@@ -4140,7 +4185,7 @@ impl Shell {
                 let _ = self.x.raise(next);
                 self.raise_z(next);
                 let _ = self.raise_chrome_above_clients();
-                let _ = self.x.focus(next);
+                let _ = self.x.focus_client(next, x11rb::CURRENT_TIME);
             }
             let _ = self.publish_active();
         }
@@ -4165,8 +4210,12 @@ impl Shell {
         mode: u32,
         press_rx: i32,
         press_ry: i32,
-        packed_min: u32,
+        packed_min: Option<u32>,
+        button: u8,
     ) -> Result<()> {
+        if self.wm_drag.is_some() || self.kbd_grabbed || mode > 8 {
+            return Ok(());
+        }
         let Some((orig_x, orig_y, orig_w, orig_h)) = self
             .windows
             .iter()
@@ -4185,9 +4234,14 @@ impl Shell {
         let Some((cur_rx, cur_ry, mask)) = self.x.query_pointer_root() else {
             return Ok(());
         };
-        if mask & (1 << 8) == 0 {
+        if button != 0 && mask & (1 << (7 + button)) == 0 {
             return Ok(());
         }
+        let (press_rx, press_ry) = if button == 0 {
+            (i32::from(cur_rx), i32::from(cur_ry))
+        } else {
+            (i32::from(press_rx as i16), i32::from(press_ry as i16))
+        };
         self.close_menu()?;
         self.close_ctx()?;
         self.close_vol_popup()?;
@@ -4209,10 +4263,19 @@ impl Shell {
             return Ok(());
         }
         self.pointer_grab = Some(self.x.root);
-        let min_w = ((packed_min >> 16) as i32).max(160);
-        let min_h = ((packed_min & 0xffff) as i32).max(120);
+        let keyboard_grab = self.x.grab_keyboard(self.x.root);
+        if button == 0 && !keyboard_grab {
+            self.release_popup_grab();
+            return Ok(());
+        }
+        let (min_w, min_h) = match packed_min {
+            Some(p) => (((p >> 16) as i32).max(160), ((p & 0xffff) as i32).max(120)),
+            None => self.x.client_min_size(window),
+        };
         self.wm_drag = Some(WmDrag {
             window,
+            button,
+            keyboard_grab,
             mode,
             orig_x,
             orig_y,
@@ -4384,8 +4447,24 @@ impl Shell {
         Ok(())
     }
 
+    fn abort_wm_drag(&mut self) -> Result<()> {
+        if let Some(drag) = self.wm_drag.as_mut() {
+            drag.pending_x = drag.orig_x;
+            drag.pending_y = drag.orig_y;
+            drag.pending_w = drag.orig_w;
+            drag.pending_h = drag.orig_h;
+            drag.has_pending = true;
+        }
+        let result = self.apply_pending_wm_drag();
+        self.cancel_wm_drag();
+        result
+    }
+
     fn cancel_wm_drag(&mut self) {
-        if self.wm_drag.take().is_some() {
+        if let Some(drag) = self.wm_drag.take() {
+            if drag.keyboard_grab {
+                self.x.ungrab_keyboard();
+            }
             if self.pointer_grab == Some(self.x.root) {
                 self.release_popup_grab();
             }
@@ -4403,6 +4482,9 @@ impl Shell {
         let Some(drag) = self.wm_drag.take() else {
             return Ok(());
         };
+        if drag.keyboard_grab {
+            self.x.ungrab_keyboard();
+        }
         if self.pointer_grab == Some(self.x.root) {
             self.release_popup_grab();
         }
@@ -4520,6 +4602,18 @@ impl Shell {
 
     fn publish_active(&self) -> Result<()> {
         let window = self.active.unwrap_or(x11rb::NONE);
+        for client in &self.windows {
+            let id = client.window;
+            if id == window || client.minimized {
+                self.x.conn.ungrab_button(ButtonIndex::ANY, id, ModMask::ANY)?;
+            } else {
+                for button in [ButtonIndex::M1, ButtonIndex::M2, ButtonIndex::M3] {
+                    self.x.conn.grab_button(false, id, EventMask::BUTTON_PRESS,
+                        GrabMode::SYNC, GrabMode::ASYNC, x11rb::NONE, x11rb::NONE,
+                        button, ModMask::ANY)?;
+                }
+            }
+        }
         self.x.conn.change_property(
             PropMode::REPLACE,
             self.x.root,
@@ -4766,6 +4860,10 @@ impl Shell {
     }
 
     fn activate(&mut self, window: Window) -> Result<()> {
+        self.activate_at(window, x11rb::CURRENT_TIME)
+    }
+
+    fn activate_at(&mut self, window: Window, time: u32) -> Result<()> {
         self.close_vol_popup()?;
         self.close_ctx()?;
         let Some(win_idx) = self.windows.iter().position(|w| w.window == window) else {
@@ -4802,7 +4900,7 @@ impl Shell {
         self.x.raise(window)?;
         self.raise_z(window);
         self.raise_chrome_above_clients()?;
-        self.x.focus(window)?;
+        self.x.focus_client(window, time)?;
         self.active = Some(window);
         if self.comp.active {
             if let Some(prev) = prev_active.filter(|&p| p != window) {
@@ -5234,7 +5332,7 @@ impl Shell {
             }
             self.x.unmap(self.vol_popup)?;
             let target = self.active.unwrap_or(self.x.root);
-            let _ = self.x.focus(target);
+            let _ = self.x.focus_client(target, x11rb::CURRENT_TIME);
             self.draw_taskbar();
             self.present_taskbar()?;
             self.comp.mark_full_dirty();
@@ -5407,7 +5505,7 @@ impl Shell {
             self.ctx_open = false;
             self.x.unmap(self.ctx_menu)?;
             let target = self.active.unwrap_or(self.x.root);
-            let _ = self.x.focus(target);
+            let _ = self.x.focus_client(target, x11rb::CURRENT_TIME);
             self.comp.mark_full_dirty();
             self.x.flush()?;
         }
@@ -5523,7 +5621,7 @@ impl Shell {
             self.menu_confirm_power = None;
             self.x.unmap(self.menu)?;
             let target = self.active.unwrap_or(self.x.root);
-            let _ = self.x.focus(target);
+            let _ = self.x.focus_client(target, x11rb::CURRENT_TIME);
             self.draw_taskbar();
             self.present_taskbar()?;
             self.comp.mark_full_dirty();

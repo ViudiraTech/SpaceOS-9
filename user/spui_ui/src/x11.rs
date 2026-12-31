@@ -103,6 +103,8 @@ pub struct Atoms {
     pub net_wm_state_hidden: Atom,
     pub net_client_list: Atom,
     pub net_active_window: Atom,
+    pub net_wm_moveresize: Atom,
+    pub wm_take_focus: Atom,
     pub net_supporting_wm_check: Atom,
     pub net_supported: Atom,
     pub net_wm_pid: Atom,
@@ -605,6 +607,39 @@ impl X {
         self.conn
             .set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)?;
         Ok(())
+    }
+
+    /// ICCCM input models: locally active clients want both forms of focus;
+    /// globally active clients set focus on their own child window.
+    pub fn focus_client(&self, window: Window, time: u32) -> Result<()> {
+        if window == self.root {
+            return self.focus(window);
+        }
+        let hints = self.conn.get_property(false, window, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, 0, 2)?;
+        let protocols = self.conn.get_property(false, window, self.atoms.wm_protocols, AtomEnum::ATOM, 0, 256)?;
+        let Ok(hints) = hints.reply() else { return Ok(()) };
+        let input = hints.value32().is_none_or(|mut words| {
+            words.next().unwrap_or(0) & 1 == 0 || words.next() != Some(0)
+        });
+        if input {
+            self.conn.set_input_focus(InputFocus::PARENT, window, time)?;
+        }
+        if protocols.reply().is_ok_and(|reply| reply.value32().is_some_and(|mut atoms| atoms.any(|a| a == self.atoms.wm_take_focus))) {
+            let event = ClientMessageEvent::new(32, window, self.atoms.wm_protocols,
+                [self.atoms.wm_take_focus, time, 0, 0, 0]);
+            self.conn.send_event(false, window, EventMask::NO_EVENT, event)?;
+        }
+        Ok(())
+    }
+
+    pub fn client_min_size(&self, window: Window) -> (i32, i32) {
+        let Ok(reply) = self.conn.get_property(false, window, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, 0, 18)
+            .ok().and_then(|c| c.reply().ok()).ok_or(()) else { return (1, 1) };
+        let hints: Vec<_> = reply.value32().into_iter().flatten().collect();
+        let flags = hints.first().copied().unwrap_or(0);
+        let index = if flags & (1 << 4) != 0 { 5 } else if flags & (1 << 8) != 0 { 15 } else { return (1, 1) };
+        let size = |i| hints.get(i).copied().unwrap_or(1u32).clamp(1, u16::MAX as u32) as i32;
+        (size(index), size(index + 1))
     }
 
     /// Acquire an async pointer grab scoped to `window` so popup menus/sliders
@@ -1649,6 +1684,8 @@ impl Atoms {
             net_wm_state_hidden: get("_NET_WM_STATE_HIDDEN")?,
             net_client_list: get("_NET_CLIENT_LIST")?,
             net_active_window: get("_NET_ACTIVE_WINDOW")?,
+            net_wm_moveresize: get("_NET_WM_MOVERESIZE")?,
+            wm_take_focus: get("WM_TAKE_FOCUS")?,
             net_supporting_wm_check: get("_NET_SUPPORTING_WM_CHECK")?,
             net_supported: get("_NET_SUPPORTED")?,
             net_wm_pid: get("_NET_WM_PID")?,
