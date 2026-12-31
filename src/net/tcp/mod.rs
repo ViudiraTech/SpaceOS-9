@@ -1586,6 +1586,9 @@ impl TcpSocket {
                     return Err(VfsError::InvalidArgument);
                 }
                 if let Some(child) = state.pending.pop_front() {
+                    // accept4 flags control the new socket, independently of
+                    // the listener's file status flags.
+                    child.set_nonblock(nonblock);
                     return Ok(child);
                 }
             }
