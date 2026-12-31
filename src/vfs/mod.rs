@@ -1144,8 +1144,6 @@ fn resolve_at_path_lexical(
     if dirfd == abi::AT_FDCWD {
         let scoped = LookupOptions {
             root: root.clone(),
-            anchor: Some(root.clone()),
-            in_root: true,
             ..LookupOptions::default()
         };
         let cwd = current_cwd();
@@ -1176,9 +1174,9 @@ fn resolve_at_path_lexical(
     }
     let floor = detached.as_ref().map_or(&root, |m| &m.mount_point).clone();
     let scoped = LookupOptions {
-        root: floor.clone(),
-        anchor: Some(floor),
-        in_root: true,
+        anchor: detached.as_ref().map(|_| floor.clone()),
+        in_root: detached.is_some(),
+        root: floor,
         ..LookupOptions::default()
     };
     let resolved = normalize_scoped(&origin, user_path, &scoped)?;
@@ -1256,7 +1254,7 @@ pub fn normalize_scoped(
     let chroot = normalize_path("/", &opts.root);
     let clamp = if scoped {
         anchor.split('/').filter(|part| !part.is_empty()).count()
-    } else if chroot != "/" {
+    } else if path_is_under(parent, &chroot) && chroot != "/" {
         chroot.split('/').filter(|part| !part.is_empty()).count()
     } else {
         0
@@ -1296,9 +1294,6 @@ pub fn normalize_scoped(
         out.push_str(segment);
     }
     if opts.beneath && !path_is_under(&out, anchor) {
-        return Err(VfsError::CrossDevice);
-    }
-    if !scoped && chroot != "/" && !path_is_under(&out, &chroot) {
         return Err(VfsError::CrossDevice);
     }
     Ok(out)
@@ -1372,8 +1367,25 @@ pub fn lookup_abs_opts<'a>(
 
 type LocatedInode = (Arc<dyn Inode>, String, Arc<MountEntry>);
 
+// Linux namei path_init starts relative lookups at the actual directory FD
+// (or cwd), even if it was acquired before chroot. Absolute name lookups
+// still use the process root, and explicit openat2 scopes retain their checks.
+fn walk_root<'a>(opts: &'a LookupOptions, origin: Option<&str>, path: &str) -> &'a str {
+    // Explicit openat2 scopes already resolved against `opts.anchor`, not `opts.root`.
+    if opts.in_root || opts.beneath {
+        return "/";
+    }
+    if path_is_under(path, &opts.root)
+        || origin.is_none_or(|base| path_is_under(base, &opts.root))
+    {
+        &opts.root
+    } else {
+        "/"
+    }
+}
+
 fn lookup_with_mount(at: PathRef<'_>, opts: &LookupOptions) -> Result<LocatedInode, VfsError> {
-    let norm = rooted(at.path, at.detached.map_or(&opts.root, |m| &m.mount_point));
+    let norm = rooted(at.path, at.detached.map_or_else(|| walk_root(opts, at.origin, at.path), |m| &m.mount_point));
     let xdev_start = if opts.no_xdev {
         Some(opts.xdev_start.unwrap_or(find_mount(&norm)?.0.id))
     } else {
@@ -1473,7 +1485,7 @@ impl Walk<'_> {
         }
         let norm = rooted(
             abs_path,
-            self.detached.map_or(&opts.root, |m| &m.mount_point),
+            self.detached.map_or_else(|| walk_root(opts, Some(origin), abs_path), |m| &m.mount_point),
         );
         let (mount, rel) = if let Some(mount) = self.detached {
             let rel = norm[mount.mount_point.len()..].trim_start_matches('/');
@@ -1991,7 +2003,7 @@ pub fn open_abs_opts<'a>(
         opts
     };
     let at = abs_path.into();
-    let norm = normalize_rooted(at.path, &opts.root);
+    let norm = rooted(at.path, at.detached.map_or_else(|| walk_root(opts, at.origin, at.path), |m| &m.mount_point)).into_owned();
     let create = (flags & abi::O_CREAT) != 0;
     let excl = (flags & abi::O_EXCL) != 0;
     let nofollow = (flags & abi::O_NOFOLLOW) != 0;
@@ -2489,7 +2501,9 @@ fn init_disk_root() -> bool {
     let _ = mount_fs("sysfs", "/sys", Arc::new(sysfs::SysFs));
     let _ = mount_fs("proc", "/proc", Arc::new(procfs::ProcFs::new()));
     let _ = mount_fs("tmpfs", "/tmp", Arc::new(ramfs::RamFs::new_tmpfs()));
-    let _ = mount_fs("tmpfs", "/run", Arc::new(ramfs::RamFs::new_tmpfs()));
+    if let Ok(run) = ramfs::RamFs::mount_tmpfs("mode=0755") {
+        let _ = mount_fs("tmpfs", "/run", Arc::new(run));
+    }
     let _ = mkdir_abs("/dev/pts", 0o755);
     let _ = mount_fs("devpts", "/dev/pts", Arc::new(crate::tty::pty::DevPts));
     let _ = mkdir_abs("/dev/shm", 0o1777);

@@ -134,6 +134,11 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
         let environment: Vec<_> = env.iter().map(|s| s.as_str()).collect();
         let sp = stack::setup(&mut space, &loaded, &path, &args, &environment, secure)
             .map_err(|_| VfsError::NoSpace)?;
+        // AT_EXECFN keeps the pathname passed to execve; /proc/<pid>/exe follows
+        // the resolved executable file (Linux mm->exe_file).
+        if let Some(image) = space.image.as_mut() {
+            image.executable = program.path.clone();
+        }
         Ok((
             Arc::new(Mutex::new(space)),
             loaded.initial_pc,

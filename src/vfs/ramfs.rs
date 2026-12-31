@@ -567,7 +567,8 @@ impl RamFs {
 
     pub fn new_tmpfs() -> Self {
         Self {
-            root: RamInode::new_dir(0o755),
+            // Linux shmem_init_fs_context defaults tmpfs roots to 01777.
+            root: RamInode::new_dir(0o1777),
             tmpfs: true,
         }
     }

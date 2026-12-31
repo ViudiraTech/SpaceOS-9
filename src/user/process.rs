@@ -52,6 +52,9 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
     let loaded = elf::load_elf(&mut space, elf::Image::File(&resolved.program))?;
     let args: alloc::vec::Vec<&str> = resolved.argv.iter().map(|s| s.as_str()).collect();
     let user_sp = stack::setup(&mut space, &loaded, path, &args, &[], false)?;
+    if let Some(image) = space.image.as_mut() {
+        image.executable = resolved.program.path.clone();
+    }
     if sched::alloc_pid() != 1 {
         return Err("PID 1 was already allocated");
     }

@@ -2210,7 +2210,7 @@ fn sys_newfstatat(dirfd: i32, path_ptr: *const u8, stat_ptr: *mut LinuxStat, fla
         Err(e) => return e.to_errno(),
     };
     let follow = (flags & abi::AT_SYMLINK_NOFOLLOW) == 0;
-    let (inode, _) = match vfs::lookup_abs(&abs_path, follow) {
+    let (inode, resolved) = match vfs::lookup_abs(&abs_path, follow) {
         Ok(r) => r,
         Err(VfsError::NotFound) => {
             if let Some(meta) = crate::ipc::unix::path_metadata(&abs_path) {
@@ -2227,7 +2227,7 @@ fn sys_newfstatat(dirfd: i32, path_ptr: *const u8, stat_ptr: *mut LinuxStat, fla
     match inode.metadata() {
         Ok(mut meta) => {
             if meta.dev == 1
-                && let Ok((mount, _)) = vfs::find_mount(&abs_path)
+                && let Ok((mount, _)) = vfs::find_mount(&resolved)
             {
                 meta.dev = vfs::mount_dev_id(&mount);
             }

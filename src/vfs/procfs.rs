@@ -1280,6 +1280,20 @@ impl Inode for Node {
             _ => 0o444,
         };
         let mut stat = Stat::simple(self.id, kind, mode, 0);
+        if let View::Tasks(w) = &self.view {
+            // Linux proc_task_getattr counts the thread directories in addition
+            // to the two links of the task directory itself.
+            let task = Self::task(w)?;
+            let stats = task.stats();
+            let threads = if stats.user {
+                let live = sched::tasks_in_group(stats.tgid);
+                let contains_task = live.iter().any(|thread| thread.stats().ltid == stats.ltid);
+                live.len() + usize::from(!contains_task)
+            } else {
+                1
+            };
+            stat.nlink = stat.nlink.saturating_add(u32::try_from(threads).unwrap_or(u32::MAX));
+        }
         // `task_dump_owner`: what a program that changed its identity has open
         // or in memory does not belong to its user.
         if let Some(task) = self.process().and_then(|w| w.upgrade()) {
@@ -1481,6 +1495,23 @@ impl Inode for Node {
             View::SysFsFile(name) if name == "file-max" => write_file_max(o, b),
             View::SysFsFile(name) if name == "file-nr" => Err(VfsError::NotPermitted),
             View::SysFsInotifyFile(_) | View::SysVmFile(_) => Err(VfsError::NotSupported),
+            View::File(Some(w), name) if name == "comm" => {
+                // Linux comm_write: only threads in the caller's thread group may write.
+                let task = Self::task(w)?;
+                let current = sched::current().ok_or(VfsError::InvalidArgument)?;
+                let caller = current.stats();
+                let target = task.stats();
+                if caller.user != target.user || caller.tgid != target.tgid {
+                    return Err(VfsError::InvalidArgument);
+                }
+                let end = b
+                    .iter()
+                    .take(15)
+                    .position(|&byte| byte == 0)
+                    .unwrap_or(b.len().min(15));
+                task.set_comm(&b[..end]);
+                Ok(b.len())
+            }
             View::File(Some(w), name) if name == "oom_score_adj" => {
                 let (value, count) = parse_oom_adjustment(b)?;
                 let privileged = sched::cap::current_capable(sched::cap::CAP_SYS_RESOURCE);
@@ -1500,16 +1531,35 @@ impl Inode for Node {
         }
     }
     fn magic_target(&self) -> Result<Option<(Arc<dyn Inode>, String)>, VfsError> {
-        if let View::Link(Some(w), name) = &self.view
-            && let Ok(fd) = name.parse::<usize>()
-        {
-            let task = Self::task(w)?;
-            Self::check_inspect(&task)?;
-            let entry = task.files().read().get(fd).ok_or(VfsError::NotFound)?;
-            return Ok(Some((
-                entry.file.inode.clone(),
-                entry.file.abs_path.clone(),
-            )));
+        if let View::Link(Some(w), name) = &self.view {
+            if name == "exe" {
+                let task = Self::task(w)?;
+                Self::check_inspect(&task)?;
+                let space = task.address_space().ok_or(VfsError::NotFound)?;
+                let guard = space.lock();
+                let inode = guard
+                    .executable_file
+                    .as_ref()
+                    .ok_or(VfsError::NotFound)?
+                    .inode()
+                    .clone();
+                let path = guard
+                    .image
+                    .as_ref()
+                    .ok_or(VfsError::NotFound)?
+                    .executable
+                    .clone();
+                return Ok(Some((inode, path)));
+            }
+            if let Ok(fd) = name.parse::<usize>() {
+                let task = Self::task(w)?;
+                Self::check_inspect(&task)?;
+                let entry = task.files().read().get(fd).ok_or(VfsError::NotFound)?;
+                return Ok(Some((
+                    entry.file.inode.clone(),
+                    entry.file.abs_path.clone(),
+                )));
+            }
         }
         Ok(None)
     }

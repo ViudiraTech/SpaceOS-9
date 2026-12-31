@@ -651,6 +651,10 @@ impl DenyWrite {
     pub fn new(inode: &Arc<dyn Inode>) -> Result<Self, VfsError> {
         count(inode, -1).map(|()| Self(inode.clone()))
     }
+
+    pub fn inode(&self) -> &Arc<dyn Inode> {
+        &self.0
+    }
 }
 
 impl Drop for DenyWrite {
