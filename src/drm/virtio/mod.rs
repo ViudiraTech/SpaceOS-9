@@ -382,7 +382,7 @@ impl Gpu {
             || size == 0
             || size > 256 * 1024 * 1024
             || arg.r32(24)? != 0
-            || arg.r32(48)? != 0
+            || arg.r32(48)? & !1 != 0
             || arg.r32(52)? != 0
         {
             return Err(VfsError::InvalidArgument);
@@ -394,7 +394,7 @@ impl Gpu {
         }
         if arg.r32(28)? != 0 {
             let bytes = uaccess::read_vec(arg.r64(32)?, arg.r32(28)? as usize, 1024 * 1024)?;
-            self.submit_bytes(state, bytes, 0, Vec::new())?.wait()?;
+            self.submit_bytes(state, bytes, None, Vec::new())?.wait()?;
         }
         let pages = if memory == 2 {
             Vec::new()
@@ -426,7 +426,7 @@ impl Gpu {
             };
             let result = self.call(
                 0x208,
-                state.context,
+                0,
                 &[id, 0, offset as u32, (offset >> 32) as u32],
                 32,
             );
@@ -544,11 +544,14 @@ impl Gpu {
         self: &Arc<Self>,
         state: &mut VirtState,
         bytes: Vec<u8>,
-        ring: u32,
+        ring: Option<u32>,
         retain: Vec<Arc<dyn Inode>>,
     ) -> Result<Arc<Fence>, VfsError> {
         self.ensure_context(state)?;
-        if ring >= state.rings || bytes.len() > 1024 * 1024 || bytes.len() % 4 != 0 {
+        if ring.is_some_and(|index| index >= state.rings)
+            || bytes.len() > 1024 * 1024
+            || bytes.len() % 4 != 0
+        {
             return Err(VfsError::InvalidArgument);
         }
         let mut cmd = command(0x207, state.context, &[bytes.len() as u32, 0]);
@@ -558,9 +561,9 @@ impl Gpu {
         // ctx0 fence path instead.  The header field is a u8 at offset 20
         // (ctx_id at 16, then ring_idx + 3 padding bytes) and the validated
         // ring index is < 64, so the low byte is the complete value.
-        put32(&mut cmd, 4, 1 | if state.initialized { 2 } else { 0 });
+        put32(&mut cmd, 4, 1 | if ring.is_some() { 2 } else { 0 });
         put64(&mut cmd, 8, self.next_fence.fetch_add(1, Ordering::Relaxed));
-        cmd[20] = ring as u8;
+        cmd[20] = ring.unwrap_or(0) as u8;
         let request = self.transport.submit(false, &cmd, 24, retain)?;
         Ok(self.request_fence(request))
     }
@@ -936,7 +939,7 @@ impl VirtState {
         Self {
             context: 0,
             capset: 0,
-            rings: 1,
+            rings: 0,
             poll_rings: 0,
             initialized: false,
             created: false,
@@ -1127,7 +1130,7 @@ impl VirtFile {
                 }
                 let mut seen = 0;
                 let mut capset = 0;
-                let mut rings = 1;
+                let mut rings = 0;
                 let mut mask = 0;
                 for item in params.chunks_exact(16) {
                     let key = u64_at(item, 0)?;
@@ -1180,8 +1183,9 @@ impl VirtFile {
         if flags & !7 != 0 {
             return Err(VfsError::InvalidArgument);
         }
-        let ring = if flags & 4 != 0 { arg.r32(32)? } else { 0 };
-        if ring >= state.rings || ring >= 64 {
+        let indexed = flags & 4 != 0;
+        let ring = if indexed { arg.r32(32)? } else { 0 };
+        if indexed && ring >= state.rings {
             return Err(VfsError::InvalidArgument);
         }
         let handles = drm::ioctl::read_u32s(arg.r64(16)?, arg.r32(24)? as usize)?;
@@ -1205,14 +1209,14 @@ impl VirtFile {
             arg.r32(44)? as usize,
             arg.r32(36)? as usize,
         )?;
-        for (sync, point, reset) in &ins {
+        if outs.iter().any(|(_, _, reset)| *reset) {
+            return Err(VfsError::InvalidArgument);
+        }
+        for (sync, point, _) in &ins {
             if let Some(f) = sync.fence(*point) {
                 self.unlocked(state, || f.wait())?;
             } else {
                 return Err(VfsError::InvalidArgument);
-            }
-            if *reset {
-                sync.reset();
             }
         }
         let bytes = uaccess::read_vec(arg.r64(8)?, arg.r32(4)? as usize, 1024 * 1024)?;
@@ -1224,7 +1228,7 @@ impl VirtFile {
             .iter()
             .map(|r| Arc::new(Retain(r.clone())) as Arc<dyn Inode>)
             .collect();
-        let notify = state.poll_rings & (1u64 << ring) != 0;
+        let notify = indexed && state.poll_rings & (1u64 << ring) != 0;
         if notify && self.pending_events.lock().len() + file.pending_events() >= 256 {
             return Err(VfsError::NoSpace);
         }
@@ -1240,7 +1244,7 @@ impl VirtFile {
         } else {
             None
         };
-        let submitted = self.gpu.submit_bytes(state, bytes, ring, retain);
+        let submitted = self.gpu.submit_bytes(state, bytes, indexed.then_some(ring), retain);
         let fence = match submitted {
             Ok(f) => f,
             Err(e) => {
@@ -1251,6 +1255,11 @@ impl VirtFile {
                 return Err(e);
             }
         };
+        for (sync, _, reset) in ins {
+            if reset {
+                sync.reset();
+            }
+        }
         if let Some((fd, placeholder)) = &reserved {
             placeholder.bind(&fence);
             arg.w32(28, *fd);

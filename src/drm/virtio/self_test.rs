@@ -134,7 +134,7 @@ pub fn run() -> &'static str {
     put32(&mut avail_wait, 28, 4); // DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE
     assert_eq!(
         call(&first, 0xca, &mut avail_wait, &scratch).unwrap_err(),
-        VfsError::TimedOut
+        VfsError::TimerExpired
     );
     // Binary SYNCOBJ_WAIT must reject timeline-only WAIT_AVAILABLE (4) and accept WAIT_DEADLINE (8).
     put32(&mut wait, 20, 4);

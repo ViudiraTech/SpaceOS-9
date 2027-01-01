@@ -165,7 +165,7 @@ impl Context {
             1,
         ];
         let bytes = commands.iter().flat_map(|v| v.to_le_bytes()).collect();
-        gpu.submit_bytes(&mut self.state, bytes, 0, Vec::new())?
+        gpu.submit_bytes(&mut self.state, bytes, None, Vec::new())?
             .wait()?;
         Ok(())
     }

@@ -46,6 +46,7 @@ pub enum VfsError {
     NoMemory,
     NoDevice,
     NoSuchDeviceOrAddress,
+    TimerExpired,
     TimedOut,
     ExecFormat,
     /// ETXTBSY: the file is being executed, or is open for writing.
@@ -119,6 +120,7 @@ impl VfsError {
             Self::NoMemory => -abi::ENOMEM,
             Self::NoDevice => -abi::ENODEV,
             Self::NoSuchDeviceOrAddress => -6,
+            Self::TimerExpired => -62, // ETIME
             Self::TimedOut => -110,
             Self::ExecFormat => -8,
             Self::TextBusy => -26,

@@ -132,14 +132,16 @@ impl SyncObject {
     pub fn fence(&self, point: u64) -> Option<Arc<Fence>> {
         let points = self.points.lock();
         if point == 0 {
-            points.get(&0).cloned()
+            points.last_key_value().map(|(_, fence)| fence.clone())
         } else {
             points.range(point..).next().map(|(_, f)| f.clone())
         }
     }
     pub fn insert(&self, point: u64, fence: Arc<Fence>) -> Result<(), VfsError> {
         let mut points = self.points.lock();
-        if points.len() >= 4096 {
+        if point == 0 {
+            points.clear();
+        } else if points.len() >= 64 {
             let newest = points
                 .iter()
                 .rev()
@@ -159,7 +161,7 @@ impl SyncObject {
         Ok(())
     }
     pub fn reset(&self) {
-        self.points.lock().remove(&0);
+        self.points.lock().clear();
     }
     fn query(&self, submitted: bool) -> u64 {
         self.points
@@ -484,17 +486,17 @@ pub(crate) fn ioctl(file: &File, arg: &mut Ioctl) -> Result<(), VfsError> {
                 if flags & WAIT_ALL != 0 && ready == count || flags & WAIT_ALL == 0 && ready != 0 {
                     break first;
                 }
-                if timeout >= 0
-                    && crate::time::uptime_micros().saturating_mul(1000) >= timeout as u64
+                if timeout <= 0
+                    || crate::time::uptime_micros().saturating_mul(1000) >= timeout as u64
                 {
-                    return Err(VfsError::TimedOut);
+                    return Err(VfsError::TimerExpired);
                 }
                 device.driver.kick();
                 if crate::signal::pending_for_current() {
                     return Err(VfsError::Interrupted);
                 }
                 // DRM timeouts are absolute CLOCK_MONOTONIC nanoseconds.
-                let deadline = (timeout >= 0).then(|| (timeout as u64).div_ceil(1000));
+                let deadline = Some((timeout as u64).div_ceil(1000));
                 wait_fence_event(seen, deadline);
             };
             arg.set_u32(if timeline { 32 } else { 24 }, first as u32);
