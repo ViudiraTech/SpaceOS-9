@@ -2,40 +2,54 @@
 """Package the native UEFI SpaceOS installer and its offline ext4 payload."""
 
 import argparse
-import gzip
+import ctypes
+import ctypes.util
 import pathlib
 import shutil
 import shlex
 import struct
 import subprocess
 import tempfile
+import zlib
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SECTOR = 512
-GIB = 1024**3
+CHUNK = 1024**2
+MAX_MODULE_BYTES = 1024**3
 
 
 def run(*args):
     subprocess.run(args, check=True)
 
 
-def copy_into(output, source):
-    with source.open("rb") as stream:
-        shutil.copyfileobj(stream, output, 1024 * 1024)
-
-
-def make_payload(path, esp, rootfs):
+def make_payload(path, esp, rootfs, lz4):
     sizes = [src.stat().st_size for src in (esp, rootfs)]
-    if any(not size or size % SECTOR for size in sizes):
-        raise ValueError("payload images must be nonempty and sector-aligned")
-    # A single Limine allocation holds the whole uncompressed payload.
-    if sum(sizes) > 4 * GIB - SECTOR:
-        raise ValueError("installer payload exceeds the 4 GiB boot-module limit")
-    with path.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=3) as stream:
-        stream.write(struct.pack("<8sQQ", b"SPKINST1", *sizes).ljust(SECTOR, b"\0"))
-        copy_into(stream, esp)
-        copy_into(stream, rootfs)
+    if any(not size or size % SECTOR for size in sizes) or sum(sizes) >= 2**63 - CHUNK:
+        raise ValueError("invalid installer partition image sizes")
+    compress = lz4.LZ4_compress_default
+    compress.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int)
+    compress.restype = ctypes.c_int
+    compressed = ctypes.create_string_buffer(CHUNK)
+    with path.open("wb") as output:
+        output.write(struct.pack("<8sQQ", b"SPKINST2", *sizes).ljust(SECTOR, b"\0"))
+        # Each partition is an independent sequence of <=1 MiB LZ4 blocks.
+        # Store incompressible blocks raw; equal input/output lengths mark raw data.
+        for image, size in zip((esp, rootfs), sizes):
+            with image.open("rb") as stream:
+                for offset in range(0, size, CHUNK):
+                    length = min(CHUNK, size - offset)
+                    raw = stream.read(length)
+                    if len(raw) != length:
+                        raise ValueError(f"installer image truncated: {image}")
+                    encoded = compress(raw, compressed, length, length - 1)
+                    data = compressed[:encoded] if encoded else raw
+                    output.write(struct.pack("<II", len(data), zlib.crc32(raw)).ljust(SECTOR, b"\0"))
+                    output.write(data)
+                    # Keep each block's data sector-aligned for direct block I/O.
+                    output.write(b"\0" * (-output.tell() % SECTOR))
+                    if output.tell() > MAX_MODULE_BYTES:
+                        raise ValueError("compressed installer payload exceeds the 1 GiB boot budget")
 
 
 def installed_config(init, kaslr):
@@ -64,6 +78,11 @@ def main():
         if not shutil.which(tool):
             parser.error(f"missing {tool} (install dosfstools, mtools, binutils and xorriso)")
 
+    try:
+        lz4 = ctypes.CDLL(ctypes.util.find_library("lz4") or "liblz4.so.1")
+    except OSError:
+        parser.error("install the LZ4 shared library (liblz4-1 on Debian/Ubuntu)")
+
     ft_flags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "--libs", "freetype2"], text=True))
     family, face, index = subprocess.check_output(
         ["fc-match", "-f", "%{family}\n%{file}\n%{index}", "Noto Sans CJK SC"], text=True
@@ -87,7 +106,7 @@ def main():
             "timeout: 2\ninterface_branding: SpaceOS Setup\n\n/Install SpaceOS 9\n"
             "if_fw_type: UEFI\nprotocol: limine\npath: boot():/kernel.elf\nresolution: 1024x768\n"
             f"kaslr: {args.kaslr}\ncmdline: console=tty0 console=ttyS0 init=/bin/installer module_blacklist=xjgpu\n"
-            "module_path: boot():/boot/rootfs.img\nmodule_path: $boot():/boot/install.img.gz\n"
+            "module_path: boot():/boot/rootfs.img\nmodule_path: boot():/boot/install.pack\n"
             "module_string: block:install-image\n",
             encoding="ascii",
         )
@@ -113,7 +132,7 @@ def main():
         run("mmd", "-i", esp, "::/EFI", "::/EFI/BOOT")
         run("mcopy", "-i", esp, loader, config, "::/EFI/BOOT/")
         run("mcopy", "-i", esp, kernel, "::/kernel.elf")
-        make_payload(boot / "install.img.gz", esp, args.rootfs)
+        make_payload(boot / "install.pack", esp, args.rootfs, lz4)
 
         result = work / "installer.iso"
         run("xorriso", "-as", "mkisofs", "-R", "-r", "-J", "-V", "SPACEOS_SETUP",

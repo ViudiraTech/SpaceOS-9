@@ -31,7 +31,8 @@ static const char *failure;
 static int percent;
 static u64 copied;
 static u8 logo[5 + 80 * 112 * 3];
-static u8 buffer[MIB];
+static u8 buffer[MIB], compressed[MIB];
+static u64 source_size;
 
 static int transfer(int fd, void *data, size_t size, u64 offset, int writing) {
     u8 *p = data;
@@ -114,11 +115,16 @@ static void le(u8 *out, u64 value, unsigned n) {
 }
 
 static u32 crc32(const u8 *p, size_t len) {
-    u32 crc = ~0u;
-    while (len--) {
-        crc ^= *p++;
-        for (int bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1)));
+    static u32 table[256];
+    if (!table[1]) {
+        for (unsigned i = 0; i < 256; i++) {
+            u32 value = i;
+            for (int bit = 0; bit < 8; bit++) value = (value >> 1) ^ (0xedb88320u & (0u - (value & 1)));
+            table[i] = value;
+        }
     }
+    u32 crc = ~0u;
+    while (len--) crc = (crc >> 8) ^ table[(crc ^ *p++) & 255];
     return ~crc;
 }
 
@@ -540,6 +546,59 @@ static int flush(int fd) {
     return (int)__syscall_ret(__syscall6(74, fd, 0, 0, 0, 0, 0)); /* fsync */
 }
 
+/* LZ4 block lengths use extension bytes when the token nibble is 15. */
+static int block_length(size_t *in, size_t size, size_t *length) {
+    if (*length == 15) {
+        unsigned extra;
+        do {
+            if (*in == size) return -1;
+            extra = compressed[(*in)++];
+            *length += extra;
+        } while (extra == 255);
+    }
+    return 0;
+}
+
+static int decode_block(size_t size, size_t expected) {
+    size_t in = 0, out = 0;
+    while (in < size) {
+        unsigned token = compressed[in++];
+        size_t literals = token >> 4, match = token & 15;
+        if (block_length(&in, size, &literals) < 0 || literals > size - in || literals > expected - out)
+            return -1;
+        memcpy(buffer + out, compressed + in, literals);
+        in += literals;
+        out += literals;
+        if (in == size) return out == expected ? 0 : -1;
+        if (size - in < 2) return -1;
+        unsigned distance = compressed[in] | (unsigned)compressed[in + 1] << 8;
+        in += 2;
+        if (!distance || distance > out || block_length(&in, size, &match) < 0 || match + 4 > expected - out)
+            return -1;
+        size_t end = out + match + 4;
+        while (out < end) {
+            buffer[out] = buffer[out - distance];
+            out++;
+        }
+    }
+    return -1;
+}
+
+static int read_chunk(u64 *offset, size_t expected) {
+    u32 header[2]; /* x86_64 installer: on-media fields are little-endian. */
+    if (*offset > source_size || source_size - *offset < SECTOR ||
+        transfer(source, header, sizeof(header), *offset, 0) < 0) return -1;
+    *offset += SECTOR;
+    size_t size = header[0];
+    size_t span = (size + SECTOR - 1) / SECTOR * SECTOR;
+    if (!size || size > expected || span > source_size - *offset ||
+        transfer(source, size == expected ? buffer : compressed, size, *offset, 0) < 0 ||
+        (size < expected && decode_block(size, expected) < 0) || crc32(buffer, expected) != header[1])
+        return -1;
+    *offset += span;
+    return 0;
+}
+
 static int install(void) {
     const struct disk *chosen = &disks[selected];
     struct disk now = {0};
@@ -571,10 +630,12 @@ static int install(void) {
         transfer(fd, buffer, (1 + GPT_ENTRIES) * SECTOR, (last - GPT_ENTRIES) * SECTOR, 1) < 0 || flush(fd) < 0)
         goto end;
     u64 total = payload.esp_bytes + payload.root_bytes;
+    u64 offset = SECTOR;
     for (u64 done = 0; done < total;) {
-        size_t chunk = total - done > sizeof(buffer) ? sizeof(buffer) : total - done;
-        if (transfer(source, buffer, chunk, SECTOR + done, 0) < 0 ||
-            transfer(fd, buffer, chunk, ESP_START * SECTOR + done, 1) < 0) goto end;
+        u64 remaining = (done < payload.esp_bytes ? payload.esp_bytes : total) - done;
+        size_t chunk = remaining > sizeof(buffer) ? sizeof(buffer) : remaining;
+        if (read_chunk(&offset, chunk) < 0) goto bad_payload;
+        if (transfer(fd, buffer, chunk, ESP_START * SECTOR + done, 1) < 0) goto end;
         done += chunk;
         int next = 95 * done / total;
         copied = done;
@@ -583,6 +644,7 @@ static int install(void) {
             render();
         }
     }
+    if (offset != source_size) goto bad_payload;
     if (flush(fd) < 0 ||
         transfer(fd, g.entries, sizeof(g.entries), (last - GPT_ENTRIES) * SECTOR, 1) < 0 ||
         transfer(fd, g.backup, SECTOR, last * SECTOR, 1) < 0 ||
@@ -591,6 +653,10 @@ static int install(void) {
         transfer(fd, g.mbr, SECTOR, 0, 1) < 0 || flush(fd) < 0) goto end;
     percent = 100;
     rc = 0;
+    goto end;
+bad_payload:
+    failure = "安装介质读取失败或镜像损坏。请更换安装介质后重试。";
+    errno = EIO;
 end:
     close(fd);
     return rc;
@@ -598,12 +664,15 @@ end:
 
 static int valid_payload(void) {
     source = open("/dev/install-image", O_RDONLY);
-    u64 size = 0;
-    if (source < 0 || ioctl(source, BLKGETSIZE64, &size) < 0 || size <= SECTOR ||
-        transfer(source, &payload, sizeof(payload), 0, 0) < 0 || memcmp(payload.magic, "SPKINST1", 8)) return 0;
-    return payload.esp_bytes >= 64 * MIB && payload.esp_bytes <= size - SECTOR &&
+    if (source < 0 || ioctl(source, BLKGETSIZE64, &source_size) < 0 || source_size <= SECTOR ||
+        source_size > 1024 * MIB || transfer(source, &payload, sizeof(payload), 0, 0) < 0 ||
+        memcmp(payload.magic, "SPKINST2", 8)) return 0;
+    /* Bound the advertised output by the number of possible chunk headers. */
+    u64 chunk_limit = (source_size - SECTOR) / (2 * SECTOR);
+    return payload.esp_bytes >= 64 * MIB && payload.esp_bytes / MIB <= chunk_limit &&
+           payload.root_bytes > 0 && payload.root_bytes / MIB <= chunk_limit &&
            payload.esp_bytes % SECTOR == 0 && payload.root_bytes % SECTOR == 0 &&
-           payload.root_bytes > 0 && payload.root_bytes == size - SECTOR - payload.esp_bytes;
+           (payload.esp_bytes + MIB - 1) / MIB + (payload.root_bytes + MIB - 1) / MIB <= chunk_limit;
 }
 
 static int next_key(void) {

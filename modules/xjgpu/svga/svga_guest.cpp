@@ -62,7 +62,14 @@ G2DStatus SvgaGuest::execute(const uint32_t *words, uint32_t count, bool context
 G2DStatus SvgaGuest::initialize(VmwareSvga &device)
 {
     if (device_) return G2D_BUSY;
-    if (!(device.capabilities() & 0x08000000U) || device.device_capability(0) != 1 || device.device_capability(95) != 1)
+    // As in Linux vmwgfx, check the device-level flags before querying
+    // the guest-backed 3D and DX context capabilities.
+    constexpr uint32_t k3D = 0x00004000U, kGuestBackedObjects = 0x08000000U, kDx = 0x10000000U;
+    constexpr uint32_t kDevCap3D = 0, kDevCapDxContext = 95;
+    const uint32_t caps = device.capabilities();
+    constexpr uint32_t required = k3D | kGuestBackedObjects | kDx;
+    if ((caps & required) != required ||
+        !device.device_capability(kDevCap3D) || !device.device_capability(kDevCapDxContext))
         return G2D_UNSUPPORTED;
     device_          = &device;
     G2DStatus status = device.start_command_queue();

@@ -4,17 +4,19 @@
 
 ## 从源码构建原生安装介质
 
-在已经能[构建 x86_64 桌面](DEVELOPMENT.md#build-from-source)的 Linux 主机上，再安装 `dosfstools`、`mtools` 和提供 `objcopy` 的 `binutils`，以及 FreeType 开发包、Fontconfig、`pkg-config` 和 Noto Sans CJK SC 字体，然后运行：
+在已经能[构建 x86_64 桌面](DEVELOPMENT.md#build-from-source)的 Linux 主机上，再安装 `dosfstools`、`mtools` 和提供 `objcopy` 的 `binutils`，以及 LZ4 共享库（Debian/Ubuntu 上的 `liblz4-1`）、FreeType 开发包、Fontconfig、`pkg-config` 和 Noto Sans CJK SC 字体，然后运行：
 
 ```sh
 make installer-iso
 ```
 
-产物是 `build/installer/SpaceOS-9-Installer-x86_64.iso`。安装介质直接启动 SpaceKernel，不包含 Linux Live。Limine 会把离线安装数据载入内存，建议分配至少 6 GiB 内存。仅支持 64 位 UEFI（不支持 Secure Boot）、512 字节逻辑扇区的非移动目标盘。建议先用 QEMU 的空白虚拟盘测试。
+产物是 `build/installer/SpaceOS-9-Installer-x86_64.iso`。安装介质直接启动 SpaceKernel，不包含 Linux Live。Limine 只把压缩的离线安装数据载入内存；安装器分块解压并写入目标盘。虚拟机可先分配 4 GiB 内存。仅支持 64 位 UEFI（不支持 Secure Boot）、512 字节逻辑扇区的非移动目标盘。建议先用 QEMU 的空白虚拟盘测试。
 
 安装器不会预选磁盘。用方向键选盘，核对设备名、型号和容量；只有输入 `ERASE` 并回车后才会重建 GPT、EFI 和 ext4 分区。**所选磁盘上的现有分区和数据会丢失。不支持双系统或保留已有分区。** 首次真机测试前请备份，并断开不参与测试的磁盘。装完移除安装介质，从目标盘的 UEFI 启动项启动；系统自带的首次启动向导会设置语言、时区和账户。
 
 GTX 1650 真机请先用默认的 **SpaceOS 9 (safe graphics)**；该启动项不加载 `xjgpu`，使用固件帧缓冲。`experimental GPU acceleration` 不是自动回退模式；TU116/TU117 固件需要在构建前准备（见 `tools/fetch_nvidia_570_fw.py`，它不涵盖使用 TU106 芯片的 1650 变体）。报告问题时请附上 PCI ID（可在 Linux 用 `lspci -nn` 查询）和串口上的 `gpu nvidia:` 日志。
+
+VMware 中，开启虚拟机的 3D 加速后，`experimental GPU acceleration` 可尝试使用 `xjgpu` 的 SVGA DX 桌面合成路径。它不是 [Linux `vmwgfx`](https://github.com/torvalds/linux/tree/v6.18/drivers/gpu/drm/vmwgfx) 的用户态 ABI：目前没有为 [Mesa Gallium `svga`](https://docs.mesa3d.org/drivers/svga3d.html) 提供 VMware OpenGL 应用所需的渲染节点和命令提交接口，也不提供 VMware Vulkan 硬件加速。QEMU VirtIO GPU 的 Venus 路径不适用于 VMware SVGA。
 
 ## 运行时内核热补丁（实验）
 
