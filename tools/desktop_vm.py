@@ -158,7 +158,7 @@ def start(arguments: argparse.Namespace) -> int:
         "-device", "virtio-keyboard-pci",
         *audio_args,
         *(["-nic", arguments.nic] if arguments.nic != "none" else []),
-        "-drive", f"file={IMAGE},if=none,id=root,format=raw",
+        "-drive", f"file={IMAGE},if=none,id=root,format=raw" + (",snapshot=on" if arguments.snapshot else ""),
         "-device", "nvme,serial=SPROOT,drive=root",
         "-drive", f"if=pflash,format=raw,readonly=on,file={FIRMWARE}",
         "-cdrom", str(iso),
@@ -404,6 +404,8 @@ def main() -> int:
     start_parser.add_argument("--memory", type=int, default=2048)
     start_parser.add_argument("--cpus", type=int, default=4)
     start_parser.add_argument("--iso")
+    start_parser.add_argument("--snapshot", action="store_true",
+                              help="discard guest disk changes when QEMU exits")
     start_parser.add_argument("--display", default="none",
                               help="QEMU display backend (none, sdl, gtk)")
     start_parser.add_argument("--gpu", default="auto",
