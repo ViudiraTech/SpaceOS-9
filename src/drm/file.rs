@@ -119,6 +119,11 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
     };
     let config = &device.config;
     let name = format!("card{}", device.minor);
+    let bus_parent = config.parent.as_ref().and_then(|parent| {
+        crate::device::records()
+            .into_iter()
+            .find(|device| device.subsystem == "pci" && device.name == *parent)
+    });
     let mut ids = Vec::new();
     // Keep what was registered so a failure can be unwound by the caller.
     let record = |ids: &mut Vec<u64>, id: u64| {
@@ -140,22 +145,35 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
             .iter()
             .map(|(key, value)| (*key, Attribute::text(value.clone()) as Arc<dyn Inode>))
             .collect();
-        let entry = register(
-            &node_name,
-            "drm",
-            Some(&format!("dri/{}", node_name)),
-            Some(node),
-            attributes,
-        )?;
+        let entry = if let Some(parent) = &bus_parent {
+            crate::device::register_child_in(
+                parent,
+                "drm",
+                &node_name,
+                "drm",
+                Some(&format!("dri/{}", node_name)),
+                Some(node),
+                attributes,
+            )?
+        } else {
+            let entry = register(
+                &node_name,
+                "drm",
+                Some(&format!("dri/{}", node_name)),
+                Some(node),
+                attributes,
+            )?;
+            if let Some(parent) = &config.parent {
+                // Fallback when the bus device was not published.
+                entry
+                    .directory
+                    .insert("device", Symlink::new(&format!("../{}", parent)))?;
+            }
+            entry
+        };
         record(&mut ids, entry.id);
         if !render {
             primary = Some(entry.clone());
-        }
-        if let Some(parent) = &config.parent {
-            // Linux: /sys/class/drm/cardN/device -> the bus device.
-            entry
-                .directory
-                .insert("device", Symlink::new(&format!("../{}", parent)))?;
         }
     }
     for (pipe, info) in device.config.pipes.iter().enumerate() {

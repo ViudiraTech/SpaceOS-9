@@ -426,7 +426,7 @@ pub fn register(
     backend: Option<Arc<dyn Inode>>,
     attributes: Vec<(&str, Arc<dyn Inode>)>,
 ) -> Result<Arc<Device>, VfsError> {
-    register_inner(name, subsystem, node, backend, attributes, None, Vec::new())
+    register_inner(name, subsystem, node, backend, attributes, None, None, Vec::new())
 }
 
 /// Like `register`, with extra `KEY=VALUE` properties for `uevent` and netlink.
@@ -438,7 +438,7 @@ pub fn register_with_uevent(
     attributes: Vec<(&str, Arc<dyn Inode>)>,
     properties: Vec<(String, String)>,
 ) -> Result<Arc<Device>, VfsError> {
-    register_inner(name, subsystem, node, backend, attributes, None, properties)
+    register_inner(name, subsystem, node, backend, attributes, None, None, properties)
 }
 
 /// Register a device nested below `parent` in `/sys/devices`, as udev expects
@@ -458,6 +458,30 @@ pub fn register_child(
         backend,
         attributes,
         Some(parent),
+        None,
+        Vec::new(),
+    )
+}
+
+/// Register a device nested under an intermediate sysfs directory of `parent`,
+/// matching Linux layouts such as `<pci-device>/drm/card0`.
+pub fn register_child_in(
+    parent: &Arc<Device>,
+    subdir: &str,
+    name: &str,
+    subsystem: &str,
+    node: Option<&str>,
+    backend: Option<Arc<dyn Inode>>,
+    attributes: Vec<(&str, Arc<dyn Inode>)>,
+) -> Result<Arc<Device>, VfsError> {
+    register_inner(
+        name,
+        subsystem,
+        node,
+        backend,
+        attributes,
+        Some(parent),
+        Some(subdir),
         Vec::new(),
     )
 }
@@ -469,10 +493,14 @@ fn register_inner(
     backend: Option<Arc<dyn Inode>>,
     attributes: Vec<(&str, Arc<dyn Inode>)>,
     parent_device: Option<&Arc<Device>>,
+    parent_subdir: Option<&str>,
     properties: Vec<(String, String)>,
 ) -> Result<Arc<Device>, VfsError> {
     init_empty();
     if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(VfsError::InvalidArgument);
+    }
+    if parent_subdir.is_some_and(|s| s.is_empty() || s.contains('/') || s == "." || s == "..") {
         return Err(VfsError::InvalidArgument);
     }
     if node.is_some() && backend.is_none() {
@@ -481,7 +509,10 @@ fn register_inner(
     let directory = Directory::new(0o555, false);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = match parent_device {
-        Some(parent) => format!("{}/{}", parent.path, name),
+        Some(parent) => match parent_subdir {
+            Some(subdir) => format!("{}/{}/{}", parent.path, subdir, name),
+            None => format!("{}/{}", parent.path, name),
+        },
         None if subsystem == "sound" && name.starts_with("card") => {
             format!("/devices/sound/{name}")
         }
@@ -614,8 +645,23 @@ fn register_inner(
         )),
     )?;
     if let Some(parent) = parent_device {
-        parent.directory.insert(name, directory.clone())?;
-        directory.insert("device", Symlink::new(".."))?;
+        if let Some(subdir) = parent_subdir {
+            let container = match parent.directory.lookup(subdir) {
+                Ok(container) => container,
+                Err(VfsError::NotFound) => {
+                    let container: Arc<dyn Inode> = Directory::new(0o555, false);
+                    parent.directory.insert(subdir, container.clone())?;
+                    container
+                }
+                Err(error) => return Err(error),
+            };
+            container.insert_node(name, directory.clone())?;
+            // Linux: cardN/device -> the bus device above the drm category directory.
+            directory.insert("device", Symlink::new("../.."))?;
+        } else {
+            parent.directory.insert(name, directory.clone())?;
+            directory.insert("device", Symlink::new(".."))?;
+        }
     } else {
         if path.starts_with("/devices/sound/") {
             if matches!(m.devices.lookup("sound"), Err(VfsError::NotFound)) {
@@ -727,7 +773,18 @@ pub fn unregister(id: u64) -> Result<(), VfsError> {
     {
         let _ = parent.directory.remove(&device.name);
     } else {
-        if let Some(name) = device.path.strip_prefix("/devices/sound/") {
+        let parent_path = device.path.rsplit_once('/').map(|(path, _)| path);
+        let parts: Vec<&str> = parent_path
+            .unwrap_or("")
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect();
+        if parent_path.is_some()
+            && !parts.is_empty()
+            && let Ok(parent) = descend(m.sys.clone(), &parts)
+        {
+            let _ = parent.remove_node(&device.name);
+        } else if let Some(name) = device.path.strip_prefix("/devices/sound/") {
             let _ = m.devices.lookup("sound")?.remove_node(name);
         } else {
             let _ = m.devices.remove(&device.name);
@@ -912,6 +969,7 @@ fn publish_legacy(name: &str, kind: InodeKind, backend: Arc<dyn Inode>) {
         Some(backend),
         attrs,
         parent.as_ref(),
+        None,
         properties,
     ) {
         crate::kwarn!("devtmpfs: failed to publish {name}: {error:?}");

@@ -534,6 +534,8 @@ impl Gpu {
         // host has no sync queue for N and rejects a fence submitted on it.
         let mut cmd = command(0x200, state.context, &[0, state.capset]);
         cmd.resize(96, 0);
+        put32(&mut cmd, 24, state.debug_len as u32);
+        cmd[32..32 + state.debug_len].copy_from_slice(&state.debug_name[..state.debug_len]);
         self.transport.call(&cmd, 24)?;
         state.created = true;
         Ok(())
@@ -925,6 +927,8 @@ pub struct VirtState {
     pub poll_rings: u64,
     pub initialized: bool,
     pub created: bool,
+    debug_name: [u8; 64],
+    debug_len: usize,
 }
 
 impl VirtState {
@@ -936,6 +940,8 @@ impl VirtState {
             poll_rings: 0,
             initialized: false,
             created: false,
+            debug_name: [0; 64],
+            debug_len: 0,
         }
     }
 }
@@ -1017,13 +1023,12 @@ impl VirtFile {
                         .lock()
                         .iter()
                         .fold(0, |mask, c| mask | if c.id < 64 { 1u64 << c.id } else { 0 }),
-                    8 => 0,
+                    8 => u64::from(self.gpu.transport.features & 16 != 0),
                     9 => {
-                        if self.gpu.transport.features & 32 != 0 {
-                            self.gpu.transport.config32(16) as u64
-                        } else {
-                            4096
+                        if self.gpu.transport.features & 32 == 0 {
+                            return Err(VfsError::NotFound);
                         }
+                        self.gpu.transport.config32(16) as u64
                     }
                     _ => return Err(VfsError::InvalidArgument),
                 };
@@ -1084,17 +1089,19 @@ impl VirtFile {
             }
             0x49 => {
                 let (id, version, size) = (arg.r32(0)?, arg.r32(4)?, arg.r32(16)? as usize);
-                let maximum = self
-                    .gpu
-                    .capsets
-                    .lock()
+                let capsets = self.gpu.capsets.lock();
+                if capsets.is_empty() {
+                    return Err(VfsError::NoSys);
+                }
+                if size == 0 || arg.r32(20)? != 0 {
+                    return Err(VfsError::InvalidArgument);
+                }
+                let maximum = capsets
                     .iter()
                     .find(|c| c.id == id && version <= c.version)
                     .map(|c| c.size)
                     .ok_or(VfsError::InvalidArgument)? as usize;
-                if arg.r32(20)? != 0 {
-                    return Err(VfsError::InvalidArgument);
-                }
+                drop(capsets);
                 let response = self.gpu.call(0x109, 0, &[id, version], 24 + maximum)?;
                 uaccess::write(arg.r64(8)?, &response[24..response.len().min(24 + size)])
             }
@@ -1107,11 +1114,7 @@ impl VirtFile {
                 Ok(())
             }
             0x4b => {
-                if self.gpu.transport.features & 16 == 0
-                    || state.initialized
-                    || state.created
-                    || arg.r32(4)? != 0
-                {
+                if self.gpu.transport.features & 16 == 0 || arg.r32(4)? != 0 {
                     return Err(VfsError::InvalidArgument);
                 }
                 let count = arg.r32(0)? as usize;
@@ -1119,6 +1122,9 @@ impl VirtFile {
                     return Err(VfsError::InvalidArgument);
                 }
                 let params = uaccess::read_vec(arg.r64(8)?, count * 16, 64)?;
+                if state.initialized || state.created {
+                    return Err(VfsError::AlreadyExists);
+                }
                 let mut seen = 0;
                 let mut capset = 0;
                 let mut rings = 1;
@@ -1126,13 +1132,13 @@ impl VirtFile {
                 for item in params.chunks_exact(16) {
                     let key = u64_at(item, 0)?;
                     let value = u64_at(item, 8)?;
-                    if key == 0 || key > 3 || seen & (1 << key) != 0 {
+                    if key == 0 || key > 4 || seen & (1 << key) != 0 {
                         return Err(VfsError::InvalidArgument);
                     }
                     seen |= 1 << key;
                     match key {
                         1 => {
-                            if value > 255
+                            if value > 63
                                 || !self.gpu.capsets.lock().iter().any(|c| c.id == value as u32)
                             {
                                 return Err(VfsError::InvalidArgument);
@@ -1140,12 +1146,18 @@ impl VirtFile {
                             capset = value as u32;
                         }
                         2 => {
-                            if value == 0 || value > 64 {
+                            if value > 64 {
                                 return Err(VfsError::InvalidArgument);
                             }
                             rings = value as u32;
                         }
                         3 => mask = value,
+                        4 => {
+                            let name = uaccess::string(value, 64)?;
+                            state.debug_name.fill(0);
+                            state.debug_name[..name.len()].copy_from_slice(name.as_bytes());
+                            state.debug_len = name.len();
+                        }
                         _ => {}
                     }
                 }
