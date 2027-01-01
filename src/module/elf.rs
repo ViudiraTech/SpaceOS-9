@@ -60,12 +60,7 @@ const STT_SECTION: u8 = 3;
 const STT_FILE: u8 = 4;
 const STT_TLS: u8 = 6;
 
-#[cfg(target_arch = "x86_64")]
-const EXPECTED_MACHINE: u16 = 62;
-#[cfg(target_arch = "aarch64")]
-const EXPECTED_MACHINE: u16 = 183;
-#[cfg(target_arch = "riscv64")]
-const EXPECTED_MACHINE: u16 = 243;
+use crate::arch::ELF_MACHINE as EXPECTED_MACHINE;
 
 const MAX_MODULE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SECTIONS: usize = 256;

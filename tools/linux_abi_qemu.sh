@@ -32,6 +32,6 @@ timeout 120 qemu-system-x86_64 "$@" -machine q35 -cpu max -m 1024 -smp 2 -nic no
     >"$work/serial" 2>&1 || status=$?
 cat "$work/serial"
 test "$status" = 0
-for marker in NTFS_PASS UFFD_PASS LANDLOCK_PASS WAIT_USAGE_PASS MEMORY_PASS OPTIONS_PASS; do
+for marker in EXEC_PASS WAITV_PASS RSEQ_PASS SYSV_PASS FAN_PASS TRACE_PASS NTFS_PASS UFFD_PASS LANDLOCK_PASS WAIT_USAGE_PASS MEMORY_PASS OPTIONS_PASS; do
     grep -q "^$marker" "$work/serial"
 done

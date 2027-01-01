@@ -41,7 +41,10 @@ pub struct Program {
 impl Program {
     /// Linux `do_open_execat`.
     pub fn open(path: &str) -> Result<Self, VfsError> {
-        let file = vfs::open_exec(path)?;
+        Self::from_file(vfs::open_exec(path)?)
+    }
+
+    pub(crate) fn from_file(file: Arc<vfs::OpenFile>) -> Result<Self, VfsError> {
         let busy = Arc::new(vfs::DenyWrite::new(&file.inode)?);
         Ok(Self {
             inode: file.inode.clone(),
@@ -115,16 +118,31 @@ fn shebang_fields(data: &[u8]) -> Option<(String, Option<String>)> {
     Some((interpreter, argument))
 }
 
-fn resolve_inner(path: &str, argv: &[String], depth: u32) -> Result<ResolvedExec, VfsError> {
-    let program = Program::open(path)?;
+pub(crate) fn resolve_program(
+    program: Program,
+    path: &str,
+    argv: Vec<String>,
+    inaccessible: bool,
+) -> Result<ResolvedExec, VfsError> {
+    resolve_inner(program, path, argv, inaccessible, MAX_SHEBANG_DEPTH)
+}
+
+fn resolve_inner(
+    program: Program,
+    path: &str,
+    argv: Vec<String>,
+    inaccessible: bool,
+    depth: u32,
+) -> Result<ResolvedExec, VfsError> {
     let mut start = [0; MAX_SHEBANG_LINE];
     let length = program.read(0, &mut start)?;
     let Some((interpreter, argument)) = shebang_fields(&start[..length]) else {
-        return Ok(ResolvedExec {
-            program,
-            argv: argv.to_vec(),
-        });
+        return Ok(ResolvedExec { program, argv });
     };
+    if inaccessible {
+        // A script interpreter must be able to reopen /dev/fd/N after exec.
+        return Err(VfsError::NotFound);
+    }
     if depth == 0 {
         return Err(VfsError::ExecFormat);
     }
@@ -134,8 +152,14 @@ fn resolve_inner(path: &str, argv: &[String], depth: u32) -> Result<ResolvedExec
         next_argv.push(argument);
     }
     next_argv.push(path.to_string());
-    next_argv.extend(argv.iter().skip(1).cloned());
-    resolve_inner(&interpreter, &next_argv, depth - 1)
+    next_argv.extend(argv.into_iter().skip(1));
+    resolve_inner(
+        Program::open(&interpreter)?,
+        &interpreter,
+        next_argv,
+        false,
+        depth - 1,
+    )
 }
 
 /// Resolve `path` to the ELF image that actually runs.  `argv[0]` is replaced
@@ -148,5 +172,5 @@ pub fn resolve(path: &str, argv: &[String]) -> Result<ResolvedExec, VfsError> {
     } else {
         argv
     };
-    resolve_inner(path, argv, MAX_SHEBANG_DEPTH)
+    resolve_program(Program::open(path)?, path, argv.to_vec(), false)
 }

@@ -8,6 +8,8 @@
  *
  */
 
+pub(crate) const ELF_MACHINE: u16 = 62;
+
 pub mod apic;
 mod context;
 mod scheduler;

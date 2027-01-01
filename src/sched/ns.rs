@@ -191,6 +191,7 @@ impl UtsNamespace {
 
 /// Isolated SysV / POSIX IPC namespace tag and key registries.
 pub struct IpcNamespace {
+    pub(crate) sysv: crate::ipc::sysv::Ipc,
     pub id: u64,
     pub inum: u64,
     pub shm_id_offset: u32,
@@ -213,6 +214,7 @@ pub fn init_ipc_ns() -> Arc<IpcNamespace> {
         shm_id_offset: 0,
         shm_keys: SpinLock::new(BTreeMap::new()),
         sem_keys: SpinLock::new(BTreeMap::new()),
+        sysv: crate::ipc::sysv::Ipc::new(),
         mq_names: SpinLock::new(BTreeMap::new()),
     });
     *guard = Some(ns.clone());
@@ -230,6 +232,7 @@ impl IpcNamespace {
             shm_id_offset,
             shm_keys: SpinLock::new(BTreeMap::new()),
             sem_keys: SpinLock::new(BTreeMap::new()),
+            sysv: crate::ipc::sysv::Ipc::new(),
             mq_names: SpinLock::new(BTreeMap::new()),
         })
     }

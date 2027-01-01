@@ -256,7 +256,193 @@ static void options_test(void) {
 done:
   return;
 }
-int main(void) {
+#include <linux/futex.h>
+#include <stdint.h>
+
+static int exec_test(const char *image) {
+  int fd = open(image, O_PATH | O_CLOEXEC);
+  if (fd < 0)
+    return 1;
+  pid_t child = fork();
+  if (!child) {
+    char *args[5002] = {"large-exec"};
+    char *env[] = {"CHECK_ENV=correct", NULL};
+    char *large = malloc(131073);
+    if (!large)
+      _exit(2);
+    memset(large, 'x', 131072);
+    large[131072] = 0;
+    args[1] = large;
+    if (execve(image, args, env) != -1 || errno != E2BIG)
+      _exit(3);
+    large[131071] = 0;
+    for (int i = 2; i <= 5000; i++)
+      args[i] = "0123456789012345678901234567890123456789";
+    if (execveat(fd, "", args, env, AT_EMPTY_PATH) < 0)
+      _exit(4);
+  }
+  close(fd);
+  int status;
+  return child < 0 || waitpid(child, &status, 0) != child ||
+         !WIFEXITED(status) || WEXITSTATUS(status);
+}
+
+static int waitv_test(void) {
+  unsigned words[] = {0, 1};
+  struct futex_waitv entries[2] = {
+      {.uaddr = (uintptr_t)&words[0], .flags = FUTEX_32 | FUTEX_PRIVATE_FLAG},
+      {.uaddr = (uintptr_t)&words[1], .flags = FUTEX_32 | FUTEX_PRIVATE_FLAG}};
+  if (syscall(SYS_futex_waitv, entries, 2, 0, NULL, CLOCK_MONOTONIC) != -1 ||
+      errno != EAGAIN)
+    return 1;
+  entries[1].val = 1;
+  struct timespec past = {0};
+  if (syscall(SYS_futex_waitv, entries, 2, 0, &past, CLOCK_MONOTONIC) != -1 ||
+      errno != ETIMEDOUT)
+    return 1;
+  for (int i = 0; i < 2; i++)
+    if (syscall(SYS_futex, &words[i], FUTEX_WAKE_PRIVATE, 1) != 0)
+      return 1;
+  return 0;
+}
+
+#include <sys/msg.h>
+#include <sys/sem.h>
+#include <sys/rseq.h>
+#include <sched.h>
+
+static int ipc_test(void) {
+  int failed = 1;
+  int queue = msgget(IPC_PRIVATE, 0600);
+  int set = semget(IPC_PRIVATE, 2, 0600);
+  struct { long type; char text[4]; } msg = {5, "abc"};
+  struct msqid_ds info;
+  struct semid_ds sem_info;
+  CHECK(queue >= 0 && set >= 0);
+  CHECK(msgsnd(queue, &msg, 4, 0) == 0);
+  msg.type = 2;
+  CHECK(msgsnd(queue, &msg, 4, 0) == 0);
+  CHECK(msgrcv(queue, &msg, 1, -5, IPC_NOWAIT) == -1 && errno == E2BIG);
+  CHECK(msgrcv(queue, &msg, 4, -5, IPC_NOWAIT) == 4 && msg.type == 2);
+  CHECK(msgctl(queue, IPC_STAT, &info) == 0 && info.msg_qnum == 1);
+  CHECK(msgrcv(queue, &msg, 4, 0, IPC_NOWAIT) == 4 && msg.type == 5);
+  CHECK(semctl(set, 0, IPC_STAT, &sem_info) == 0 && sem_info.sem_nsems == 2);
+  struct sembuf ops[] = {{0, 1, 0}, {1, -1, IPC_NOWAIT}};
+  CHECK(semop(set, ops, 2) == -1 && errno == EAGAIN);
+  CHECK(semctl(set, 0, GETVAL) == 0);
+  ops[1].sem_flg = 0;
+  struct timespec timeout = {0, 1000000};
+  CHECK(semtimedop(set, ops, 2, &timeout) == -1 && errno == EAGAIN);
+  int child = fork();
+  if (!child) {
+    struct sembuf change = {0, 2, SEM_UNDO};
+    _exit(semop(set, &change, 1) || semctl(set, 0, GETVAL) != 2);
+  }
+  int status;
+  CHECK(child > 0 && waitpid(child, &status, 0) == child && status == 0);
+  CHECK(semctl(set, 0, GETVAL) == 0);
+  failed = 0;
+done:
+  if (queue >= 0) msgctl(queue, IPC_RMID, NULL);
+  if (set >= 0) semctl(set, 0, IPC_RMID);
+  return failed;
+}
+
+static int rseq_test(void) {
+  if (!__rseq_size)
+    return 1;
+  struct rseq *area = (struct rseq *)((char *)__builtin_thread_pointer() + __rseq_offset);
+  if (syscall(SYS_rseq, area, 32, 0, RSEQ_SIG) != -1 || errno != EBUSY)
+    return 1;
+  for (int i = 0; i < 32; i++) {
+    sched_yield();
+    unsigned cpu;
+    if (syscall(SYS_getcpu, &cpu, NULL, NULL))
+      return 1;
+    if (cpu == area->cpu_id && cpu == area->cpu_id_start)
+      return 0;
+  }
+  return 1;
+}
+
+#include <sys/fanotify.h>
+#include <sys/ptrace.h>
+#include <signal.h>
+
+static int trace_test(void) {
+  int failed = 1, status;
+  pid_t child = fork();
+  if (child < 0)
+    return 1;
+  if (!child) {
+    if (ptrace(PTRACE_TRACEME, 0, NULL, NULL))
+      _exit(1);
+    raise(SIGSTOP);
+    syscall(SYS_getpid);
+    _exit(0);
+  }
+  CHECK(waitpid(child, &status, 0) == child && WIFSTOPPED(status) &&
+        WSTOPSIG(status) == SIGSTOP);
+  CHECK(ptrace(PTRACE_SETOPTIONS, child, NULL, PTRACE_O_TRACESYSGOOD) == 0);
+  for (int op = 1; op <= 2; op++) {
+    CHECK(ptrace(PTRACE_SYSCALL, child, NULL, NULL) == 0);
+    CHECK(waitpid(child, &status, 0) == child && WIFSTOPPED(status) &&
+          WSTOPSIG(status) == (SIGTRAP | 128));
+    struct __ptrace_syscall_info info = {0};
+    CHECK(ptrace(PTRACE_GET_SYSCALL_INFO, child, sizeof(info), &info) > 0);
+    CHECK(info.op == op && info.instruction_pointer && info.stack_pointer);
+    CHECK(op == 1 ? info.entry.nr == SYS_getpid : info.exit.rval == child);
+  }
+  CHECK(ptrace(PTRACE_DETACH, child, NULL, NULL) == 0);
+  CHECK(waitpid(child, &status, 0) == child && status == 0);
+  failed = 0;
+done:
+  if (failed) {
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+  }
+  return failed;
+}
+
+static int fan_test(void) {
+  int failed = 1, fd = -1;
+  int listener = fanotify_init(FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_CLOEXEC,
+                               O_RDONLY | O_CLOEXEC);
+  CHECK(listener >= 0);
+  CHECK(fanotify_mark(listener, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, "/init") == 0);
+  fd = open("/init", O_RDONLY);
+  CHECK(fd >= 0);
+  struct fanotify_event_metadata event;
+  CHECK(read(listener, &event, sizeof(event)) == sizeof(event));
+  CHECK(event.vers == FANOTIFY_METADATA_VERSION && event.pid == getpid() &&
+        event.mask == FAN_OPEN && event.fd >= 0);
+  char magic[4];
+  CHECK(read(event.fd, magic, 4) == 4 && !memcmp(magic, "\177ELF", 4));
+  close(event.fd);
+  CHECK(read(listener, &event, sizeof(event)) == -1 && errno == EAGAIN);
+  CHECK(fanotify_mark(listener, FAN_MARK_FLUSH, 0, AT_FDCWD, NULL) == 0);
+  failed = 0;
+done:
+  if (fd >= 0) close(fd);
+  if (listener >= 0) close(listener);
+  return failed;
+}
+
+int main(int argc, char **argv) {
+  if (!strcmp(argv[0], "large-exec"))
+    return argc != 5001 || strlen(argv[1]) != 131071 ||
+           strcmp(argv[5000], "0123456789012345678901234567890123456789") ||
+           !getenv("CHECK_ENV") || strcmp(getenv("CHECK_ENV"), "correct");
+  if (argc == 2 && !strcmp(argv[1], "--check-exec"))
+    return exec_test(argv[0]);
+  if (argc == 2 && !strcmp(argv[1], "--check-waitv"))
+    return waitv_test();
+  if (argc == 2 && !strcmp(argv[1], "--check-ipc"))
+    return ipc_test();
+  if (argc == 2 && !strcmp(argv[1], "--check-rseq"))
+    return rseq_test();
+  if (argc == 2 && !strcmp(argv[1], "--check-trace"))
+    return trace_test();
   if (getpid() != 1)
     return 1;
   int tty = open("/dev/ttyS0", O_RDWR);
@@ -264,6 +450,12 @@ int main(void) {
   dup2(tty, 2);
   setbuf(stdout, NULL);
   mount("proc", "/proc", "proc", 0, NULL);
+  puts(exec_test("/init") ? "EXEC_FAIL" : "EXEC_PASS");
+  puts(waitv_test() ? "WAITV_FAIL" : "WAITV_PASS");
+  puts(ipc_test() ? "SYSV_FAIL" : "SYSV_PASS");
+  puts(rseq_test() ? "RSEQ_FAIL" : "RSEQ_PASS");
+  puts(fan_test() ? "FAN_FAIL" : "FAN_PASS");
+  puts(trace_test() ? "TRACE_FAIL" : "TRACE_PASS");
   puts("NTFS_START");
   int pid = fork();
   if (!pid) {

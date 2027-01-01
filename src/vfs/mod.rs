@@ -1771,6 +1771,16 @@ pub fn reopen_file(file: &OpenFile, flags: u32) -> Result<Arc<OpenFile>, VfsErro
 /// readable for that.
 pub fn open_exec(path: &str) -> Result<Arc<OpenFile>, VfsError> {
     let (inode, resolved) = lookup_abs(path, true)?;
+    open_exec_inode(inode, resolved)
+}
+
+pub(crate) fn open_exec_inode(
+    inode: Arc<dyn Inode>,
+    resolved: String,
+) -> Result<Arc<OpenFile>, VfsError> {
+    if inode.metadata()?.kind == InodeKind::Symlink {
+        return Err(VfsError::TooManySymlinks);
+    }
     if inode.metadata()?.kind != InodeKind::Regular
         || find_mount(&resolved)?.0.flags & abi::MS_NOEXEC != 0
     {
@@ -1789,6 +1799,7 @@ pub fn open_exec(path: &str) -> Result<Arc<OpenFile>, VfsError> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Opening {
     Existing,
+    Notification,
     /// Whoever creates a file may open it however they like.
     Created,
     Program,
@@ -1797,7 +1808,7 @@ enum Opening {
 /// `may_open`: what the open flags ask for.
 fn may_open(inode: &dyn Inode, meta: &Stat, flags: u32, opening: Opening) -> Result<(), VfsError> {
     let mut want = match flags & abi::O_ACCMODE {
-        _ if opening != Opening::Existing => 0,
+        _ if matches!(opening, Opening::Created | Opening::Program) => 0,
         abi::O_RDONLY => MAY_READ,
         abi::O_WRONLY => MAY_WRITE,
         _ => MAY_READ | MAY_WRITE,
@@ -1833,6 +1844,15 @@ pub(crate) fn device_permission(kind: InodeKind, rdev: u64, access: u32) -> Resu
     };
     cg::check_device(ty, abi::major(rdev) as u32, abi::minor(rdev) as u32, access)
         .map_err(|_| VfsError::NotPermitted)
+}
+
+pub(crate) fn open_notification(
+    inode: Arc<dyn Inode>,
+    path: String,
+    mount: Arc<MountEntry>,
+    flags: u32,
+) -> Result<Arc<OpenFile>, VfsError> {
+    open_inode_inner(inode, path, flags, Opening::Notification, Some(mount), fd::FileCharge::reserve()?)
 }
 
 fn open_inode_inner(
@@ -1955,6 +1975,8 @@ fn open_inode_inner(
     };
     let mut file = OpenFile::with_charge(inode, final_path, flags, Some(charge));
     file.mount = mount;
+    file.notification_fd = opening == Opening::Notification;
+    file.event_identity = Some((meta.ino, meta.kind == InodeKind::Directory));
     let file = Arc::new(match writer.filter(|_| writes) {
         Some(writer) => file.writing(writer),
         None => file,
@@ -1971,6 +1993,9 @@ fn open_inode_inner(
             0
         };
         file.fsnotify(IN_OPEN | isdir);
+        if opening == Opening::Program {
+            crate::ipc::fanotify::notify(&file, 0x1000);
+        }
         if truncate {
             file.fsnotify(IN_MODIFY);
         }

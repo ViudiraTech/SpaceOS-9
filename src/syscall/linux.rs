@@ -1634,11 +1634,6 @@ pub fn personality(persona: u64) -> i64 {
     PER_LINUX as i64
 }
 
-pub fn rseq() -> i64 {
-    // Userland detects ENOSYS and falls back to getcpu.
-    -abi::ENOSYS
-}
-
 /// Without lazily-switched memory contexts every kernel entry is already a full
 /// barrier, but the commands still need a real IPI-free ordering point.
 pub fn membarrier(command: u32, flags: u32) -> i64 {

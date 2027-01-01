@@ -14,12 +14,7 @@ use super::{
 };
 use crate::vfs::{Inode, VfsError};
 use alloc::{sync::Arc, vec, vec::Vec};
-#[cfg(target_arch = "x86_64")]
-pub(super) const MACHINE: u16 = 62;
-#[cfg(target_arch = "aarch64")]
-pub(super) const MACHINE: u16 = 183;
-#[cfg(target_arch = "riscv64")]
-pub(super) const MACHINE: u16 = 243;
+pub(super) use crate::arch::ELF_MACHINE as MACHINE;
 
 pub struct LoadedElf {
     pub entry: u64,

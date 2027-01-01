@@ -60,12 +60,8 @@ const MAX_INSNS_PER_PATH: usize = 32768;
 const DATA_WORDS: usize = 16;
 const DATA_SIZE: u32 = DATA_WORDS as u32 * 4;
 
-#[cfg(target_arch = "x86_64")]
-pub const AUDIT_ARCH: u32 = 0xC000_003E;
-#[cfg(target_arch = "aarch64")]
-pub const AUDIT_ARCH: u32 = 0xC000_00B7;
-#[cfg(target_arch = "riscv64")]
-pub const AUDIT_ARCH: u32 = 0xC000_00F3;
+// Linux AUDIT_ARCH_64BIT | AUDIT_ARCH_LE | ELF e_machine.
+pub const AUDIT_ARCH: u32 = 0xC000_0000 | crate::arch::ELF_MACHINE as u32;
 
 /// `struct sock_filter`
 #[derive(Clone, Copy)]

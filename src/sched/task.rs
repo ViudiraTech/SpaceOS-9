@@ -42,6 +42,9 @@ pub const TIF_SIGPENDING: u32 = 1 << 0;
 pub const TIF_SECCOMP: u32 = 1 << 1;
 pub const TIF_SIGSUSPEND_RESTORE: u32 = 1 << 2;
 pub const TIF_NEED_RESCHED: u32 = 1 << 3;
+pub const TIF_PTRACE: u32 = 1 << 6;
+pub const TIF_RSEQ: u32 = 1 << 4;
+pub const TIF_RSEQ_UPDATE: u32 = 1 << 5;
 
 use crate::signal::{SignalState, ThreadSignals};
 use crate::vfs::FsContext;
@@ -971,6 +974,8 @@ pub(crate) struct Task {
     pub user: bool,
     pub exit_signal: u32,
     pub clear_child_tid: u64,
+    pub sem_undo: Option<Arc<crate::ipc::sysv::Undo>>,
+    pub rseq: Option<crate::syscall::rseq::Registration>,
     pub robust_list: u64,
     pub stop_signal: u32,
     pub stop_reported: bool,
@@ -1218,6 +1223,8 @@ impl Task {
             user: false,
             exit_signal: 0,
             clear_child_tid: 0,
+            sem_undo: None,
+            rseq: None,
             robust_list: 0,
             stop_signal: 0,
             stop_reported: false,
@@ -1340,6 +1347,8 @@ impl Task {
             user: true,
             exit_signal: spec.exit_signal,
             clear_child_tid: spec.clear_child_tid,
+            sem_undo: Some(spec.sem_undo),
+            rseq: None,
             robust_list: 0,
             stop_signal: 0,
             stop_reported: false,
@@ -1410,6 +1419,7 @@ impl Task {
 }
 
 pub(crate) struct UserTaskSpec {
+    pub sem_undo: Arc<crate::ipc::sysv::Undo>,
     pub tgid: u64,
     pub ltid: u64,
     pub ppid: u64,

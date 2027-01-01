@@ -401,10 +401,88 @@ fn wait(
     if let Err(error) = queue_if_unchanged(&waiter, private, address, expected) {
         return error;
     }
+    sleep_queued(core::slice::from_ref(&waiter), deadline, realtime)
+}
+
+// Like Linux futex_unqueue_multiple, always detach every node, including
+// when a wake races setup failure, interruption or timeout.
+fn finish_wait(waiters: &[Waiter], mut result: i64) -> i64 {
+    for (index, waiter) in waiters.iter().enumerate() {
+        if !waiter.unqueue() {
+            result = index as i64;
+        }
+    }
+    result
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WaitVector {
+    value: u64,
+    address: u64,
+    flags: u32,
+    reserved: u32,
+}
+
+// SAFETY: repr(C), integer fields only, no padding.
+unsafe impl uaccess::UserPod for WaitVector {}
+
+pub fn waitv(pointer: u64, count: u32, flags: u32, timeout: u64, clock: u32) -> i64 {
+    const FUTEX_32: u32 = 2;
+    if flags != 0 || !(1..=128).contains(&count) || pointer == 0 || (timeout != 0 && clock > 1) {
+        return -abi::EINVAL;
+    }
+    let deadline = match parse_timeout(timeout, true) {
+        Ok(deadline) => deadline,
+        Err(error) => return error,
+    };
+    let Some(task) = sched::current() else {
+        return -abi::ESRCH;
+    };
+    let mut entries = alloc::vec::Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let Some(address) = pointer.checked_add(i as u64 * size_of::<WaitVector>() as u64) else {
+            return -abi::EFAULT;
+        };
+        let entry = match uaccess::read_value::<WaitVector>(address) {
+            Ok(entry) => entry,
+            Err(error) => return error.to_errno(),
+        };
+        if entry.flags & !FUTEX_PRIVATE_FLAG != FUTEX_32
+            || entry.reserved != 0
+            || entry.value > u32::MAX as u64
+        {
+            return -abi::EINVAL;
+        }
+        entries.push(entry);
+    }
+    let mut waiters = alloc::vec::Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let key = match key_for(entry.address, entry.flags & FUTEX_PRIVATE_FLAG != 0) {
+            Ok(key) => key,
+            Err(error) => return error,
+        };
+        waiters.push(Waiter::new(task.clone(), key, !0));
+    }
+    // Freeze the allocation before publishing any intrusive list pointers.
+    let waiters = waiters.into_boxed_slice();
+    sched::prepare_wait(&task);
+    for (i, entry) in entries.iter().enumerate() {
+        let private = entry.flags & FUTEX_PRIVATE_FLAG != 0;
+        if let Err(error) =
+            queue_if_unchanged(&waiters[i], private, entry.address, entry.value as u32)
+        {
+            return finish_wait(&waiters[..i], error);
+        }
+    }
+    sleep_queued(&waiters, deadline, clock == 0)
+}
+
+fn sleep_queued(waiters: &[Waiter], deadline: Option<u64>, realtime: bool) -> i64 {
     // From here every return is preceded by the node leaving its bucket.
     loop {
-        if waiter.woken() {
-            return 0;
+        if waiters.iter().any(Waiter::woken) {
+            return finish_wait(waiters, -abi::EAGAIN);
         }
         let now = deadline.map(|_| {
             if realtime {
@@ -416,10 +494,10 @@ fn wait(
         // A wake that races the timeout or signal still counts as success, so
         // the waker's wakeup is not lost.
         if deadline.zip(now).is_some_and(|(end, now)| now >= end) {
-            return if waiter.unqueue() { -abi::ETIMEDOUT } else { 0 };
+            return finish_wait(waiters, -abi::ETIMEDOUT);
         }
         if crate::signal::pending_for_current() {
-            return if waiter.unqueue() { -abi::EINTR } else { 0 };
+            return finish_wait(waiters, -abi::EINTR);
         }
         // Re-read a settable clock at least once a second.
         let park_until = if realtime {

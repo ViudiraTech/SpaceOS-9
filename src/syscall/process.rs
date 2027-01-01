@@ -12,26 +12,37 @@ use crate::{
     vfs::{self, VfsError, abi},
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
-fn strings(pointer: u64) -> Result<Vec<String>, VfsError> {
+// Linux fs/exec.c: bprm_stack_limits and copy_strings. Include the
+// executable name, NUL terminators and one pointer per argv/envp entry.
+const MAX_ARG_STRLEN: usize = 32 * 4096;
+
+fn charge(remaining: &mut usize, bytes: usize) -> Result<(), VfsError> {
+    *remaining = remaining.checked_sub(bytes).ok_or(VfsError::TooBig)?;
+    Ok(())
+}
+
+fn strings(pointer: u64, remaining: &mut usize) -> Result<Vec<String>, VfsError> {
     let mut result = Vec::new();
-    let mut size = 0;
     if pointer == 0 {
         return Ok(result);
     }
-    for i in 0..4096 {
-        let address = pointer.checked_add(i * 8).ok_or(VfsError::Fault)?;
+    let mut address = pointer;
+    loop {
         let string = uaccess::read_value::<u64>(address)?;
         if string == 0 {
             return Ok(result);
         }
-        let value = uaccess::string(string, 65536)?;
-        size += value.len() + 1;
-        if size > 128 * 1024 {
-            return Err(VfsError::NoSpace);
-        }
+        charge(remaining, 8)?;
+        let value =
+            uaccess::string(string, MAX_ARG_STRLEN.min(*remaining)).map_err(|err| match err {
+                VfsError::NameTooLong => VfsError::TooBig,
+                other => other,
+            })?;
+        charge(remaining, value.len() + 1)?;
+        result.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
         result.push(value);
+        address = address.checked_add(8).ok_or(VfsError::Fault)?;
     }
-    Err(VfsError::NoSpace)
 }
 const S_ISUID: u32 = 0o4000;
 const S_ISGID: u32 = 0o2000;
@@ -89,19 +100,54 @@ fn exec_file_caps(
     }
 }
 
-pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
+pub fn execveat(dirfd: i32, path: u64, argv: u64, envp: u64, flags: u32) -> i64 {
     let prepared = (|| -> Result<_, VfsError> {
-        let path = uaccess::string(path, 4096)?;
-        let cwd = vfs::current_cwd();
-        let path = vfs::normalize_path(&cwd, &path);
-        let argv = strings(argv)?;
-        let env = strings(envp)?;
-        let resolved = crate::user::exec::resolve(&path, &argv)?;
+        if flags & !(abi::AT_EMPTY_PATH | abi::AT_SYMLINK_NOFOLLOW) != 0 {
+            return Err(VfsError::InvalidArgument);
+        }
+        let name = uaccess::string(path, 4096)?;
+        if name.is_empty() && flags & abi::AT_EMPTY_PATH == 0 {
+            return Err(VfsError::NotFound);
+        }
+        let relative_fd = dirfd != abi::AT_FDCWD && !name.starts_with('/');
+        let entry = relative_fd
+            .then(|| super::get_open_file(dirfd))
+            .transpose()?;
+        let inaccessible = entry.as_ref().is_some_and(|fd| fd.cloexec);
+        let (inode, resolved_path) = if name.is_empty() {
+            let fd = entry.as_ref().ok_or(VfsError::PermissionDenied)?;
+            (fd.file.inode.clone(), fd.file.abs_path.clone())
+        } else {
+            let absolute = vfs::resolve_at_path(dirfd, &name)?;
+            vfs::lookup_abs(&absolute, flags & abi::AT_SYMLINK_NOFOLLOW == 0)?
+        };
+        let program = Program::from_file(vfs::open_exec_inode(inode, resolved_path)?)?;
+        let path = if !relative_fd {
+            name
+        } else if name.is_empty() {
+            alloc::format!("/dev/fd/{dirfd}")
+        } else {
+            alloc::format!("/dev/fd/{dirfd}/{name}")
+        };
+        let mut remaining =
+            (super::current_stack_limit() / 4).clamp(131072, 6 * 1024 * 1024) as usize;
+        charge(&mut remaining, path.len() + 1)?;
+        let mut argv = strings(argv, &mut remaining)?;
+        if argv.is_empty() {
+            charge(&mut remaining, 9)?;
+            argv.push(String::new());
+        }
+        let env = strings(envp, &mut remaining)?;
+        let original_bytes: usize = argv.iter().map(|arg| arg.len() + 1).sum();
+        let resolved = crate::user::exec::resolve_program(program, &path, argv, inaccessible)?;
+        let final_bytes: usize = resolved.argv.iter().map(|arg| arg.len() + 1).sum();
+        charge(&mut remaining, final_bytes.saturating_sub(original_bytes))?;
         let task = sched::current().ok_or(VfsError::InvalidArgument)?;
         let program = &resolved.program;
         // `mnt_may_suid`, and `bprm_fill_uid`: a user namespace has to know the
         // owner to become them.
-        let nosuid = vfs::find_mount(&program.path)?.0.flags & MS_NOSUID != 0;
+        let nosuid = super::ptrace::traced(&task)
+            || vfs::find_mount(&program.path)?.0.flags & MS_NOSUID != 0;
         let known = task
             .ns_proxy()
             .user
@@ -133,7 +179,7 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
         let args: Vec<_> = resolved.argv.iter().map(|s| s.as_str()).collect();
         let environment: Vec<_> = env.iter().map(|s| s.as_str()).collect();
         let sp = stack::setup(&mut space, &loaded, &path, &args, &environment, secure)
-            .map_err(|_| VfsError::NoSpace)?;
+            .map_err(|_| VfsError::TooBig)?;
         // AT_EXECFN keeps the pathname passed to execve; /proc/<pid>/exe follows
         // the resolved executable file (Linux mm->exe_file).
         if let Some(image) = space.image.as_mut() {
@@ -164,6 +210,7 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     if let Err(error) = crate::signal::prepare_exec(&task) {
         return error.to_errno();
     }
+    super::rseq::clear(&task);
     super::posix_timers::cleanup_process(task.stats().tgid);
     if new_creds != task.credentials() {
         task.set_credentials(new_creds);
@@ -221,6 +268,11 @@ pub fn execve(path: u64, argv: u64, envp: u64) -> i64 {
     // never be dropped; a leaked space would keep every page of this image alive.
     drop(space);
     drop(path);
+    if super::ptrace::traced(&task) {
+        arch::enable_interrupts();
+        super::ptrace::exec(&task, sp, pc);
+        arch::disable_interrupts();
+    }
     drop(task);
     unsafe {
         crate::user::process::install_tls(tls_tp);
@@ -454,6 +506,11 @@ pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
     loop {
         // Read before scanning: a child event after this point ends the wait.
         let seen = signals.child_events();
+        let (has_tracees, stopped) = super::ptrace::wait(current.ltid(), true, matches);
+        if let Some((child, signal)) = stopped {
+            return report(&child, child.ltid(), ((signal << 8) | 0x7f) as i32, false);
+        }
+
         for zombie in crate::sched::zombies() {
             let stats = zombie.stats();
             if stats.ppid != parent
@@ -520,7 +577,7 @@ pub fn wait4(pid: i64, status: u64, options: u32, rusage: u64) -> i64 {
                 }
             }
         }
-        if !crate::sched::has_children(parent) {
+        if !has_tracees && !crate::sched::has_children(parent) {
             return -abi::ECHILD;
         }
         if options & WNOHANG != 0 {
@@ -562,8 +619,6 @@ const CLONE_NEWPID: u64 = 0x2000_0000;
 const CLONE_NEWNET: u64 = 0x4000_0000;
 const CLONE_NEW_OTHER: u64 =
     CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
-// SysV semaphore operations are not implemented, so there can be no undo
-// list to share yet. Keep this flag accepted for pthread implementations.
 const CLONE_SYSVSEM: u64 = 0x0004_0000;
 const CLONE_SETTLS: u64 = 0x0008_0000;
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -599,7 +654,7 @@ const CLONE_KNOWN: u64 = CLONE_VM
 pub fn unshare(flags: u64) -> i64 {
     const CLONE_FILES: u64 = 0x0000_0400;
     const CLONE_NEWNS: u64 = 0x0002_0000;
-    let supported = CLONE_NEWNS | CLONE_NEW_OTHER | CLONE_FS | CLONE_FILES;
+    let supported = CLONE_NEWNS | CLONE_NEW_OTHER | CLONE_FS | CLONE_FILES | CLONE_SYSVSEM;
     if flags & !supported != 0 {
         return -abi::EINVAL;
     }
@@ -637,6 +692,11 @@ pub fn unshare(flags: u64) -> i64 {
         let fs = Arc::new(SpinLock::new((*task.fs().lock()).clone()));
         task.set_fs(fs);
     }
+    if flags & (CLONE_SYSVSEM | CLONE_NEWIPC) != 0 {
+        let undo = crate::ipc::sysv::Undo::new();
+        let old = task.lock().sem_undo.replace(undo);
+        drop(old);
+    }
     if flags & CLONE_FILES != 0 {
         // File descriptor table sharing is not represented as a flag on the
         // task; a private copy is the safe unshare behaviour.
@@ -662,6 +722,9 @@ fn clone_inner(
 ) -> i64 {
     if flags & !CLONE_KNOWN != 0 {
         return -abi::ENOSYS;
+    }
+    if flags & CLONE_SYSVSEM != 0 && flags & CLONE_NEWIPC != 0 {
+        return -abi::EINVAL;
     }
     let thread = flags & CLONE_THREAD != 0;
     if thread && (flags & (CLONE_SIGHAND | CLONE_VM)) != (CLONE_SIGHAND | CLONE_VM) {
@@ -831,6 +894,15 @@ fn clone_inner(
         )
     };
     let spec = crate::sched::UserTaskSpec {
+        sem_undo: if flags & CLONE_SYSVSEM != 0 {
+            parent
+                .lock()
+                .sem_undo
+                .clone()
+                .unwrap_or_else(crate::ipc::sysv::Undo::new)
+        } else {
+            crate::ipc::sysv::Undo::new()
+        },
         fpu: parent.fork_fpu(),
         usage: if thread {
             parent.lock().usage.clone()
@@ -884,6 +956,11 @@ fn clone_inner(
         address_space: child_space,
     };
     let creator = (flags & CLONE_THREAD != 0).then(|| parent.clone());
+    let inherited_rseq = if flags & CLONE_VM == 0 {
+        parent.lock().rseq
+    } else {
+        None
+    };
     let result = crate::sched::spawn_user(
         move || {
             if let Some(creator) = creator {
@@ -904,8 +981,25 @@ fn clone_inner(
             // space (page tables and private pages) allocated forever. The
             // task's own reference keeps the space alive.
             drop(child_space_for_tid);
-            let ctx = *child_context;
+            let mut ctx = *child_context;
             drop(child_context);
+            if let Some(reg) = inherited_rseq {
+                use sched::task::{TIF_RSEQ, TIF_RSEQ_UPDATE};
+                let child = sched::current().unwrap();
+                child.lock().rseq = Some(reg);
+                child.set_tif(TIF_RSEQ | TIF_RSEQ_UPDATE);
+                arch::disable_interrupts();
+                while child.tif_flags() & TIF_RSEQ_UPDATE != 0 {
+                    arch::enable_interrupts();
+                    #[cfg(target_arch = "x86_64")]
+                    super::rseq::resume(&child, &mut ctx.rip);
+                    #[cfg(target_arch = "aarch64")]
+                    super::rseq::resume(&child, &mut ctx.elr);
+                    #[cfg(target_arch = "riscv64")]
+                    super::rseq::resume(&child, &mut ctx.frame.sepc);
+                    arch::disable_interrupts();
+                }
+            }
             // SAFETY: the child owns this address space and the captured user
             // context; it never returns to kernel mode here.
             unsafe { crate::arch::syscall::enter_user_context(&ctx) }
@@ -1320,6 +1414,12 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
     loop {
         // Read before scanning: a child event after this point ends the wait.
         let seen = signals.child_events();
+        let (has_tracees, stopped) =
+            super::ptrace::wait(current.ltid(), options & WNOWAIT == 0, matches);
+        if let Some((child, signal)) = stopped {
+            return report(&child, child.ltid(), 4, signal as i32, false);
+        }
+
         if options & WEXITED != 0 {
             for zombie in crate::sched::zombies() {
                 let stats = zombie.stats();
@@ -1409,7 +1509,7 @@ pub fn waitid(idtype: u32, id: u32, info: u64, options: u32, rusage: u64) -> i64
                 }
             }
         }
-        if !crate::sched::has_children(parent) {
+        if !has_tracees && !crate::sched::has_children(parent) {
             return -abi::ECHILD;
         }
         if options & WNOHANG != 0 {

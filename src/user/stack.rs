@@ -9,7 +9,7 @@ use super::{
     elf::LoadedElf,
 };
 use alloc::{string::String, vec, vec::Vec};
-pub const USER_STACK_PAGES: usize = 64;
+
 pub fn stack_top() -> u64 {
     UserAddressSpace::user_limit() - 0x10000
 }
@@ -35,17 +35,13 @@ fn strings(
     base: u64,
     items: &[&str],
 ) -> Result<(Vec<u64>, Vec<u8>), &'static str> {
-    if items.len() > 4096 {
-        return Err("too many arguments");
-    }
     let mut flat = Vec::new();
     for item in items {
         if item.as_bytes().contains(&0) {
             return Err("NUL in arguments");
         }
-        let mut value = item.as_bytes().to_vec();
-        value.push(0);
-        flat.extend_from_slice(&value);
+        flat.extend_from_slice(item.as_bytes());
+        flat.push(0);
     }
     // Linux places argv then envp strings contiguously in increasing
     // address order. setproctitle users rely on this writable span.
@@ -80,7 +76,7 @@ pub fn setup(
     // populates the pages they need.
     let limit = crate::syscall::current_stack_limit().min(1 << 34) & !4095;
     let stack_base = top.checked_sub(limit).ok_or("invalid stack limit")?;
-    let base = top - limit.min(USER_STACK_PAGES as u64 * 4096);
+    let base = stack_base;
     let guard = stack_base - 4096;
     if limit == 0 || space.find_free(guard, limit + 4096) != Ok(guard) {
         return Err("invalid stack limit or ELF overlaps stack guard");
@@ -120,6 +116,8 @@ pub fn setup(
             (23, u64::from(secure)),
             (26, crate::arch::cpuid::hwcap2()),
             (31, execfn),
+            (27, 28), // AT_RSEQ_FEATURE_SIZE
+            (28, 32), // AT_RSEQ_ALIGN
         ];
         let mut random = [0; 16];
         if crate::random::fill(&mut random).is_ok() {

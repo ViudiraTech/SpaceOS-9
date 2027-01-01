@@ -9,6 +9,7 @@
 //! and AF_UNIX sockets; the socket state machine lives in `unix`.
 
 pub mod epoll;
+pub(crate) mod fanotify;
 pub mod futex;
 pub mod futex_op;
 pub mod inotify;
@@ -18,6 +19,7 @@ pub mod message;
 pub use crate::net::netlink;
 pub mod pollwait;
 pub mod shm;
+pub(crate) mod sysv;
 pub mod signalfd;
 pub mod timerfd;
 

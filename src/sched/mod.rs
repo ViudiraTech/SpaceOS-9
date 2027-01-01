@@ -861,6 +861,9 @@ pub fn exit(exit_code: i32) -> ! {
     if let Some(current_task) = current() {
         let stats = current_task.stats();
         if stats.user {
+            crate::syscall::ptrace::exit(&current_task, exit_code);
+            let undo = current_task.lock().sem_undo.take();
+            drop(undo);
             // CLONE_CHILD_CLEARTID must reach the exiting thread's address
             // space before it is torn down.
             let (space, address) = {
@@ -1063,6 +1066,9 @@ fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntar
     let now = rq.clock_us;
     let mut previous = rq.current.take().expect("CPU not activated");
     let previous_tid = previous.key.1;
+    if previous.value.tif_flags() & task::TIF_RSEQ != 0 {
+        previous.value.set_tif(task::TIF_RSEQ_UPDATE);
+    }
     let previous_context;
     let previous_fpu;
     let mut prev_saving_raw: *mut task::TaskLock = core::ptr::null_mut();

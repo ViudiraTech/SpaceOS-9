@@ -90,22 +90,22 @@ pub const O_APPEND: u32 = 0o2000;
 pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_DIRECTORY_GENERIC: u32 = 0o200000;
 pub const O_DIRECTORY_ARM64: u32 = 0o40000;
-#[cfg(target_arch = "aarch64")]
-pub const O_DIRECTORY: u32 = O_DIRECTORY_ARM64;
-#[cfg(not(target_arch = "aarch64"))]
-pub const O_DIRECTORY: u32 = O_DIRECTORY_GENERIC;
-#[cfg(target_arch = "aarch64")]
-pub const O_DIRECT: u32 = 0o200000;
-#[cfg(not(target_arch = "aarch64"))]
-pub const O_DIRECT: u32 = 0o40000;
+// AArch64 swaps the Linux O_DIRECT and O_DIRECTORY bits.
+pub const O_DIRECTORY: u32 = if cfg!(target_arch = "aarch64") {
+    O_DIRECTORY_ARM64
+} else {
+    O_DIRECTORY_GENERIC
+};
+pub const O_DIRECT: u32 = if cfg!(target_arch = "aarch64") {
+    0o200000
+} else {
+    0o40000
+};
 pub const O_DSYNC: u32 = 0o10000;
 pub const O_LARGEFILE: u32 = 0o100000;
 pub const O_NOATIME: u32 = 0o1000000;
 pub const O_SYNC: u32 = 0o4010000;
-#[cfg(target_arch = "aarch64")]
-pub const O_TMPFILE: u32 = 0o20040000;
-#[cfg(not(target_arch = "aarch64"))]
-pub const O_TMPFILE: u32 = 0o20200000;
+pub const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
 pub const O_NOFOLLOW: u32 = 0o400000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_PATH: u32 = 0o10000000;

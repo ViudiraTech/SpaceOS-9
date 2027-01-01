@@ -33,230 +33,6 @@ const CLONE_NEW_MASK: u64 = 0x0002_0000
     | 0x4000_0000
     | 0x80;
 
-#[cfg(target_arch = "x86_64")]
-const SYS_UNSHARE: libc::c_long = 272;
-#[cfg(target_arch = "x86_64")]
-const SYS_PIVOT_ROOT: libc::c_long = 155;
-#[cfg(target_arch = "x86_64")]
-const SYS_CLOSE_RANGE: libc::c_long = 436;
-#[cfg(target_arch = "x86_64")]
-const SYS_SECCOMP: libc::c_long = 317;
-#[cfg(target_arch = "x86_64")]
-const SYS_CLONE: libc::c_long = 56;
-#[cfg(target_arch = "x86_64")]
-const SYS_CLONE3: libc::c_long = 435;
-#[cfg(target_arch = "x86_64")]
-const SYS_SOCKET: libc::c_long = 41;
-#[cfg(target_arch = "x86_64")]
-const SYS_CONNECT: libc::c_long = 42;
-#[cfg(target_arch = "x86_64")]
-const SYS_ACCEPT: libc::c_long = 43;
-#[cfg(target_arch = "x86_64")]
-const SYS_SENDTO: libc::c_long = 44;
-#[cfg(target_arch = "x86_64")]
-const SYS_RECVFROM: libc::c_long = 45;
-#[cfg(target_arch = "x86_64")]
-const SYS_SENDMSG: libc::c_long = 46;
-#[cfg(target_arch = "x86_64")]
-const SYS_RECVMSG: libc::c_long = 47;
-#[cfg(target_arch = "x86_64")]
-const SYS_BIND: libc::c_long = 49;
-#[cfg(target_arch = "x86_64")]
-const SYS_LISTEN: libc::c_long = 50;
-#[cfg(target_arch = "x86_64")]
-const SYS_ACCEPT4: libc::c_long = 288;
-#[cfg(target_arch = "x86_64")]
-const SYS_SOCKETPAIR: libc::c_long = 53;
-#[cfg(target_arch = "x86_64")]
-const SYS_MOUNT: libc::c_long = 165;
-#[cfg(target_arch = "x86_64")]
-const SYS_UMOUNT2: libc::c_long = 166;
-#[cfg(target_arch = "x86_64")]
-const SYS_CHROOT: libc::c_long = 161;
-#[cfg(target_arch = "x86_64")]
-const SYS_SETNS: libc::c_long = 308;
-#[cfg(target_arch = "x86_64")]
-const SYS_MKNOD: libc::c_long = 133;
-#[cfg(target_arch = "x86_64")]
-const SYS_MKNODAT: libc::c_long = 259;
-#[cfg(target_arch = "x86_64")]
-const SYS_PTRACE: libc::c_long = 101;
-#[cfg(target_arch = "x86_64")]
-const SYS_BPF: libc::c_long = 321;
-#[cfg(target_arch = "x86_64")]
-const SYS_PERF_EVENT_OPEN: libc::c_long = 298;
-#[cfg(target_arch = "x86_64")]
-const SYS_USERFAULTFD: libc::c_long = 323;
-#[cfg(target_arch = "x86_64")]
-const SYS_IO_URING_SETUP: libc::c_long = 425;
-#[cfg(target_arch = "x86_64")]
-const SYS_KEYCTL: libc::c_long = 250;
-#[cfg(target_arch = "x86_64")]
-const SYS_ADD_KEY: libc::c_long = 248;
-#[cfg(target_arch = "x86_64")]
-const SYS_REQUEST_KEY: libc::c_long = 249;
-#[cfg(target_arch = "x86_64")]
-const SYS_PROCESS_VM_READV: libc::c_long = 310;
-#[cfg(target_arch = "x86_64")]
-const SYS_PROCESS_VM_WRITEV: libc::c_long = 311;
-#[cfg(target_arch = "x86_64")]
-const SYS_OPEN_BY_HANDLE_AT: libc::c_long = 304;
-#[cfg(target_arch = "x86_64")]
-const SYS_NAME_TO_HANDLE_AT: libc::c_long = 303;
-#[cfg(target_arch = "x86_64")]
-const SYS_REBOOT: libc::c_long = 169;
-#[cfg(target_arch = "x86_64")]
-const SYS_KEXEC_LOAD: libc::c_long = 246;
-#[cfg(target_arch = "x86_64")]
-const SYS_INIT_MODULE: libc::c_long = 175;
-#[cfg(target_arch = "x86_64")]
-const SYS_FINIT_MODULE: libc::c_long = 313;
-#[cfg(target_arch = "x86_64")]
-const SYS_DELETE_MODULE: libc::c_long = 176;
-#[cfg(target_arch = "x86_64")]
-const SYS_SWAPON: libc::c_long = 167;
-#[cfg(target_arch = "x86_64")]
-const SYS_SWAPOFF: libc::c_long = 168;
-#[cfg(target_arch = "x86_64")]
-const SYS_ACCT: libc::c_long = 163;
-
-#[cfg(target_arch = "aarch64")]
-const SYS_UNSHARE: libc::c_long = 97;
-#[cfg(target_arch = "aarch64")]
-const SYS_PIVOT_ROOT: libc::c_long = 41;
-#[cfg(target_arch = "aarch64")]
-const SYS_CLOSE_RANGE: libc::c_long = 436;
-#[cfg(target_arch = "aarch64")]
-const SYS_SECCOMP: libc::c_long = 277;
-#[cfg(target_arch = "aarch64")]
-const SYS_CLONE: libc::c_long = 220;
-#[cfg(target_arch = "aarch64")]
-const SYS_CLONE3: libc::c_long = 435;
-#[cfg(target_arch = "aarch64")]
-const SYS_SOCKET: libc::c_long = 198;
-#[cfg(target_arch = "aarch64")]
-const SYS_CONNECT: libc::c_long = 203;
-#[cfg(target_arch = "aarch64")]
-const SYS_ACCEPT: libc::c_long = 202;
-#[cfg(target_arch = "aarch64")]
-const SYS_SENDTO: libc::c_long = 206;
-#[cfg(target_arch = "aarch64")]
-const SYS_RECVFROM: libc::c_long = 207;
-#[cfg(target_arch = "aarch64")]
-const SYS_SENDMSG: libc::c_long = 211;
-#[cfg(target_arch = "aarch64")]
-const SYS_RECVMSG: libc::c_long = 212;
-#[cfg(target_arch = "aarch64")]
-const SYS_BIND: libc::c_long = 200;
-#[cfg(target_arch = "aarch64")]
-const SYS_LISTEN: libc::c_long = 201;
-#[cfg(target_arch = "aarch64")]
-const SYS_ACCEPT4: libc::c_long = 242;
-#[cfg(target_arch = "aarch64")]
-const SYS_SOCKETPAIR: libc::c_long = 199;
-#[cfg(target_arch = "aarch64")]
-const SYS_MOUNT: libc::c_long = 40;
-#[cfg(target_arch = "aarch64")]
-const SYS_UMOUNT2: libc::c_long = 39;
-#[cfg(target_arch = "aarch64")]
-const SYS_CHROOT: libc::c_long = 51;
-#[cfg(target_arch = "aarch64")]
-const SYS_SETNS: libc::c_long = 268;
-#[cfg(target_arch = "aarch64")]
-const SYS_MKNOD: libc::c_long = 33;
-#[cfg(target_arch = "aarch64")]
-const SYS_MKNODAT: libc::c_long = 33;
-#[cfg(target_arch = "aarch64")]
-const SYS_PTRACE: libc::c_long = 117;
-#[cfg(target_arch = "aarch64")]
-const SYS_BPF: libc::c_long = 280;
-#[cfg(target_arch = "aarch64")]
-const SYS_PERF_EVENT_OPEN: libc::c_long = 241;
-#[cfg(target_arch = "aarch64")]
-const SYS_USERFAULTFD: libc::c_long = 282;
-#[cfg(target_arch = "aarch64")]
-const SYS_IO_URING_SETUP: libc::c_long = 425;
-#[cfg(target_arch = "aarch64")]
-const SYS_KEYCTL: libc::c_long = 219;
-#[cfg(target_arch = "aarch64")]
-const SYS_ADD_KEY: libc::c_long = 217;
-#[cfg(target_arch = "aarch64")]
-const SYS_REQUEST_KEY: libc::c_long = 218;
-#[cfg(target_arch = "aarch64")]
-const SYS_PROCESS_VM_READV: libc::c_long = 270;
-#[cfg(target_arch = "aarch64")]
-const SYS_PROCESS_VM_WRITEV: libc::c_long = 271;
-#[cfg(target_arch = "aarch64")]
-const SYS_OPEN_BY_HANDLE_AT: libc::c_long = 265;
-#[cfg(target_arch = "aarch64")]
-const SYS_NAME_TO_HANDLE_AT: libc::c_long = 264;
-#[cfg(target_arch = "aarch64")]
-const SYS_REBOOT: libc::c_long = 142;
-#[cfg(target_arch = "aarch64")]
-const SYS_KEXEC_LOAD: libc::c_long = 104;
-#[cfg(target_arch = "aarch64")]
-const SYS_INIT_MODULE: libc::c_long = 105;
-#[cfg(target_arch = "aarch64")]
-const SYS_FINIT_MODULE: libc::c_long = 273;
-#[cfg(target_arch = "aarch64")]
-const SYS_DELETE_MODULE: libc::c_long = 106;
-#[cfg(target_arch = "aarch64")]
-const SYS_SWAPON: libc::c_long = 224;
-#[cfg(target_arch = "aarch64")]
-const SYS_SWAPOFF: libc::c_long = 225;
-#[cfg(target_arch = "aarch64")]
-const SYS_ACCT: libc::c_long = 89;
-
-// riscv64 uses the asm-generic syscall table, same as aarch64 for these calls.
-#[cfg(target_arch = "riscv64")]
-use aarch64_numbers::*;
-#[cfg(target_arch = "riscv64")]
-mod aarch64_numbers {
-    pub const SYS_UNSHARE: libc::c_long = 97;
-    pub const SYS_PIVOT_ROOT: libc::c_long = 41;
-    pub const SYS_CLOSE_RANGE: libc::c_long = 436;
-    pub const SYS_SECCOMP: libc::c_long = 277;
-    pub const SYS_CLONE: libc::c_long = 220;
-    pub const SYS_CLONE3: libc::c_long = 435;
-    pub const SYS_SOCKET: libc::c_long = 198;
-    pub const SYS_CONNECT: libc::c_long = 203;
-    pub const SYS_ACCEPT: libc::c_long = 202;
-    pub const SYS_SENDTO: libc::c_long = 206;
-    pub const SYS_RECVFROM: libc::c_long = 207;
-    pub const SYS_SENDMSG: libc::c_long = 211;
-    pub const SYS_RECVMSG: libc::c_long = 212;
-    pub const SYS_BIND: libc::c_long = 200;
-    pub const SYS_LISTEN: libc::c_long = 201;
-    pub const SYS_ACCEPT4: libc::c_long = 242;
-    pub const SYS_SOCKETPAIR: libc::c_long = 199;
-    pub const SYS_MOUNT: libc::c_long = 40;
-    pub const SYS_UMOUNT2: libc::c_long = 39;
-    pub const SYS_CHROOT: libc::c_long = 51;
-    pub const SYS_SETNS: libc::c_long = 268;
-    pub const SYS_MKNOD: libc::c_long = 33;
-    pub const SYS_MKNODAT: libc::c_long = 33;
-    pub const SYS_PTRACE: libc::c_long = 117;
-    pub const SYS_BPF: libc::c_long = 280;
-    pub const SYS_PERF_EVENT_OPEN: libc::c_long = 241;
-    pub const SYS_USERFAULTFD: libc::c_long = 282;
-    pub const SYS_IO_URING_SETUP: libc::c_long = 425;
-    pub const SYS_KEYCTL: libc::c_long = 219;
-    pub const SYS_ADD_KEY: libc::c_long = 217;
-    pub const SYS_REQUEST_KEY: libc::c_long = 218;
-    pub const SYS_PROCESS_VM_READV: libc::c_long = 270;
-    pub const SYS_PROCESS_VM_WRITEV: libc::c_long = 271;
-    pub const SYS_OPEN_BY_HANDLE_AT: libc::c_long = 265;
-    pub const SYS_NAME_TO_HANDLE_AT: libc::c_long = 264;
-    pub const SYS_REBOOT: libc::c_long = 142;
-    pub const SYS_KEXEC_LOAD: libc::c_long = 104;
-    pub const SYS_INIT_MODULE: libc::c_long = 105;
-    pub const SYS_FINIT_MODULE: libc::c_long = 273;
-    pub const SYS_DELETE_MODULE: libc::c_long = 106;
-    pub const SYS_SWAPON: libc::c_long = 224;
-    pub const SYS_SWAPOFF: libc::c_long = 225;
-    pub const SYS_ACCT: libc::c_long = 89;
-}
-
 const BPF_LD: u16 = 0x00;
 const BPF_ALU: u16 = 0x04;
 const BPF_JMP: u16 = 0x05;
@@ -392,7 +168,7 @@ fn setup(options: &Options) {
         fail("spk-sandbox must be started by root");
     }
     syscall(
-        unsafe { libc::syscall(SYS_UNSHARE, CLONE_NEWNS) },
+        unsafe { libc::syscall(libc::SYS_unshare, CLONE_NEWNS) },
         "unshare(CLONE_NEWNS)",
     );
     // The current root is the source root; make propagation private.
@@ -474,7 +250,7 @@ fn setup(options: &Options) {
     // pivot_root is the primary path; chroot is a compatibility fallback.
     let pivot = unsafe {
         libc::syscall(
-            SYS_PIVOT_ROOT,
+            libc::SYS_pivot_root,
             cstring(&root.to_string_lossy()).as_ptr(),
             cstring(&root.join("oldroot").to_string_lossy()).as_ptr(),
         )
@@ -492,7 +268,7 @@ fn setup(options: &Options) {
 }
 
 fn close_extra_fds() {
-    let rc = unsafe { libc::syscall(SYS_CLOSE_RANGE, 3u32, u32::MAX, 0u32) };
+    let rc = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) };
     if rc != 0 {
         for fd in 3..1024 {
             unsafe {
@@ -535,46 +311,47 @@ fn install_seccomp() {
         k: 0,
     });
     let denied = [
-        SYS_SOCKET,
-        SYS_CONNECT,
-        SYS_ACCEPT,
-        SYS_SENDTO,
-        SYS_RECVFROM,
-        SYS_SENDMSG,
-        SYS_RECVMSG,
-        SYS_BIND,
-        SYS_LISTEN,
-        SYS_ACCEPT4,
-        SYS_SOCKETPAIR,
-        SYS_MOUNT,
-        SYS_UMOUNT2,
-        SYS_PIVOT_ROOT,
-        SYS_CHROOT,
-        SYS_SETNS,
-        SYS_UNSHARE,
-        SYS_MKNOD,
-        SYS_MKNODAT,
-        SYS_PTRACE,
-        SYS_BPF,
-        SYS_PERF_EVENT_OPEN,
-        SYS_USERFAULTFD,
-        SYS_IO_URING_SETUP,
-        SYS_KEYCTL,
-        SYS_ADD_KEY,
-        SYS_REQUEST_KEY,
-        SYS_PROCESS_VM_READV,
-        SYS_PROCESS_VM_WRITEV,
-        SYS_OPEN_BY_HANDLE_AT,
-        SYS_NAME_TO_HANDLE_AT,
-        SYS_REBOOT,
-        SYS_KEXEC_LOAD,
-        SYS_INIT_MODULE,
-        SYS_FINIT_MODULE,
-        SYS_DELETE_MODULE,
-        SYS_SWAPON,
-        SYS_SWAPOFF,
-        SYS_ACCT,
-        SYS_CLONE3,
+        libc::SYS_socket,
+        libc::SYS_connect,
+        libc::SYS_accept,
+        libc::SYS_sendto,
+        libc::SYS_recvfrom,
+        libc::SYS_sendmsg,
+        libc::SYS_recvmsg,
+        libc::SYS_bind,
+        libc::SYS_listen,
+        libc::SYS_accept4,
+        libc::SYS_socketpair,
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_pivot_root,
+        libc::SYS_chroot,
+        libc::SYS_setns,
+        libc::SYS_unshare,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_mknod,
+        libc::SYS_mknodat,
+        libc::SYS_ptrace,
+        libc::SYS_bpf,
+        libc::SYS_perf_event_open,
+        libc::SYS_userfaultfd,
+        libc::SYS_io_uring_setup,
+        libc::SYS_keyctl,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_open_by_handle_at,
+        libc::SYS_name_to_handle_at,
+        libc::SYS_reboot,
+        libc::SYS_kexec_load,
+        libc::SYS_init_module,
+        libc::SYS_finit_module,
+        libc::SYS_delete_module,
+        libc::SYS_swapon,
+        libc::SYS_swapoff,
+        libc::SYS_acct,
+        libc::SYS_clone3,
     ];
     for number in denied {
         program.push(SockFilter {
@@ -596,7 +373,7 @@ fn install_seccomp() {
         code: BPF_JMP | BPF_JEQ | BPF_K,
         jt: 0,
         jf: 4,
-        k: SYS_CLONE as u32,
+        k: libc::SYS_clone as u32,
     });
     program.push(SockFilter {
         code: BPF_LD | BPF_W | BPF_ABS,
@@ -634,7 +411,7 @@ fn install_seccomp() {
     };
     let rc = unsafe {
         libc::syscall(
-            SYS_SECCOMP,
+            libc::SYS_seccomp,
             SECCOMP_SET_MODE_FILTER,
             0,
             &fprog as *const SockFprog,

@@ -391,7 +391,9 @@ pub struct OpenFile {
     pub(crate) socket_net: Option<Arc<crate::sched::ns::NetNamespace>>,
     pub inode: Arc<dyn Inode>,
     pub abs_path: String,
-    pub(super) mount: Option<Arc<super::MountEntry>>,
+    pub(crate) mount: Option<Arc<super::MountEntry>>,
+    pub(crate) notification_fd: bool,
+    pub(crate) event_identity: Option<(u64, bool)>,
     flags: AtomicU32,
     /// Kind of `inode`, which never changes, once it was needed: index into
     /// `KINDS` plus one.
@@ -473,6 +475,8 @@ impl OpenFile {
             inode,
             abs_path,
             mount: None,
+            notification_fd: false,
+            event_identity: None,
             flags: AtomicU32::new(flags),
             kind: AtomicU8::new(0),
             offset: Mutex::new(0),
@@ -559,6 +563,7 @@ impl OpenFile {
 
     /// Report a file event on this description (`fsnotify_file()`).
     pub fn fsnotify(&self, mask: u32) {
+        crate::ipc::fanotify::notify(self, mask);
         if self.fsnotify_wanted() {
             crate::ipc::inotify::notify(&self.abs_path, mask);
         }
@@ -566,6 +571,7 @@ impl OpenFile {
 
     /// [`Self::fsnotify`], adding `IN_ISDIR` for a directory.
     pub fn fsnotify_inode(&self, mask: u32) {
+        crate::ipc::fanotify::notify(self, mask);
         if self.fsnotify_wanted() {
             crate::ipc::inotify::notify_inode(&self.abs_path, mask, &*self.inode);
         }

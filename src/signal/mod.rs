@@ -735,7 +735,7 @@ fn wake_child_waiters(ppid: u64) {
     }
 }
 
-fn notify_parent_event(ppid: u64, pid: u64, code: i32, status: i32) {
+pub(crate) fn notify_parent_event(ppid: u64, pid: u64, code: i32, status: i32) {
     if ppid == 0 {
         return;
     }
@@ -890,7 +890,7 @@ fn get_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
-fn write_siginfo(bytes: &mut [u8], signal: &Signal) {
+pub(crate) fn write_siginfo(bytes: &mut [u8], signal: &Signal) {
     put_u32(bytes, 0, signal.number);
     put_u32(bytes, 4, 0);
     put_u32(bytes, 8, signal.code as u32);
@@ -1632,8 +1632,12 @@ fn default_action(number: u32) -> DefaultAction {
 }
 
 fn take_pending(task: &sched::TaskRef) -> Option<(Signal, SigAction)> {
-    let signal = dequeue(task, None)?;
-    Some((signal, task.signals().action(signal.number)))
+    loop {
+        let signal = dequeue(task, None)?;
+        if let Some(signal) = crate::syscall::ptrace::delivery(task, signal) {
+            return Some((signal, task.signals().action(signal.number)));
+        }
+    }
 }
 
 fn update_blocked(task: &sched::TaskRef, signal: u32, action: SigAction) {
@@ -1852,6 +1856,14 @@ pub fn exit_to_user(frame: &mut TrapFrame) {
     use sched::task::{TIF_SIGPENDING, TIF_SIGSUSPEND_RESTORE};
     loop {
         let flags = sched::with_current(|task| task.tif_flags()).unwrap_or(0);
+        if flags & sched::task::TIF_RSEQ_UPDATE != 0 {
+            crate::arch::enable_interrupts();
+            if let Some(task) = sched::current() {
+                crate::syscall::rseq::before_signal(&task, frame);
+            }
+            crate::arch::disable_interrupts();
+            continue;
+        }
         let resched = sched::resched_pending();
         // SYSRETQ and IRETQ fault in ring 0 on a non-canonical RIP, which a
         // handler address or a forged sigreturn frame can supply.
@@ -1897,6 +1909,9 @@ fn exit_work(frame: &mut TrapFrame, flags: u32, resched: bool, bad_ip: bool) -> 
         deliver_sync_fault(frame, fault, "bad return address");
     }
     let mut delivered = false;
+    if signal {
+        crate::syscall::rseq::before_signal(&task, frame);
+    }
     if signal && let Some(regs) = deliver(&task, UserRegs::from_trap(frame), None) {
         regs.to_trap(frame);
         delivered = true;
@@ -1917,6 +1932,7 @@ pub fn deliver_sync_fault(frame: &mut TrapFrame, fault: Fault, name: &str) {
         crate::syscall::set_last_user_exit_code(128 + number as i32);
         crate::sched::exit(number as i32 | 0x80);
     };
+    crate::syscall::rseq::before_signal(&task, frame);
     let action = task.signals().action(number);
     let blocked = {
         let thread = task.thread_signals();

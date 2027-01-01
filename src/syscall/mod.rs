@@ -15,6 +15,7 @@ pub mod identity;
 mod kmod;
 pub(crate) mod landlock;
 mod linux;
+pub(crate) mod rseq;
 pub(crate) use linux::{core_limit, drop_limits, mark_core_helper};
 pub use linux::{
     current_nofile_limit, current_stack_limit, flock_release, format_proc_limits, inherit_limits,
@@ -29,6 +30,7 @@ pub mod numbers;
 pub mod posix_timers;
 mod prctl;
 mod process;
+pub(crate) mod ptrace;
 pub use process::install_pidfd;
 mod system;
 
@@ -276,9 +278,16 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         task.tif_flags()
     })
     .unwrap_or(0);
+    let traced = tif & sched::task::TIF_PTRACE != 0;
+    if traced {
+        ptrace::syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5], None);
+    }
     if tif & sched::task::TIF_SECCOMP != 0
         && let Some(result) = crate::seccomp::pre_syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5])
     {
+        if traced {
+            ptrace::syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5], Some(result));
+        }
         sched::with_current(|task| task.clear_cur_syscall());
         return result;
     }
@@ -287,6 +296,9 @@ pub fn dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64,
         trace_enter(num);
     }
     let result = dispatch_inner(num, arg0, arg1, arg2, arg3, arg4, arg5);
+    if traced {
+        ptrace::syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5], Some(result));
+    }
     sched::with_current(|task| task.clear_cur_syscall());
     if tracing {
         trace_syscall(num, [arg0, arg1, arg2, arg3, arg4, arg5], result);
@@ -562,6 +574,9 @@ fn dispatch_inner(
         SYS_TIMERFD_CREATE => crate::ipc::timerfd_create(arg0 as u32, arg1 as u32),
         SYS_TIMERFD_SETTIME => crate::ipc::timerfd_settime(arg0, arg1 as u32, arg2, arg3),
         SYS_TIMERFD_GETTIME => crate::ipc::timerfd_gettime(arg0, arg1),
+        SYS_FUTEX_WAITV => {
+            crate::ipc::futex::waitv(arg0, arg1 as u32, arg2 as u32, arg3, arg4 as u32)
+        }
         SYS_FUTEX => {
             crate::ipc::futex::futex(arg0, arg1 as u32, arg2 as u32, arg3, arg4, arg5 as u32)
         }
@@ -607,7 +622,9 @@ fn dispatch_inner(
         SYS_FCHOWNAT => {
             metadata::fchownat(arg0 as i32, arg1, arg2 as u32, arg3 as u32, arg4 as u32)
         }
-        SYS_EXECVE => process::execve(arg0, arg1, arg2),
+        SYS_PTRACE => ptrace::ptrace(arg0, arg1, arg2, arg3),
+        SYS_EXECVE => process::execveat(abi::AT_FDCWD, arg0, arg1, arg2, 0),
+        SYS_EXECVEAT => process::execveat(arg0 as i32, arg1, arg2, arg3, arg4 as u32),
         SYS_PPOLL => process::ppoll(arg0, arg1, arg2, arg3, arg4),
         #[cfg(target_arch = "x86_64")]
         SYS_POLL => process::poll(arg0, arg1, arg2 as i32 as i64),
@@ -628,6 +645,28 @@ fn dispatch_inner(
         SYS_MLOCK2 => memory::mlock(arg0, arg1, true, arg2 as u32),
         SYS_MLOCKALL => memory::mlockall(arg0 as u32, false),
         SYS_MUNLOCKALL => memory::mlockall(0, true),
+        SYS_SEMGET => crate::ipc::sysv::semget(arg0 as i32, arg1 as i32, arg2 as u32)
+            .unwrap_or_else(|error| error),
+        SYS_SEMOP => crate::ipc::sysv::semop(arg0 as i32, arg1, arg2 as usize, 0)
+            .unwrap_or_else(|error| error),
+        SYS_SEMCTL => {
+            crate::ipc::sysv::semctl(arg0 as i32, arg1 as u32 as usize, arg2 as u32, arg3)
+                .unwrap_or_else(|error| error)
+        }
+        SYS_SEMTIMEDOP => crate::ipc::sysv::semop(arg0 as i32, arg1, arg2 as usize, arg3)
+            .unwrap_or_else(|error| error),
+        SYS_MSGGET => {
+            crate::ipc::sysv::msgget(arg0 as i32, arg1 as u32).unwrap_or_else(|error| error)
+        }
+        SYS_MSGSND => crate::ipc::sysv::msgsnd(arg0 as i32, arg1, arg2 as usize, arg3 as u32)
+            .unwrap_or_else(|error| error),
+        SYS_MSGRCV => {
+            crate::ipc::sysv::msgrcv(arg0 as i32, arg1, arg2 as usize, arg3 as i64, arg4 as u32)
+                .unwrap_or_else(|error| error)
+        }
+        SYS_MSGCTL => {
+            crate::ipc::sysv::msgctl(arg0 as i32, arg1 as u32, arg2).unwrap_or_else(|error| error)
+        }
         SYS_SHMGET => crate::ipc::shm::shmget(arg0 as i32, arg1, arg2 as u32),
         SYS_SHMAT => crate::ipc::shm::shmat(arg0 as i32, arg1, arg2 as u32),
         SYS_SHMDT => crate::ipc::shm::shmdt(arg0),
@@ -682,7 +721,7 @@ fn dispatch_inner(
         SYS_CAPGET => linux::capget(arg0, arg1),
         SYS_CAPSET => linux::capset(arg0, arg1),
         SYS_PERSONALITY => linux::personality(arg0),
-        SYS_RSEQ => linux::rseq(),
+        SYS_RSEQ => rseq::register(arg0, arg1 as u32, arg2 as u32, arg3 as u32),
         SYS_MEMBARRIER => linux::membarrier(arg0 as u32, arg1 as u32),
         SYS_GETCPU => linux::getcpu(arg0, arg1),
         SYS_GETPRIORITY => linux::getpriority(arg0 as u32, arg1),
@@ -725,6 +764,13 @@ fn dispatch_inner(
         SYS_CHROOT => sys_chroot(arg0 as *const u8),
         SYS_SETITIMER => process::setitimer(arg0 as u32, arg1, arg2),
         SYS_GETITIMER => process::getitimer(arg0 as u32, arg1),
+        SYS_FANOTIFY_INIT => {
+            crate::ipc::fanotify::init(arg0 as u32, arg1 as u32).unwrap_or_else(|e| e.to_errno())
+        }
+        SYS_FANOTIFY_MARK => {
+            crate::ipc::fanotify::mark(arg0 as i32, arg1 as u32, arg2, arg3 as i32, arg4)
+                .unwrap_or_else(|e| e.to_errno())
+        }
         SYS_INOTIFY_INIT1 => crate::ipc::inotify_init1(arg0 as u32),
         SYS_INOTIFY_ADD_WATCH => crate::ipc::inotify_add_watch(arg0, arg1, arg2 as u32),
         SYS_INOTIFY_RM_WATCH => crate::ipc::inotify_rm_watch(arg0, arg1 as i32),
