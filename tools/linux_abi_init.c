@@ -266,7 +266,7 @@ static int exec_test(const char *image) {
   pid_t child = fork();
   if (!child) {
     char *args[5002] = {"large-exec"};
-    char *env[] = {"CHECK_ENV=correct", NULL};
+    char *env[] = {"CHECK_ENV=correct", "RAW_ENV=\xff", NULL};
     char *large = malloc(131073);
     if (!large)
       _exit(2);
@@ -278,6 +278,7 @@ static int exec_test(const char *image) {
     large[131071] = 0;
     for (int i = 2; i <= 5000; i++)
       args[i] = "0123456789012345678901234567890123456789";
+    args[2] = "\xff";
     if (execveat(fd, "", args, env, AT_EMPTY_PATH) < 0)
       _exit(4);
   }
@@ -432,7 +433,9 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[0], "large-exec"))
     return argc != 5001 || strlen(argv[1]) != 131071 ||
            strcmp(argv[5000], "0123456789012345678901234567890123456789") ||
-           !getenv("CHECK_ENV") || strcmp(getenv("CHECK_ENV"), "correct");
+           !getenv("CHECK_ENV") || strcmp(getenv("CHECK_ENV"), "correct") ||
+           strcmp(argv[2], "\xff") || !getenv("RAW_ENV") ||
+           strcmp(getenv("RAW_ENV"), "\xff");
   if (argc == 2 && !strcmp(argv[1], "--check-exec"))
     return exec_test(argv[0]);
   if (argc == 2 && !strcmp(argv[1], "--check-waitv"))

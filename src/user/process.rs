@@ -50,7 +50,7 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
     };
     let mut space = UserAddressSpace::new()?;
     let loaded = elf::load_elf(&mut space, elf::Image::File(&resolved.program))?;
-    let args: alloc::vec::Vec<&str> = resolved.argv.iter().map(|s| s.as_str()).collect();
+    let args: alloc::vec::Vec<_> = resolved.argv.iter().map(|arg| arg.as_slice()).collect();
     let user_sp = stack::setup(&mut space, &loaded, path, &args, &[], false)?;
     if let Some(image) = space.image.as_mut() {
         image.executable = resolved.program.path.clone();

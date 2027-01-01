@@ -945,6 +945,11 @@ impl UserPath {
 
 #[track_caller]
 pub fn string(address: u64, limit: usize) -> Result<String, VfsError> {
+    String::from_utf8(c_string(address, limit)?).map_err(|_| VfsError::InvalidArgument)
+}
+
+#[track_caller]
+pub fn c_string(address: u64, limit: usize) -> Result<Vec<u8>, VfsError> {
     might_fault();
     if kernel_test_access() {
         if address == 0 {
@@ -954,7 +959,7 @@ pub fn string(address: u64, limit: usize) -> Result<String, VfsError> {
         for index in 0..limit {
             let byte = unsafe { (address as *const u8).add(index).read() };
             if byte == 0 {
-                return String::from_utf8(result).map_err(|_| VfsError::InvalidArgument);
+                return Ok(result);
             }
             result.push(byte);
         }
@@ -971,8 +976,7 @@ pub fn string(address: u64, limit: usize) -> Result<String, VfsError> {
         let rc =
             unsafe { crate::arch::uaccess::strncpy_from_user(stack.as_mut_ptr(), address, probe) };
         if rc >= 0 {
-            return String::from_utf8(stack[..rc as usize].to_vec())
-                .map_err(|_| VfsError::InvalidArgument);
+            return Ok(stack[..rc as usize].to_vec());
         }
         if rc == -1 {
             return Err(VfsError::Fault);
@@ -989,7 +993,7 @@ pub fn string(address: u64, limit: usize) -> Result<String, VfsError> {
             unsafe { crate::arch::uaccess::strncpy_from_user(buf.as_mut_ptr(), address, avail) };
         if rc >= 0 {
             buf.truncate(rc as usize);
-            return String::from_utf8(buf).map_err(|_| VfsError::InvalidArgument);
+            return Ok(buf);
         }
         return Err(if rc == -1 || avail < limit {
             VfsError::Fault
@@ -1011,7 +1015,7 @@ pub fn string(address: u64, limit: usize) -> Result<String, VfsError> {
         match space.lock().read_cstr_page(cur, &mut page_buf[..chunk])? {
             Some(len) => {
                 result.extend_from_slice(&page_buf[..len]);
-                return String::from_utf8(result).map_err(|_| VfsError::InvalidArgument);
+                return Ok(result);
             }
             None => {
                 result.extend_from_slice(&page_buf[..chunk]);

@@ -33,14 +33,14 @@ fn strings(
     space: &mut UserAddressSpace,
     sp: &mut u64,
     base: u64,
-    items: &[&str],
+    items: &[&[u8]],
 ) -> Result<(Vec<u64>, Vec<u8>), &'static str> {
     let mut flat = Vec::new();
     for item in items {
-        if item.as_bytes().contains(&0) {
+        if item.contains(&0) {
             return Err("NUL in arguments");
         }
-        flat.extend_from_slice(item.as_bytes());
+        flat.extend_from_slice(item);
         flat.push(0);
     }
     // Linux places argv then envp strings contiguously in increasing
@@ -61,14 +61,14 @@ pub fn setup_user_stack(
     loaded: &LoadedElf,
     name: &str,
 ) -> Result<u64, &'static str> {
-    setup(space, loaded, name, &[name], &[], false)
+    setup(space, loaded, name, &[name.as_bytes()], &[], false)
 }
 pub fn setup(
     space: &mut UserAddressSpace,
     loaded: &LoadedElf,
     name: &str,
-    argv: &[&str],
-    env: &[&str],
+    argv: &[&[u8]],
+    env: &[&[u8]],
     secure: bool,
 ) -> Result<u64, &'static str> {
     let top = stack_top();

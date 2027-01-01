@@ -15,11 +15,7 @@
 //! Interpreters may themselves be scripts, up to four levels as Linux does
 //! with `BINPRM_MAX_RECURSION`.
 
-use alloc::{
-    string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{string::String, sync::Arc, vec::Vec};
 
 use crate::vfs::{self, VfsError};
 
@@ -75,10 +71,10 @@ pub struct ResolvedExec {
     /// The ELF image that actually runs: the final interpreter for scripts.
     /// Setuid/setgid bits and mount flags are taken from this file.
     pub program: Program,
-    pub argv: Vec<String>,
+    pub argv: Vec<Vec<u8>>,
 }
 
-fn shebang_fields(data: &[u8]) -> Option<(String, Option<String>)> {
+fn shebang_fields(data: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     if data.len() < 2 || data[0] != b'#' || data[1] != b'!' {
         return None;
     }
@@ -102,7 +98,7 @@ fn shebang_fields(data: &[u8]) -> Option<(String, Option<String>)> {
     if index == start {
         return None;
     }
-    let interpreter = String::from_utf8_lossy(&line[start..index]).into_owned();
+    let interpreter = &line[start..index];
     while index < line.len() && matches!(line[index], b' ' | b'\t') {
         index += 1;
     }
@@ -111,7 +107,7 @@ fn shebang_fields(data: &[u8]) -> Option<(String, Option<String>)> {
         argument_end -= 1;
     }
     let argument = if argument_end > index {
-        Some(String::from_utf8_lossy(&line[index..argument_end]).into_owned())
+        Some(&line[index..argument_end])
     } else {
         None
     };
@@ -121,7 +117,7 @@ fn shebang_fields(data: &[u8]) -> Option<(String, Option<String>)> {
 pub(crate) fn resolve_program(
     program: Program,
     path: &str,
-    argv: Vec<String>,
+    argv: Vec<Vec<u8>>,
     inaccessible: bool,
 ) -> Result<ResolvedExec, VfsError> {
     resolve_inner(program, path, argv, inaccessible, MAX_SHEBANG_DEPTH)
@@ -130,7 +126,7 @@ pub(crate) fn resolve_program(
 fn resolve_inner(
     program: Program,
     path: &str,
-    argv: Vec<String>,
+    argv: Vec<Vec<u8>>,
     inaccessible: bool,
     depth: u32,
 ) -> Result<ResolvedExec, VfsError> {
@@ -147,15 +143,16 @@ fn resolve_inner(
         return Err(VfsError::ExecFormat);
     }
     let mut next_argv = Vec::with_capacity(argv.len() + 2);
-    next_argv.push(interpreter.clone());
+    next_argv.push(interpreter.to_vec());
     if let Some(argument) = argument {
-        next_argv.push(argument);
+        next_argv.push(argument.to_vec());
     }
-    next_argv.push(path.to_string());
+    next_argv.push(path.as_bytes().to_vec());
     next_argv.extend(argv.into_iter().skip(1));
+    let interpreter = core::str::from_utf8(interpreter).map_err(|_| VfsError::InvalidArgument)?;
     resolve_inner(
-        Program::open(&interpreter)?,
-        &interpreter,
+        Program::open(interpreter)?,
+        interpreter,
         next_argv,
         false,
         depth - 1,
@@ -167,10 +164,11 @@ fn resolve_inner(
 pub fn resolve(path: &str, argv: &[String]) -> Result<ResolvedExec, VfsError> {
     let fallback;
     let argv = if argv.is_empty() {
-        fallback = [path.to_string()];
+        fallback = [String::from(path)];
         &fallback[..]
     } else {
         argv
     };
-    resolve_program(Program::open(path)?, path, argv.to_vec(), false)
+    let argv = argv.iter().map(|arg| arg.as_bytes().to_vec()).collect();
+    resolve_program(Program::open(path)?, path, argv, false)
 }

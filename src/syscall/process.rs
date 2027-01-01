@@ -11,7 +11,7 @@ use crate::{
     user::{UserAddressSpace, elf, exec::Program, stack, uaccess},
     vfs::{self, VfsError, abi},
 };
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 // Linux fs/exec.c: bprm_stack_limits and copy_strings. Include the
 // executable name, NUL terminators and one pointer per argv/envp entry.
 const MAX_ARG_STRLEN: usize = 32 * 4096;
@@ -21,7 +21,7 @@ fn charge(remaining: &mut usize, bytes: usize) -> Result<(), VfsError> {
     Ok(())
 }
 
-fn strings(pointer: u64, remaining: &mut usize) -> Result<Vec<String>, VfsError> {
+fn strings(pointer: u64, remaining: &mut usize) -> Result<Vec<Vec<u8>>, VfsError> {
     let mut result = Vec::new();
     if pointer == 0 {
         return Ok(result);
@@ -34,7 +34,7 @@ fn strings(pointer: u64, remaining: &mut usize) -> Result<Vec<String>, VfsError>
         }
         charge(remaining, 8)?;
         let value =
-            uaccess::string(string, MAX_ARG_STRLEN.min(*remaining)).map_err(|err| match err {
+            uaccess::c_string(string, MAX_ARG_STRLEN.min(*remaining)).map_err(|err| match err {
                 VfsError::NameTooLong => VfsError::TooBig,
                 other => other,
             })?;
@@ -135,12 +135,12 @@ pub fn execveat(dirfd: i32, path: u64, argv: u64, envp: u64, flags: u32) -> i64 
         let mut argv = strings(argv, &mut remaining)?;
         if argv.is_empty() {
             charge(&mut remaining, 9)?;
-            argv.push(String::new());
+            argv.push(Vec::new());
         }
         let env = strings(envp, &mut remaining)?;
-        let original_bytes: usize = argv.iter().map(|arg| arg.len() + 1).sum();
+        let original_bytes: usize = argv.iter().map(|arg| arg.len() + 9).sum();
         let resolved = crate::user::exec::resolve_program(program, &path, argv, inaccessible)?;
-        let final_bytes: usize = resolved.argv.iter().map(|arg| arg.len() + 1).sum();
+        let final_bytes: usize = resolved.argv.iter().map(|arg| arg.len() + 9).sum();
         charge(&mut remaining, final_bytes.saturating_sub(original_bytes))?;
         let task = sched::current().ok_or(VfsError::InvalidArgument)?;
         let program = &resolved.program;
@@ -176,8 +176,8 @@ pub fn execveat(dirfd: i32, path: u64, argv: u64, envp: u64, flags: u32) -> i64 
             || (uid_to_user(new_creds.uid) != 0 && new_caps.permitted & !old_caps.permitted != 0);
         let mut space = UserAddressSpace::new().map_err(|_| VfsError::NoMemory)?;
         let loaded = elf::load_elf(&mut space, elf::Image::File(program))?;
-        let args: Vec<_> = resolved.argv.iter().map(|s| s.as_str()).collect();
-        let environment: Vec<_> = env.iter().map(|s| s.as_str()).collect();
+        let args: Vec<_> = resolved.argv.iter().map(Vec::as_slice).collect();
+        let environment: Vec<_> = env.iter().map(Vec::as_slice).collect();
         let sp = stack::setup(&mut space, &loaded, &path, &args, &environment, secure)
             .map_err(|_| VfsError::TooBig)?;
         // AT_EXECFN keeps the pathname passed to execve; /proc/<pid>/exe follows
@@ -204,12 +204,12 @@ pub fn execveat(dirfd: i32, path: u64, argv: u64, envp: u64, flags: u32) -> i64 
         Some(t) => t,
         None => return -abi::ESRCH,
     };
-    task.set_comm_from_path(&path);
     let old = task.address_space();
     // No fallible operation remains after descriptor/image publication.
     if let Err(error) = crate::signal::prepare_exec(&task) {
         return error.to_errno();
     }
+    task.set_comm_from_path(&path);
     super::rseq::clear(&task);
     super::posix_timers::cleanup_process(task.stats().tgid);
     if new_creds != task.credentials() {

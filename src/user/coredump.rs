@@ -155,7 +155,7 @@ fn pipe(
     }
     let mut space = UserAddressSpace::new().ok()?;
     let loaded = elf::load_elf(&mut space, elf::Image::File(&resolved.program)).ok()?;
-    let args: Vec<_> = resolved.argv.iter().map(String::as_str).collect();
+    let args: Vec<_> = resolved.argv.iter().map(Vec::as_slice).collect();
     let sp = stack::setup(&mut space, &loaded, &argv[0], &args, &[], true).ok()?;
     let (reader, writer) = vfs::create_pipe_pair();
     let closed = Arc::downgrade(&reader);
