@@ -262,8 +262,8 @@ impl drm::Driver for Gpu {
         };
         let resource = resource_of(fb)?;
         // Implicit sync: present only what the GPU finished rendering.
-        let last = resource.last.lock().clone();
-        if let Some(fence) = last {
+        let pending = resource.pending.lock().clone();
+        for fence in pending {
             fence.wait()?;
         }
         self.take_display();

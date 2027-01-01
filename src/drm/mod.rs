@@ -363,6 +363,14 @@ pub trait Driver: Send + Sync {
 /// Driver state of one open file (Linux `drm_file::driver_priv` plus the
 /// driver's ioctl table).
 pub trait DriverFile: Send + Sync {
+    fn import_handle(&self, file: &File, object: Arc<GemObject>) -> Result<u32, VfsError> {
+        file.insert_object(object)
+    }
+
+    fn close_handle(&self, file: &File, handle: u32) -> Result<(), VfsError> {
+        file.remove_handle(handle)
+    }
+
     /// A driver-specific ioctl (`arg.nr` in 0x40..0xa0).
     fn ioctl(&self, file: &File, arg: &mut Ioctl) -> Result<(), VfsError>;
     /// Called before the file reports poll/read readiness: turn completed

@@ -39,6 +39,7 @@ use crate::{
     vfs::{self, Inode, InodeKind, Stat, VfsError},
 };
 use alloc::{
+    collections::BTreeSet,
     format,
     sync::{Arc, Weak},
     vec,
@@ -229,22 +230,41 @@ impl Gpu {
         if size > 256 * 1024 * 1024 {
             return Err(VfsError::NoSpace);
         }
-        let mut pages = Vec::new();
-        for _ in 0..size.div_ceil(4096) {
+        let count = size.div_ceil(4096) as usize;
+        let mut pages = Vec::with_capacity(count);
+        for _ in 0..count {
             pages.push(Dma::new(4096)?);
         }
         Ok(pages)
     }
+    // Keep page ownership for mmap, but advertise adjacent pages as one DMA segment.
+    fn append_backing(cmd: &mut Vec<u8>, count_offset: usize, pages: &[Dma]) {
+        let mut count = 0;
+        let mut remaining = pages;
+        while let Some((first, rest)) = remaining.split_first() {
+            let mut length = first.length;
+            remaining = rest;
+            while let Some((page, rest)) = remaining.split_first() {
+                if page.physical != first.physical + length as u64 {
+                    break;
+                }
+                length += page.length;
+                remaining = rest;
+            }
+            cmd.extend_from_slice(&first.physical.to_le_bytes());
+            cmd.extend_from_slice(&(length as u32).to_le_bytes());
+            cmd.extend_from_slice(&0u32.to_le_bytes());
+            count += 1;
+        }
+        put32(cmd, count_offset, count);
+    }
+
     fn attach(&self, id: u32, pages: &[Dma]) -> Result<(), VfsError> {
         if pages.is_empty() {
             return Ok(());
         }
-        let mut cmd = command(0x106, 0, &[id, pages.len() as u32]);
-        for page in pages {
-            cmd.extend_from_slice(&page.physical.to_le_bytes());
-            cmd.extend_from_slice(&(page.length as u32).to_le_bytes());
-            cmd.extend_from_slice(&0u32.to_le_bytes());
-        }
+        let mut cmd = command(0x106, 0, &[id, 0]);
+        Self::append_backing(&mut cmd, 28, pages);
         self.transport.call(&cmd, 24)?;
         Ok(())
     }
@@ -281,7 +301,7 @@ impl Gpu {
             height,
             stride,
             format: 0x34325258,
-            last: SpinLock::new(None),
+            pending: SpinLock::new(Vec::new()),
         }))
     }
     fn create_3d(
@@ -335,7 +355,7 @@ impl Gpu {
             height: spec[4],
             stride,
             format: spec[1],
-            last: SpinLock::new(None),
+            pending: SpinLock::new(Vec::new()),
         }))
     }
     fn host_allocate(&self, size: u64) -> Result<u64, VfsError> {
@@ -409,11 +429,7 @@ impl Gpu {
         );
         cmd.extend_from_slice(&arg.r64(40)?.to_le_bytes());
         cmd.extend_from_slice(&size.to_le_bytes());
-        for page in &pages {
-            cmd.extend_from_slice(&page.physical.to_le_bytes());
-            cmd.extend_from_slice(&4096u32.to_le_bytes());
-            cmd.extend_from_slice(&0u32.to_le_bytes());
-        }
+        Self::append_backing(&mut cmd, 36, &pages);
         self.transport.call(&cmd, 24)?;
         let mut host = None;
         if memory != 1 && flags & 1 != 0 {
@@ -500,7 +516,7 @@ impl Gpu {
             height: 0,
             stride: 0,
             format: 0,
-            last: SpinLock::new(None),
+            pending: SpinLock::new(Vec::new()),
         }))
     }
     /// Roll back a blob whose host mapping was partially set up.  `kernel`
@@ -545,7 +561,7 @@ impl Gpu {
         state: &mut VirtState,
         bytes: Vec<u8>,
         ring: Option<u32>,
-        retain: Vec<Arc<dyn Inode>>,
+        retain: Vec<Arc<Resource>>,
     ) -> Result<Arc<Fence>, VfsError> {
         self.ensure_context(state)?;
         if ring.is_some_and(|index| index >= state.rings)
@@ -793,8 +809,8 @@ pub struct Resource {
     pub height: u32,
     pub stride: u32,
     pub format: u32,
-    /// Fence of the last command that used this resource (implicit sync).
-    pub last: SpinLock<Option<Arc<Fence>>>,
+    // Different contexts and rings can complete out of submission order.
+    pending: SpinLock<Vec<Arc<Fence>>>,
 }
 
 impl Drop for Resource {
@@ -857,30 +873,15 @@ impl GemBacking for ResourceObject {
     }
 
     fn poll(&self) -> u32 {
-        self.0
-            .last
-            .lock()
-            .as_ref()
-            .map_or(1 | 4, |f| if f.status() != 0 { 1 | 4 } else { 0 })
+        if self.0.pending.lock().iter().all(|f| f.status() != 0) {
+            1 | 4
+        } else {
+            0
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
         self
-    }
-}
-
-/// Keeps resources alive while the host may still use them (a submitted
-/// command's retain list).
-struct Retain(Arc<Resource>);
-
-impl Inode for Retain {
-    fn metadata(&self) -> Result<Stat, VfsError> {
-        Ok(Stat::simple(
-            0x8000_0000 + self.0.id as u64,
-            InodeKind::Regular,
-            0o600,
-            self.0.size,
-        ))
     }
 }
 
@@ -930,6 +931,7 @@ pub struct VirtState {
     pub poll_rings: u64,
     pub initialized: bool,
     pub created: bool,
+    attached: BTreeSet<u32>,
     debug_name: [u8; 64],
     debug_len: usize,
 }
@@ -943,6 +945,7 @@ impl VirtState {
             poll_rings: 0,
             initialized: false,
             created: false,
+            attached: BTreeSet::new(),
             debug_name: [0; 64],
             debug_len: 0,
         }
@@ -1041,6 +1044,7 @@ impl VirtFile {
                 let resource = self.gpu.create_3d(state, arg)?;
                 let id = resource.id;
                 let handle = add(file, resource)?;
+                state.attached.insert(id); // texture() attached this resource.
                 arg.w32(40, handle);
                 arg.w32(44, id);
                 Ok(())
@@ -1055,6 +1059,7 @@ impl VirtFile {
             0x46 | 0x47 => {
                 let resource = resource(file, arg.r32(0)?)?;
                 self.gpu.ensure_context(state)?;
+                self.attach_once(state, resource.id)?;
                 let mut words = Vec::new();
                 for o in (4..28).step_by(4) {
                     words.push(arg.r32(o)?);
@@ -1081,8 +1086,8 @@ impl VirtFile {
                 if flags & !1 != 0 {
                     return Err(VfsError::InvalidArgument);
                 }
-                let fence = resource.last.lock().clone();
-                if let Some(fence) = fence {
+                let pending = resource.pending.lock().clone();
+                for fence in pending {
                     if flags & 1 != 0 && fence.status() == 0 {
                         return Err(VfsError::Busy);
                     }
@@ -1111,7 +1116,12 @@ impl VirtFile {
             0x4a => {
                 let resource = self.gpu.create_blob(state, arg)?;
                 let id = resource.id;
-                let handle = add(file, resource)?;
+                if state.created {
+                    self.attach_once(state, id)?;
+                }
+                let handle = add(file, resource).inspect_err(|_| {
+                    state.attached.remove(&id);
+                })?;
                 arg.w32(8, handle);
                 arg.w32(12, id);
                 Ok(())
@@ -1189,10 +1199,6 @@ impl VirtFile {
             return Err(VfsError::InvalidArgument);
         }
         let handles = drm::ioctl::read_u32s(arg.r64(16)?, arg.r32(24)? as usize)?;
-        let mut resources = Vec::new();
-        for h in handles {
-            resources.push(resource(file, h)?);
-        }
         if flags & 1 != 0 {
             let fence = syncobj::fence_fd(arg.r32(28)?)?;
             self.unlocked(state, || fence.wait())?;
@@ -1221,13 +1227,13 @@ impl VirtFile {
         }
         let bytes = uaccess::read_vec(arg.r64(8)?, arg.r32(4)? as usize, 1024 * 1024)?;
         self.gpu.ensure_context(state)?;
-        for resource in &resources {
-            self.gpu.call(0x202, state.context, &[resource.id, 0], 24)?;
+        // Revalidate handles after waits, which temporarily release file serialization.
+        let mut resources = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let object = resource(file, handle)?;
+            self.attach_once(state, object.id)?;
+            resources.push(object);
         }
-        let retain: Vec<Arc<dyn Inode>> = resources
-            .iter()
-            .map(|r| Arc::new(Retain(r.clone())) as Arc<dyn Inode>)
-            .collect();
         let notify = indexed && state.poll_rings & (1u64 << ring) != 0;
         if notify && self.pending_events.lock().len() + file.pending_events() >= 256 {
             return Err(VfsError::NoSpace);
@@ -1244,7 +1250,9 @@ impl VirtFile {
         } else {
             None
         };
-        let submitted = self.gpu.submit_bytes(state, bytes, indexed.then_some(ring), retain);
+        let submitted = self
+            .gpu
+            .submit_bytes(state, bytes, indexed.then_some(ring), resources.clone());
         let fence = match submitted {
             Ok(f) => f,
             Err(e) => {
@@ -1269,7 +1277,9 @@ impl VirtFile {
             self.pending_events.lock().push(fence.clone());
         }
         for resource in resources {
-            *resource.last.lock() = Some(fence.clone());
+            let mut pending = resource.pending.lock();
+            pending.retain(|old| old.status() == 0 && !Arc::ptr_eq(old, &fence));
+            pending.push(fence.clone());
         }
         for (sync, point, _) in outs {
             sync.insert(point, fence.clone())?;
@@ -1302,21 +1312,66 @@ impl VirtFile {
     }
 }
 
-impl DriverFile for VirtFile {
-    fn ioctl(&self, file: &File, arg: &mut Ioctl) -> Result<(), VfsError> {
-        if self.gpu.failed() {
-            return Err(VfsError::NoDevice);
+impl VirtFile {
+    fn attach_once(&self, state: &mut VirtState, id: u32) -> Result<(), VfsError> {
+        if !state.attached.contains(&id) {
+            self.gpu.call(0x202, state.context, &[id, 0], 24)?;
+            state.attached.insert(id);
         }
+        Ok(())
+    }
+
+    fn serialized<T>(&self, work: impl FnOnce(&mut VirtState) -> T) -> T {
         self.acquire_busy();
         let mut state = self
             .state
             .lock()
             .take()
             .expect("virtio-gpu file serialized");
-        let result = self.dispatch(file, &mut state, arg);
+        let result = work(&mut state);
         *self.state.lock() = Some(state);
         self.release_busy();
         result
+    }
+}
+
+impl DriverFile for VirtFile {
+    fn import_handle(&self, file: &File, object: Arc<drm::GemObject>) -> Result<u32, VfsError> {
+        self.serialized(|state| {
+            let Some(resource) = object.backing::<ResourceObject>() else {
+                return file.insert_object(object);
+            };
+            let id = resource.0.id;
+            if !state.created || state.attached.contains(&id) {
+                return file.insert_object(object);
+            }
+            self.attach_once(state, id)?;
+            file.insert_object(object).inspect_err(|_| {
+                state.attached.remove(&id);
+                let _ = self.gpu.call(0x203, state.context, &[id, 0], 24);
+            })
+        })
+    }
+
+    fn close_handle(&self, file: &File, handle: u32) -> Result<(), VfsError> {
+        self.serialized(|state| {
+            let object = file.object(handle)?;
+            if let Some(resource) = object.backing::<ResourceObject>() {
+                let id = resource.0.id;
+                if state.attached.contains(&id) {
+                    self.gpu.call(0x203, state.context, &[id, 0], 24)?;
+                    state.attached.remove(&id);
+                }
+            }
+            file.remove_handle(handle)
+        })
+    }
+
+    fn ioctl(&self, file: &File, arg: &mut Ioctl) -> Result<(), VfsError> {
+        if self.gpu.failed() {
+            return Err(VfsError::NoDevice);
+        }
+        self.serialized(|state| self.dispatch(file, state, arg))
     }
 
     fn poll(&self, _file: &File) {

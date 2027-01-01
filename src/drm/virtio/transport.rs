@@ -73,7 +73,7 @@ pub struct Request {
     pub response_len: AtomicU32,
     pub command: Dma,
     pub response: Dma,
-    pub retain: SpinLock<Vec<Arc<dyn crate::vfs::Inode>>>,
+    pub retain: SpinLock<Vec<Arc<super::Resource>>>,
 }
 impl Request {
     pub fn response(&self) -> Result<Vec<u8>, VfsError> {
@@ -425,7 +425,7 @@ impl Transport {
         cursor: bool,
         command: &[u8],
         response_size: usize,
-        retain: Vec<Arc<dyn crate::vfs::Inode>>,
+        retain: Vec<Arc<super::Resource>>,
     ) -> Result<Arc<Request>, VfsError> {
         if self.failed.load(Ordering::Acquire) {
             return Err(VfsError::NoDevice);

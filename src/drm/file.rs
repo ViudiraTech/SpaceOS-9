@@ -350,7 +350,11 @@ impl File {
         Ok((handle, object))
     }
 
-    fn insert_object(&self, object: Arc<GemObject>) -> Result<u32, VfsError> {
+    pub(super) fn remove_handle(&self, handle: u32) -> Result<(), VfsError> {
+        self.handles.lock().remove(handle)
+    }
+
+    pub(super) fn insert_object(&self, object: Arc<GemObject>) -> Result<u32, VfsError> {
         let mut handles = self.handles.lock();
         if handles.len() >= 4096 {
             return Err(VfsError::NoSpace);
@@ -743,7 +747,10 @@ impl File {
                 .compare_exchange(self.id, 0, Ordering::AcqRel, Ordering::Acquire)
                 .map(|_| ())
                 .map_err(|_| VfsError::InvalidArgument),
-            GEM_CLOSE | MODE_DESTROY_DUMB => self.handles.lock().remove(arg.u32(0)),
+            GEM_CLOSE | MODE_DESTROY_DUMB => match self.driver_file() {
+                Some(driver) => driver.close_handle(self, arg.u32(0)),
+                None => self.remove_handle(arg.u32(0)),
+            },
             PRIME_HANDLE_TO_FD => {
                 let object = self.object(arg.u32(0))?;
                 let flags = arg.u32(4);
@@ -763,7 +770,10 @@ impl File {
                 if !self.device.gem.contains(&buffer.object) {
                     return Err(VfsError::NotSupported);
                 }
-                let handle = self.insert_object(buffer.object.clone())?;
+                let handle = match self.driver_file() {
+                    Some(driver) => driver.import_handle(self, buffer.object.clone())?,
+                    None => self.insert_object(buffer.object.clone())?,
+                };
                 arg.set_u32(0, handle);
                 Ok(())
             }
