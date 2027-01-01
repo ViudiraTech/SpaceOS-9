@@ -372,13 +372,12 @@ def build_dictionaries(cache_dir: pathlib.Path, out_dir: pathlib.Path, offline: 
             add_row(word, syls, max(w, 2), 1)
         if "pinyin.txt" in cached:
             for word, syls, w in parse_pinyin_data(cached["pinyin.txt"]):
-                if (word, ) not in key_map[syls]:
+                if word not in key_map[syls]:
                     add_row(word, syls, w, 4)
 
-        jichu_rows = parse_rime_dict(cached["jichu.dict.yaml"])
-        # Keep top ~850k highest-weight phrases (keeping everyday 2-4 char words well covered).
-        jichu_rows.sort(key=lambda r: -r[2])
-        for word, syls, w in jichu_rows[:850000]:
+        # Preserve uncommon phrases and technical vocabulary. The per-reading
+        # cap below still bounds homophones in the installed dictionary.
+        for word, syls, w in parse_rime_dict(cached["jichu.dict.yaml"]):
             add_row(word, syls, w, 1)
 
         for opt_name, cap, origin in (
@@ -394,6 +393,8 @@ def build_dictionaries(cache_dir: pathlib.Path, out_dir: pathlib.Path, offline: 
                 for word, syls, w in rows:
                     add_row(word, syls, w, origin)
     else:
+        if not offline:
+            raise RuntimeError("Missing Wanxiang zi or jichu dictionary. Retry the download or populate the cache.")
         print("[spime-dict] offline/fallback mode: compiling built-in seed lexicon", flush=True)
         for word, py_str, w in FALLBACK_ENTRIES:
             syls = tuple(SYL_TO_ID[normalize_syllable(p)] for p in py_str.split())

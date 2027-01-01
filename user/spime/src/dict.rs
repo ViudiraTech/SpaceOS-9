@@ -292,32 +292,33 @@ impl SpimeDict {
         (fid != u16::MAX).then_some(fid)
     }
 
-    /// Look up candidates matching an exact sequence of canonical engine `SylId`s.
-    pub fn lookup_pinyin(&self, syl_ids: &[u16], limit: usize) -> Vec<DictEntry> {
-        if syl_ids.is_empty() || limit == 0 {
-            return Vec::new();
+    /// Binary search the sorted readings without decoding any candidate text.
+    /// A prefix search also accepts longer readings sharing all supplied IDs.
+    fn find_reading(&self, syl_ids: &[u16], prefix: bool) -> Option<(u32, u16)> {
+        if syl_ids.is_empty() {
+            return None;
         }
         let mut file_ids = [0u16; 12];
         if syl_ids.len() > file_ids.len() {
-            return Vec::new();
+            return None;
         }
         for (idx, &eng_id) in syl_ids.iter().enumerate() {
             let Some(fid) = self.to_file_syl(eng_id) else {
-                return Vec::new();
+                return None;
             };
             file_ids[idx] = fid;
         }
         let target = &file_ids[..syl_ids.len()];
         let first_fid = target[0] as usize;
         if first_fid >= self.syl_count {
-            return Vec::new();
+            return None;
         }
         let b = self.backing.bytes();
         let b_rec = self.bucket_off + first_fid * 8;
         let b_start = read_u32(b, b_rec) as usize;
         let b_cnt = read_u32(b, b_rec + 4) as usize;
         if b_cnt == 0 || b_start + b_cnt > self.key_count {
-            return Vec::new();
+            return None;
         }
 
         let mut lo = b_start;
@@ -330,19 +331,30 @@ impl SpimeDict {
             let soff = read_u32(b, k_rec + 4) as usize;
             let estart = read_u32(b, k_rec + 8);
             if soff + kl > self.key_syls_count {
-                return Vec::new();
+                return None;
             }
-            let cmp = cmp_key_syls(b, self.key_syls_off + soff * 2, kl, target);
+            let cmp = cmp_key_syls(b, self.key_syls_off + soff * 2, if prefix { kl.min(target.len()) } else { kl }, target);
             match cmp {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => {
-                    let take = ecnt.min(limit.min(u16::MAX as usize) as u16);
-                    return self.read_entries_slice(self.entries_off, self.entry_count, estart, take);
+                    return Some((estart, ecnt));
                 }
             }
         }
-        Vec::new()
+        None
+    }
+
+    pub(crate) fn has_prefix(&self, syl_ids: &[u16]) -> bool {
+        self.find_reading(syl_ids, true).is_some()
+    }
+
+    pub fn lookup_pinyin(&self, syl_ids: &[u16], limit: usize) -> Vec<DictEntry> {
+        let Some((start, count)) = self.find_reading(syl_ids, false) else {
+            return Vec::new();
+        };
+        let take = usize::from(count).min(limit) as u16;
+        self.read_entries_slice(self.entries_off, self.entry_count, start, take)
     }
 
     /// Look up Jianpin (initial-letters-only) candidates for e.g. `"zg"`, `"bj"`, `"zrm"`.

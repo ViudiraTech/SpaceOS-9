@@ -23,7 +23,7 @@ use spui_ui::theme::Theme;
 use spui_ui::x11::{Result, X};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use uxconf::client::{UxConfClient, UxConfWatch};
@@ -45,7 +45,23 @@ enum ActiveTarget {
 struct SocketClient {
     stream: UnixStream,
     buf: Vec<u8>,
+    output: VecDeque<u8>,
     client_id: Option<u32>,
+}
+
+impl SocketClient {
+    fn flush_output(&mut self) -> io::Result<()> {
+        while !self.output.is_empty() {
+            match self.stream.write(self.output.as_slices().0) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => { self.output.drain(..n); }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Daemon {
@@ -622,17 +638,18 @@ impl Daemon {
                 im_id,
                 ic_id,
             } => {
+                // Firefox ends the DOM composition on preedit-done. Deliver
+                // the selected text while that composition is still active.
                 if let Some(text) = commit_opt {
                     self.punct.note_committed(&text);
-                    let remaining = if self.sess.is_active() {
-                        self.sess.snapshot.preedit_display.clone()
-                    } else {
-                        String::new()
-                    };
-                    self.xim
-                        .update_preedit(&self.x, server_comm, im_id, ic_id, &remaining);
                     self.xim.commit_text(0, &self.x, server_comm, im_id, ic_id, &text);
                 }
+                let remaining = if self.sess.is_active() {
+                    self.sess.snapshot.preedit_display.as_str()
+                } else {
+                    ""
+                };
+                self.xim.update_preedit(&self.x, server_comm, im_id, ic_id, remaining);
             }
             ActiveTarget::Socket {
                 client_id,
@@ -902,11 +919,11 @@ impl Daemon {
                             &wire_event,
                         );
                     } else {
-                        self.xim
-                            .update_preedit(&self.x, conn_idx, im_id, ic_id, &rep.preedit.text);
                         if !rep.commit_text.is_empty() {
                             self.xim.commit_text(sync_flag, &self.x, conn_idx, im_id, ic_id, &rep.commit_text);
                         }
+                        self.xim
+                            .update_preedit(&self.x, conn_idx, im_id, ic_id, &rep.preedit.text);
                     }
                     // XIM BackEnd synchronous flow: acknowledge only after all
                     // output, including any returned event or commit, is sent.
@@ -1014,10 +1031,11 @@ impl Daemon {
             });
         }
         let client_fd_base = fds.len();
+        let mut polled_clients = self.clients.len();
         for c in &self.clients {
             fds.push(libc::pollfd {
                 fd: c.stream.as_raw_fd(),
-                events: libc::POLLIN,
+                events: if c.output.is_empty() { libc::POLLIN } else { libc::POLLOUT },
                 revents: 0,
             });
         }
@@ -1029,10 +1047,11 @@ impl Daemon {
         loop {
             match self.listener.accept() {
                 Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(true);
+                    if stream.set_nonblocking(true).is_err() { continue; }
                     self.clients.push(SocketClient {
                         stream,
                         buf: Vec::with_capacity(256),
+                        output: VecDeque::new(),
                         client_id: None,
                     });
                 }
@@ -1051,15 +1070,15 @@ impl Daemon {
 
         // 4. Service connected socket clients cleanly.
         let mut idx = 0usize;
-        while idx < self.clients.len() {
+        while idx < polled_clients {
             let revents = fds.get(client_fd_base + idx).map_or(0, |p| p.revents);
             if revents == 0 {
                 idx += 1;
                 continue;
             }
-            let mut closed = false;
+            let mut closed = self.clients[idx].flush_output().is_err();
             let mut tmp = [0u8; 2048];
-            loop {
+            while !closed && self.clients[idx].output.is_empty() && self.clients[idx].buf.len() < 4 + spime::proto::MAX_PACKET_BYTES {
                 match self.clients[idx].stream.read(&mut tmp) {
                     Ok(0) => {
                         closed = true;
@@ -1074,7 +1093,7 @@ impl Daemon {
                 }
             }
 
-            while self.clients[idx].buf.len() >= 4 {
+            while !closed && self.clients[idx].output.is_empty() && self.clients[idx].buf.len() >= 4 {
                 let len = u32::from_le_bytes(
                     self.clients[idx].buf[0..4].try_into().unwrap_or([0; 4]),
                 ) as usize;
@@ -1096,16 +1115,11 @@ impl Daemon {
                     }
                     let reply = self.process_socket_request(req);
                     let enc = reply.encode();
-                    let res = match write_frame(&mut self.clients[idx].stream, &enc) {
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            let _ = self.clients[idx].stream.set_nonblocking(false);
-                            let retry = write_frame(&mut self.clients[idx].stream, &enc);
-                            let _ = self.clients[idx].stream.set_nonblocking(true);
-                            retry
-                        }
-                        other => other,
-                    };
-                    if res.is_err() {
+                    // Keep a partially written frame intact across POLLOUT.
+                    let client = &mut self.clients[idx];
+                    if write_frame(&mut client.output, &enc).is_err()
+                        || client.flush_output().is_err()
+                    {
                         closed = true;
                         break;
                     }
@@ -1113,7 +1127,10 @@ impl Daemon {
             }
 
             if closed {
-                let dropped = self.clients.swap_remove(idx);
+                polled_clients -= 1;
+                self.clients.swap(idx, polled_clients);
+                let dropped = self.clients.remove(polled_clients);
+                fds.swap_remove(client_fd_base + idx);
                 if let Some(cid) = dropped.client_id {
                     self.pending_notify_replies.remove(&cid);
                     if matches!(self.active, ActiveTarget::Socket { client_id, .. } if client_id == cid)
@@ -1213,5 +1230,39 @@ pub fn run() -> Result<()> {
     let _unused = read_frame::<io::Empty>;
     loop {
         daemon.poll_once();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backpressure_preserves_frame_boundaries() {
+        let (stream, mut reader) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut client = SocketClient {
+            stream,
+            buf: Vec::new(),
+            output: VecDeque::new(),
+            client_id: None,
+        };
+        let mut expected = Vec::new();
+        for tag in 0..64 {
+            write_frame(&mut expected, &vec![tag; 65536]).unwrap();
+        }
+        client.output.extend(&expected);
+        client.flush_output().unwrap();
+        assert!(!client.output.is_empty());
+        let mut received = Vec::new();
+        while received.len() < expected.len() {
+            let mut buf = [0; 8192];
+            let count = reader.read(&mut buf).unwrap();
+            assert_ne!(count, 0);
+            received.extend_from_slice(&buf[..count]);
+            client.flush_output().unwrap();
+        }
+        assert_eq!(received, expected);
     }
 }

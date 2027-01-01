@@ -185,33 +185,38 @@ impl CandidatePopup {
         let pad_x = 12;
         let preedit_w = text.measure(preedit, 13.5, Face::Ui).ceil() as i32 + 96;
         let mut item_widths = Vec::with_capacity(cands.len());
-        let mut total_horiz_w = pad_x * 2 + 44; // pager room
+        let mut total_horiz_w = 16;
         let mut max_vert_w = preedit_w.max(220);
 
         for (i, c) in cands.iter().enumerate() {
-            let label = format!("{}. {}", i + 1, c.text);
-            let w = text.measure(&label, 14.0, Face::Ui).ceil() as i32 + 16;
+            let number = text.measure(&(i + 1).to_string(), 13.0, Face::Ui);
+            let normal = text.measure(&c.text, 16.0, Face::Ui);
+            let bold = text.measure(&c.text, 16.0, Face::Bold);
+            let w = (number + normal.max(bold)).ceil() as i32 + 26;
             item_widths.push(w);
-            total_horiz_w += w + 6;
+            total_horiz_w += w + 4;
             max_vert_w = max_vert_w.max(w + pad_x * 2);
         }
 
+        let available = (i32::from(x11.width) - 16).clamp(1, 920);
+        let layout = fit_layout(layout, total_horiz_w, available);
         let (raw_w, req_h) = match layout {
             PopupLayout::Horizontal => (
                 total_horiz_w.max(preedit_w).clamp(220, 920),
-                header_h + 38,
+                header_h + 42,
             ),
             PopupLayout::Vertical => (
-                max_vert_w.clamp(220, 480),
-                header_h + 10 + (cands.len().max(1) as i32) * 28,
+                max_vert_w.clamp(220, 640),
+                header_h + 10 + (cands.len().max(1) as i32) * 34,
             ),
         };
         // Quantize width to 48px buckets with shrink hysteresis so typing letters does not
         // destroy/recreate XShm surfaces and XShape masks on every single keystroke.
-        let bucket_w = (((raw_w + 47) / 48) * 48).clamp(220, 920);
+        let bucket_w = (((raw_w + 47) / 48) * 48).clamp(220, 920).min(available);
         let req_w = if self.mapped
             && self.height == req_h
             && self.width >= raw_w
+            && self.width <= available
             && self.width <= bucket_w + 64
         {
             self.width
@@ -445,7 +450,7 @@ impl CandidatePopup {
             }
             PopupLayout::Vertical => {
                 let mut cy = header_h + 6;
-                let ch = 26;
+                let ch = 32;
                 let cw = (self.width - 16).max(120);
                 for (i, c) in cands.iter().enumerate() {
                     let r = Rect::new(8, cy, cw, ch);
@@ -479,14 +484,14 @@ impl CandidatePopup {
                 0.75,
             );
         }
-        let num_str = format!("{}.", idx + 1);
+        let num_str = (idx + 1).to_string();
         let num_col = if selected {
             mix(0xffffff, theme.accent, 0.15)
         } else {
             theme.text_muted
         };
         let txt_col = if selected { 0xffffff } else { theme.text };
-        let baseline = rect.y as f32 + 17.5;
+        let baseline = rect.y as f32 + rect.h as f32 * 0.5 + 5.0;
         text.draw(
             &mut self.canvas,
             &num_str,
@@ -497,15 +502,25 @@ impl CandidatePopup {
             Face::Ui,
         );
         let nw = text.measure(&num_str, 13.0, Face::Ui);
+        let face = if selected { Face::Bold } else { Face::Ui };
+        let shown = text.truncate(word, (rect.w as f32 - nw - 23.0).max(0.0), 16.0, face);
         text.draw(
             &mut self.canvas,
-            word,
-            rect.x as f32 + 9.0 + nw,
+            &shown,
+            rect.x as f32 + 15.0 + nw,
             baseline,
-            14.0,
+            16.0,
             txt_col,
-            if selected { Face::Bold } else { Face::Ui },
+            face,
         );
+    }
+}
+
+fn fit_layout(requested: PopupLayout, row_width: i32, available: i32) -> PopupLayout {
+    if row_width > available {
+        PopupLayout::Vertical
+    } else {
+        requested
     }
 }
 
@@ -532,6 +547,14 @@ pub fn place_near_spot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_rows_switch_to_vertical_before_clipping() {
+        use PopupLayout::*;
+        assert_eq!(fit_layout(Horizontal, 704, 704), Horizontal);
+        assert_eq!(fit_layout(Horizontal, 705, 704), Vertical);
+        assert_eq!(fit_layout(Vertical, 300, 704), Vertical);
+    }
 
     #[test]
     fn spot_placement_clamps_right_and_flips_above_taskbar() {

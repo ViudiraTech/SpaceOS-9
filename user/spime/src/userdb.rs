@@ -189,8 +189,8 @@ impl UserDb {
         let Some(entry) = list.iter().find(|e| e.word == word) else {
             return 0;
         };
-        let base = 120 + (entry.count.min(200) as f32).ln_1p() as i32 * 45;
-        let recency = if entry.seq + 20 >= self.next_seq {
+        let base = 120 + ((entry.count.min(200) as f32).ln_1p() * 45.0).round() as i32;
+        let recency = if self.next_seq.saturating_sub(entry.seq) <= 20 {
             60
         } else {
             0

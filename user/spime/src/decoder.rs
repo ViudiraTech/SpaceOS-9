@@ -215,10 +215,10 @@ fn decode_full_pinyin(
     let has_upper = raw.bytes().any(|b| b.is_ascii_uppercase());
     let lattice = build_lattice(&lower);
 
-    // Collect phrase edges across syllable sequences of length 1..=7 at each start byte `s`.
+    // Collect phrase edges across syllable sequences of length 1..=10 at each start byte `s`.
     let mut phrase_edges: Vec<Vec<WordEdge>> = vec![Vec::new(); n + 1];
 
-    // Helper: gather candidate chains up to depth 7 starting at position `s`.
+    // Helper: gather candidate chains up to depth 10 starting at position `s`.
     for s in 0..n {
         if lower.as_bytes()[s] == b'\'' {
             continue;
@@ -234,15 +234,11 @@ fn decode_full_pinyin(
         // Trailing prefix match if `s..n` has no full syllable but is a valid syllable prefix (`"zhon"`).
         if s + 1 <= n && n - s <= 5 && stack.is_empty() && !lower[s..n].contains('\'') {
             let pref = &lower[s..n];
-            let mut matched = 0usize;
+
             for &syl in MANDARIN_SYLLABLES {
                 if syl.starts_with(pref) {
                     if let Some(id) = syllable_id(syl) {
                         stack.push((n, vec![id], -140));
-                        matched += 1;
-                        if matched >= 4 {
-                            break;
-                        }
                     }
                 }
             }
@@ -258,7 +254,6 @@ fn decode_full_pinyin(
                 _ => 4,
             };
 
-            let mut pushed_any = false;
             // User lexicon entries first with strong frequency + recency boost.
             for ue in userdb.lookup(&key_str) {
                 let boost = userdb.boost_qlogp(&key_str, &ue.word);
@@ -270,11 +265,10 @@ fn decode_full_pinyin(
                     base_qlogp: -100 + boost + acc_pen + (ue.word.chars().count() as i32 - 1) * 55,
                     is_partial: false,
                 });
-                pushed_any = true;
             }
 
             // Expand fuzzy variants using cached zero-alloc table (`klen <= 2`; Beam merges longer sentences).
-            let mut query_seqs: [([u16; 6], i32); 6] = [([0u16; 6], 0); 6];
+            let mut query_seqs: [([u16; 10], i32); 6] = [([0u16; 10], 0); 6];
             query_seqs[0].0[..klen].copy_from_slice(&syl_seq);
             let mut q_cnt = 1usize;
             if cfg.fuzzy.any() && klen <= 2 {
@@ -318,18 +312,31 @@ fn decode_full_pinyin(
                         base_qlogp: i32::from(ent.qlogp) + acc_pen + f_pen + bonus,
                         is_partial: false,
                     });
-                    pushed_any = true;
                 }
             }
 
-            // Extend multi-syllable chain up to 6 syllables if any prefix/subphrase existed or klen < 4.
-            if klen < 6 && (pushed_any || klen < 3) && end_pos < n {
+            // A phrase need not have a standalone word at every boundary.
+            if klen < 10 && end_pos < n && (klen < 3 || dict.has_prefix(&syl_seq)) {
                 let next_s = if lower.as_bytes()[end_pos] == b'\'' {
                     end_pos + 1
                 } else {
                     end_pos
                 };
                 if next_s < n {
+                    // Complete a trailing partial syllable in the phrase itself,
+                    // e.g. ni'h → ni'hao. Use the lexicon to rank all readings.
+                    let tail = &lower[next_s..];
+                    if tail.len() <= 5 && syllable_id(tail).is_none() {
+                        for (id, syl) in MANDARIN_SYLLABLES.iter().enumerate() {
+                            if syl.starts_with(tail) {
+                                let mut seq = syl_seq.clone();
+                                seq.push(id as u16);
+                                if dict.has_prefix(&seq) {
+                                    stack.push((n, seq, acc_pen - 140));
+                                }
+                            }
+                        }
+                    }
                     for next_edge in &lattice.edges_at[next_s] {
                         if let SegmentKind::Syllable { syl_id, typo } = next_edge.kind {
                             let mut nseq = syl_seq.clone();
@@ -480,16 +487,24 @@ fn decode_full_pinyin(
 
     // 4. Jianpin initials lookup (`"zg"` -> `"中国"`, `"bj"` -> `"北京"`, `"nh"` -> `"你好"`).
     if !has_upper && n >= 2 && n <= 5 && lower.bytes().all(|b| b.is_ascii_lowercase()) {
-        for ent in dict.lookup_jianpin(&lower, 10) {
-            if !userdb.is_hidden(&lower, &ent.word) && seen_text.insert(ent.word.clone()) {
-                cands.push(Candidate {
+        let key = format!("jp:{lower}");
+        let mut initials = dict.lookup_jianpin(&lower, 12);
+        initials.sort_by_cached_key(|ent| {
+            std::cmp::Reverse(i32::from(ent.qlogp) + userdb.boost_qlogp(&key, &ent.word))
+        });
+        let mut insert_at = cands.iter().position(|c| !c.is_full_sentence).unwrap_or(cands.len());
+        for ent in initials {
+            if !userdb.is_hidden(&key, &ent.word) && seen_text.insert(ent.word.clone()) {
+                let score = i32::from(ent.qlogp) + userdb.boost_qlogp(&key, &ent.word) - 60;
+                cands.insert(insert_at, Candidate {
                     text: ent.word,
-                    syl_key: String::new(),
+                    syl_key: key.clone(),
                     consumed_end: n,
                     is_full_sentence: true,
                     is_english_or_raw: false,
-                    score: i32::from(ent.qlogp) - 60,
+                    score,
                 });
+                insert_at += 1;
             }
         }
     }
@@ -552,7 +567,7 @@ fn decode_shuangpin_mode(
     let m = cols.len();
     let mut phrase_edges: Vec<Vec<WordEdge>> = vec![Vec::new(); m + 1];
     for s in 0..m {
-        let max_len = (m - s).min(6);
+        let max_len = (m - s).min(10);
         let mut stack: Vec<(usize, Vec<u16>)> = cols[s].iter().map(|&id| (s + 1, vec![id])).collect();
         while let Some((end_c, seq)) = stack.pop() {
             let key_str = join_syls(&seq);
@@ -582,7 +597,7 @@ fn decode_shuangpin_mode(
                     is_partial: false,
                 });
             }
-            if end_c - s < max_len {
+            if end_c - s < max_len && (seq.len() < 3 || dict.has_prefix(&seq)) {
                 for &next_id in &cols[end_c] {
                     let mut nseq = seq.clone();
                     nseq.push(next_id);
@@ -790,6 +805,15 @@ mod tests {
     }
 
     #[test]
+    fn completes_a_partial_last_syllable() {
+        let (dict, lm) = test_dict_and_lm();
+        let mut sess = ComposeSession::default();
+        sess.raw = "ni'h".into();
+        recompute(&dict, &lm, &UserDb::in_memory(), &EngineConfig::default(), &mut sess);
+        assert!(sess.snapshot.candidates.iter().any(|c| c.text == "你好" && c.syl_key == "ni'hao"));
+    }
+
+    #[test]
     fn xiaohe_shuangpin_decodes_nihc() {
         let (dict, lm) = test_dict_and_lm();
         let db = UserDb::in_memory();
@@ -832,6 +856,14 @@ mod tests {
             sess.raw = "zg".to_string();
             recompute(&dict, &lm, &db, &cfg, &mut sess);
             assert!(sess.snapshot.candidates.iter().any(|c| c.text == "中国"));
+
+            let index = sess.snapshot.candidates.iter().position(|c| c.text == "中国").unwrap();
+            assert_eq!(select_candidate(&dict, &lm, &mut db, &cfg, &mut sess, index).as_deref(), Some("中国"));
+            assert_eq!(db.lookup("jp:zg")[0].word, "中国");
+            db.delete_candidate("jp:zg", "中国");
+            sess.raw = "zg".into();
+            recompute(&dict, &lm, &db, &cfg, &mut sess);
+            assert!(sess.snapshot.candidates.iter().all(|c| c.text != "中国"));
 
             sess.raw = "linux".to_string();
             recompute(&dict, &lm, &db, &cfg, &mut sess);

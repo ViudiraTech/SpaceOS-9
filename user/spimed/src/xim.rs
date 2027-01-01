@@ -948,6 +948,23 @@ impl XimServer {
                     );
                 }
             }
+            XIM_ERROR => {
+                // A failed callback has no success reply. Release only the
+                // affected IC so queued forwarded events can make progress.
+                let ic_id = get_u16(body, 2, le)?;
+                if get_u16(body, 0, le)? == conn.im_id
+                    && get_u16(body, 4, le)? & XIM_ERR_FLAG_IC != 0
+                    && let Some(flow) = self.flows.get_mut(&(server_comm, ic_id))
+                {
+                    flow.awaiting_sync = false;
+                    if flow.starting.take().is_some()
+                        && let Some(ic) = conn.ics.get_mut(&ic_id)
+                    {
+                        ic.preedit_denied = true;
+                        self.conns.insert(server_comm, conn);
+                    }
+                }
+            }
             XIM_SYNC => {
                 let im_id = get_u16(body, 0, le).unwrap_or(conn.im_id);
                 let ic_id = get_u16(body, 2, le).unwrap_or(0);
@@ -1189,7 +1206,11 @@ impl XimServer {
         } else {
             text.as_bytes().to_vec()
         };
-        let flag = XIM_FLAG_LOOKUP_CHARS | self.output_flag(server_comm, ic_id, incoming);
+        // Like xcb-imdkit, request synchronization on asynchronous commits
+        // without entering the forwarded-key barrier. Xlib can defer the
+        // reply until it filters the synthetic KeyPress for the commit.
+        let flag = XIM_FLAG_LOOKUP_CHARS
+            | if incoming == 0 { XIM_FLAG_SYNCHRONOUS } else { 0 };
         let mut msg = Vec::with_capacity(8 + encoded.len() + 4);
         push_u16(&mut msg, im_id, le);
         push_u16(&mut msg, ic_id, le);
