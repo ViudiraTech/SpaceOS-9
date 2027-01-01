@@ -325,6 +325,10 @@ pub trait Inode: Send + Sync + core::any::Any {
         Err(VfsError::NoDevice)
     }
 
+    /// The page at file `offset` is writable through a shared mapping, so a
+    /// filesystem that keeps its pages in the cache has to write it back.
+    fn mark_mapped_dirty(&self, _offset: u64) {}
+
     /// Internal device publication hook. Callers must own the device registry transaction.
     fn remove_node(&self, _name: &str) -> Result<(), VfsError> {
         Err(VfsError::ReadOnlyFs)

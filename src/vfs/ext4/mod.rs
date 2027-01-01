@@ -3921,6 +3921,17 @@ impl Ext4Inode {
             .fault(offset / PAGE_SIZE as u64, Mapping::pages_of(size))
     }
 
+    /// Cached page of the file at `offset` for a shared mapping. Pages of a
+    /// writable mapping are marked dirty as soon as they are mapped, because
+    /// user writes do not come back through the kernel.
+    pub(crate) fn shared_page(&self, offset: u64, writable: bool) -> Result<CachedPage, VfsError> {
+        let page = self.cached_page(offset)?;
+        if writable {
+            self.mapping().mark_dirty(offset / PAGE_SIZE as u64, 1);
+        }
+        Ok(page)
+    }
+
     fn read(&self, offset: u64, to: &IoBuffer<'_>, length: usize) -> Result<usize, VfsError> {
         self.fs.state.lock().protect(self.ino)?;
         self.size()?;
@@ -4192,12 +4203,26 @@ impl Inode for Ext4Inode {
         offset: u64,
         prot: u32,
     ) -> Result<(), VfsError> {
-        if self.kind != InodeKind::Regular || prot & crate::user::address_space::PROT_WRITE != 0 {
+        if self.kind != InodeKind::Regular {
             return Err(VfsError::NoDevice);
         }
         self.fs.state.lock().protect(self.ino)?;
         let owner = self.fs.handle(self.ino, self.kind);
-        space.map_lazy(address, length, prot, 5, Some(owner), offset, true)
+        space.map_lazy(
+            address,
+            length,
+            prot,
+            crate::user::address_space::PROT_ALL,
+            Some(owner),
+            offset,
+            true,
+        )
+    }
+
+    fn mark_mapped_dirty(&self, offset: u64) {
+        if self.kind == InodeKind::Regular {
+            self.mapping().mark_dirty(offset / PAGE_SIZE as u64, 1);
+        }
     }
 
     fn metadata(&self) -> Result<Stat, VfsError> {

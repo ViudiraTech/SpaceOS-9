@@ -31,7 +31,7 @@ pub const PAGE_SIZE: u64 = 4096;
 pub const PROT_READ: u32 = 1;
 pub const PROT_WRITE: u32 = 2;
 pub const PROT_EXEC: u32 = 4;
-const PROT_ALL: u32 = PROT_READ | PROT_WRITE | PROT_EXEC;
+pub const PROT_ALL: u32 = PROT_READ | PROT_WRITE | PROT_EXEC;
 const MAX_MAPPING: u64 = 64 * 1024 * 1024 * 1024;
 /// Lowest address `find_free` returns.
 const MMAP_BASE: u64 = 0x4000_0000;
@@ -1314,8 +1314,26 @@ impl UserAddressSpace {
         if same {
             return Ok(());
         }
+        // Pages of a shared file mapping that is only now becoming writable
+        // may already be resident without a write fault having occurred.
+        let mut dirty = Vec::new();
+        if prot & PROT_WRITE != 0 {
+            for (start, vma) in self.overlapping(address, end) {
+                if vma.prot & PROT_WRITE != 0 {
+                    continue;
+                }
+                if let Backing::Shared { file, offset, .. } = &vma.backing {
+                    for (page, _, _) in self.leaves(start.max(address), vma.end.min(end)) {
+                        dirty.push((file.clone(), offset.wrapping_add(page - start)));
+                    }
+                }
+            }
+        }
         self.check_map_growth(self.splits(address, end))?;
         self.update_vmas(address, end, |vma| vma.prot = prot);
+        for (file, offset) in dirty {
+            file.mark_mapped_dirty(offset);
+        }
         let mut changed = false;
         for (start, vma) in self.overlapping(address, end) {
             for (_, leaf, entry) in self.leaves(start.max(address), vma.end.min(end)) {

@@ -10,7 +10,7 @@
 
 use super::{
     UserAddressSpace,
-    address_space::{FaultWork, PAGE_SIZE},
+    address_space::{FaultWork, PAGE_SIZE, PROT_WRITE},
 };
 use crate::{
     mm::pmm,
@@ -186,7 +186,9 @@ fn try_resolve_fault(
             prot,
         } => {
             if let Some(inode) = ext4_inode(&file) {
-                let frame = inode.cached_page(offset)?.into_raw();
+                let frame = inode
+                    .shared_page(offset, prot & PROT_WRITE != 0)?
+                    .into_raw();
                 let result = space.lock().map_shared_page(page, frame, &file, offset);
                 if let Err(error) = result {
                     let _ = pmm::release(frame, 1);
