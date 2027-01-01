@@ -440,12 +440,7 @@ impl Gpu {
                     return Err(e);
                 }
             };
-            let result = self.call(
-                0x208,
-                0,
-                &[id, 0, offset as u32, (offset >> 32) as u32],
-                32,
-            );
+            let result = self.call(0x208, 0, &[id, 0, offset as u32, (offset >> 32) as u32], 32);
             match result {
                 Ok(reply) => {
                     let cache = match u32_at(&reply, 24) {
@@ -1250,9 +1245,9 @@ impl VirtFile {
         } else {
             None
         };
-        let submitted = self
-            .gpu
-            .submit_bytes(state, bytes, indexed.then_some(ring), resources.clone());
+        let submitted =
+            self.gpu
+                .submit_bytes(state, bytes, indexed.then_some(ring), resources.clone());
         let fence = match submitted {
             Ok(f) => f,
             Err(e) => {

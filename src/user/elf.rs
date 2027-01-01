@@ -12,9 +12,9 @@ use super::{
     elf_format::{self, PT_LOAD, Plan, Segment, Source},
     exec::Program,
 };
+pub(super) use crate::arch::ELF_MACHINE as MACHINE;
 use crate::vfs::{Inode, VfsError};
 use alloc::{sync::Arc, vec, vec::Vec};
-pub(super) use crate::arch::ELF_MACHINE as MACHINE;
 
 pub struct LoadedElf {
     pub entry: u64,

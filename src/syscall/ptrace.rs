@@ -280,7 +280,13 @@ pub fn ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
         if seized && addr != 0 {
             return -abi::EIO;
         }
-        let rc = attach(&caller, &target, false, seized, if seized { data } else { 0 });
+        let rc = attach(
+            &caller,
+            &target,
+            false,
+            seized,
+            if seized { data } else { 0 },
+        );
         if rc == 0 && !seized {
             signal::send_to_thread(&target, Signal::kernel(signal::SIGSTOP));
         }

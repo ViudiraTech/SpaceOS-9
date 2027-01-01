@@ -19,8 +19,8 @@ pub mod message;
 pub use crate::net::netlink;
 pub mod pollwait;
 pub mod shm;
-pub(crate) mod sysv;
 pub mod signalfd;
+pub(crate) mod sysv;
 pub mod timerfd;
 
 pub use pollwait::{block_briefly, kick_object, wake_object, wake_pollers};

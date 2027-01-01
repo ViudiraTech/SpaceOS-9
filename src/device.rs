@@ -426,7 +426,16 @@ pub fn register(
     backend: Option<Arc<dyn Inode>>,
     attributes: Vec<(&str, Arc<dyn Inode>)>,
 ) -> Result<Arc<Device>, VfsError> {
-    register_inner(name, subsystem, node, backend, attributes, None, None, Vec::new())
+    register_inner(
+        name,
+        subsystem,
+        node,
+        backend,
+        attributes,
+        None,
+        None,
+        Vec::new(),
+    )
 }
 
 /// Like `register`, with extra `KEY=VALUE` properties for `uevent` and netlink.
@@ -438,7 +447,9 @@ pub fn register_with_uevent(
     attributes: Vec<(&str, Arc<dyn Inode>)>,
     properties: Vec<(String, String)>,
 ) -> Result<Arc<Device>, VfsError> {
-    register_inner(name, subsystem, node, backend, attributes, None, None, properties)
+    register_inner(
+        name, subsystem, node, backend, attributes, None, None, properties,
+    )
 }
 
 /// Register a device nested below `parent` in `/sys/devices`, as udev expects

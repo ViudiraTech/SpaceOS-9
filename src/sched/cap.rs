@@ -560,8 +560,7 @@ pub fn current_ns_capable(cap: u32) -> bool {
 /// the user namespace `target`. Anyone can create a user namespace and has all
 /// capabilities there, which must not reach any further.
 pub fn ns_capable(target: &super::ns::UserNamespace, cap: u32) -> bool {
-    sched::current().is_none_or(|task| task_ns_capable(&task, target, cap))
-        && cap <= CAP_LAST_CAP
+    sched::current().is_none_or(|task| task_ns_capable(&task, target, cap)) && cap <= CAP_LAST_CAP
 }
 
 pub(crate) fn task_ns_capable(

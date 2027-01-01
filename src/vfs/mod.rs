@@ -1375,8 +1375,7 @@ fn walk_root<'a>(opts: &'a LookupOptions, origin: Option<&str>, path: &str) -> &
     if opts.in_root || opts.beneath {
         return "/";
     }
-    if path_is_under(path, &opts.root)
-        || origin.is_none_or(|base| path_is_under(base, &opts.root))
+    if path_is_under(path, &opts.root) || origin.is_none_or(|base| path_is_under(base, &opts.root))
     {
         &opts.root
     } else {
@@ -1385,7 +1384,11 @@ fn walk_root<'a>(opts: &'a LookupOptions, origin: Option<&str>, path: &str) -> &
 }
 
 fn lookup_with_mount(at: PathRef<'_>, opts: &LookupOptions) -> Result<LocatedInode, VfsError> {
-    let norm = rooted(at.path, at.detached.map_or_else(|| walk_root(opts, at.origin, at.path), |m| &m.mount_point));
+    let norm = rooted(
+        at.path,
+        at.detached
+            .map_or_else(|| walk_root(opts, at.origin, at.path), |m| &m.mount_point),
+    );
     let xdev_start = if opts.no_xdev {
         Some(opts.xdev_start.unwrap_or(find_mount(&norm)?.0.id))
     } else {
@@ -1485,7 +1488,10 @@ impl Walk<'_> {
         }
         let norm = rooted(
             abs_path,
-            self.detached.map_or_else(|| walk_root(opts, Some(origin), abs_path), |m| &m.mount_point),
+            self.detached.map_or_else(
+                || walk_root(opts, Some(origin), abs_path),
+                |m| &m.mount_point,
+            ),
         );
         let (mount, rel) = if let Some(mount) = self.detached {
             let rel = norm[mount.mount_point.len()..].trim_start_matches('/');
@@ -1852,7 +1858,14 @@ pub(crate) fn open_notification(
     mount: Arc<MountEntry>,
     flags: u32,
 ) -> Result<Arc<OpenFile>, VfsError> {
-    open_inode_inner(inode, path, flags, Opening::Notification, Some(mount), fd::FileCharge::reserve()?)
+    open_inode_inner(
+        inode,
+        path,
+        flags,
+        Opening::Notification,
+        Some(mount),
+        fd::FileCharge::reserve()?,
+    )
 }
 
 fn open_inode_inner(
@@ -2028,7 +2041,12 @@ pub fn open_abs_opts<'a>(
         opts
     };
     let at = abs_path.into();
-    let norm = rooted(at.path, at.detached.map_or_else(|| walk_root(opts, at.origin, at.path), |m| &m.mount_point)).into_owned();
+    let norm = rooted(
+        at.path,
+        at.detached
+            .map_or_else(|| walk_root(opts, at.origin, at.path), |m| &m.mount_point),
+    )
+    .into_owned();
     let create = (flags & abi::O_CREAT) != 0;
     let excl = (flags & abi::O_EXCL) != 0;
     let nofollow = (flags & abi::O_NOFOLLOW) != 0;
