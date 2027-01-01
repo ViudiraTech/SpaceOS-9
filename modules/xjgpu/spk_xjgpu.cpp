@@ -544,17 +544,22 @@ vfs_node_t vfs_open(const char *path)
     if (!reader || !path || !path[0]) return nullptr;
 
     // Try the requested path first; if it uses OpenXJ380's /system/firmware/
-    // prefix and fails, also probe SpaceKernel/Linux's /lib/firmware/.
+    // prefix and fails, also probe the native firmware directory.
+    constexpr char source_prefix[] = "/system/firmware/";
+    constexpr char target_prefix[] = "/lib/firmware/";
+    constexpr size_t source_len = sizeof(source_prefix) - 1;
+    constexpr size_t target_len = sizeof(target_prefix) - 1;
     const char *effective = path;
     char        alt_path[256];
     long        size = reader(effective, nullptr, 0);
-    if (size <= 0 && strncmp(path, "/system/firmware/", 17) == 0)
+    if (size <= 0 && strncmp(path, source_prefix, source_len) == 0)
     {
-        const size_t tail_len = strnlen(path + 17, sizeof(alt_path) - 15);
-        if (tail_len + 15 < sizeof(alt_path))
+        const size_t space = sizeof(alt_path) - target_len;
+        const size_t tail_len = strnlen(path + source_len, space);
+        if (tail_len < space)
         {
-            memcpy(alt_path, "/lib/firmware/", 14);
-            memcpy(alt_path + 14, path + 17, tail_len + 1);
+            memcpy(alt_path, target_prefix, target_len);
+            memcpy(alt_path + target_len, path + source_len, tail_len + 1);
             effective = alt_path;
             size      = reader(effective, nullptr, 0);
         }
@@ -1599,14 +1604,7 @@ bool probe_nvidia()
     if (!gpu::nvidia::start_nvidia(g_fbc, g_fb_phys, /*render=*/true)) return false;
 
     gpu::nvidia::ReadyRenderer ready{};
-    const uint64_t             deadline = gpu_now_ns() + 12000000000ULL;
-    G2DStatus                  st       = G2D_PENDING;
-    while (st == G2D_PENDING && gpu_now_ns() < deadline)
-    {
-        st = gpu::nvidia::take_renderer(ready);
-        if (st == G2D_PENDING) spk_msleep(10);
-    }
-    if (st != G2D_OK || !ready.renderer) return false;
+    if (gpu::nvidia::take_renderer(ready) != G2D_OK || !ready.renderer) return false;
 
     if (ready.renderer->install() == G2D_OK && g_state.has_display)
     {

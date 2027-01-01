@@ -17,6 +17,7 @@
 pub mod api;
 mod elf;
 pub mod hw;
+pub(crate) mod livepatch;
 pub mod nouveau;
 #[cfg(feature = "boot-self-test")]
 pub mod self_test;
@@ -128,6 +129,13 @@ pub fn load(image: &[u8], params: &str) -> Result<(), i32> {
     }
     let _guard = OperationGuard::acquire();
     let mut pending = elf::load(image)?;
+    if crate::boot::cmdline().split_ascii_whitespace().any(|word| {
+        word.strip_prefix("module_blacklist=")
+            .is_some_and(|list| list.split(',').any(|name| name == pending.name))
+    }) {
+        pending.release();
+        return Err(-(abi::EPERM as i32));
+    }
     {
         let modules = MODULES.lock();
         if modules.iter().any(|module| module.name == pending.name) {
@@ -137,6 +145,13 @@ pub fn load(image: &[u8], params: &str) -> Result<(), i32> {
         }
     }
 
+    let patch = match livepatch::validate(&pending, params) {
+        Ok(patch) => patch,
+        Err(error) => {
+            pending.release();
+            return Err(error);
+        }
+    };
     api::set_current_name(&pending.name);
     kinfo!(
         "module: loading {} version {} (license {}, {} bytes)",
@@ -190,6 +205,9 @@ pub fn load(image: &[u8], params: &str) -> Result<(), i32> {
         refcount: AtomicUsize::new(0),
     });
     MODULES.lock().push(module);
+    if let Some(patch) = patch {
+        livepatch::activate(patch);
+    }
     Ok(())
 }
 
@@ -209,6 +227,9 @@ pub fn unload(name: &str, force: bool) -> Result<(), i32> {
         }
         modules.remove(index)
     };
+    if name == livepatch::MODULE_NAME {
+        livepatch::deactivate();
+    }
     api::set_current_name(&module.name);
     if let Some(exit) = module.exit {
         // SAFETY: the module is unpublished, no other thread can enter its

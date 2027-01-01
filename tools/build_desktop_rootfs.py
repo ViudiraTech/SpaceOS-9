@@ -41,6 +41,7 @@ CACHE = ROOT / "build" / "downloads" / "alpine"
 ARCH_CACHE = ROOT / "build" / "downloads" / "arch"
 STAGE = BUILD / "stage"
 IMAGE = BUILD / "ext4.img"
+ROOT_FSTAB = "/dev/nvme0n1 / ext4 defaults 0 1\n"
 USERLAND = ROOT / "build" / "userland" / "bin"
 # PID 1 the image is built for (Kconfig INIT_SYSTEMD / INIT_SYSTEMG).
 INIT_SYSTEM = os.environ.get("INIT_SYSTEM", "systemd")
@@ -1408,7 +1409,7 @@ def configure(arch_packages: dict[str, dict] | None = None) -> None:
     if os_release_link.exists() or os_release_link.is_symlink():
         os_release_link.unlink()
     os.symlink("../usr/lib/os-release", os_release_link)
-    write("/etc/fstab", "/dev/nvme0n1 / ext4 defaults 0 1\n")
+    write("/etc/fstab", ROOT_FSTAB)
     write(
         "/etc/motd",
         "SpaceOS (Arch Linux userland, systemd PID 1, ext4 + jbd2)\n"
@@ -1428,6 +1429,8 @@ def configure(arch_packages: dict[str, dict] | None = None) -> None:
         install_binary(ddm_dir / "ddm.conf", "/etc/ddm/ddm.conf", 0o644)
     if (ddm_dir / "doas.conf").is_file():
         install_binary(ddm_dir / "doas.conf", "/etc/doas.conf", 0o440)
+    if (STAGE / "usr/bin/sudo").is_file():
+        write("/etc/sudoers.d/spaceos-wheel", "%wheel ALL=(ALL:ALL) ALL\n", 0o440)
     xsessions = ROOT / "user" / "desktop" / "assets" / "xsessions"
     if xsessions.is_dir():
         for path in sorted(xsessions.iterdir()):
@@ -1512,7 +1515,7 @@ EndSection
     if INIT_SYSTEM == "systemg":
         configure_systemg_units()
 
-    for name in ("hello", "mp3play", "wavplay"):
+    for name in ("hello", "mp3play", "wavplay", "spk-livepatch"):
         source = USERLAND / name
         if source.exists():
             install_binary(source, f"/usr/bin/{name}")
@@ -1614,9 +1617,11 @@ def make_image(size_mib: int) -> None:
 
 
 def main() -> int:
-    global INIT_SYSTEM
+    global INIT_SYSTEM, ROOT_FSTAB
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size-mib", type=int, default=3072)
+    parser.add_argument("--installer-payload", action="store_true",
+                        help="Build an image whose root device is selected by the bootloader")
     parser.add_argument("--reuse-stage", action="store_true",
                         help="Skip package extraction and only refresh SpaceOS files")
     parser.add_argument("--image", type=pathlib.Path,
@@ -1631,6 +1636,9 @@ def main() -> int:
                         help="Init system the image boots (default: $INIT_SYSTEM or systemd)")
     arguments = parser.parse_args()
     INIT_SYSTEM = arguments.init
+    if arguments.installer_payload:
+        ROOT_FSTAB = "# SpaceKernel mounts the installed root before starting PID 1.\n"
+        os.environ.pop("ROOTFS_OPEN_ROOT", None)
     extras = tuple(name for name in arguments.extras.replace(" ", "").split(",") if name)
     unknown = [name for name in extras if name not in EXTRA_SETS]
     if unknown:
@@ -1676,6 +1684,11 @@ def main() -> int:
     if "venus" in extras:
         install_binary(venus / "libvulkan_virtio.so", "/usr/lib/libvulkan_virtio.so")
         install_binary(venus / "virtio_icd.json", "/usr/share/vulkan/icd.d/virtio_icd.json", 0o644)
+    if arguments.installer_payload:
+        if not (STAGE / "usr/bin/spui").is_file():
+            parser.error("installer payload requires the SPUI desktop and first-boot OOBE")
+        # OOBE creates the first user; do not install a completed setup marker.
+        (STAGE / "var/lib/spaceos/oobe-complete").unlink(missing_ok=True)
     make_image(arguments.size_mib)
     log(f"image ready: {IMAGE}")
     return 0

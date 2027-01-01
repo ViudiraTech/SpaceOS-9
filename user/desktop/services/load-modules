@@ -1,10 +1,17 @@
 #!/usr/bin/sh
 [ -f /etc/modules ] || exit 0
 status=0
+blacklist=
+# /proc/cmdline is one line; split into words without expanding glob patterns.
+set -f
+for word in $(cat /proc/cmdline); do
+    case "$word" in module_blacklist=*) blacklist="$blacklist,${word#module_blacklist=}" ;; esac
+done
 while read -r name rest; do
     case "$name" in
         ''|'#'*) continue ;;
     esac
+    case "$blacklist," in *",$name,"*) continue ;; esac
     /usr/bin/insmod "/usr/lib/modules/$name.ko" || status=1
 done < /etc/modules
 exit "$status"

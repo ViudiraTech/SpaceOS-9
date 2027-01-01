@@ -153,6 +153,15 @@ pub fn release() -> String {
 
 /// Linux UTS_VERSION: `#<build> SMP <build metadata>`.
 pub fn uts_version() -> String {
+    let base = base_uts_version();
+    #[cfg(feature = "modules")]
+    if let Some(patched) = crate::module::livepatch::uts_version(&base) {
+        return patched;
+    }
+    base
+}
+
+pub(crate) fn base_uts_version() -> String {
     format!("#{} SMP {} {}", BUILD_NUMBER, BUILD_TIME, BUILD_COMMIT)
 }
 

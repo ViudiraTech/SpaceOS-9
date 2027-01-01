@@ -2,6 +2,29 @@
 
 [English](GETTING_STARTED.md) · [项目主页](../README.zh-CN.md)
 
+## 从源码构建原生安装介质
+
+在已经能[构建 x86_64 桌面](DEVELOPMENT.md#build-from-source)的 Linux 主机上，再安装 `dosfstools`、`mtools` 和提供 `objcopy` 的 `binutils`，以及 FreeType 开发包、Fontconfig、`pkg-config` 和 Noto Sans CJK SC 字体，然后运行：
+
+```sh
+make installer-iso
+```
+
+产物是 `build/installer/SpaceOS-9-Installer-x86_64.iso`。安装介质直接启动 SpaceKernel，不包含 Linux Live。Limine 会把离线安装数据载入内存，建议分配至少 6 GiB 内存。仅支持 64 位 UEFI（不支持 Secure Boot）、512 字节逻辑扇区的非移动目标盘。建议先用 QEMU 的空白虚拟盘测试。
+
+安装器不会预选磁盘。用方向键选盘，核对设备名、型号和容量；只有输入 `ERASE` 并回车后才会重建 GPT、EFI 和 ext4 分区。**所选磁盘上的现有分区和数据会丢失。不支持双系统或保留已有分区。** 首次真机测试前请备份，并断开不参与测试的磁盘。装完移除安装介质，从目标盘的 UEFI 启动项启动；系统自带的首次启动向导会设置语言、时区和账户。
+
+GTX 1650 真机请先用默认的 **SpaceOS 9 (safe graphics)**；该启动项不加载 `xjgpu`，使用固件帧缓冲。`experimental GPU acceleration` 不是自动回退模式；TU116/TU117 固件需要在构建前准备（见 `tools/fetch_nvidia_570_fw.py`，它不涵盖使用 TU106 芯片的 1650 变体）。报告问题时请附上 PCI ID（可在 Linux 用 `lspci -nn` 查询）和串口上的 `gpu nvidia:` 日志。
+
+## 运行时内核热补丁（实验）
+
+```sh
+sudo spk-livepatch /path/to/patch.elf
+sudo spk-livepatch --remove
+```
+
+只加载本机可信、针对当前构建生成的 x86_64 ELF 热补丁。工具复用 Linux ABI 的 `finit_module` 和 `delete_module`，内核要求 `CAP_SYS_MODULE`。目前只有 `uname -v` 的版本字符串槽支持无重启切换，样例见 `modules/livepatch/version.c`（`SPK_PATCH_BUILD` 设为未打补丁时的 `uname -v`，使用正常模块的编译选项和 vermagic）。不接受完整的 `kernel.elf`，不跨重启保留。安装器不会执行热更新，也不重复账户、时区和其他首次启动设置。
+
 ## 下载桌面版
 
 以下步骤适用于装有 Linux 的 64 位 Intel 或 AMD 电脑（x86_64）。请通过发行版的软件包管理器安装 x86 版 QEMU、OVMF（虚拟机的 UEFI 固件）和 Zstandard（`zstd`）。示例会给虚拟机分配 4 GiB 内存和 4 个虚拟 CPU。请留出至少 4 GiB 磁盘空间存放下载文件和解压后的系统盘。

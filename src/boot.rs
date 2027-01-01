@@ -13,8 +13,8 @@ use limine::{
     paging::PagingMode,
     request::{
         DtbRequest, ExecutableAddressRequest, ExecutableCmdlineRequest, FramebufferRequest,
-        HhdmRequest, MemmapRequest, ModulesRequest, MpRequest, PagingModeRequest, RsdpRequest,
-        StackSizeRequest, TscFrequencyRequest,
+        HhdmRequest, MemmapRequest, ModulesRequest, MpRequest, PagingModeRequest, Request,
+        RsdpRequest, StackSizeRequest, TscFrequencyRequest,
     },
 };
 
@@ -66,6 +66,33 @@ static COUNTER_FREQUENCY: TscFrequencyRequest = TscFrequencyRequest::new();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static MODULES: ModulesRequest = ModulesRequest::new();
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static EXECUTABLE: Request<ExecutableFileResponse> =
+    unsafe { Request::new_raw([0xad97e90e83f1ed67, 0x31eb5d1c5ff23b69], 0, ()) };
+
+// Limine v12 includes a reserved word before tftp_ipv4. The limine 0.6.5
+// File binding predates that word and reads the disk GUID at the wrong offset.
+#[repr(C)]
+struct ExecutableFileResponse {
+    executable: *const ExecutableFile,
+}
+
+#[repr(C)]
+struct ExecutableFile {
+    revision: u64,
+    address: *const u8,
+    size: u64,
+    path: *const u8,
+    string: *const u8,
+    media_type: u32,
+    reserved: u32,
+    tftp_ipv4: [u8; 4],
+    tftp_port: u32,
+    partition_index: u32,
+    mbr_disk_id: u32,
+    gpt_disk_uuid: [u8; 16],
+}
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static STACK: StackSizeRequest = StackSizeRequest::new(1024 * 1024);
@@ -211,6 +238,13 @@ pub fn init_path() -> Option<alloc::string::String> {
         .find_map(|word| word.strip_prefix("init="))
         .filter(|path| !path.is_empty())
         .map(alloc::string::String::from)
+}
+
+/// GPT disk GUID of the volume Limine loaded this kernel from, in on-disk byte order.
+pub fn disk_guid() -> Option<[u8; 16]> {
+    // SAFETY: Limine supplies this executable file descriptor for the lifetime of the kernel.
+    let guid = unsafe { EXECUTABLE.response()?.executable.as_ref()? }.gpt_disk_uuid;
+    (guid != [0; 16]).then_some(guid)
 }
 
 pub fn modules() -> &'static [&'static limine::file::File] {

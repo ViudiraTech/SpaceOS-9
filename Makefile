@@ -170,7 +170,7 @@ export SPK_REPO_KEY
 export SPK_REPO_PUBLIC
 export SPK_SECURITY
 
-.PHONY: bench desktop desktop-iso desktop-spui desktop-uxconf desktop-apps desktop-store desktop-askpass desktop-spime desktop-browser musl-sysroot desktop-rootfs desktop-run release-try all all-packages kernel modules iso rootfs-image busybox run debug test test-single test-modules test-host test-quota-tree test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi linux-uapi check fmt menuconfig defconfig olddefconfig deps limine clean help packages repo image p5-isos
+.PHONY: bench desktop desktop-iso installer-iso desktop-spui desktop-uxconf desktop-apps desktop-store desktop-askpass desktop-spime desktop-browser musl-sysroot desktop-rootfs desktop-run release-try all all-packages kernel modules iso rootfs-image busybox run debug test test-single test-modules test-host test-quota-tree test-sched-model test-subsystem-model test-futex-model test-drm-abi test-nouveau-abi linux-uapi check fmt menuconfig defconfig olddefconfig deps limine clean help packages repo image p5-isos
 all: release-try
 
 # Packaging needs the musl target, BusyBox/musl sources and a CA bundle.
@@ -301,11 +301,25 @@ AUDIO_BACKEND ?= alsa
 AUDIO_CARD ?= 1
 AUDIO_CONFIG := $(OUT)/qemu-asound.conf
 DESKTOP_IMAGE := build/rootfs/ext4.img
+INSTALLER_DIR := build/installer
+INSTALLER_ISO ?= $(INSTALLER_DIR)/SpaceOS-9-Installer-x86_64.iso
+INSTALLER_PROFILE ?= release
 DESKTOP_DISPLAY ?= gtk,gl=on,zoom-to-fit=off
 DESKTOP_GPU ?= virtio-gpu-gl-pci,xres=1280,yres=800
 
 desktop-iso:
 	$(MAKE) iso CMDLINE="$(DESKTOP_CMDLINE)" WITH_ROOTFS=0
+
+installer-iso:
+	@test "$(ARCH)" = x86_64 || { echo 'installer-iso supports x86_64 UEFI only' >&2; exit 1; }
+	@for tool in mkfs.vfat mcopy mmd objcopy xorriso pkg-config fc-match cc; do command -v $$tool >/dev/null || { echo "installer-iso: missing $$tool" >&2; exit 1; }; done
+	@pkg-config --exists freetype2 || { echo 'installer-iso: FreeType development files required' >&2; exit 1; }
+	@test "$(CONFIG_BOOT_SELF_TEST)" != y || { echo 'installer-iso refuses boot self-tests (which write to test disks)' >&2; exit 1; }
+	@test "$(CONFIG_MODULES)$(CONFIG_MODULE_SIMPLEFB)$(CONFIG_MODULE_USB)$(CONFIG_DRM)$(CONFIG_FRAMEBUFFER)$(CONFIG_FAT32)$(CONFIG_EXT4_FS)$(CONFIG_USER_SPACE)$(CONFIG_BLOCK)$(CONFIG_INPUT_EVDEV)" = yyyyyyyyyy || { echo 'installer-iso requires modules, simplefb, USB, DRM, framebuffer, FAT32, ext4, user space, block and evdev' >&2; exit 1; }
+	$(MAKE) kernel limine desktop-spui desktop-browser PROFILE=$(INSTALLER_PROFILE)
+	tools/build_userland.sh --installer
+	python3 tools/build_desktop_rootfs.py --init $(INIT_SYSTEM) --installer-payload --stage $(INSTALLER_DIR)/stage --image $(INSTALLER_DIR)/root.img
+	python3 tools/build_installer_iso.py --kernel target/$(TARGET)/$(INSTALLER_PROFILE)/spacekernel --limine $(LIMINE_DIR) --modules $(MODULE_OUT) --installer build/userland/bin/installer --rootfs $(INSTALLER_DIR)/root.img --init '$(INIT_CMDLINE_$(INIT_SYSTEM))' --kaslr $(if $(filter y,$(CONFIG_KASLR)),yes,no) --output $(INSTALLER_ISO)
 
 # The shell, the configuration services and the applications are separate programs.
 desktop-spui: desktop-uxconf desktop-apps
@@ -467,6 +481,7 @@ help:
 	  'make defconfig    Restore checked-in Kconfig defaults' \
 	  'make             Desktop release candidate (release-try)' \
 	  'make desktop     Build desktop ISO and rootfs only' \
+	  'make installer-iso Build native x86_64 UEFI installer ISO (build/installer/)' \
 	  'make run         Boot ISO in QEMU' \
 	  'make debug       Start QEMU paused with GDB port 1234' \
 	  'make test        Host model checks + x86_64/aarch64/riscv64 boot matrix' \

@@ -39,6 +39,11 @@ link() {
         -o "$OUT/bin/$program" "$OUT/obj/crt0.o" "$object" "$OUT/libsplibc.a"
 }
 
+if [ "${1:-}" = --installer ]; then
+    link installer user/installer/installer.c
+fi
+
+link spk-livepatch user/bin/spk-livepatch.c
 link hello user/bin/hello.c
 link echo user/bin/echo.c
 link cat user/bin/cat.c

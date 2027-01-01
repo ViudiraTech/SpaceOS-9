@@ -420,7 +420,11 @@ bool start_desktop(const FrameBufferConfig &fb, uint64_t physical)
     falcon_architecture = selected.architecture;
     report(selected.pci, {owns_console ? "desktop-console-target" : "desktop-hybrid-target", G2D_OK,
                           gop_devices});
-    return schedule_probe(selected.pci, startup_worker);
+    // Module init owns this probe. Do not let a slow GSP operation outlive
+    // failed init and run after the module's mappings have been released.
+    candidate = selected.pci;
+    startup_worker(nullptr);
+    return true;
 }
 
 void restart_worker(void *)

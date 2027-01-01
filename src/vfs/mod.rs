@@ -2452,6 +2452,7 @@ fn init_module_root() {
     block::register_device(disk);
     let (dev_id, device) = block::find_device("rootfs").expect("rootfs device not registered");
     let filesystem = fat32::Fat32Fs::mount(dev_id, device).expect("FAT32 rootfs mount failed");
+    rootfs::publish_data_modules();
     mount_fs("rootfs", "/", filesystem).expect("failed to mount FAT32 rootfs");
 
     crate::device::init();
@@ -2477,10 +2478,21 @@ fn init_disk_root() -> bool {
     else {
         return false;
     };
-    let name = source.strip_prefix("/dev/").unwrap_or(source);
-    let Some((index, device)) = block::find_device(name) else {
+    let found = if source == "limine-boot-disk" {
+        block::limine_root_partition()
+    } else {
+        block::find_device(source.strip_prefix("/dev/").unwrap_or(source))
+    };
+    let Some((index, device)) = found else {
         kwarn!("vfs: root device {} not found", source);
         return false;
+    };
+    let selected;
+    let source = if source == "limine-boot-disk" {
+        selected = format!("/dev/{}", device.info().name);
+        &selected
+    } else {
+        source
     };
     let filesystem = match ext4_superblock(index, device) {
         Ok(filesystem) => filesystem,

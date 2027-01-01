@@ -404,6 +404,34 @@ pub fn find_device(name: &str) -> Option<(usize, Arc<dyn BlockDevice>)> {
     None
 }
 
+/// Find the installed root partition on the disk Limine booted, independent of probe order.
+pub fn limine_root_partition() -> Option<(usize, Arc<dyn BlockDevice>)> {
+    let guid = crate::boot::disk_guid()?;
+    let devices = devices_with_ids();
+    let mut matches = devices.iter().filter_map(|(id, dev)| {
+        let info = dev.info();
+        if dev.partition().is_some() || info.block_size != SECTOR_SIZE || info.total_blocks < 34 {
+            return None;
+        }
+        let mut header = [0; SECTOR_SIZE];
+        if read_at(*id, dev, SECTOR_SIZE as u64, &mut header).ok()? != header.len()
+            || &header[..8] != b"EFI PART"
+            || header[56..72] != guid
+        {
+            return None;
+        }
+        Some(info.name)
+    });
+    let disk = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    devices.into_iter().find(|(_, d)| {
+        d.partition()
+            .is_some_and(|(parent, slot)| parent == disk && slot == 2)
+    })
+}
+
 /// First unused `<prefix><letter>` disk name (`sda`, `sdb`, ...).
 pub fn allocate_name(prefix: &str) -> Option<String> {
     (b'a'..=b'z')

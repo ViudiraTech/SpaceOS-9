@@ -882,6 +882,12 @@ fn publish_legacy(name: &str, kind: InodeKind, backend: Arc<dyn Inode>) {
     let mut parent = None;
     let mut properties = Vec::new();
     if let Some((id, b)) = crate::block::find_device(name) {
+        let info = b.info();
+        attrs.push((
+            "removable",
+            Attribute::text(format!("{}\n", u8::from(info.removable))),
+        ));
+        attrs.push(("device_model", Attribute::text(format!("{}\n", info.model))));
         attrs.push((
             "size",
             Attribute::text(format!("{}\n", b.info().capacity_bytes() / 512)),
