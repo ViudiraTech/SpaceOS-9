@@ -1,0 +1,35 @@
+name: Format
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  RUSTUP_TOOLCHAIN: nightly-2026-05-24
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+      - name: Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustup component add rustfmt
+      - name: cargo fmt
+        run: cargo fmt --all
+      - name: Commit and push if changed
+        run: |
+          git config user.name "JiTianYu391"
+          git config user.email "smallcuteshb@outlook.com"
+          if git diff --quiet; then
+            echo "already formatted"
+            exit 0
+          fi
+          git add -A
+          git commit -m "style: cargo fmt"
+          git push origin HEAD:develop
