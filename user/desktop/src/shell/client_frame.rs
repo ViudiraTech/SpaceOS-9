@@ -20,7 +20,6 @@ pub(super) struct Frame {
     pub(super) strips: [Window; 4],
     pub(super) title: Option<Canvas>,
     pub(super) rects: [Rect; 4],
-    pub(super) restore: Option<Rect>,
     pub(super) active: bool,
     mapped: bool,
     hover: CaptionHit,
@@ -62,7 +61,7 @@ pub(super) fn wanted(x: &X, window: Window) -> bool {
     !matches!(motif.as_slice(), [flags, _, 0, ..] if flags & 2 != 0)
 }
 
-fn client_rect(m: &Managed) -> Rect {
+pub(super) fn client_rect(m: &Managed) -> Rect {
     Rect::new(m.x.into(), m.y.into(), m.width.into(), m.height.into())
 }
 
@@ -127,7 +126,7 @@ impl Shell {
         let Some(i) = self.windows.iter().position(|m| m.window == window) else {
             return Ok(());
         };
-        if wanted(&self.x, window) {
+        if !self.windows[i].state.fullscreen && wanted(&self.x, window) {
             if self.windows[i].frame.is_none() {
                 let mut ids = [0; 4];
                 for id in &mut ids {
@@ -151,7 +150,6 @@ impl Shell {
                     strips: ids,
                     title: None,
                     rects: [Rect::default(); 4],
-                    restore: None,
                     active: false,
                     mapped: false,
                     hover: CaptionHit::None,
@@ -167,7 +165,7 @@ impl Shell {
         Ok(())
     }
 
-    fn frame_extents(&self, window: Window, extents: [u32; 4]) -> Result<()> {
+    pub(super) fn frame_extents(&self, window: Window, extents: [u32; 4]) -> Result<()> {
         self.x.conn.change_property32(
             PropMode::REPLACE,
             window,
@@ -215,7 +213,7 @@ impl Shell {
         };
         let client = client_rect(m);
         let Some(f) = &mut m.frame else { return Ok(()) };
-        let maximized = f.restore.is_some();
+        let maximized = m.state.maximized();
         let border = if maximized { 0 } else { BORDER };
         let title = self.theme.titlebar_height();
         let rects = strips(client, title, border);
@@ -327,11 +325,11 @@ impl Shell {
     }
 
     fn frame_hit(&self, window: Window, part: usize, x: i32, y: i32) -> (CaptionHit, u32) {
-        let Some(f) = self
+        let Some((m, f)) = self
             .windows
             .iter()
             .find(|m| m.window == window)
-            .and_then(|m| m.frame.as_ref())
+            .and_then(|m| m.frame.as_ref().map(|f| (m, f)))
         else {
             return (CaptionHit::None, 0);
         };
@@ -345,7 +343,7 @@ impl Shell {
                     y,
                     self.config.wm_button_layout == ButtonLayout::Left,
                 );
-                if hit != CaptionHit::None || f.restore.is_some() {
+                if hit != CaptionHit::None || m.state.maximized() {
                     return (hit, 0);
                 }
                 let m = if y < BORDER {
@@ -456,9 +454,6 @@ impl Shell {
                             return self.toggle_frame_max(window);
                         }
                         f.click = Some((e.time, e.root_x, e.root_y));
-                        if f.restore.is_some() {
-                            return Ok(());
-                        }
                     }
                 }
                 self.start_wm_drag(window, mode, e.root_x.into(), e.root_y.into(), None, 1)
@@ -466,30 +461,7 @@ impl Shell {
         }
     }
 
-    fn toggle_frame_max(&mut self, window: Window) -> Result<()> {
-        let (top, height) = self.work_area_vertical();
-        let Some(m) = self.windows.iter_mut().find(|m| m.window == window) else {
-            return Ok(());
-        };
-        let current = client_rect(m);
-        let Some(f) = m.frame.as_mut() else {
-            return Ok(());
-        };
-        let target = if let Some(r) = f.restore.take() {
-            r
-        } else {
-            f.restore = Some(current);
-            let title = self.theme.titlebar_height();
-            Rect::new(0, top + title, self.x.width.into(), (height - title).max(1))
-        };
-        self.x.move_resize(
-            window,
-            target.x as i16,
-            target.y as i16,
-            target.w as u16,
-            target.h as u16,
-        )
-    }
+
 }
 
 #[cfg(test)]

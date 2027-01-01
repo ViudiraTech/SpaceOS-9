@@ -14,6 +14,7 @@
 //! search) and notification toasts, synchronized live with `uxconfd`.
 
 mod client_frame;
+mod ewmh;
 mod client_icon;
 pub(crate) use client_frame::paint_icon as paint_client_icon;
 pub(crate) use client_icon::desktop_asset;
@@ -155,6 +156,8 @@ struct Managed {
     minimized: bool,
     app_icon: Option<Sprite>,
     frame: Option<client_frame::Frame>,
+    state: ewmh::WindowState,
+    restore: Option<Rect>,
     x: i16,
     y: i16,
     width: u16,
@@ -217,8 +220,9 @@ struct WmDrag {
     orig_h: i32,
     press_rx: i32,
     press_ry: i32,
-    min_w: i32,
-    min_h: i32,
+    size_hints: x11rb::properties::WmSizeHints,
+    initial_state: ewmh::WindowState,
+    initial_restore: Option<Rect>,
     pending_x: i32,
     pending_y: i32,
     pending_w: i32,
@@ -1993,6 +1997,10 @@ impl Shell {
                 }
             }
         }
+        if panel_geom_changed || theme_style_changed {
+            self.publish_workarea()?;
+            self.reflow_window_states()?;
+        }
 
         let wp_file_changed = prev.wallpaper != self.config.wallpaper;
         let backdrop_changed = wp_file_changed
@@ -2069,16 +2077,7 @@ impl Shell {
             || self.ctx_open
             || self.vol_open
         {
-            self.x.raise(self.taskbar)?;
-            if self.menu_open {
-                self.x.raise(self.menu)?;
-            }
-            if self.ctx_open {
-                self.x.raise(self.ctx_menu)?;
-            }
-            if self.vol_open {
-                self.x.raise(self.vol_popup)?;
-            }
+            self.raise_chrome_above_clients()?;
         }
         Ok(())
     }
@@ -2139,6 +2138,11 @@ impl Shell {
             self.x.atoms.net_frame_extents,
             self.x.atoms.net_wm_state,
             self.x.atoms.net_wm_state_hidden,
+            self.x.atoms.net_wm_state_max_horz,
+            self.x.atoms.net_wm_state_max_vert,
+            self.x.atoms.net_wm_state_fullscreen,
+            self.x.atoms.net_request_frame_extents,
+            self.x.atoms.net_workarea,
             self.x.atoms.net_supporting_wm_check,
         ];
         let mut bytes = Vec::with_capacity(supported.len() * 4);
@@ -2154,6 +2158,7 @@ impl Shell {
             supported.len() as u32,
             &bytes,
         )?;
+        self.publish_workarea()?;
         self.x.flush()?;
         Ok(())
     }
@@ -2686,6 +2691,8 @@ impl Shell {
         }
         self.x.width = new_w;
         self.x.height = new_h;
+        self.publish_workarea()?;
+        self.reflow_window_states()?;
         let ph = self.panel_height();
 
         self.x.move_resize(self.desktop, 0, 0, new_w, new_h)?;
@@ -2893,6 +2900,9 @@ impl Shell {
                 }
             }
             Event::ConfigureRequest(e) => {
+                if self.keep_window_state_geometry(e)? {
+                    return Ok(());
+                }
                 let mask = u16::from(e.value_mask);
                 let mut aux = ConfigureWindowAux::new();
                 if mask & u16::from(ConfigWindow::X) != 0 {
@@ -3069,6 +3079,8 @@ impl Shell {
                         .find(|w| w.window == e.window)
                         .is_some_and(|w| w.minimized);
                     if !is_minimized && self.remove_window(e.window) {
+                        self.x.conn.delete_property(e.window, self.x.atoms.wm_state)?;
+                        self.x.conn.delete_property(e.window, self.x.atoms.net_wm_state)?;
                         self.draw_taskbar();
                         self.present_taskbar()?;
                     }
@@ -3536,7 +3548,7 @@ impl Shell {
             Event::ButtonRelease(e) => {
                 ui::notify_pointer_button(e.event_x as i32, e.event_y as i32, e.detail, false);
                 if self.wm_drag.is_some_and(|d| d.button == e.detail) {
-                    self.update_wm_drag_motion(i32::from(e.root_x), i32::from(e.root_y));
+                    self.update_wm_drag_motion(i32::from(e.root_x), i32::from(e.root_y))?;
                     self.finish_wm_drag()?;
                     return Ok(());
                 }
@@ -3572,7 +3584,7 @@ impl Shell {
                 ui::notify_pointer_motion(x, y, btn1_held);
                 if let Some(drag) = self.wm_drag {
                     if drag.button == 0 || u16::from(e.state) & (1 << (7 + drag.button)) != 0 {
-                        self.update_wm_drag_motion(i32::from(e.root_x), i32::from(e.root_y));
+                        self.update_wm_drag_motion(i32::from(e.root_x), i32::from(e.root_y))?;
                     } else {
                         self.finish_wm_drag()?;
                     }
@@ -3734,7 +3746,7 @@ impl Shell {
                     } else {
                         (drag.pending_w - drag.orig_w, drag.pending_h - drag.orig_h)
                     };
-                    self.update_wm_drag_motion(drag.press_rx + x + dx, drag.press_ry + y + dy);
+                    self.update_wm_drag_motion(drag.press_rx + x + dx, drag.press_ry + y + dy)?;
                     return Ok(());
                 }
                 if self.menu_open && self.menu_confirm_power.is_none() {
@@ -3863,14 +3875,28 @@ impl Shell {
                     }
                 } else if e.type_ == self.x.atoms.net_active_window && e.format == 32 {
                     self.activate_at(e.window, e.data.as_data32()[1])?;
+                } else if self.handle_ewmh_message(e)? {
+                    return Ok(());
                 } else if e.type_ == self.x.atoms.net_wm_moveresize && e.format == 32 {
                     let [x, y, direction, button, _] = e.data.as_data32();
                     if direction == 11 && self.wm_drag.is_some_and(|d| d.window == e.window) {
                         return self.abort_wm_drag();
                     }
                     let (mode, button) = match direction {
-                        0..=7 if button <= 5 => (direction + 1, button as u8),
-                        8 if button <= 5 => (0, button as u8),
+                        0..=8 if button <= 5 => {
+                            let button = if button == 0 {
+                                let Some((_, _, mask)) = self.x.query_pointer_root() else {
+                                    return Ok(());
+                                };
+                                let Some(pressed) = (1..=5).find(|b| mask & (1 << (7 + b)) != 0) else {
+                                    return Ok(());
+                                };
+                                pressed
+                            } else {
+                                button as u8
+                            };
+                            ((direction + 1) % 9, button)
+                        }
                         9 => (5, 0),
                         10 => (0, 0),
                         _ => return Ok(()),
@@ -3997,12 +4023,11 @@ impl Shell {
     fn manage(&mut self, window: Window) -> Result<()> {
         self.close_vol_popup()?;
         self.close_ctx()?;
-        if let Some(existing) = self.windows.iter_mut().find(|w| w.window == window) {
-            existing.minimized = false;
-            self.x.map(window)?;
+        if self.windows.iter().any(|w| w.window == window) {
             self.activate(window)?;
             return Ok(());
         }
+        let initial_state = self.read_window_state(window);
         let title = self.window_title(window);
         let icon = self.window_icon(window, &title);
         let geometry = self.x.conn.get_geometry(window)?.reply()?;
@@ -4056,6 +4081,8 @@ impl Shell {
             minimized: false,
             app_icon,
             frame: None,
+            state: ewmh::WindowState::default(),
+            restore: None,
             x: wx as i16,
             y: wy as i16,
             width: win_w,
@@ -4075,7 +4102,9 @@ impl Shell {
                 window_damage_bounds(open_rect, self.theme.is_vortexglass(), false).expand(24),
             );
         }
-        if decorated { self.update_frame_policy(window)?; }
+        self.set_window_state(window, initial_state)?;
+        self.update_frame_policy(window)?;
+        self.publish_window_state(window)?;
         self.publish_client_list()?;
         self.publish_active()?;
         self.draw_taskbar();
@@ -4126,6 +4155,7 @@ impl Shell {
             self.comp.mark_dirty(m_rect.union(btn_screen).expand(28));
         }
         self.windows[win_idx].minimized = true;
+        self.publish_window_state(window)?;
         self.sync_frame(window, false)?;
         self.x.unmap(window)?;
         if self.active == Some(window) {
@@ -4261,16 +4291,18 @@ impl Shell {
         if self.wm_drag.is_some() || self.kbd_grabbed || mode > 8 {
             return Ok(());
         }
-        let Some((orig_x, orig_y, orig_w, orig_h)) = self
+        let Some((orig_x, orig_y, orig_w, orig_h, initial_state, initial_restore)) = self
             .windows
             .iter()
-            .find(|w| w.window == window && !w.minimized)
+            .find(|w| w.window == window && !w.minimized && !w.state.fullscreen)
             .map(|w| {
                 (
                     i32::from(w.x),
                     i32::from(w.y),
                     i32::from(w.width),
                     i32::from(w.height),
+                    w.state,
+                    w.restore,
                 )
             })
         else {
@@ -4313,10 +4345,13 @@ impl Shell {
             self.release_popup_grab();
             return Ok(());
         }
-        let (min_w, min_h) = match packed_min {
-            Some(p) => (((p >> 16) as i32).max(160), ((p & 0xffff) as i32).max(120)),
-            None => self.x.client_min_size(window),
-        };
+        let mut size_hints = x11rb::properties::WmSizeHints::get_normal_hints(&self.x.conn, window)
+            .ok()
+            .and_then(|request| request.reply().ok().flatten())
+            .unwrap_or_default();
+        if let Some(p) = packed_min {
+            size_hints.min_size = Some((((p >> 16) as i32).max(160), ((p & 0xffff) as i32).max(120)));
+        }
         self.wm_drag = Some(WmDrag {
             window,
             button,
@@ -4328,8 +4363,9 @@ impl Shell {
             orig_h,
             press_rx,
             press_ry,
-            min_w,
-            min_h,
+            size_hints,
+            initial_state,
+            initial_restore,
             pending_x: orig_x,
             pending_y: orig_y,
             pending_w: orig_w,
@@ -4337,19 +4373,42 @@ impl Shell {
             has_pending: false,
         });
         if i32::from(cur_rx) != press_rx || i32::from(cur_ry) != press_ry {
-            self.update_wm_drag_motion(i32::from(cur_rx), i32::from(cur_ry));
+            self.update_wm_drag_motion(i32::from(cur_rx), i32::from(cur_ry))?;
         }
         Ok(())
     }
 
-    fn update_wm_drag_motion(&mut self, rx: i32, ry: i32) {
+    fn update_wm_drag_motion(&mut self, rx: i32, ry: i32) -> Result<()> {
         let Some(mut drag) = self.wm_drag else {
-            return;
+            return Ok(());
         };
         let scr_w = i32::from(self.x.width);
         let (work_top, work_h) = self.work_area_vertical();
-        let min_y = work_top + self.windows.iter().find(|m| m.window == drag.window)
-            .filter(|m| m.frame.is_some()).map_or(0, |_| self.theme.titlebar_height());
+        let min_y = work_top
+            + self.windows.iter().find(|m| m.window == drag.window)
+                .filter(|m| m.frame.is_some()).map_or(0, |_| self.theme.titlebar_height());
+        if let Some(m) = self.windows.iter().find(|m| m.window == drag.window)
+            && let Some(normal) = m.restore
+        {
+            if drag.press_rx.abs_diff(rx).max(drag.press_ry.abs_diff(ry)) < 6 {
+                return Ok(());
+            }
+            if drag.mode != 0 {
+                return Ok(());
+            }
+            let offset = i64::from((drag.press_rx - drag.orig_x).clamp(0, drag.orig_w));
+            drag.orig_x = rx - (offset * i64::from(normal.w) / i64::from(drag.orig_w.max(1))) as i32;
+            drag.orig_y = ry + (drag.orig_y - drag.press_ry);
+            drag.orig_w = normal.w;
+            drag.orig_h = normal.h;
+            drag.press_rx = rx;
+            drag.press_ry = ry;
+            self.set_window_state(drag.window, ewmh::WindowState::default())?;
+            self.apply_client_geometry(
+                drag.window,
+                Rect::new(drag.orig_x, drag.orig_y.max(min_y), normal.w, normal.h),
+            )?;
+        }
         let dx = rx - drag.press_rx;
         let dy = ry - drag.press_ry;
 
@@ -4378,50 +4437,24 @@ impl Shell {
                 }
             }
         } else {
-            let min_w = drag.min_w;
-            let min_h = drag.min_h;
-            let (mut nx, mut ny, mut nw, mut nh) =
-                (drag.orig_x, drag.orig_y, drag.orig_w, drag.orig_h);
-            match drag.mode {
-                4 => nw = (drag.orig_w + dx).max(min_w),
-                6 => nh = (drag.orig_h + dy).max(min_h),
-                8 => {
-                    nw = (drag.orig_w - dx).max(min_w);
-                    nx = drag.orig_x + (drag.orig_w - nw);
-                }
-                2 => {
-                    nh = (drag.orig_h - dy).max(min_h);
-                    ny = (drag.orig_y + (drag.orig_h - nh)).max(min_y);
-                }
-                5 => {
-                    nw = (drag.orig_w + dx).max(min_w);
-                    nh = (drag.orig_h + dy).max(min_h);
-                }
-                7 => {
-                    nw = (drag.orig_w - dx).max(min_w);
-                    nx = drag.orig_x + (drag.orig_w - nw);
-                    nh = (drag.orig_h + dy).max(min_h);
-                }
-                3 => {
-                    nw = (drag.orig_w + dx).max(min_w);
-                    nh = (drag.orig_h - dy).max(min_h);
-                    ny = (drag.orig_y + (drag.orig_h - nh)).max(min_y);
-                }
-                1 => {
-                    nw = (drag.orig_w - dx).max(min_w);
-                    nx = drag.orig_x + (drag.orig_w - nw);
-                    nh = (drag.orig_h - dy).max(min_h);
-                    ny = (drag.orig_y + (drag.orig_h - nh)).max(min_y);
-                }
-                _ => {}
-            }
-            drag.pending_x = nx;
-            drag.pending_y = ny;
+            let west = matches!(drag.mode, 1 | 7 | 8);
+            let east = matches!(drag.mode, 3..=5);
+            let north = matches!(drag.mode, 1..=3);
+            let south = matches!(drag.mode, 5..=7);
+            let width = drag.orig_w + if west { -dx } else if east { dx } else { 0 };
+            let dy = if north { dy.max(min_y - drag.orig_y) } else { dy };
+            let height = drag.orig_h + if north { -dy } else if south { dy } else { 0 };
+            let (nw, nh) = ewmh::constrain_drag_size(&drag.size_hints, width, height);
+            let nx = if west { drag.orig_x + drag.orig_w - nw } else { drag.orig_x };
+            let ny = if north { drag.orig_y + drag.orig_h - nh } else { drag.orig_y };
+            drag.pending_x = nx.clamp(i16::MIN.into(), i16::MAX.into());
+            drag.pending_y = ny.clamp(i16::MIN.into(), i16::MAX.into());
             drag.pending_w = nw;
             drag.pending_h = nh;
             drag.has_pending = true;
         }
         self.wm_drag = Some(drag);
+        Ok(())
     }
 
     fn apply_pending_wm_drag(&mut self) -> Result<()> {
@@ -4495,6 +4528,18 @@ impl Shell {
     }
 
     fn abort_wm_drag(&mut self) -> Result<()> {
+        if let Some(drag) = self.wm_drag
+            && let Some(normal) = drag.initial_restore
+        {
+            self.cancel_wm_drag();
+            if let Some(m) = self.windows.iter_mut().find(|m| m.window == drag.window)
+                && m.state != drag.initial_state
+            {
+                m.restore = Some(normal);
+                self.set_window_state(drag.window, drag.initial_state)?;
+            }
+            return Ok(());
+        }
         if let Some(drag) = self.wm_drag.as_mut() {
             drag.pending_x = drag.orig_x;
             drag.pending_y = drag.orig_y;
@@ -4565,11 +4610,8 @@ impl Shell {
                     }
                     SnapZone::None => (0, 0, 0, 0, 0),
                 };
-                if let Some(f) = self.windows.iter_mut().find(|m|m.window==drag.window).and_then(|m|m.frame.as_mut()) {
-                    let border = if zone == SnapZone::Maximize {
-                        f.restore = Some(Rect::new(drag.orig_x,drag.orig_y,drag.orig_w,drag.orig_h));
-                        0
-                    } else { client_frame::BORDER as u16 };
+                if self.windows.iter().any(|m| m.window == drag.window && m.frame.is_some()) {
+                    let border = if zone == SnapZone::Maximize { 0 } else { client_frame::BORDER as u16 };
                     let title = self.theme.titlebar_height() as u16;
                     sx += border as i16; sy += title as i16;
                     sw = sw.saturating_sub(2*border).max(1);
@@ -4587,6 +4629,13 @@ impl Shell {
                     packed_wh,
                     0,
                 );
+                if zone == SnapZone::Maximize {
+                    self.maximize_snapped_window(
+                        drag.window,
+                        Rect::new(drag.orig_x, drag.orig_y, drag.orig_w, drag.orig_h),
+                    )?;
+                    return Ok(());
+                }
                 let is_vortex = self.theme.is_vortexglass();
                 let mut snap_dirty = None;
                 if let Some(m) = self.windows.iter_mut().find(|w| w.window == drag.window) {
@@ -4684,7 +4733,14 @@ impl Shell {
     }
 
     fn raise_chrome_above_clients(&self) -> Result<()> {
-        self.x.raise(self.taskbar)?;
+        if let Some(window) = self.fullscreen_above_panel() {
+            self.x.conn.configure_window(
+                self.taskbar,
+                &ConfigureWindowAux::new().sibling(window).stack_mode(StackMode::BELOW),
+            )?;
+        } else {
+            self.x.raise(self.taskbar)?;
+        }
         if self.comp.thumb.is_some() {
             let _ = self.x.raise(self.thumb_window);
         }
@@ -4932,7 +4988,9 @@ impl Shell {
         let was_min = self.windows[win_idx].minimized;
         if was_min {
             self.windows[win_idx].minimized = false;
+            self.publish_window_state(window)?;
             self.x.map(window)?;
+            self.sync_frame(window, true)?;
             if self.comp.active {
                 let btn_local = self.window_button_rect(win_idx);
                 let btn_screen = Rect::new(
@@ -8385,6 +8443,9 @@ impl Shell {
         let sw = i32::from(self.x.width);
         let sh = i32::from(self.x.height);
         let panel_top = self.config.panel_position == PanelPosition::Top;
+        if self.fullscreen_above_panel().is_some() {
+            return false;
+        }
         let tb_rect = Rect::new(0, self.taskbar_y(), sw, self.panel_height());
 
         // 1. Sync dirty shell canvases into host GPU VRAM (skipped when generation unchanged).
@@ -9128,7 +9189,7 @@ impl Shell {
             i32::from(self.x.width),
             self.panel_height(),
         );
-        if !dirty.intersect(tb).is_empty() {
+        if self.fullscreen_above_panel().is_none() && !dirty.intersect(tb).is_empty() {
             return false;
         }
         let glass_top = self.window_glass_top(cw, i32::from(m.height));
@@ -9529,6 +9590,9 @@ impl Shell {
             i32::from(self.x.width),
             self.panel_height(),
         );
+        if self.fullscreen_above_panel().is_some() {
+            return;
+        }
         let tb_dirty = tb.intersect(dirty_area);
         if tb_dirty.is_empty() {
             return;
