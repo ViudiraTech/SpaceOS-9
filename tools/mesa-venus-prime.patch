@@ -1,0 +1,93 @@
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -237,6 +237,15 @@
+       physical_dev->wsi_device.can_present_on_device =
+          vn_wsi_can_present_on_device;
+    }
++
++   /* NVIDIA EGL samples imported linear PRIME buffers bound as 2D
++    * texture storage at a 32-byte aligned pitch even when EGL was given
++    * a larger pitch. Match the host layout at the producer so the Vulkan
++    * copy and DRI3 import agree. This is specific to the X11 VirGL path.
++    * https://forums.developer.nvidia.com/t/364360
++    */
++   if (physical_dev->renderer_driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
++      physical_dev->wsi_device.x11.prime_pitch_alignment = 32;
+
+    physical_dev->wsi_device.supports_scanout = false;
+    physical_dev->wsi_device.supports_modifiers =
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -136,6 +136,9 @@
+       /* Never report VK_SUBOPTIMAL_KHR. Used to workaround
+        * games that cannot handle SUBOPTIMAL correctly. */
+       bool ignore_suboptimal;
++
++      /* Nonzero when the PRIME importer requires a specific row layout. */
++      uint32_t prime_pitch_alignment;
+    } x11;
+
+    struct {
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -65,6 +65,7 @@
+    struct wsi_base_image_params base;
+
+    bool same_gpu;
++   uint32_t prime_pitch_alignment;
+    /* See wsi_image_info.explicit_sync. */
+    bool explicit_sync;
+
+@@ -107,6 +108,7 @@
+    bool explicit_sync;
+
+    bool prime_use_linear_modifier;
++   uint32_t prime_pitch_alignment;
+
+    /* Not really part of VkImageCreateInfo but needed to figure out the
+     * number of planes we need to bind.
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -3236,6 +3236,7 @@
+       drm_image_params = (struct wsi_drm_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_DRM,
+          .same_gpu = wsi_x11_check_dri3_compatible(wsi_device, conn),
++         .prime_pitch_alignment = wsi_device->x11.prime_pitch_alignment,
+          .explicit_sync =
+ #ifdef HAVE_DRI3_EXPLICIT_SYNC
+             wsi_conn->has_dri3_explicit_sync &&
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -894,6 +894,7 @@
+
+    info->explicit_sync = params->explicit_sync;
+
++   info->prime_pitch_alignment = params->prime_pitch_alignment;
+    wsi_configure_buffer_image(chain, pCreateInfo,
+                               WSI_PRIME_LINEAR_STRIDE_ALIGN, 4096,
+                               info);
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -3483,15 +3483,15 @@
+    info->wsi.blit_src = true;
+
+    const uint32_t cpp = vk_format_get_blocksize(pCreateInfo->imageFormat);
+-   info->linear_stride = pCreateInfo->imageExtent.width * cpp;
+-   info->linear_stride = align(info->linear_stride, stride_align);
+-
+-   /* Since we can pick the stride to be whatever we want, also align to the
+-    * device's optimalBufferCopyRowPitchAlignment so we get efficient copies.
++   /* optimalBufferCopyRowPitchAlignment is a performance preference.
++    * An importer with a fixed pitch takes precedence over both defaults.
+     */
+    assert(wsi->optimalBufferCopyRowPitchAlignment > 0);
+-   info->linear_stride = align(info->linear_stride,
+-                               wsi->optimalBufferCopyRowPitchAlignment);
++   uint32_t alignment = info->prime_pitch_alignment;
++   if (!alignment)
++      alignment = MAX2(stride_align, wsi->optimalBufferCopyRowPitchAlignment);
++   assert(util_is_power_of_two_nonzero(alignment));
++   info->linear_stride = align(pCreateInfo->imageExtent.width * cpp, alignment);
+
+    info->linear_size = (uint64_t)info->linear_stride *
+                        pCreateInfo->imageExtent.height;

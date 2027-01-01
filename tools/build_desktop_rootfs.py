@@ -136,6 +136,7 @@ EXTRA_SETS = {
     ],
     "chromium": ["chromium"],
     "vscode": ["code"],
+    "venus": ["vulkan-icd-loader", "vulkan-tools", "libxshmfence", "wayland"],
 }
 ARCH_PROVIDER_PREFERENCE = {
     "dbus-units": "dbus-broker-units",
@@ -1634,6 +1635,11 @@ def main() -> int:
     unknown = [name for name in extras if name not in EXTRA_SETS]
     if unknown:
         parser.error(f"unknown --extras: {','.join(unknown)}")
+    venus = ROOT / "build" / "venus"
+    if "venus" in extras and not all(
+        (venus / name).is_file() for name in ("libvulkan_virtio.so", "virtio_icd.json")
+    ):
+        parser.error("build the Venus ICD first with bash tools/build_venus.sh")
     if arguments.stage:
         global STAGE
         STAGE = arguments.stage.resolve()
@@ -1667,6 +1673,9 @@ def main() -> int:
         )
     log("configuring desktop files")
     configure(arch_packages)
+    if "venus" in extras:
+        install_binary(venus / "libvulkan_virtio.so", "/usr/lib/libvulkan_virtio.so")
+        install_binary(venus / "virtio_icd.json", "/usr/share/vulkan/icd.d/virtio_icd.json", 0o644)
     make_image(arguments.size_mib)
     log(f"image ready: {IMAGE}")
     return 0
