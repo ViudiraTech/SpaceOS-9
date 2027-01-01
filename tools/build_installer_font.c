@@ -5,6 +5,7 @@
 #include <wchar.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_SYNTHESIS_H
 
 int main(int argc, char **argv) {
     FT_Library lib;
@@ -20,7 +21,7 @@ int main(int argc, char **argv) {
     while ((c = fgetwc(source)) != WEOF) if (c >= 127 && c < sizeof(wanted)) wanted[c] = 1;
     if (ferror(source)) return 1;
     fclose(source);
-    const unsigned sizes[] = {15, 29, 14};
+    const unsigned sizes[] = {15, 26, 16};
     for (int style = 0; style < 3; style++) {
         FT_Face face = faces[style != 0];
         if (FT_Set_Pixel_Sizes(face, 0, sizes[style])) return 1;
@@ -28,6 +29,7 @@ int main(int argc, char **argv) {
             if (!wanted[ch]) continue;
             if (!FT_Get_Char_Index(face, ch) || FT_Load_Char(face, ch, FT_LOAD_RENDER)) return 1;
             FT_GlyphSlot g = face->glyph;
+            if (style == 2) FT_GlyphSlot_Embolden(g);
             FT_Bitmap *b = &g->bitmap;
             unsigned char record[5 + 40 * 40] = {
                 g->advance.x >> 6, b->width, b->rows, g->bitmap_left, g->bitmap_top,

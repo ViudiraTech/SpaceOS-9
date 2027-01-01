@@ -103,6 +103,7 @@ def main():
         run("cc", "-O2", ROOT / "tools/build_installer_font.c", "-o", font_tool, *ft_flags)
         run(font_tool, face, index, ROOT / "user/installer/installer.c", font)
         run("mcopy", "-i", live, font, "::/font.bin")
+        run("mcopy", "-i", live, ROOT / "src/tty/fbcon/assets/splash_os_logo.rgb", "::/logo.rgb")
 
         config = work / "limine.conf"
         config.write_text(installed_config(args.init, args.kaslr), encoding="ascii")

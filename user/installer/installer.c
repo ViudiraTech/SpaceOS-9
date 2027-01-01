@@ -29,6 +29,8 @@ static struct disk disks[32];
 static int count, selected = -1, source = -1;
 static const char *failure;
 static int percent;
+static u64 copied;
+static u8 logo[5 + 80 * 112 * 3];
 static u8 buffer[MIB];
 
 static int transfer(int fd, void *data, size_t size, u64 offset, int writing) {
@@ -181,16 +183,22 @@ static int pointer_x = -1, pointer_y = -1;
 static int scale, view_w, view_h;
 
 enum {
-    HEADER_H = 72, SIDEBAR_W = 172, FOOTER_H = 64,
-    GUTTER = 24, BUTTON_W = 117, BUTTON_H = 32,
-    STEP_Y = 128, STEP_PITCH = 42, STEP_H = 32,
-    DISK_Y = 164, DISK_PITCH = 39, DISK_H = 32, DISK_ROWS = 5,
+    SIDEBAR_W = 176, FOOTER_H = 62,
+    GUTTER = 24, BUTTON_W = 108, BUTTON_H = 34,
+    STEP_Y = 132, STEP_PITCH = 43,
+    DISK_Y = 184, DISK_PITCH = 29,
 };
 
 static int content_x(void) { return SIDEBAR_W + GUTTER; }
 static int content_right(void) { return view_w - GUTTER; }
 static int button_y(void) { return view_h - FOOTER_H + (FOOTER_H - BUTTON_H) / 2; }
 static int next_x(void) { return content_right() - BUTTON_W; }
+static int back_x(void) { return next_x() - BUTTON_W - 8; }
+static int disk_rows(void) { return (view_h - FOOTER_H - DISK_Y - 42) / DISK_PITCH; }
+static int first_disk(void) { return selected >= disk_rows() ? selected - disk_rows() + 1 : 0; }
+static int inside(int x, int y, int w, int h) {
+    return pointer_x >= x && pointer_x < x + w && pointer_y >= y && pointer_y < y + h;
+}
 
 static void rect(int x, int y, int w, int h, u32 colour) {
     if (!pixels) return;
@@ -204,18 +212,9 @@ static void rect(int x, int y, int w, int h, u32 colour) {
         for (int col = left; col < right; col++) pixels[(size_t)row * pitch + col] = colour;
 }
 
-static void rounded(int x, int y, int w, int h, int r, u32 color) {
-    for (int dy = 0; dy < h; dy++) {
-        int edge = dy < r ? r - dy - 1 : dy >= h - r ? dy - (h - r) : 0;
-        int inset = 0;
-        while ((r - inset) * (r - inset) + edge * edge > r * r) inset++;
-        rect(x + inset, y + dy, w - 2 * inset, 1, color);
-    }
-}
-
-static void text(int x, int y, int style, const char *value, u32 colour) {
-    int baseline = y + (style == 1 ? 31 : 16);
-    while (*value && x < content_right() - 8) {
+static int label(int x, int y, int style, const char *value, u32 colour, int limit) {
+    int baseline = y + (style == 1 ? 27 : 16);
+    while (*value) {
         unsigned c = (u8)*value++;
         if (c >= 0xe0 && c < 0xf0 && value[0] && value[1]) {
             c = ((c & 15) << 12) | (((u8)value[0] & 63) << 6) | ((u8)value[1] & 63);
@@ -225,6 +224,8 @@ static void text(int x, int y, int style, const char *value, u32 colour) {
         for (size_t i = 0; i < glyph_count; i++)
             if (font[i].style == style && (font[i].lo | ((unsigned)font[i].hi << 8)) == c) { g = &font[i]; break; }
         if (!g) continue;
+        if (x + g->advance > limit) break;
+        if (y < 0) { x += g->advance; continue; }
         for (int row = 0; row < g->h; row++) for (int col = 0; col < g->w; col++) {
             u32 a = g->alpha[row][col];
             int px = (x + g->left + col) * scale;
@@ -239,6 +240,15 @@ static void text(int x, int y, int style, const char *value, u32 colour) {
         }
         x += g->advance;
     }
+    return x;
+}
+
+static void text(int x, int y, int style, const char *value, u32 colour) {
+    label(x, y, style, value, colour, content_right());
+}
+
+static int text_width(const char *value, int style) {
+    return label(0, -1, style, value, 0, view_w);
 }
 
 /* The fixed-size structs below are the x86_64 DRM legacy modeset UAPI. */
@@ -308,6 +318,11 @@ static void graphics(void) {
     if (rc < 0 || !glyph_count) return;
     for (size_t i = 0; i < glyph_count; i++)
         if (font[i].w > 40 || font[i].h > 40) return;
+    fd = open("/logo.rgb", O_RDONLY);
+    if (fd >= 0) {
+        if (transfer(fd, logo, sizeof(logo), 0, 0) < 0) logo[0] = 0;
+        close(fd);
+    }
     tty = open("/dev/tty1", O_RDWR | O_NOCTTY);
     if (tty < 0 || ioctl(tty, 0x4b3a, (void *)1) < 0) return; /* KD_GRAPHICS */
     for (int i = 0; i < 16; i++) {
@@ -326,130 +341,196 @@ enum { WELCOME, TARGET, REVIEW, WRITING, DONE, FAILED };
 static int page;
 static unsigned typed;
 static const char confirm[] = "ERASE";
-static const char *const titles[] = {"安装 SpaceOS 9", "选择安装磁盘", "确认写入磁盘",
-                                     "正在安装系统", "安装完成", "安装已停止"};
+static const char *const titles[] = {"安装说明", "选择要分区的磁盘", "将更改写入磁盘？",
+                                     "安装基本系统", "安装完成", "安装未完成"};
+static const u32 ink = 0x162334, grey = 0x59667a, line = 0xd6dfe8, paper = 0xfafcfe;
+static const u32 selection = 0x185977, warning = 0xa02c22, rail = 0x0a1020;
 
 static void disk_size(const struct disk *disk, char out[24]) {
-    if (disk->bytes < (1UL << 30)) snprintf(out, 24, "%lu MiB", disk->bytes / MIB);
-    else snprintf(out, 24, "%lu GiB", disk->bytes >> 30);
+    u64 mib = disk->bytes / MIB;
+    if (mib < 1024) snprintf(out, 24, "%lu MiB", mib);
+    else snprintf(out, 24, "%lu.%lu GiB", mib / 1024, mib % 1024 * 10 / 1024);
+}
+
+static void sidebar(void) {
+    rect(0, 0, SIDEBAR_W, view_h, rail);
+    int x = 18;
+    if (logo[0] == 80 && logo[1] == 112) {
+        for (int y = 0; y < 42; y++) for (int i = 0; i < 30; i++) {
+            const u8 *src = logo + 5 + ((y * 112 / 42) * 80 + i * 80 / 30) * 3;
+            u32 rgb = ((u32)src[0] << 16) | ((u32)src[1] << 8) | src[2];
+            rect(x + i, y + 26, 1, 1, rgb);
+        }
+    }
+    text(x + 40, 24, 2, "SpaceOS 9", 0xffffff);
+    text(x + 40, 47, 0, "安装程序", 0x9fb5cd);
+    rect(x, 96, SIDEBAR_W - 2 * x, 1, 0x29384b);
+    static const char *const steps[] = {"安装说明", "选择磁盘", "核对分区", "写入系统", "完成"};
+    for (int i = 0; i <= DONE; i++) {
+        int y = STEP_Y + i * STEP_PITCH;
+        int current = page == i;
+        if (current || (page <= REVIEW && i < page && inside(0, y, SIDEBAR_W, STEP_PITCH)))
+            rect(0, y, SIDEBAR_W, STEP_PITCH, current ? 0x182e45 : 0x132337);
+        if (current) rect(0, y, 3, STEP_PITCH, 0x60d7eb);
+        if (i < page && page != FAILED) {
+            for (int j = 0; j < 4; j++) rect(x + j, y + 20 + j, 2, 2, 0x60d7eb);
+            for (int j = 0; j < 8; j++) rect(x + 4 + j, y + 23 - j, 2, 2, 0x60d7eb);
+        }
+        text(x + 22, y + 11, current ? 2 : 0, steps[i], current ? 0xffffff : 0xafc1d5);
+    }
+    text(x, button_y() + 7, 0, "x86_64   /   UEFI", 0x91a5bf);
+}
+
+static void button(int x, const char *title, int enabled) {
+    int y = button_y();
+    int hover = enabled && inside(x, y, BUTTON_W, BUTTON_H);
+    int primary = x == next_x();
+    u32 color = page == REVIEW ? warning : selection;
+    if (primary || hover) rect(x, y, BUTTON_W, BUTTON_H, !enabled ? 0xe4ebf2 :
+                               !primary ? 0xe1edf5 : hover ? color + 0x101010 : color);
+    text(x + (BUTTON_W - text_width(title, 0)) / 2, y + 7, 0, title,
+         !enabled ? grey : primary ? 0xffffff : selection);
+}
+
+static void disk_list(int x, int w) {
+    int rows = disk_rows(), first = first_disk(), bottom = DISK_Y + rows * DISK_PITCH;
+    int capacity = x + w - 108, model = x + (w < 560 ? 144 : 210);
+    text(x, 114, 0, "确认写入后，所选磁盘上的原有分区将全部删除。", ink);
+    rect(x, DISK_Y - 31, w, bottom - DISK_Y + 32, line);
+    rect(x + 1, DISK_Y - 30, w - 2, 29, 0xe7eff5);
+    text(x + 10, DISK_Y - 26, 0, "设备", ink);
+    text(model, DISK_Y - 26, 0, "型号", ink);
+    text(capacity, DISK_Y - 26, 0, "容量", ink);
+    rect(x + 1, DISK_Y, w - 2, bottom - DISK_Y, 0xffffff);
+    if (!count) {
+        text(x + 12, DISK_Y + 13, 2, "没有可用的磁盘。", ink);
+        text(x + 12, DISK_Y + 44, 0, "请检查磁盘连接，然后选择“重新检测”。", grey);
+        text(x + 12, DISK_Y + 70, 0, "仅列出容量足够、逻辑扇区为 512 字节的内置磁盘。", grey);
+    }
+    for (int i = first; i < count && i < first + rows; i++) {
+        int y = DISK_Y + (i - first) * DISK_PITCH;
+        u32 fg = i == selected ? 0xffffff : ink;
+        if (i == selected || inside(x, y, w, DISK_PITCH))
+            rect(x + 1, y, w - 2, DISK_PITCH, i == selected ? selection : 0xe8eff2);
+        char path[40], size[24];
+        disk_size(&disks[i], size);
+        snprintf(path, sizeof(path), "/dev/%s", disks[i].name);
+        label(x + 10, y + 5, 0, path, fg, model - 8);
+        label(model, y + 5, 0, disks[i].model, fg, capacity - 8);
+        text(capacity, y + 5, 0, size, fg);
+    }
+    if (count) {
+        char status[96];
+        snprintf(status, sizeof(status), "共 %d 块磁盘。使用上下方向键选择，按回车继续。", count);
+        text(x, bottom + 8, 0, status, grey);
+    }
+}
+
+static void review(int x, int w) {
+    const struct disk *d = &disks[selected];
+    char buf[128], size[24], entered[sizeof(confirm)] = {0};
+    disk_size(d, size);
+    snprintf(buf, sizeof(buf), "/dev/%s   %s", d->name, size);
+    text(x, 114, 2, buf, ink);
+    text(x, 139, 0, d->model, grey);
+    text(x, 174, 2, "此操作将删除该磁盘上的所有分区和数据。", warning);
+    text(x, 205, 0, "将创建 GPT 分区表和以下两个分区：", ink);
+    rect(x, 232, w, 1, line);
+    for (int i = 0; i < 2; i++) {
+        int y = 239 + i * 28;
+        text(x + 8, y, 0, i ? "根分区  /" : "EFI 系统分区", ink);
+        text(x + w / 2, y, 0, i ? "ext4" : "FAT32", ink);
+        snprintf(buf, sizeof(buf), "%lu MiB", (i ? payload.root_bytes : payload.esp_bytes) / MIB);
+        text(x + w - 102, y, 0, buf, ink);
+    }
+    rect(x, 294, w, 1, line);
+    u64 unused = (d->bytes - payload.root_bytes - payload.esp_bytes - ESP_START * SECTOR - (GPT_ENTRIES + 1) * SECTOR) / MIB;
+    snprintf(buf, sizeof(buf), "剩余 %lu MiB 不分配。", unused);
+    text(x, 301, 0, buf, grey);
+    text(x, 341, 0, "确认清除这块磁盘，请输入 ERASE：", ink);
+    memcpy(entered, confirm, typed);
+    rect(x, 369, w, 32, selection);
+    rect(x + 1, 370, w - 2, 30, 0xffffff);
+    int caret = label(x + 8, 375, 0, entered, ink, x + w - 8);
+    rect(caret + 1, 376, 1, 18, ink);
 }
 
 static void render(void) {
-    const u32 white = 0x162439, muted = 0x536580, blue = 0x2158c4, warning = 0x872e25;
     if (!pixels) {
-        printf("\nSpaceOS Setup | %s\n", titles[page]);
+        printf("\nSpaceOS 9 安装程序：%s\n", titles[page]);
         if (page == TARGET) {
-            if (!count) printf("No eligible disk. Press R to rescan.\n");
+            if (!count) puts("没有可用的磁盘。按 R 重新检测。");
             for (int i = 0; i < count; i++) {
                 char size[24];
                 disk_size(&disks[i], size);
                 printf("%c /dev/%s  %s  %s\n", i == selected ? '>' : ' ', disks[i].name, size, disks[i].model);
             }
-            printf("N/P choose, Enter reviews, R rescans, B goes back.\n");
+            puts("N/P 选择，回车继续，R 重新检测，B 返回。");
         } else if (page == REVIEW) {
-            printf("ALL PARTITIONS ON /dev/%s WILL BE ERASED. Type ERASE then Enter. (%u/5)\n", disks[selected].name, typed);
+            printf("将清除 /dev/%s 的全部数据。输入 ERASE 并按回车确认。(%u/5)\n", disks[selected].name, typed);
         } else if (page == WRITING) printf("%d%%\n", percent);
-        else if (page == FAILED) printf("%s\nPress Enter to shut down.\n", failure);
-        else if (page == DONE) printf("Remove the installation media, then press Enter to reboot.\n");
-        else printf("Offline installation. Press Enter to continue.\n");
+        else if (page == FAILED) printf("%s\n按回车关机。\n", failure);
+        else if (page == DONE) puts("移除安装介质后按回车重新启动。");
+        else puts("按回车继续。");
         return;
     }
-    int x = content_x(), w = content_right() - x;
-    int footer = view_h - FOOTER_H, buttons = button_y();
-    rect(0, 0, view_w, view_h, 0xf7f8fb);
-    rect(0, 0, view_w, HEADER_H, 0x17345a);
-    rect(0, HEADER_H, SIDEBAR_W, view_h - HEADER_H, 0xedf2f8);
-    rect(SIDEBAR_W, HEADER_H, 1, view_h - HEADER_H, 0xd9e0ea);
-    rounded(24, 22, 29, 28, 7, 0x316acc);
-    text(34, 28, 2, "9", 0xffffff);
-    text(65, 17, 2, "SpaceOS 9", 0xffffff);
-    text(65, 37, 0, "图形安装程序", 0xd7e6ff);
-    char step[32];
-    snprintf(step, sizeof(step), "步骤 %d / 5", page >= DONE ? 5 : page + 1);
-    text(content_right() - 72, 27, 0, step, 0xe9efff);
-    text(24, 96, 2, "安装步骤", muted);
-    static const char *const steps[] = {"开始安装", "选择磁盘", "确认分区", "安装系统", "完成安装"};
-    int active_step = page == FAILED ? WRITING : page;
-    for (int i = 0; i < 5; i++) {
-        int y = STEP_Y + i * STEP_PITCH;
-        int current = i == active_step;
-        if (current) rect(0, y, SIDEBAR_W, STEP_H, 0xd9e8ff);
-        rounded(24, y + 5, 23, 22, 6, current ? blue : 0xe0e7f1);
-        char number[] = {'1' + i, 0};
-        text(31, y + 7, 2, number, current ? 0xffffff : muted);
-        text(57, y + 7, 2, steps[i], current ? blue : white);
-    }
-    text(24, buttons + 6, 2, "离线安装", muted);
-    rect(SIDEBAR_W + 1, footer, view_w - SIDEBAR_W - 1, FOOTER_H, 0xf0f3f8);
-    rect(SIDEBAR_W + 1, footer, view_w - SIDEBAR_W - 1, 1, 0xd9e0ea);
-    text(x, 90, 1, titles[page], white);
-    const char *action = "";
+    int x = content_x(), w = content_right() - x, footer = view_h - FOOTER_H;
+    sidebar();
+    rect(SIDEBAR_W, 0, view_w - SIDEBAR_W, view_h, paper);
+    text(x, 32, 1, titles[page], ink);
+    rect(x, 85, w, 1, line);
+    const char *action = "继续";
     if (page == WELCOME) {
-        text(x, 146, 0, "从此介质离线安装，无需连接网络。", muted);
-        text(x, 200, 2, "安装基本系统", white);
-        text(x, 226, 0, "确认分区变更后，安装系统和引导程序。", muted);
-        text(x, 280, 0, "账户、时区等设置将在首次启动后完成。", muted);
-        action = "继续";
+        text(x, 118, 0, "安装程序将使用整块磁盘安装 SpaceOS 9。", ink);
+        text(x, 145, 0, "如果需要保留磁盘上的文件，请先备份。", ink);
+        text(x, 201, 2, "安装方式", ink);
+        rect(x, 230, w, 1, line);
+        text(x, 242, 0, "安装来源", grey);
+        text(x + 114, 242, 0, "本地安装介质", ink);
+        text(x, 272, 0, "引导方式", grey);
+        text(x + 114, 272, 0, "UEFI（Limine）", ink);
+        text(x, 302, 0, "分区方式", grey);
+        text(x + 114, 302, 0, "自动分区，使用整块磁盘", ink);
+        text(x, 358, 0, "下一步选择磁盘。在您确认之前，不会写入磁盘。", ink);
     } else if (page == TARGET) {
-        text(x, 134, 0, "请选择要分区的磁盘。默认不选择任何磁盘。", muted);
-        rect(x, DISK_Y, w, DISK_ROWS * DISK_PITCH, 0xffffff);
-        rect(x, DISK_Y, w, 1, 0xdbe3ee);
-        if (!count) text(x + 12, DISK_Y + 14, 0, "未找到可用磁盘。按 R 重新扫描。", warning);
-        int first = selected >= DISK_ROWS ? selected - DISK_ROWS + 1 : 0;
-        for (int i = first; i < count && i < first + DISK_ROWS; i++) {
-            int y = DISK_Y + (i - first) * DISK_PITCH;
-            char line[67], size[24];
-            disk_size(&disks[i], size);
-            snprintf(line, sizeof(line), "%c /dev/%s  %s  %.22s", i == selected ? '>' : ' ', disks[i].name, size, disks[i].model);
-            rect(x, y + 1, w, DISK_H, i == selected ? 0xdbeaff : 0xffffff);
-            text(x + 12, y + 7, 0, line, white);
-        }
-        action = "继续";
+        disk_list(x, w);
+        button(x, "重新检测 (R)", 1);
     } else if (page == REVIEW) {
-        char line[67], size[24], entered[sizeof(confirm)] = {0};
-        disk_size(&disks[selected], size);
-        snprintf(line, sizeof(line), "/dev/%s  |  %s  |  %.20s", disks[selected].name, size, disks[selected].model);
-        text(x, 146, 0, line, white);
-        rect(x, 178, 3, 70, 0xa93729);
-        text(x + 12, 190, 2, "所选磁盘上的全部分区和文件都将丢失。", warning);
-        text(x + 12, 216, 0, "安装程序将创建 EFI 和 ext4 分区。", warning);
-        memcpy(entered, confirm, typed);
-        snprintf(line, sizeof(line), "输入 ERASE 以确认：%s", entered);
-        rect(x, 268, w, 42, 0xd9e4f7);
-        rect(x + 1, 269, w - 2, 40, 0xffffff);
-        text(x + 12, 278, 0, line, typed == 5 ? blue : white);
+        review(x, w);
         action = "清除并安装";
     } else if (page == WRITING) {
-        text(x, 156, 0, "请保持电源接通，不要移除安装介质。", muted);
-        rect(x, 208, w, 12, 0xdbe3ee);
-        rect(x, 208, w * percent / 100, 12, blue);
-        char line[32];
-        snprintf(line, sizeof(line), "%d%%", percent);
-        text(x, 234, 0, line, white);
+        char buf[128];
+        u64 total = payload.esp_bytes + payload.root_bytes;
+        const char *phase = copied == total ? "正在保存分区表" :
+                            copied < payload.esp_bytes ? "正在写入引导分区" : "正在写入根文件系统";
+        snprintf(buf, sizeof(buf), "%s：/dev/%s", phase, disks[selected].name);
+        text(x, 126, 0, buf, ink);
+        rect(x, 165, w, 19, line);
+        rect(x + 1, 166, w - 2, 17, 0xffffff);
+        rect(x + 1, 166, (w - 2) * percent / 100, 17, selection);
+        snprintf(buf, sizeof(buf), "%lu / %lu MiB", copied / MIB, total / MIB);
+        text(x, 195, 0, buf, grey);
+        snprintf(buf, sizeof(buf), "%d%%", percent);
+        text(content_right() - text_width(buf, 0), 195, 0, buf, ink);
+        text(x, 248, 0, "请勿关闭计算机或移除安装介质。", ink);
+        action = NULL;
     } else if (page == DONE) {
-        text(x, 156, 2, "首次启动默认使用安全图形模式。", blue);
-        text(x, 195, 0, "重启前请拔出安装介质。", muted);
-        text(x, 222, 0, "首次启动向导将引导你完成账户和时区设置。", muted);
+        text(x, 124, 0, "已安装 SpaceOS 9。请移除安装介质，然后重新启动。", ink);
+        text(x, 156, 0, "首次启动时，选择默认的安全图形模式即可。", ink);
         action = "重新启动";
     } else {
-        text(x, 156, 0, "请检查安装介质或磁盘后重试。", warning);
-        text(x, 195, 0, "无法继续安装，详细错误见串口日志。", muted);
+        text(x, 126, 0, failure, warning);
         action = "关机";
     }
-    if (page == TARGET || page == REVIEW) {
-        rounded(x, buttons, 90, BUTTON_H, 5, 0xe5eaf2);
-        text(x + 28, buttons + 6, 2, "返回", white);
-    }
-    if (page == TARGET) text(x + 106, buttons + 6, 0, "R 重新扫描", muted);
-    if (*action) {
-        int active = (page != TARGET || selected >= 0) && (page != REVIEW || typed == 5);
-        rounded(next_x(), buttons, BUTTON_W, BUTTON_H, 5, active ? (page == REVIEW ? 0xa93729 : blue) : 0xe5eaf2);
-        text(next_x() + 20, buttons + 6, 2, action, active ? 0xffffff : muted);
-    }
+    rect(x, footer, w, 1, line);
+    if (page == TARGET || page == REVIEW) button(back_x(), "返回", 1);
+    if (action) button(next_x(), action, (page != TARGET || selected >= 0) && (page != REVIEW || typed == 5));
     if (pointer_x >= 0) {
-        rect(pointer_x, pointer_y, 2, 11, white);
-        rect(pointer_x, pointer_y, 8, 2, white);
-        rect(pointer_x + 2, pointer_y + 2, 4, 4, 0xffffff);
+        for (int i = 0; i < 15; i++) {
+            int len = i < 11 ? i * 3 / 4 + 1 : 15 - i;
+            rect(pointer_x, pointer_y + i, len, 1, 0x151515);
+            if (len > 2) rect(pointer_x + 1, pointer_y + i, len - 2, 1, 0xffffff);
+        }
     }
     struct { u32 fb, flags, colour, count; u64 clips; } dirty = {fb, 0, 0, 0, 0};
     DRM(0xb1, dirty);
@@ -464,7 +545,7 @@ static int install(void) {
     struct disk now = {0};
     char path[64];
     snprintf(path, sizeof(path), "/dev/%s", chosen->name);
-    failure = "The selected drive changed or cannot be opened.";
+    failure = "无法打开所选磁盘，或磁盘已经更换。未写入数据。";
     if (!eligible(chosen->name)) return -1;
     int fd = open(path, O_RDWR);
     if (fd < 0) return -1;
@@ -473,7 +554,7 @@ static int install(void) {
     u64 last = now.bytes / SECTOR - 1;
     struct gpt g;
     u8 guid[48];
-    failure = "Could not obtain a disk identifier. No data written.";
+    failure = "无法生成磁盘标识符。未写入数据。";
     int random = open("/dev/urandom", O_RDONLY);
     if (random < 0) goto end;
     ssize_t n = read(random, guid, sizeof(guid));
@@ -483,7 +564,7 @@ static int install(void) {
 
     page = WRITING;
     render();
-    failure = "A disk write failed. The drive may be incomplete.";
+    failure = "写入失败，磁盘上的数据可能不完整。请检查磁盘后重新安装。";
     /* Invalidate both old tables before replacing partitions; publish GPT last. */
     memset(buffer, 0, (2 + GPT_ENTRIES) * SECTOR);
     if (transfer(fd, buffer, (2 + GPT_ENTRIES) * SECTOR, 0, 1) < 0 ||
@@ -496,7 +577,8 @@ static int install(void) {
             transfer(fd, buffer, chunk, ESP_START * SECTOR + done, 1) < 0) goto end;
         done += chunk;
         int next = 95 * done / total;
-        if (next / 5 != percent / 5) {
+        copied = done;
+        if (next != percent || done == payload.esp_bytes) {
             percent = next;
             render();
         }
@@ -569,22 +651,22 @@ static int next_key(void) {
                     key = 256;
                     continue;
                 }
+                if (page == TARGET && event.type == 2 && event.code == 8 && event.value) {
+                    key = event.value > 0 ? 'p' : 'n';
+                    break;
+                }
                 if (event.type != 1 || event.value != 1) continue;
                 if (event.code == 272 && pointer_x >= 0) {
-                    if (pointer_y >= button_y() && pointer_y < button_y() + BUTTON_H) {
-                        if (pointer_x >= next_x() && pointer_x < content_right()) key = '\n';
-                        if (pointer_x >= content_x() && pointer_x < content_x() + 90) key = 27;
-                    } else if (page <= REVIEW && pointer_x < SIDEBAR_W &&
-                               pointer_y >= STEP_Y && pointer_y < STEP_Y + 3 * STEP_PITCH &&
-                               (pointer_y - STEP_Y) % STEP_PITCH < STEP_H) {
+                    if (inside(next_x(), button_y(), BUTTON_W, BUTTON_H)) key = '\n';
+                    else if (inside(back_x(), button_y(), BUTTON_W, BUTTON_H)) key = 27;
+                    else if (page == TARGET && inside(content_x(), button_y(), BUTTON_W, BUTTON_H)) key = 'r';
+                    else if (page <= REVIEW && inside(0, STEP_Y, SIDEBAR_W, 3 * STEP_PITCH)) {
                         int step = (pointer_y - STEP_Y) / STEP_PITCH;
                         if (step < page) { page = step; typed = 0; }
                         key = 256;
-                    } else if (page == TARGET && pointer_x >= content_x() && pointer_x < content_right() &&
-                               pointer_y > DISK_Y && pointer_y < DISK_Y + DISK_ROWS * DISK_PITCH &&
-                               (pointer_y - DISK_Y) % DISK_PITCH <= DISK_H) {
-                        int first = selected >= DISK_ROWS ? selected - DISK_ROWS + 1 : 0;
-                        int row = (pointer_y - DISK_Y) / DISK_PITCH + first;
+                    } else if (page == TARGET && inside(content_x(), DISK_Y, content_right() - content_x(),
+                                                        disk_rows() * DISK_PITCH)) {
+                        int row = (pointer_y - DISK_Y) / DISK_PITCH + first_disk();
                         if (row < count) selected = row;
                         key = 256;
                     }
@@ -618,7 +700,7 @@ int main(void) {
     printf("SpaceOS native installer: %s\n", pixels ? "graphical" : "text mode");
     if (!valid_payload()) {
         page = FAILED;
-        failure = "The installation payload is missing or invalid.";
+        failure = "找不到系统镜像或镜像损坏。请检查安装介质。";
     }
     render();
     for (;;) {
@@ -642,7 +724,7 @@ int main(void) {
             else if (key != '\n') typed = 0;
         } else if ((page == DONE || page == FAILED) && key == '\n') {
             if (reboot(page == DONE ? RB_AUTOBOOT : RB_POWER_OFF) < 0) {
-                failure = "Automatic restart failed. Turn off the computer manually.";
+                failure = "无法自动重启或关机，请手动关闭计算机。";
                 page = FAILED;
             }
         }
