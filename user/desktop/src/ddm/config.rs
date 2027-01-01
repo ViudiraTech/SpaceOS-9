@@ -54,6 +54,9 @@ impl Default for Config {
                 "-nolisten".to_string(),
                 "tcp".to_string(),
                 "-noreset".to_string(),
+                // Present uses its offscreen timer while SPUI holds the RandR lease.
+                "-fakescreenfps".to_string(),
+                "60".to_string(),
             ],
             greeter_user: "ddm".to_string(),
             greeter_program: "/usr/bin/spui".to_string(),
