@@ -1433,8 +1433,8 @@ def configure(arch_packages: dict[str, dict] | None = None) -> None:
             if path.is_file():
                 install_binary(path, f"/usr/share/xsessions/{path.name}", 0o644)
 
-    # Glamor pulls in Mesa and LLVM. Keep them on disk for a later GL stage, but
-    # never load them: this is the Pixman path chosen for the first release.
+    # Prefer Glamor/GLX on virtio-gpu's render node; modesetting falls back to
+    # ShadowFB/swrast when only the 2D device is available.
     write("/etc/X11/xorg.conf.d/10-spaceos.conf", """Section "ServerFlags"
     Option "AutoAddGPU" "false"
     Option "DontVTSwitch" "true"
@@ -1442,14 +1442,6 @@ def configure(arch_packages: dict[str, dict] | None = None) -> None:
     Option "StandbyTime" "0"
     Option "SuspendTime" "0"
     Option "OffTime" "0"
-EndSection
-
-Section "Module"
-    Disable "glamoregl"
-    Disable "glx"
-    Disable "dri"
-    Disable "dri2"
-    Disable "dri3"
 EndSection
 
 Section "Monitor"
@@ -1465,9 +1457,8 @@ EndSection
 Section "Device"
     Identifier "virtio"
     Driver "modesetting"
-    Option "AccelMethod" "none"
+    Option "AccelMethod" "glamor"
     Option "PageFlip" "false"
-    Option "ShadowFB" "true"
     Option "SWcursor" "true"
     Option "Monitor-Virtual-1" "Virtual-1"
 EndSection
@@ -1484,7 +1475,6 @@ Section "Screen"
 EndSection
 
 Section "Extensions"
-    Option "GLX" "Disable"
     Option "XVideo" "Disable"
 EndSection
 """)
