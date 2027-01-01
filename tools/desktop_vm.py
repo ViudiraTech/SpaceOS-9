@@ -105,13 +105,23 @@ def _audio_env_and_args(arguments: argparse.Namespace) -> tuple[dict[str, str], 
 
 def _gpu_and_display_args(arguments: argparse.Namespace) -> tuple[str, list[str]]:
     """Build QEMU `-display` value and `virtio-gpu` device args."""
-    use_gl = arguments.gpu == "gl" or (
-        arguments.gpu == "auto" and os.access("/dev/dri/renderD128", os.R_OK | os.W_OK)
+    render_node = "/dev/dri/renderD128"
+    use_gl = arguments.gpu in ("gl", "venus") or (
+        arguments.gpu == "auto" and os.access(render_node, os.R_OK | os.W_OK)
     )
     if use_gl:
-        gpu_args = ["-device", "virtio-gpu-gl-pci,id=desktop-gpu,xres=1280,yres=800"]
+        device = "virtio-gpu-gl-pci,id=desktop-gpu,xres=1280,yres=800"
+        gpu_args = []
+        if arguments.gpu == "venus":
+            # Venus contexts use host-visible blobs backed by shared guest memory.
+            device += ",hostmem=256M,blob=true,venus=true"
+            gpu_args += [
+                "-object", f"memory-backend-memfd,id=mem,size={arguments.memory}M,share=on",
+                "-numa", "node,memdev=mem",
+            ]
+        gpu_args += ["-device", device]
         if arguments.display == "none":
-            display_arg = "egl-headless,rendernode=/dev/dri/renderD128"
+            display_arg = f"egl-headless,rendernode={render_node}"
         elif arguments.display in ("sdl", "gtk") and "gl=" not in arguments.display:
             display_arg = f"{arguments.display},gl=on"
         else:
@@ -397,8 +407,8 @@ def main() -> int:
     start_parser.add_argument("--display", default="none",
                               help="QEMU display backend (none, sdl, gtk)")
     start_parser.add_argument("--gpu", default="auto",
-                              choices=["auto", "gl", "2d"],
-                              help="virtio-gpu backend (default: auto -> virtio-gpu-gl-pci when DRI render node is accessible)")
+                              choices=["auto", "venus", "gl", "2d"],
+                              help="virtio-gpu backend (default: auto -> gl when the DRI render node is accessible; venus enables Vulkan via host-visible blobs)")
     start_parser.add_argument("--audio", default="auto",
                               choices=["auto", "pipewire", "pa", "sdl", "alsa", "wav", "none"],
                               help="QEMU HDA audio backend (default: auto for graphical display, none for headless)")
