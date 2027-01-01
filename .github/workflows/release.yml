@@ -1,0 +1,74 @@
+name: Release 9.0.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: nightly-2026-05-24
+
+jobs:
+  release:
+    name: Build and publish v9.0.1
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+      - name: Rust toolchain and musl target
+        run: |
+          rustup show active-toolchain
+          rustup component add rust-src
+          rustup target add x86_64-unknown-linux-musl
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            fakeroot e2fsprogs xorriso mtools dosfstools musl-tools \
+            clang lld make gcc curl xz-utils bzip2 llvm ca-certificates \
+            binutils pkg-config fontconfig libfreetype-dev python3
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            build/downloads
+            build/toolchain
+            build/userland
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'user/spk/Cargo.lock') }}
+      - name: Build installer ISO
+        run: make installer-iso
+      - name: Package source archive
+        run: |
+          git archive --format=tar.gz --prefix=SpaceOS-9-9.0.1/ \
+            -o SpaceOS-9-9.0.1-source.tar.gz HEAD
+          ls -lh build/installer/SpaceOS-9-Installer-x86_64.iso SpaceOS-9-9.0.1-source.tar.gz
+      - name: Upload assets and publish draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for asset in $(gh release view v9.0.1 --json assets --jq '.assets[].name'); do
+            if [ "$asset" != "SpaceOS-9-Installer-x86_64.iso" ] && \
+               [ "$asset" != "SpaceOS-9-9.0.1-source.tar.gz" ]; then
+              gh release delete-asset v9.0.1 "$asset" --yes
+            fi
+          done
+          gh release upload v9.0.1 \
+            build/installer/SpaceOS-9-Installer-x86_64.iso \
+            SpaceOS-9-9.0.1-source.tar.gz --clobber
+          gh release view v9.0.1 --json body --jq .body > /tmp/notes.md
+          sed -i '/SHA256SUMS/d' /tmp/notes.md
+          gh release edit v9.0.1 --target "$GITHUB_SHA" --notes-file /tmp/notes.md
+          gh release edit v9.0.1 --draft=false
+          gh release view v9.0.1
