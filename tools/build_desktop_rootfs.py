@@ -302,6 +302,27 @@ EXT4_FEATURES = (
 )
 
 
+ROOT_PREFIX: list[str] | None = None
+
+
+def root_wrapper() -> list[str]:
+    """Run image-building helpers with uid 0 without requiring host root."""
+    global ROOT_PREFIX
+    if ROOT_PREFIX is None:
+        if os.geteuid() == 0:
+            ROOT_PREFIX = []
+        else:
+            for candidate in (["fakeroot"], ["unshare", "-r"]):
+                if shutil.which(candidate[0]) and subprocess.run(
+                    candidate + ["true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                ).returncode == 0:
+                    ROOT_PREFIX = candidate
+                    break
+            else:
+                raise SystemExit("image ownership requires root, fakeroot or unshare -r")
+    return ROOT_PREFIX
+
+
 def log(message: str) -> None:
     print(f"[rootfs] {message}", flush=True)
 
@@ -1384,7 +1405,7 @@ def configure(arch_packages: dict[str, dict] | None = None) -> None:
     ensure_ddm_account()
     # Extraction bypasses Arch's 20-systemd-sysusers.hook. Populate the
     # image from the installed sysusers.d files before the first boot.
-    subprocess.run(["fakeroot", "systemd-sysusers", f"--root={STAGE}"], check=True)
+    subprocess.run([*root_wrapper(), "systemd-sysusers", f"--root={STAGE}"], check=True)
     arch_packages = restore_systemd_owned_files(arch_packages)
     # Arch's /etc/profile sets PATH and sources /etc/profile.d (locale.sh
     # reads /etc/locale.conf, which localed owns); add only SpaceOS's part.
@@ -1603,10 +1624,10 @@ def make_image(size_mib: int) -> None:
         IMAGE.unlink()
     with open(IMAGE, "wb") as image:
         image.truncate(size_mib * 1024 * 1024)
-    # fakeroot gives every file owner 0:0 without running as root.
+    # fakeroot or a user namespace gives every file owner 0:0.
     subprocess.run(
         [
-            "fakeroot", "/usr/sbin/mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096",
+            *root_wrapper(), "/usr/sbin/mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096",
             "-O", EXT4_FEATURES, "-E", "lazy_itable_init=0,lazy_journal_init=0",
             "-J", "size=64", "-L", "SPACEROOT", "-d", str(STAGE), str(IMAGE),
         ],
