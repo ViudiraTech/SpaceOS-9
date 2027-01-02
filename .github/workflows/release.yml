@@ -1,4 +1,4 @@
-name: Release 9.0.2
+name: Release 9.0.3
 
 on:
   workflow_dispatch:
@@ -9,11 +9,11 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTUP_TOOLCHAIN: nightly-2026-05-24
-  RELEASE_TAG: v9.0.2
+  RELEASE_TAG: v9.0.3
 
 jobs:
   release:
-    name: Build and publish v9.0.2
+    name: Build and publish v9.0.3
     if: github.ref == 'refs/heads/develop'
     runs-on: ubuntu-24.04
     steps:

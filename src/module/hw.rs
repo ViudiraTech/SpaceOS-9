@@ -342,7 +342,10 @@ pub fn start_workqueue() {
     let result = crate::sched::spawn(
         move || {
             loop {
-                while let Some(item) = WORK_RING.lock().pop() {
+                loop {
+                    // Callbacks can sleep or enqueue more work, including from IRQs.
+                    let item = WORK_RING.lock().pop();
+                    let Some(item) = item else { break };
                     (item.callback)(item.data as *mut c_void);
                 }
                 let seen = WORK_SEQ.load(Ordering::Acquire);

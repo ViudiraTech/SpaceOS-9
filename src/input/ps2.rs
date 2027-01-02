@@ -11,7 +11,8 @@
 //! Bridges the existing PS/2 decoders to Linux key and pointer events. Codes
 //! are from `include/uapi/linux/input-event-codes.h`.
 
-use super::{BUS_I8042, Capabilities, EV_KEY, EV_LED, EV_MSC, EV_REL, EV_REP, InputDevice};
+use super::{BUS_I8042, Capabilities, EV_ABS, EV_KEY, EV_LED, EV_MSC, EV_REL, EV_REP, InputDevice};
+use crate::hardware::ps2::MouseType;
 use crate::{
     hardware::ps2::{KeyCode, KeyState, MouseEvent},
     sync::SpinLock,
@@ -30,6 +31,9 @@ const MSC_SCAN: u16 = 4;
 static KEYBOARD: SpinLock<Option<Arc<InputDevice>>> = SpinLock::new(None);
 static MOUSE: SpinLock<Option<Arc<InputDevice>>> = SpinLock::new(None);
 static LAST_BUTTONS: SpinLock<[bool; 3]> = SpinLock::new([false; 3]);
+static ABS_MOUSE: SpinLock<Option<Arc<InputDevice>>> = SpinLock::new(None);
+#[cfg(target_arch = "x86_64")]
+static VIRTUAL_BUTTONS: SpinLock<[Option<bool>; 3]> = SpinLock::new([None; 3]);
 
 /// Linux `KEY_*` for a decoded key, or `None` for keys with no mapping.
 pub fn linux_key(code: KeyCode) -> Option<u16> {
@@ -197,6 +201,29 @@ pub fn register() {
             Ok(device) => *MOUSE.lock() = Some(device),
             Err(error) => crate::kwarn!("input: PS/2 mouse: {:?}", error),
         }
+        if status.mouse.mouse_type == MouseType::Vmware {
+            let mut caps = Capabilities::new(
+                "VMware VMMouse",
+                "isa0060/serio1/input1",
+                BUS_I8042,
+                0x0002,
+                0x0013,
+            );
+            caps.ev.set(EV_ABS as usize);
+            caps.ev.set(EV_KEY as usize);
+            caps.properties.set(0); // INPUT_PROP_POINTER
+            for axis in [0, 1] {
+                caps.abs.set(axis);
+                caps.abs_info[axis].maximum = 0xffff;
+            }
+            for button in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+                caps.key.set(button as usize);
+            }
+            match super::register(caps) {
+                Ok(device) => *ABS_MOUSE.lock() = Some(device),
+                Err(error) => crate::kwarn!("input: VMware VMMouse: {:?}", error),
+            }
+        }
     }
 }
 
@@ -214,6 +241,42 @@ pub fn key_event(code: KeyCode, state: KeyState) {
         device.report(EV_KEY, key, value);
         device.sync();
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn virtual_pointer(absolute: bool, x: i32, y: i32, wheel: i32, buttons: [bool; 3]) {
+    let (Some(relative), Some(abs)) = (MOUSE.lock().clone(), ABS_MOUSE.lock().clone()) else {
+        return;
+    };
+    if absolute {
+        abs.report(EV_ABS, 0, x.clamp(0, 0xffff));
+        abs.report(EV_ABS, 1, y.clamp(0, 0xffff));
+    } else {
+        relative.report(EV_REL, REL_X, x);
+        relative.report(EV_REL, REL_Y, y.saturating_neg());
+    }
+    if wheel != 0 {
+        relative.report(EV_REL, REL_WHEEL, wheel);
+        relative.report(EV_REL, REL_WHEEL_HI_RES, wheel * 120);
+    }
+    let mut held = VIRTUAL_BUTTONS.lock();
+    for (i, button) in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE].into_iter().enumerate() {
+        let source = match (held[i], buttons[i]) {
+            (None, true) => {
+                held[i] = Some(absolute);
+                absolute
+            }
+            (Some(source), false) => {
+                held[i] = None;
+                source
+            }
+            _ => continue,
+        };
+        let device = if source { &abs } else { &relative };
+        device.report(EV_KEY, button, i32::from(buttons[i]));
+    }
+    abs.sync();
+    relative.sync();
 }
 
 /// Called from the mouse IRQ path for every decoded packet.

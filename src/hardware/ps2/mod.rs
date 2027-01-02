@@ -20,6 +20,8 @@ pub mod controller;
 pub mod keyboard;
 pub mod mouse;
 pub mod self_test;
+#[cfg(target_arch = "x86_64")]
+mod vmmouse;
 
 use crate::sync::SpinLock;
 #[allow(unused_imports)]

@@ -15,6 +15,7 @@
  */
 
 use spui_ui::x11::X;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
@@ -257,7 +258,8 @@ pub struct XimServer {
     atom_xim_xconnect: Atom,
     atom_xim_protocol: Atom,
     atom_xim_moredata: Atom,
-    atom_spime_data: Atom,
+    data_atoms: [Atom; 64],
+    next_data_atom: Cell<usize>,
     next_im_id: u16,
     pub conns: HashMap<Window, XimConn>,
     more_buf: HashMap<Window, Vec<u8>>,
@@ -277,7 +279,10 @@ impl XimServer {
         let atom_xim_xconnect = intern("_XIM_XCONNECT")?;
         let atom_xim_protocol = intern("_XIM_PROTOCOL")?;
         let atom_xim_moredata = intern("_XIM_MOREDATA")?;
-        let atom_spime_data = intern("_SPIME_XIM_DATA")?;
+        let mut data_atoms = [0; 64];
+        for (index, atom) in data_atoms.iter_mut().enumerate() {
+            *atom = intern(&format!("_SPIME_XIM_DATA_{index}"))?;
+        }
 
         let owner = x11.generate_id()?;
         x11.conn
@@ -342,7 +347,8 @@ impl XimServer {
             atom_xim_xconnect,
             atom_xim_protocol,
             atom_xim_moredata,
-            atom_spime_data,
+            data_atoms,
+            next_data_atom: Cell::new(0),
             next_im_id: 1,
             conns: HashMap::new(),
             more_buf: HashMap::new(),
@@ -591,10 +597,15 @@ impl XimServer {
                 .conn
                 .send_event(false, conn.client_comm, EventMask::NO_EVENT, cm);
         } else {
+            // Rotate properties like xcb-imdkit: Xlib may read, delete and
+            // rewrite a property's tail while we send more protocol packets.
+            let index = self.next_data_atom.get();
+            let property = self.data_atoms[index];
+            self.next_data_atom.set((index + 1) % self.data_atoms.len());
             let _ = x11.conn.change_property8(
                 PropMode::APPEND,
                 conn.client_comm,
-                self.atom_spime_data,
+                property,
                 AtomEnum::STRING,
                 &pkt,
             );
@@ -606,7 +617,7 @@ impl XimServer {
                 type_: self.atom_xim_protocol,
                 data: ClientMessageData::from([
                     pkt.len() as u32,
-                    self.atom_spime_data,
+                    property,
                     0,
                     0,
                     0,

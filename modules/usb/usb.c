@@ -3095,13 +3095,17 @@ static int xhci_probe(struct spk_pci_device *pci)
     spk_printk("usb: xHCI %u slots %u ports, %u-byte contexts, %s interrupts\n", hc.max_slots,
                hc.max_ports, hc.csz, hc.irq_mode == 1 ? "MSI" : "INTx");
 
-    /* Enumerate what is already connected; later changes arrive as events. */
-    spk_msleep(20);
-    spk_mutex_lock(hc.topology_lock);
+    /* Use the hotplug worker for initial enumeration too. Resetting ports
+     * and waiting for command completions must not stall module loading. */
+    unsigned long flags = spk_spin_lock_irqsave(&hc.pending_lock);
+    int idle = hc.pending_ports == 0 && hc.pending_hubs == 0;
     for (unsigned int port = 1; port <= hc.max_ports; port++)
         if (rd(hc.op, OP_PORTSC(port)) & PORT_CCS)
-            check_port(port);
-    spk_mutex_unlock(hc.topology_lock);
+            hc.pending_ports |= 1ull << port;
+    int queued = idle && hc.pending_ports != 0;
+    spk_spin_unlock_irqrestore(&hc.pending_lock, flags);
+    if (queued)
+        spk_work_schedule(port_work, 0);
     return 0;
 nomem:
     spk_pr_err("usb: out of memory during controller setup");

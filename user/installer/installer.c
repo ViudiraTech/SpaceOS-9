@@ -675,10 +675,30 @@ static int valid_payload(void) {
            (payload.esp_bytes + MIB - 1) / MIB + (payload.root_bytes + MIB - 1) / MIB <= chunk_limit;
 }
 
+struct input_absinfo {
+    i32 value, minimum, maximum, fuzz, flat, resolution;
+};
+
+static int absolute_pointer(int fd, u16 axis, i32 value, int extent, int *position) {
+    struct input_absinfo info;
+    /* Linux EVIOCGABS(axis); the units and limits depend on the device. */
+    if (extent <= 0 || ioctl(fd, 0x80184540UL + axis, &info) < 0 ||
+        info.maximum <= info.minimum) return 0;
+    i64 offset = (i64)value - info.minimum;
+    i64 span = (i64)info.maximum - info.minimum;
+    if (offset < 0) offset = 0;
+    if (offset > span) offset = span;
+    *position = (int)(offset * (extent - 1) / span);
+    return 1;
+}
+
 static int next_key(void) {
     static int initialized, serial = -1;
+    static struct pollfd fds[65];
+    static unsigned next_device;
     if (!initialized) {
         initialized = 1;
+        for (unsigned i = 0; i < 65; i++) fds[i].fd = -1;
         serial = open("/dev/ttyS0", O_RDONLY | O_NONBLOCK | O_NOCTTY);
         if (serial >= 0) {
             struct termios t;
@@ -690,34 +710,55 @@ static int next_key(void) {
             }
         }
     }
-    /* Rescan devices periodically so keyboards attached after boot work too. */
-    struct pollfd fds[65];
-    unsigned n = 0;
-    if (serial >= 0) fds[n++] = (struct pollfd){.fd = serial, .events = POLLIN};
+    /* Each evdev open has its own queue. Keep it across redraws and rescan
+     * missing nodes so hotplug works without dropping unread key presses. */
+    fds[0] = (struct pollfd){.fd = serial, .events = POLLIN};
     for (int i = 0; i < 64; i++) {
+        if (fds[i + 1].fd >= 0) continue;
         char path[32];
         snprintf(path, sizeof(path), "/dev/input/event%d", i);
-        int fd = open(path, O_RDONLY | O_NONBLOCK);
-        if (fd >= 0) fds[n++] = (struct pollfd){.fd = fd, .events = POLLIN};
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        fds[i + 1] = (struct pollfd){.fd = fd, .events = POLLIN};
     }
-    int key = 0;
-    if (poll(fds, n, 800) > 0) {
-        for (unsigned i = 0; i < n && !key; i++) {
+    int key = 0, moved = 0;
+    unsigned first = next_device;
+    if (poll(fds, 65, 800) > 0) {
+        for (unsigned step = 0; step < 65 && !key; step++) {
+            unsigned i = (first + step) % 65;
+            if (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                close(fds[i].fd);
+                fds[i].fd = -1;
+                if (!i) serial = -1;
+                continue;
+            }
             if (!(fds[i].revents & POLLIN)) continue;
-            if (fds[i].fd == serial) {
+            next_device = (i + 1) % 65;
+            if (!i) {
                 unsigned char ch;
                 if (read(serial, &ch, 1) == 1) key = ch;
                 continue;
             }
             struct { i64 sec, usec; u16 type, code; i32 value; } event;
-            while (read(fds[i].fd, &event, sizeof(event)) == sizeof(event)) {
+            for (unsigned budget = 0; budget < 64; budget++) {
+                if (read(fds[i].fd, &event, sizeof(event)) != sizeof(event)) break;
+                if (pixels && event.type == 3 && event.code <= 1) {
+                    int extent = event.code == 0 ? view_w : view_h;
+                    int position;
+                    if (absolute_pointer(fds[i].fd, event.code, event.value, extent, &position)) {
+                        if (pointer_x < 0) { pointer_x = view_w / 2; pointer_y = view_h / 2; }
+                        if (event.code == 0) pointer_x = position;
+                        else pointer_y = position;
+                        moved = 1;
+                    }
+                    continue;
+                }
                 if (pixels && event.type == 2 && (event.code == 0 || event.code == 1)) {
                     if (pointer_x < 0) { pointer_x = view_w / 2; pointer_y = view_h / 2; }
                     int *v = event.code == 0 ? &pointer_x : &pointer_y;
                     int max = (event.code == 0 ? view_w : view_h) - 1;
                     i64 next = (i64)*v + event.value / scale;
                     *v = next < 0 ? 0 : next > max ? max : (int)next;
-                    key = 256;
+                    moved = 1;
                     continue;
                 }
                 if (page == TARGET && event.type == 2 && event.code == 8 && event.value) {
@@ -757,7 +798,7 @@ static int next_key(void) {
             }
         }
     }
-    for (unsigned i = 0; i < n; i++) if (fds[i].fd != serial) close(fds[i].fd);
+    if (!key && moved) return 256;
     if (key >= 'A' && key <= 'Z') key += 'a' - 'A';
     return key == '\r' ? '\n' : key;
 }

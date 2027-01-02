@@ -76,6 +76,7 @@ pub enum MouseType {
     IntelliMouse,
     IntelliMouseExplorer,
     Unknown(u8),
+    Vmware,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -134,7 +135,7 @@ impl MouseDecoder {
         match self.mouse_type {
             MouseType::Standard => 3,
             MouseType::IntelliMouse | MouseType::IntelliMouseExplorer => 4,
-            MouseType::Unknown(_) => 3,
+            MouseType::Unknown(_) | MouseType::Vmware => 3,
         }
     }
 
@@ -352,6 +353,11 @@ pub fn init() -> MouseStatus {
             other => MouseType::Unknown(other),
         };
 
+        if super::vmmouse::enable() {
+            // VMMouse uses three-byte notifications, not IntelliMouse packets.
+            status.mouse_type = MouseType::Vmware;
+        }
+
         // Enable data reporting (0xF4)
         if controller::send_to_mouse(0xF4) {
             let _ = controller::read_data(); // ACK
@@ -388,7 +394,20 @@ fn set_sample_rate(rate: u8) {
 
 /// Process a raw byte received from PS/2 Port 2 (AUX).
 pub fn handle_byte(byte: u8) {
-    let event = DECODER.lock().process_byte(byte);
+    let mut decoder = DECODER.lock();
+    #[cfg(target_arch = "x86_64")]
+    if decoder.mouse_type == MouseType::Vmware {
+        if decoder.packet_idx == 0 && byte & 8 == 0 {
+            return;
+        }
+        decoder.packet_idx = (decoder.packet_idx + 1) % 3;
+        if decoder.packet_idx == 0 {
+            super::vmmouse::drain();
+        }
+        return;
+    }
+    let event = decoder.process_byte(byte);
+    drop(decoder);
     if let Some(event) = event {
         crate::input::ps2::mouse_event(&event);
         QUEUE.lock().push(event);
