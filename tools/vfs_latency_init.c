@@ -1,0 +1,353 @@
+/* Static Linux ABI PID 1 for the isolated VFS/latency test image. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(x)                                                               \
+  do {                                                                         \
+    if (!(x)) {                                                                \
+      printf("FAIL line %d %s errno=%d\n", __LINE__, #x, errno);               \
+      _exit(1);                                                                \
+    }                                                                          \
+  } while (0)
+static long us(void) {
+  struct timespec t;
+  CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+  return t.tv_sec * 1000000L + t.tv_nsec / 1000;
+}
+static char *read_text(const char *path) {
+  static char buf[8192];
+  int fd = open(path, O_RDONLY);
+  CHECK(fd >= 0);
+  int n = read(fd, buf, sizeof(buf) - 1);
+  CHECK(n > 0);
+  buf[n] = 0;
+  close(fd);
+  return buf;
+}
+static void worker(int mode, long *control) {
+  char buf[65536] = {1};
+  int fd = -1;
+  if (mode == 3) {
+    fd = open("/load", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    CHECK(fd >= 0);
+  }
+  while (!__atomic_load_n(control, __ATOMIC_ACQUIRE))
+    sched_yield();
+  long work = 0;
+  while (us() < __atomic_load_n(control, __ATOMIC_ACQUIRE)) {
+    if (mode == 1) {
+      for (volatile int i = 0; i < 20000; i++) {
+      }
+    } else if (mode == 2) {
+      size_t size = 4 * 1024 * 1024;
+      volatile char *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      CHECK(p != MAP_FAILED);
+      for (size_t i = 0; i < size; i += 4096)
+        p[i] = 1;
+      CHECK(!munmap((void *)p, size));
+    } else {
+      CHECK(pwrite(fd, buf, sizeof(buf), work % 32 * sizeof(buf)) ==
+            sizeof(buf));
+      CHECK(!fsync(fd));
+    }
+    work++;
+  }
+  printf("WORK mode=%d pid=%d batches=%ld\n", mode, getpid(), work);
+  _exit(work == 0);
+}
+static int compare(const void *a, const void *b) {
+  return (*(const long *)a > *(const long *)b) -
+         (*(const long *)a < *(const long *)b);
+}
+static long delay_ns(void) {
+  unsigned long run, delay;
+  CHECK(sscanf(read_text("/proc/self/schedstat"), "%lu %lu", &run, &delay) ==
+        2);
+  return delay;
+}
+static long wake_ns(void) {
+  const char *line =
+      strstr(read_text("/proc/self/sched"), "wakeup_to_run_sum_ns");
+  CHECK(line);
+  return strtol(strchr(line, ':') + 1, NULL, 10);
+}
+static void sample(int mode) {
+  long *control = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(control != MAP_FAILED);
+  int count = mode == 4 ? 4 : mode == 0 ? 0 : mode == 1 ? 3 : 1;
+  pid_t kids[4];
+  for (int i = 0; i < count; i++) {
+    kids[i] = fork();
+    CHECK(kids[i] >= 0);
+    if (!kids[i])
+      worker(mode == 4 ? (i < 2 ? 1 : i) : mode, control);
+  }
+  enum { N = 400, PERIOD = 5000 };
+  long jitter[N], missed = 0;
+  long wake_before = wake_ns();
+  long before = delay_ns();
+  long target = us();
+  __atomic_store_n(control, target + N * PERIOD, __ATOMIC_RELEASE);
+  for (int i = 0; i < N; i++) {
+    target += PERIOD;
+    struct timespec ts = {target / 1000000, target % 1000000 * 1000};
+    int rc;
+    do {
+      rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+    } while (rc == EINTR);
+    CHECK(!rc);
+    jitter[i] = us() - target;
+    if (jitter[i] >= PERIOD)
+      missed++;
+  }
+  long wait = delay_ns() - before;
+  long wake = wake_ns() - wake_before;
+  qsort(jitter, N, sizeof(long), compare);
+  printf("LAT mode=%d n=%d p50=%ld p95=%ld p99=%ld max=%ld missed=%ld "
+         "runqueue_us=%ld wake_us=%ld\n",
+         mode, N, jitter[199], jitter[379], jitter[395], jitter[N - 1], missed,
+         wait / 1000, wake / 1000);
+  for (int i = 0; i < count; i++) {
+    int status;
+    CHECK(waitpid(kids[i], &status, 0) == kids[i] && status == 0);
+  }
+  munmap(control, 4096);
+}
+static void propagation(void) {
+  CHECK(!mount("tmpfs", "/mnt", "tmpfs", 0, NULL));
+  CHECK(!mkdir("/mnt/sub", 0755));
+  CHECK(!mount(NULL, "/mnt", NULL, MS_SHARED, NULL));
+  CHECK(strstr(read_text("/proc/self/mountinfo"), " shared:"));
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    CHECK(!unshare(CLONE_NEWNS));
+    CHECK(!mount("tmpfs", "/mnt/sub", "tmpfs", 0, NULL));
+    CHECK(!mkdir("/mnt/sub/from_child", 0755));
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && status == 0);
+  CHECK(!access("/mnt/sub/from_child", F_OK));
+  CHECK(!mount("tmpfs", "/mnt/sub", "tmpfs", 0, NULL));
+  CHECK(access("/mnt/sub/from_child", F_OK) < 0);
+  CHECK(!umount("/mnt/sub"));
+  CHECK(!access("/mnt/sub/from_child", F_OK));
+  CHECK(!umount("/mnt/sub"));
+  CHECK(!mount(NULL, "/mnt", NULL, MS_SLAVE, NULL));
+  CHECK(!strstr(read_text("/proc/self/mountinfo"), " master:"));
+  CHECK(!mount(NULL, "/mnt", NULL, MS_UNBINDABLE, NULL));
+  CHECK(mount("/mnt", "/tmp", NULL, MS_BIND, NULL) < 0 && errno == EINVAL);
+  CHECK(!mount(NULL, "/mnt", NULL, MS_PRIVATE | MS_REC, NULL));
+  CHECK(!umount("/mnt"));
+  puts("PROPAGATION_PASS");
+}
+static long number(const char *path) {
+  return strtol(read_text(path), NULL, 10);
+}
+static void put(const char *path, long n) {
+  char text[32];
+  int size = snprintf(text, sizeof text, "%ld\n", n);
+  int fd = open(path, O_WRONLY);
+  CHECK(fd >= 0);
+  CHECK(write(fd, text, size) == size);
+  close(fd);
+  CHECK(number(path) == n);
+}
+static long memkb(const char *key) {
+  char *line = strstr(read_text("/proc/meminfo"), key);
+  CHECK(line);
+  return strtol(strchr(line, ':') + 1, NULL, 10);
+}
+static void resources(void) {
+  const char *mode = "/proc/sys/vm/overcommit_memory",
+             *kb = "/proc/sys/vm/overcommit_kbytes",
+             *ratio = "/proc/sys/vm/overcommit_ratio";
+  long oldmode = number(mode), oldkb = number(kb), oldratio = number(ratio);
+  const int flags = MAP_ANONYMOUS | MAP_PRIVATE;
+  long start = memkb("Committed_AS");
+  char *p = mmap(NULL, 12288, PROT_READ, flags, -1, 0);
+  CHECK(p != MAP_FAILED);
+  CHECK(!mprotect(p + 4096, 4096, PROT_READ | PROT_WRITE));
+  CHECK(memkb("Committed_AS") == start + 4);
+  CHECK(!munmap(p, 12288));
+  CHECK(memkb("Committed_AS") == start);
+  p = mmap(NULL, 4096, PROT_WRITE, flags, -1, 0);
+  CHECK(p != MAP_FAILED);
+  p = mremap(p, 4096, 8192, MREMAP_MAYMOVE);
+  CHECK(p != MAP_FAILED);
+  CHECK(memkb("Committed_AS") == start + 8);
+  CHECK(!munmap(p, 8192));
+  p = mmap(NULL, 8192, PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(p != MAP_FAILED);
+  CHECK(memkb("Committed_AS") == start + 8);
+  CHECK(!munmap(p, 8192));
+  CHECK(memkb("Committed_AS") == start);
+  put(kb, 4);
+  CHECK(number(ratio) == 0);
+  put(mode, 2);
+  long deny = memkb("CommitLimit") * 1024 + 4096;
+  CHECK(mmap(NULL, deny, PROT_WRITE, flags | MAP_NORESERVE, -1, 0) ==
+            MAP_FAILED &&
+        errno == ENOMEM);
+  CHECK(memkb("Committed_AS") == start);
+  put(mode, 1);
+  p = mmap(NULL, deny, PROT_WRITE, flags | MAP_NORESERVE, -1, 0);
+  CHECK(p != MAP_FAILED);
+  CHECK(memkb("Committed_AS") == start);
+  CHECK(!munmap(p, deny));
+  if (oldkb)
+    put(kb, oldkb);
+  else
+    put(ratio, oldratio);
+  put(mode, oldmode);
+  struct rlimit lim, low;
+  CHECK(!getrlimit(RLIMIT_AS, &lim));
+  low = lim;
+  low.rlim_cur = 4096;
+  CHECK(!setrlimit(RLIMIT_AS, &low));
+  CHECK(mmap(NULL, 4096, PROT_READ, flags, -1, 0) == MAP_FAILED &&
+        errno == ENOMEM);
+  CHECK(!setrlimit(RLIMIT_AS, &lim));
+  CHECK(!getrlimit(RLIMIT_DATA, &lim));
+  low = lim;
+  low.rlim_cur = 4096;
+  CHECK(!setrlimit(RLIMIT_DATA, &low));
+  CHECK(mmap(NULL, 8192, PROT_WRITE, flags, -1, 0) == MAP_FAILED &&
+        errno == ENOMEM);
+  CHECK(!setrlimit(RLIMIT_DATA, &lim));
+  CHECK(memkb("Committed_AS") == start);
+  puts("VM_PASS");
+  const char *instances = "/proc/sys/fs/inotify/max_user_instances";
+  const char *watches = "/proc/sys/fs/inotify/max_user_watches";
+  long oi = number(instances), ow = number(watches);
+  put(instances, 1);
+  put(watches, 1);
+  int fd = inotify_init1(IN_NONBLOCK);
+  CHECK(fd >= 0);
+  CHECK(inotify_init1(0) == -1 && errno == EMFILE);
+  int wd = inotify_add_watch(fd, "/tmp", IN_CREATE);
+  CHECK(wd >= 0);
+  CHECK(inotify_add_watch(fd, "/mnt", IN_CREATE) == -1 && errno == ENOSPC);
+  CHECK(!inotify_rm_watch(fd, wd));
+  CHECK(inotify_add_watch(fd, "/mnt", IN_CREATE) >= 0);
+  CHECK(!close(fd));
+  fd = inotify_init1(0);
+  CHECK(fd >= 0);
+  CHECK(!close(fd));
+  put(instances, oi);
+  put(watches, ow);
+  puts("INOTIFY_PASS");
+  const char *threads = "/proc/sys/kernel/threads-max";
+  long old = number(threads);
+  put(threads, 20);
+  int n = 0, st;
+  for (; n <= 20; n++) {
+    pid_t c = fork();
+    if (c == 0)
+      _exit(0);
+    if (c < 0) {
+      CHECK(errno == EAGAIN);
+      break;
+    }
+  }
+  CHECK(n < 20);
+  printf("THREAD_LIMIT children=%d\n", n);
+  for (int i = 0; i < n; i++)
+    CHECK(wait(&st) > 0 && st == 0);
+  put(threads, old);
+  pid_t c = fork();
+  CHECK(c >= 0);
+  if (!c) {
+    struct rlimit l = {1, 1};
+    CHECK(!setrlimit(RLIMIT_NPROC, &l));
+    CHECK(!setuid(1001));
+    CHECK(fork() == -1 && errno == EAGAIN);
+    _exit(0);
+  }
+  CHECK(waitpid(c, &st, 0) == c && st == 0);
+  puts("THREAD_PASS");
+}
+static void pid_wrap(void) {
+  const char *path = "/proc/sys/kernel/pid_max";
+  long old = number(path);
+  put(path, 301);
+  int st;
+  for (int i = 0; i <= 300; i++) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child)
+      _exit(0);
+    if (child == 300) {
+      CHECK(fork() == -1 && errno == EAGAIN);
+      CHECK(waitpid(child, &st, 0) == child && st == 0);
+      child = fork();
+      if (!child)
+        _exit(0);
+      CHECK(child == 300);
+      CHECK(waitpid(child, &st, 0) == child && st == 0);
+      put(path, old);
+      puts("PID_WRAP_PASS");
+      return;
+    }
+    CHECK(waitpid(child, &st, 0) == child && st == 0);
+  }
+  CHECK(0);
+}
+int main(void) {
+  if (getpid() != 1)
+    return 1;
+  setbuf(stdout, NULL);
+  printf("BOOT dev=%d proc=%d sys=%d\n", !access("/dev/console", F_OK),
+         !access("/proc/self", F_OK), !access("/sys/devices", F_OK));
+  CHECK(access("/proc/self", F_OK) && access("/sys/devices", F_OK));
+  if (access("/dev/console", F_OK))
+    CHECK(!mount("devtmpfs", "/dev", "devtmpfs", 0, NULL));
+  CHECK(!mount("proc", "/proc", "proc", 0, NULL));
+  CHECK(!mount("sysfs", "/sys", "sysfs", 0, NULL));
+  printf("MOUNTS %s", read_text("/proc/self/mountinfo"));
+  char *line = read_text("/proc/self/stat");
+  printf("STAT %s", line);
+  char *tail = strrchr(line, ')');
+  CHECK(tail);
+  int fields = 2;
+  for (char *p = strtok(tail + 1, " \n"); p; p = strtok(NULL, " \n"))
+    fields++;
+  CHECK(fields == 52);
+  printf("STATM %s", read_text("/proc/self/statm"));
+  printf("CPU %s", read_text("/proc/stat"));
+  CHECK(!access("/sys/devices/system/cpu/online", R_OK));
+  puts("MOUNT_ABI_PASS");
+  if (strstr(read_text("/proc/cmdline"), "test.propagation=1"))
+    propagation();
+  if (strstr(read_text("/proc/cmdline"), "test.resources=1"))
+    resources();
+  if (strstr(read_text("/proc/cmdline"), "test.pidwrap=1"))
+    pid_wrap();
+  if (strstr(read_text("/proc/cmdline"), "test.latency=1"))
+    for (int mode = 0; mode <= 4; mode++)
+      sample(mode);
+  printf("FINAL %s", read_text("/proc/stat"));
+  puts("VFS_TEST_PASS");
+  sync();
+  reboot(RB_POWER_OFF);
+  for (;;)
+    pause();
+}

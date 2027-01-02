@@ -154,6 +154,7 @@ pub fn unregister_shared(irq: u32, token: usize) -> Result<bool, IrqError> {
 }
 
 pub fn dispatch(irq: u32) {
+    let _time = crate::sched::irq_enter();
     // Interrupt arrival times feed the entropy pool (Linux
     // add_interrupt_randomness); cheap, lock-free and per-CPU.
     crate::random::add_interrupt_randomness(irq);

@@ -15,7 +15,11 @@ use std::time::Duration;
 const SPK: &str = "/usr/bin/spk";
 const REPO: &str = "/var/lib/spk/repo/x86_64";
 
+#[path = "support/init_mounts.rs"]
+mod init_mounts;
+
 fn main() {
+    init_mounts::setup().expect("mount PID 1 filesystems");
     let mode = fs::read_to_string("/proc/cmdline")
         .unwrap_or_default()
         .split_ascii_whitespace()

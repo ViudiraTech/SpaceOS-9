@@ -41,7 +41,9 @@ pub const F_SEAL_EXEC: u32 = 32;
 const PAGE_SIZE: u64 = 4096;
 const MAX_SIZE: u64 = 16 * 1024 * 1024 * 1024;
 
+use crate::mm::commit;
 struct MemFdState {
+    reserved: u64,
     pages: BTreeMap<u64, u64>,
     size: u64,
     seals: u32,
@@ -73,6 +75,7 @@ impl MemFd {
             state: SpinLock::new(MemFdState {
                 pages: BTreeMap::new(),
                 size: 0,
+                reserved: 0,
                 seals: if allow_sealing { 0 } else { F_SEAL_SEAL },
                 writable_maps: 0,
             }),
@@ -145,11 +148,33 @@ impl MemFd {
         Ok(Some(Arc::new(WritableMapping(owner))))
     }
 
+    // Anonymous MAP_SHARED and SysV objects reserve once, not once per
+    // attachment. Ordinary sparse memfd files account instantiated pages.
+    pub(crate) fn setup_shared(&self, size: u64, noreserve: bool) -> Result<(), VfsError> {
+        if size > MAX_SIZE {
+            return Err(VfsError::NoSpace);
+        }
+        let mut state = self.state.lock();
+        if !commit::noreserve(noreserve) {
+            commit::charge(size, 0)?;
+            state.reserved = size;
+        }
+        state.size = size;
+        Ok(())
+    }
     fn ensure_page(state: &mut MemFdState, index: u64) -> Result<u64, VfsError> {
         if let Some(&frame) = state.pages.get(&index) {
             return Ok(frame);
         }
-        let frame = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
+        if state.reserved == 0 {
+            commit::charge(PAGE_SIZE, 0)?;
+        }
+        let frame = pmm::alloc(1).ok_or_else(|| {
+            if state.reserved == 0 {
+                commit::release(PAGE_SIZE);
+            }
+            VfsError::NoMemory
+        })?;
         // SAFETY: the frame is freshly allocated and unpublished.
         unsafe { core::ptr::write_bytes(pmm::phys_to_virt(frame) as *mut u8, 0, 4096) };
         state.pages.insert(index, frame);
@@ -160,18 +185,7 @@ impl MemFd {
     /// long as the inode, because only dropping that frees pages.
     fn page(&self, index: u64) -> Result<*mut u8, VfsError> {
         let address = |frame| pmm::phys_to_virt(frame) as *mut u8;
-        if let Some(&frame) = self.state.lock().pages.get(&index) {
-            return Ok(address(frame));
-        }
-        let fresh = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
-        // SAFETY: the frame is freshly allocated and unpublished.
-        unsafe { core::ptr::write_bytes(address(fresh), 0, PAGE_SIZE as usize) };
-        let frame = *self.state.lock().pages.entry(index).or_insert(fresh);
-        if frame != fresh {
-            // A page fault was faster.
-            let _ = pmm::release(fresh, 1);
-        }
-        Ok(address(frame))
+        Self::ensure_page(&mut self.state.lock(), index).map(address)
     }
 
     fn read(&self, offset: u64, to: &IoBuffer<'_>, length: usize) -> Result<usize, VfsError> {
@@ -412,6 +426,11 @@ impl Drop for WritableMapping {
 impl Drop for MemFd {
     fn drop(&mut self) {
         let state = self.state.lock();
+        commit::release(if state.reserved != 0 {
+            state.reserved
+        } else {
+            state.pages.len() as u64 * PAGE_SIZE
+        });
         for frame in state.pages.values() {
             let _ = pmm::release(*frame, 1);
         }

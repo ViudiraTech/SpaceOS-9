@@ -1104,6 +1104,7 @@ static RX_ACTION: Mutex<()> = Mutex::new(());
 /// One pass of the rx softirq (`net_rx_action`): NAPI polls first, then the
 /// non-NAPI backlog, bounded by `RX_BUDGET` frames.
 fn net_rx_action() -> bool {
+    let _time = crate::sched::softirq_enter();
     let _pass = RX_ACTION.lock();
     let mut did = run_deferred();
     let mut budget = RX_BUDGET;

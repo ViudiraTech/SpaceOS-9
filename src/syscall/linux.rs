@@ -307,12 +307,19 @@ const RLIM_NLIMITS: usize = 16;
 const RLIMIT_STACK: usize = 3;
 const RLIMIT_NOFILE: usize = 7;
 
+pub(crate) fn soft_limit(tgid: u64, index: usize) -> u64 {
+    LIMITS
+        .lock()
+        .get(&tgid)
+        .map_or_else(|| default_limits()[index][0], |l| l[index][0])
+}
 fn default_limits() -> [[u64; 2]; RLIM_NLIMITS] {
     let mut limits = [[RLIM_INFINITY; 2]; RLIM_NLIMITS];
     limits[RLIMIT_STACK] = [8 * 1024 * 1024, RLIM_INFINITY];
     // INR_OPEN_CUR / INR_OPEN_MAX, as Linux starts init with.
     limits[RLIMIT_NOFILE] = [1024, 4096];
     limits[4] = [0, RLIM_INFINITY]; // RLIMIT_CORE
+    limits[6] = [crate::sched::resources::default_nproc(); 2];
     limits[8] = [65536, 65536]; // RLIMIT_MEMLOCK
     limits[14] = [0, 0]; // RLIMIT_RTPRIO
     limits[13] = [0, 0]; // RLIMIT_NICE
@@ -334,6 +341,13 @@ pub fn drop_limits(tgid: u64) {
 }
 
 /// Format Linux `/proc/<pid>/limits` table for `tgid`.
+pub(crate) fn rss_limit(tgid: u64) -> u64 {
+    LIMITS
+        .lock()
+        .get(&tgid)
+        .map_or(RLIM_INFINITY, |table| table[5][0])
+}
+
 pub fn format_proc_limits(tgid: u64) -> String {
     use alloc::format;
     let table = LIMITS

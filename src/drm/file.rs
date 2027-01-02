@@ -192,6 +192,7 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
             .map(|m| format!("{}x{}\n", m.hdisplay, m.vdisplay))
             .collect();
         let weak = Arc::downgrade(device);
+        let power = weak.clone();
         let status = if info.connected {
             "connected\n"
         } else {
@@ -211,7 +212,16 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
                 }),
             ),
             ("modes", Attribute::text(modes)),
-            ("dpms", Attribute::text("On\n")),
+            (
+                "dpms",
+                Attribute::new(0o444, move || {
+                    let dev = power.upgrade().ok_or(VfsError::NoDevice)?;
+                    let dpms = dev.kms.lock().dpms(pipe);
+                    Ok(["On\n", "Standby\n", "Suspend\n", "Off\n"][dpms as usize]
+                        .as_bytes()
+                        .to_vec())
+                }),
+            ),
         ];
         if !info.edid.is_empty() {
             let edid = info.edid.clone();

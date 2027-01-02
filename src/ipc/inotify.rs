@@ -75,7 +75,46 @@ struct Event {
     name: String,
 }
 
+// Charge the opener and, across nested user namespaces, their owners.
+// Keep the charge on the group when a descriptor changes hands.
+type Owner = (u64, u32);
+static COUNTS: SpinLock<BTreeMap<Owner, [u32; 2]>> = SpinLock::new(BTreeMap::new());
+
+fn charge(owners: &[Owner], kind: usize) -> Result<(), VfsError> {
+    let (limit, error) = if kind == 0 {
+        (
+            vfs::procfs::MAX_USER_INSTANCES.get(),
+            VfsError::TooManyOpenFiles,
+        )
+    } else {
+        (vfs::procfs::MAX_USER_WATCHES.get(), VfsError::NoSpace)
+    };
+    let mut counts = COUNTS.lock();
+    if owners
+        .iter()
+        .any(|key| counts.get(key).map_or(0, |n| n[kind]) >= limit)
+    {
+        return Err(error);
+    }
+    for key in owners {
+        counts.entry(*key).or_default()[kind] += 1;
+    }
+    Ok(())
+}
+fn uncharge(owners: &[Owner], instances: u32, watches: u32) {
+    let mut counts = COUNTS.lock();
+    for key in owners {
+        let n = counts.get_mut(key).expect("missing inotify charge");
+        n[0] -= instances;
+        n[1] -= watches;
+        if *n == [0, 0] {
+            counts.remove(key);
+        }
+    }
+}
+
 struct State {
+    owners: Vec<Owner>,
     queue_limit: usize,
     watches: BTreeMap<i32, Watch>,
     next_wd: i32,
@@ -219,6 +258,7 @@ impl State {
     /// Drop the watch and report `IN_IGNORED` (`inotify_ignored_and_remove_idr()`).
     fn drop_watch(&mut self, wd: i32) {
         if let Some(watch) = self.watches.remove(&wd) {
+            uncharge(&self.owners, 0, 1);
             watched_remove(&watch.path);
             self.queue(Event {
                 wd,
@@ -231,9 +271,22 @@ impl State {
 }
 
 impl Inotify {
-    pub fn create(nonblock: bool) -> Arc<Self> {
+    pub fn create(nonblock: bool) -> Result<Arc<Self>, VfsError> {
+        let mut ns = crate::sched::ns::current_ns_proxy().user.clone();
+        let mut uid = crate::sched::current().map_or(0, |t| t.credentials().euid);
+        let mut owners = Vec::new();
+        loop {
+            owners.push((ns.id, uid));
+            let Some(parent) = ns.parent.clone() else {
+                break;
+            };
+            uid = ns.owner_uid;
+            ns = parent;
+        }
+        charge(&owners, 0)?;
         let instance = Arc::new(Self {
             state: SpinLock::new(State {
+                owners,
                 queue_limit: crate::vfs::procfs::MAX_QUEUED_EVENTS.get() as usize,
                 watches: BTreeMap::new(),
                 next_wd: 1,
@@ -248,7 +301,7 @@ impl Inotify {
         let mut instances = INSTANCES.lock();
         instances.retain(|weak| weak.strong_count() != 0);
         instances.push(Arc::downgrade(&instance));
-        instance
+        Ok(instance)
     }
 
     pub fn add_watch<'a>(
@@ -290,7 +343,9 @@ impl Inotify {
             return Ok(wd);
         }
         let wd = state.next_wd;
-        state.next_wd = state.next_wd.checked_add(1).ok_or(VfsError::NoSpace)?;
+        let next = state.next_wd.checked_add(1).ok_or(VfsError::NoSpace)?;
+        charge(&state.owners, 1)?;
+        state.next_wd = next;
         watched_insert(&resolved);
         state.watches.insert(
             wd,
@@ -387,6 +442,7 @@ impl Inotify {
 impl Drop for Inotify {
     fn drop(&mut self) {
         let state = self.state.lock();
+        uncharge(&state.owners, 1, state.watches.len() as u32);
         for watch in state.watches.values() {
             watched_remove(&watch.path);
         }

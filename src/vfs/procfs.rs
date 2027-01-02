@@ -117,16 +117,18 @@ const SYS_KERNEL: &[&str] = &[
     "tainted",
     "printk",
     "printk_devkmsg",
-    "ctrl-alt-del",
     "core_pattern",
-    "sysrq",
-    "dmesg_restrict",
-    "kptr_restrict",
     "unprivileged_userns_clone",
     "unprivileged_bpf_disabled",
 ];
 const SYS_KERNEL_RANDOM: &[&str] = &["boot_id", "uuid", "poolsize", "entropy_avail"];
-const SYS_VM: &[&str] = &["overcommit_memory"];
+const SYS_VM: &[&str] = &[
+    "overcommit_memory",
+    "overcommit_ratio",
+    "overcommit_kbytes",
+    "admin_reserve_kbytes",
+    "user_reserve_kbytes",
+];
 static BOOT_ID: crate::sync::SpinLock<Option<String>> = crate::sync::SpinLock::new(None);
 fn uuid_v4() -> String {
     let mut b = [0u8; 16];
@@ -170,7 +172,7 @@ pub(crate) struct IntControl {
     max: u32,
 }
 impl IntControl {
-    const fn new(name: &'static str, value: u32, min: u32, max: u32) -> Self {
+    pub(crate) const fn new(name: &'static str, value: u32, min: u32, max: u32) -> Self {
         Self {
             name,
             value: AtomicU32::new(value),
@@ -181,7 +183,10 @@ impl IntControl {
     pub(crate) fn get(&self) -> u32 {
         self.value.load(Ordering::Relaxed)
     }
-    fn set(&self, bytes: &[u8]) -> Result<usize, VfsError> {
+    pub(crate) fn store(&self, n: u32) {
+        self.value.store(n, Ordering::Release);
+    }
+    pub(crate) fn set(&self, bytes: &[u8]) -> Result<usize, VfsError> {
         let n = core::str::from_utf8(bytes)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -191,6 +196,10 @@ impl IntControl {
         Ok(bytes.len())
     }
 }
+pub(crate) static MAX_USER_INSTANCES: IntControl =
+    IntControl::new("max_user_instances", 1024, 0, i32::MAX as u32);
+pub(crate) static MAX_USER_WATCHES: IntControl =
+    IntControl::new("max_user_watches", 524288, 0, i32::MAX as u32);
 pub(crate) static MAX_QUEUED_EVENTS: IntControl =
     IntControl::new("max_queued_events", 16384, 0, i32::MAX as u32);
 pub(crate) static MAX_MAP_COUNT: IntControl =
@@ -245,7 +254,13 @@ impl View {
                 CONTROLS
             }
             Self::SysKernel => {
-                static CONTROLS: &[&IntControl] = &[&CORE_PIPE_LIMIT, &CORE_USES_PID];
+                static CONTROLS: &[&IntControl] = &[
+                    &CORE_PIPE_LIMIT,
+                    &CORE_USES_PID,
+                    &DMESG_RESTRICT,
+                    #[cfg(feature = "kallsyms")]
+                    &KPTR_RESTRICT,
+                ];
                 CONTROLS
             }
             Self::SysNet(1) => {
@@ -257,6 +272,7 @@ impl View {
     }
 }
 struct Node {
+    thread_view: bool,
     pid_ns: Arc<sched::ns::PidNamespace>,
     id: u64,
     view: View,
@@ -296,6 +312,7 @@ fn parse_oom_adjustment(bytes: &[u8]) -> Result<(i16, usize), VfsError> {
 impl Node {
     fn make(&self, view: View, id: u64) -> Arc<dyn Inode> {
         Arc::new(Self {
+            thread_view: self.thread_view || matches!(self.view, View::Tasks(_)),
             id,
             view,
             pid_ns: self.pid_ns.clone(),
@@ -336,7 +353,8 @@ impl Node {
                     .iter()
                     .filter(|t| {
                         let s = t.stats();
-                        s.tgid == stats.tgid
+                        s.user == stats.user
+                            && s.tgid == stats.tgid
                             && !matches!(s.state, TaskState::Zombie | TaskState::Dead)
                     })
                     .count()
@@ -349,6 +367,11 @@ impl Node {
                     }
                     _ => alloc::vec::Vec::new(),
                 };
+                // process_usage may lock the mm to sample peak RSS.
+                let usage =
+                    (name == "stat" && !self.thread_view && stats.ltid == stats.tgid && stats.user)
+                        .then(|| task.process_usage());
+                let inspect = name == "stat" && super::permission::may_inspect(&task);
                 let space = space.as_ref().map(|s| s.lock());
                 let image = space.as_ref().and_then(|s| s.image.as_ref());
                 let comm_len = stats
@@ -368,6 +391,7 @@ impl Node {
                 };
                 let state = match stats.state {
                     TaskState::Running | TaskState::Ready => "R",
+                    TaskState::Blocked if stats.in_iowait => "D",
                     TaskState::Blocked => "S",
                     TaskState::Zombie => "Z",
                     TaskState::Dead => "Z",
@@ -375,8 +399,30 @@ impl Node {
                 let virtual_pages = space.as_ref().map_or(0, |s| s.virtual_pages());
                 let pages = space.as_ref().map(|s| s.resident_pages()).unwrap_or(0);
                 let text = match name.as_str() {
-                    "cmdline" => return Ok(image.map(|i| i.argv.clone()).unwrap_or_default()),
-                    "environ" => return Ok(image.map(|i| i.environ.clone()).unwrap_or_default()),
+                    "cmdline" | "environ" => {
+                        let (Some(mm), Some(img)) = (space.as_ref(), image) else {
+                            return Ok(Vec::new());
+                        };
+                        let (addr, len) = if name == "cmdline" {
+                            (img.arg_start, img.argv.len())
+                        } else {
+                            (img.env_start, img.environ.len())
+                        };
+                        let mut bytes = alloc::vec![0; len];
+                        if len != 0 {
+                            mm.read_bytes(addr, &mut bytes)?;
+                        }
+                        // setproctitle can extend argv[0] into the environment.
+                        if name == "cmdline" && bytes.last().is_some_and(|b| *b != 0) {
+                            let n = (len + img.environ.len()).min(4096);
+                            bytes.resize(n, 0);
+                            mm.read_bytes(addr, &mut bytes)?;
+                            if let Some(i) = bytes.iter().position(|b| *b == 0) {
+                                bytes.truncate(i + 1);
+                            }
+                        }
+                        return Ok(bytes);
+                    }
                     "auxv" => return Ok(image.map(|i| i.auxv.clone()).unwrap_or_default()),
                     "comm" => format!("{}\n", taskname),
                     "syscall" => {
@@ -468,7 +514,10 @@ impl Node {
                         stats.wake_delay_ns,
                         stats.max_wake_delay_ns
                     ),
-                    "statm" => format!("{} {} 0 0 0 0 0\n", virtual_pages, pages),
+                    "statm" => {
+                        let (shared, text, data) = space.as_ref().map_or((0, 0, 0), |s| s.statm());
+                        format!("{virtual_pages} {pages} {shared} {text} 0 {data} 0\n")
+                    }
                     "stat" => {
                         let (tty_nr, tpgid) = crate::tty::stat(stats.sid);
                         let tpgid = if tpgid < 0 {
@@ -476,25 +525,92 @@ impl Node {
                         } else {
                             self.pid_ns.nr(tpgid as u64) as i32
                         };
-                        format!(
-                            "{} ({}) {} {} {} {} {tty_nr} {tpgid} 0 0 0 0 0 {} {} 0 0 {} {} {} 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 {}\n",
+                        let children = task.child_usage();
+                        let (utime, stime) = usage.map_or((stats.user_ns, stats.system_ns), |u| {
+                            (u.user_ns, u.system_ns)
+                        });
+                        let thread = task.thread_signals();
+                        let (pending, blocked) = {
+                            let t = thread.lock();
+                            (t.pending_mask(), t.blocked)
+                        };
+                        let (ignored, caught) = task.signals().disposition_masks();
+                        // Linux do_task_stat: legacy signal columns expose only bits 0..30.
+                        let mask = 0x7fff_ffff;
+                        let (mut code, mut data, mut stack, mut args, mut env, mut brk) =
+                            ((0, 0), (0, 0), 0, (0, 0), (0, 0), 0);
+                        if let Some(img) = image {
+                            if inspect {
+                                code = img.code;
+                                data = img.data;
+                                stack = img.initial_sp;
+                                args = (img.arg_start, img.env_start);
+                                env = (img.env_start, img.env_start + img.environ.len() as u64);
+                                brk = space.as_ref().unwrap().brk_base;
+                            } else {
+                                code = (1, 1);
+                            }
+                        }
+                        // Keep the Linux field boundaries visible. Reserved,
+                        // obsolete and unsupported counters must retain their slots.
+                        let mut out = format!(
+                            "{} ({}) {} {} {} {} {tty_nr} {tpgid}",
                             self.pid_ns.nr(stats.ltid),
-                            taskname.replace(')', "_"),
+                            taskname,
                             state,
                             self.pid_ns.nr(stats.ppid),
                             self.pid_ns.nr(stats.pgid),
-                            self.pid_ns.nr(stats.sid),
-                            stats.user_ns / 10_000_000,
-                            stats.system_ns / 10_000_000,
+                            self.pid_ns.nr(stats.sid)
+                        );
+                        let flags = if stats.user { 0 } else { 0x0020_0000 }; // PF_KTHREAD
+                        let (minor, major) = usage
+                            .map_or((stats.minor_faults, stats.major_faults), |u| {
+                                (u.minor_faults, u.major_faults)
+                            });
+                        let _ = write!(
+                            out,
+                            " {flags} {minor} {} {major} {} {} {} {} {}",
+                            children.minor_faults,
+                            children.major_faults,
+                            utime / 10_000_000,
+                            stime / 10_000_000,
+                            children.user_ns / 10_000_000,
+                            children.system_ns / 10_000_000
+                        ); // 9..17
+                        let _ = write!(
+                            out,
+                            " {} {} {threads} 0 {} {} {pages} {}",
                             20 + stats.nice,
                             stats.nice,
-                            threads,
                             stats.start_ns / 10_000_000,
                             virtual_pages * 4096,
-                            pages,
+                            crate::syscall::rss_limit(stats.tgid)
+                        ); // 18..25
+                        let _ = write!(
+                            out,
+                            " {} {} {stack} 0 0 {} {} {} {}",
+                            code.0,
+                            code.1,
+                            pending & mask,
+                            blocked & mask,
+                            ignored & mask,
+                            caught & mask
+                        ); // 26..34
+                        let _ = write!(
+                            out,
+                            " 0 0 0 {} {} 0 {} {} 0 0",
+                            stats.exit_signal as i32,
                             stats.cpu,
-                            stats.exit_code
-                        )
+                            stats.policy,
+                            stats.io_delay_us / 10_000
+                        ); // 35..44
+                        let exit = if inspect { stats.exit_code } else { 0 };
+                        let _ = writeln!(
+                            out,
+                            " {} {} {brk} {} {} {} {} {exit}",
+                            data.0, data.1, args.0, args.1, env.0, env.1
+                        );
+                        out
                     }
                     "maps" => {
                         let mut out = String::new();
@@ -711,10 +827,9 @@ fn mountinfo_of(ns: &super::SharedMountNamespace) -> String {
     let list = ordered(ns);
     let mut out = String::new();
     for m in &list {
-        // The namespace root's parent is the hidden rootfs mount, which is
-        // not listed (Linux shows an id absent from the table).
+        // A detached namespace root has itself as parent.
         let parent_id = if m.mount_point == "/" {
-            0
+            m.id
         } else {
             list.iter()
                 .filter(|p| {
@@ -729,12 +844,22 @@ fn mountinfo_of(ns: &super::SharedMountNamespace) -> String {
                 .unwrap_or(0)
         };
         let dev = super::mount_dev_id(m);
+        let mut optional = String::new();
+        if let Some(peer) = m.propagation.shared {
+            let _ = write!(optional, " shared:{peer}");
+        }
+        if let Some(master) = m.propagation.master {
+            let _ = write!(optional, " master:{master}");
+        }
+        if m.propagation.unbindable {
+            optional.push_str(" unbindable");
+        }
         out.push_str(&format!(
-            "{} {} {}:{} {} {} {} shared:1 - {} {} {}\n",
+            "{} {} {}:{} {} {} {}{optional} - {} {} {}\n",
             m.id,
             parent_id,
-            dev >> 8,
-            dev & 0xff,
+            super::abi::major(dev),
+            super::abi::minor(dev),
             mangle(&m.root),
             mangle(&m.mount_point),
             mount_opts(m.flags),
@@ -870,18 +995,31 @@ fn system(name: &str) -> Result<String, VfsError> {
         "version" => crate::spk::version_line(),
         "cmdline" => format!("{}\n", boot::cmdline()),
         "mounts" => mounts(),
-        "filesystems" => String::from(
-            "nodev\tramfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tsecurityfs\nnodev\tpstore\nnodev\tbpf\nnodev\tcgroup2\nnodev\tdevpts\nnodev\toverlay\nnodev\tfuse\nnodev\tautofs\n\text4\n\tvfat\n",
-        ),
+        "filesystems" => {
+            let mut out = String::new();
+            for &fs in super::FS_TYPES {
+                let prefix = if matches!(
+                    fs,
+                    "ext4" | "ext3" | "ext2" | "vfat" | "fat32" | "msdos" | "fuseblk"
+                ) {
+                    ""
+                } else {
+                    "nodev"
+                };
+                let _ = writeln!(out, "{prefix}\t{fs}");
+            }
+            out
+        }
         "swaps" => block::zram::proc_swaps(),
         "meminfo" => {
             let s = mm::pmm::stats();
             let pc = mm::page_cache::stats();
             let (swap_total, swap_free) = block::zram::swap_stats();
+            let (limit, committed) = mm::commit::stats_kb();
             let avail_kb =
                 (s.free as u64 * 4).saturating_add(pc.cached_kb().saturating_sub(pc.dirty_kb()));
             format!(
-                "MemTotal: {} kB\nMemFree: {} kB\nMemAvailable: {} kB\nBuffers: 0 kB\nCached: {} kB\nActive: {} kB\nInactive: {} kB\nDirty: {} kB\nSwapTotal: {} kB\nSwapFree: {} kB\n",
+                "MemTotal: {} kB\nMemFree: {} kB\nMemAvailable: {} kB\nBuffers: 0 kB\nCached: {} kB\nActive: {} kB\nInactive: {} kB\nDirty: {} kB\nSwapTotal: {} kB\nSwapFree: {} kB\nCommitLimit: {limit} kB\nCommitted_AS: {committed} kB\n",
                 s.frames * 4,
                 s.free * 4,
                 avail_kb,
@@ -896,7 +1034,7 @@ fn system(name: &str) -> Result<String, VfsError> {
         "uptime" => {
             let t = time::uptime_micros();
             let idle: u64 = (0..boot::cpu_count())
-                .map(|c| sched::cpu_time(c)[2] / 1000)
+                .map(|c| sched::cpu_time(c)[3] / 1000)
                 .sum();
             format!(
                 "{}.{:02} {}.{:02}\n",
@@ -908,8 +1046,10 @@ fn system(name: &str) -> Result<String, VfsError> {
         }
         "cpuinfo" => {
             let mut out = String::new();
-            if let Some(info) = cpuid::info() {
-                for cpu in 0..boot::cpu_count() {
+            for cpu in 0..boot::cpu_count() {
+                if let Some(info) = crate::smp::cpu_info(cpu)
+                    .or_else(|| (cpu == boot::bsp_cpu_index()).then(cpuid::info).flatten())
+                {
                     out.push_str(&format!(
                         "processor\t: {}\nvendor_id\t: {}\nmodel name\t: {}\n\n",
                         cpu,
@@ -956,20 +1096,20 @@ fn system(name: &str) -> Result<String, VfsError> {
             out
         }
         "stat" => {
-            let mut totals = [0; 3];
+            let mut totals = [0; 7];
             let mut cpus = String::new();
             for c in 0..boot::cpu_count() {
                 let t = sched::cpu_time(c);
-                for i in 0..3 {
+                for i in 0..7 {
                     totals[i] += t[i];
                 }
-                cpus.push_str(&format!(
-                    "cpu{} {} 0 {} {} 0 0 0 0 0 0\n",
-                    c,
-                    t[0] / 10_000_000,
-                    t[1] / 10_000_000,
-                    t[2] / 10_000_000
-                ));
+                if crate::smp::online(c) {
+                    let _ = write!(cpus, "cpu{c}");
+                    for ns in t {
+                        let _ = write!(cpus, " {}", ns / 10_000_000);
+                    }
+                    cpus.push_str(" 0 0 0\n"); // steal, guest and guest_nice
+                }
             }
             let mut intr = crate::irq::unhandled_count();
             let mut vectors = String::with_capacity(crate::irq::MAX_IRQS * 2);
@@ -981,10 +1121,14 @@ fn system(name: &str) -> Result<String, VfsError> {
             let tasks = sched::task_list();
             let soft = crate::irq::softirq_counts();
             let mut stat = format!(
-                "cpu {} 0 {} {} 0 0 0 0 0 0\n{cpus}intr {intr}{vectors}\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked {}\nsoftirq {}",
+                "cpu {} {} {} {} {} {} {} 0 0 0\n{cpus}intr {intr}{vectors}\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked {}\nsoftirq {}",
                 totals[0] / 10_000_000,
                 totals[1] / 10_000_000,
                 totals[2] / 10_000_000,
+                totals[3] / 10_000_000,
+                totals[4] / 10_000_000,
+                totals[5] / 10_000_000,
+                totals[6] / 10_000_000,
                 sched::context_switches(),
                 time::boot_time_secs(),
                 tasks.len() as u64 + sched::completed_count(),
@@ -992,10 +1136,7 @@ fn system(name: &str) -> Result<String, VfsError> {
                     .iter()
                     .filter(|t| matches!(t.state, TaskState::Ready | TaskState::Running))
                     .count(),
-                tasks
-                    .iter()
-                    .filter(|t| t.state == TaskState::Blocked)
-                    .count(),
+                tasks.iter().filter(|t| t.in_iowait).count(),
                 soft.iter().sum::<u64>()
             );
             for count in soft {
@@ -1020,7 +1161,7 @@ fn system(name: &str) -> Result<String, VfsError> {
                     .filter(|t| matches!(t.state, TaskState::Running | TaskState::Ready))
                     .count(),
                 tasks.len(),
-                sched::last_tid()
+                sched::ns::current_ns_proxy().pid.last_pid()
             )
         }
         #[cfg(feature = "kallsyms")]
@@ -1029,6 +1170,19 @@ fn system(name: &str) -> Result<String, VfsError> {
             crate::kallsyms::append(&mut out);
             #[cfg(feature = "modules")]
             crate::module::append_kallsyms(&mut out);
+            let policy = KPTR_RESTRICT.get();
+            if policy == 2 || (policy == 1 && !sched::cap::current_capable(sched::cap::CAP_SYSLOG))
+            {
+                let mut hidden = String::with_capacity(out.len());
+                for line in out.lines() {
+                    if let Some((_, rest)) = line.split_once(' ') {
+                        hidden.push_str("0000000000000000 ");
+                        hidden.push_str(rest);
+                        hidden.push('\n');
+                    }
+                }
+                out = hidden;
+            }
             out
         }
         #[cfg(feature = "modules")]
@@ -1062,8 +1216,8 @@ fn sys_fs(name: &str) -> Result<String, VfsError> {
 }
 fn sys_fs_inotify(name: &str) -> Result<String, VfsError> {
     Ok(match name {
-        "max_user_instances" => String::from("1024\n"),
-        "max_user_watches" => String::from("524288\n"),
+        "max_user_instances" => format!("{}\n", MAX_USER_INSTANCES.get()),
+        "max_user_watches" => format!("{}\n", MAX_USER_WATCHES.get()),
         "max_queued_events" => format!("{}\n", MAX_QUEUED_EVENTS.get()),
         _ => return Err(VfsError::NotFound),
     })
@@ -1082,11 +1236,13 @@ fn overflow_id(text: &str) -> Result<u32, VfsError> {
         .ok_or(VfsError::InvalidArgument)
 }
 fn sys_vm(name: &str) -> Result<String, VfsError> {
-    Ok(match name {
-        "overcommit_memory" => String::from("0\n"),
-        _ => return Err(VfsError::NotFound),
-    })
+    Ok(format!("{}\n", mm::commit::read(name)?))
 }
+pub(crate) static DMESG_RESTRICT: IntControl = IntControl::new("dmesg_restrict", 0, 0, 1);
+#[cfg(feature = "kallsyms")]
+static KPTR_RESTRICT: IntControl = IntControl::new("kptr_restrict", 0, 0, 2);
+pub(crate) static CONSOLE_LEVEL: core::sync::atomic::AtomicI32 =
+    core::sync::atomic::AtomicI32::new(7);
 static KERNEL_VALUES: crate::sync::SpinLock<alloc::collections::BTreeMap<String, String>> =
     crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
 
@@ -1096,7 +1252,7 @@ fn write_kernel_value(name: &str, text: &str) -> Result<(), VfsError> {
     let value = match name {
         "core_pattern" if text.len() < 128 && !text.contains('\0') => format!("{text}\n"),
         "printk" => {
-            let old = values.get(name).map_or("4 4 1 7", String::as_str);
+            let old = values.get(name).map_or("7 4 1 7", String::as_str);
             let mut levels: Vec<_> = old.split_ascii_whitespace().map(String::from).collect();
             if text.trim().is_empty() {
                 return Err(invalid);
@@ -1105,19 +1261,8 @@ fn write_kernel_value(name: &str, text: &str) -> Result<(), VfsError> {
                 let n = word.parse::<i32>().map_err(|_| VfsError::InvalidArgument)?;
                 *levels.get_mut(i).ok_or(VfsError::InvalidArgument)? = format!("{n}");
             }
+            CONSOLE_LEVEL.store(levels[0].parse().map_err(|_| invalid)?, Ordering::Release);
             format!("{}\n", levels.join("\t"))
-        }
-        "sysrq" | "ctrl-alt-del" | "dmesg_restrict" | "kptr_restrict" => {
-            let n = text
-                .trim()
-                .parse::<i32>()
-                .map_err(|_| VfsError::InvalidArgument)?;
-            if (name == "dmesg_restrict" && !(0..=1).contains(&n))
-                || (name == "kptr_restrict" && !(0..=2).contains(&n))
-            {
-                return Err(invalid);
-            }
-            format!("{n}\n")
         }
         _ => return Err(invalid),
     };
@@ -1138,24 +1283,20 @@ fn sys_kernel(name: &str) -> Result<String, VfsError> {
     Ok(match name {
         "osrelease" => format!("{}\n", crate::spk::release()),
         "ostype" => format!("{}\n", crate::spk::UTS_SYSNAME),
-        "hostname" => format!("{}\n", crate::spk::hostname()),
-        "domainname" => format!("{}\n", crate::spk::domainname()),
+        "hostname" => format!("{}\n", sched::ns::current_ns_proxy().uts.nodename()),
+        "domainname" => format!("{}\n", sched::ns::current_ns_proxy().uts.domainname()),
         "cap_last_cap" => format!("{}\n", sched::cap::CAP_LAST_CAP),
-        "pid_max" => String::from("4194304\n"),
-        "threads-max" => String::from("65536\n"),
-        "ngroups_max" => String::from("65536\n"),
+        "pid_max" => format!("{}\n", sched::ns::current_ns_proxy().pid.pid_max.get()),
+        "threads-max" => format!("{}\n", sched::resources::THREADS_MAX.get()),
+        "ngroups_max" => format!("{}\n", crate::syscall::identity::NGROUPS_MAX),
         "overflowuid" | "overflowgid" => {
             let ids = &sched::ns::OVERFLOW_IDS[usize::from(name == "overflowgid")];
             format!("{}\n", ids.load(Ordering::Relaxed))
         }
         "tainted" => String::from("0\n"),
         "printk_devkmsg" => format!("{}\n", super::devfs::devkmsg_sysctl()),
-        "printk" => String::from("4\t4\t1\t7\n"),
-        "ctrl-alt-del" => String::from("0\n"),
+        "printk" => String::from("7\t4\t1\t7\n"),
         "core_pattern" => String::from("core\n"),
-        "sysrq" => String::from("16\n"),
-        "dmesg_restrict" => String::from("0\n"),
-        "kptr_restrict" => String::from("0\n"),
         "unprivileged_bpf_disabled" => String::from("2\n"),
         "unprivileged_userns_clone" => String::from("1\n"),
         _ => return Err(VfsError::NotFound),
@@ -1165,8 +1306,8 @@ fn sys_kernel_random(name: &str) -> Result<String, VfsError> {
     Ok(match name {
         "boot_id" => format!("{}\n", boot_id()),
         "uuid" => format!("{}\n", uuid_v4()),
-        "poolsize" => String::from("256\n"),
-        "entropy_avail" => String::from("256\n"),
+        "poolsize" => format!("{}\n", crate::random::READY_BITS),
+        "entropy_avail" => format!("{}\n", crate::random::entropy_available()),
         _ => return Err(VfsError::NotFound),
     })
 }
@@ -1416,7 +1557,10 @@ impl Inode for Node {
                 }
                 Ok(b.len())
             }
-            View::Control(_) | View::IpSetting(..)
+            View::Control(_)
+            | View::SysVmFile(_)
+            | View::SysKernelFile(_)
+            | View::IpSetting(..)
                 if sched::current().is_some_and(|t| {
                     t.credentials().fsuid != 0
                         || t.ns_proxy().user.id != sched::ns::init_user_ns().id
@@ -1473,7 +1617,11 @@ impl Inode for Node {
                 let trimmed = core::str::from_utf8(b)
                     .map_err(|_| VfsError::InvalidArgument)?
                     .trim_end_matches(['\n', '\r']);
-                if name == "hostname" {
+                if name == "pid_max" {
+                    return sched::ns::current_ns_proxy().pid.pid_max.set(b);
+                } else if name == "threads-max" {
+                    return sched::resources::THREADS_MAX.set(b);
+                } else if name == "hostname" {
                     let proxy = sched::ns::current_ns_proxy();
                     if proxy.uts.id == sched::ns::init_uts_ns().id {
                         crate::spk::set_hostname(trimmed.as_bytes())
@@ -1516,10 +1664,15 @@ impl Inode for Node {
                     .store(overflow_id(text)?, Ordering::Relaxed);
                 Ok(b.len())
             }
+            View::SysFsInotifyFile(name) if name == "max_user_instances" => {
+                MAX_USER_INSTANCES.set(b)
+            }
+            View::SysFsInotifyFile(name) if name == "max_user_watches" => MAX_USER_WATCHES.set(b),
             View::SysFsInotifyFile(name) if name == "max_queued_events" => MAX_QUEUED_EVENTS.set(b),
             View::SysFsFile(name) if name == "file-max" => write_file_max(o, b),
             View::SysFsFile(name) if name == "file-nr" => Err(VfsError::NotPermitted),
-            View::SysFsInotifyFile(_) | View::SysVmFile(_) => Err(VfsError::NotSupported),
+            View::SysVmFile(name) => mm::commit::write(name, b),
+            View::SysFsInotifyFile(_) => Err(VfsError::NotSupported),
             View::File(Some(w), name) if name == "comm" => {
                 // Linux comm_write: only threads in the caller's thread group may write.
                 let task = Self::task(w)?;
@@ -1608,7 +1761,7 @@ impl Inode for Node {
                 Self::check_inspect(&task)?;
                 match name.as_str() {
                     "cwd" => Ok(task.fs().lock().cwd.clone()),
-                    "root" => Ok(String::from("/")),
+                    "root" => Ok(task.fs().lock().root.clone()),
                     "exe" => {
                         let space = task.address_space().ok_or(VfsError::NotFound)?;
                         let guard = space.lock();
@@ -1669,13 +1822,11 @@ impl Inode for Node {
                 };
                 let pid = name.parse::<u64>().map_err(|_| VfsError::NotFound)?;
                 let global = self.pid_ns.vpid_to_global(pid).ok_or(VfsError::NotFound)?;
+                if pid == 0 {
+                    return Err(VfsError::NotFound);
+                }
                 let task = sched::find_tgid(global)
-                    .filter(|t| t.stats().user)
                     .or_else(|| sched::find_by_ltid(global))
-                    .or_else(|| {
-                        sched::find_task(global)
-                            .filter(|task| self.pid_ns.level == 0 && !task.stats().user)
-                    })
                     .ok_or(VfsError::NotFound)?;
                 if hidepid >= 1 && !process_visible(&task) {
                     return Err(VfsError::NotFound);
@@ -1848,7 +1999,7 @@ impl Inode for Node {
                     .iter()
                     .filter(|task| hidepid < 2 || process_visible(task))
                     .map(|task| task.stats())
-                    .filter(|task| task.user)
+                    .filter(|task| task.tgid != 0)
                     .filter_map(|task| self.pid_ns.global_to_vpid(task.tgid))
                     .collect();
                 process_ids.sort_unstable();
@@ -1911,14 +2062,7 @@ impl Inode for Node {
             View::Tasks(w) => {
                 let task = Self::task(w)?;
                 let stats = task.stats();
-                let mut list = alloc::vec![format!(
-                    "{}",
-                    if stats.user {
-                        self.pid_ns.nr(stats.ltid)
-                    } else {
-                        w.tid()
-                    }
-                )];
+                let mut list = alloc::vec![format!("{}", self.pid_ns.nr(stats.ltid))];
                 if stats.user {
                     for member in sched::tasks_in_group(stats.tgid) {
                         let id_str = format!("{}", self.pid_ns.nr(member.stats().ltid));
@@ -2000,6 +2144,7 @@ impl FileSystem for ProcFs {
     }
     fn root_inode(&self) -> Arc<dyn Inode> {
         Arc::new(Node {
+            thread_view: false,
             view: View::Root(self.hidepid),
             id: 1,
             pid_ns: self.pid_ns.clone(),

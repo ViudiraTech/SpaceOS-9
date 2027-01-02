@@ -577,6 +577,7 @@ pub fn init() -> Vec<Arc<dyn BlockDevice>> {
                 if (pi & (1 << port_idx)) != 0 {
                     if let Some(disk) = init_port(abar_virt, port_idx, disk_index) {
                         disk_index += 1;
+                        crate::device::pci_bind(dev.address, "ahci");
                         found.push(disk);
                     }
                 }

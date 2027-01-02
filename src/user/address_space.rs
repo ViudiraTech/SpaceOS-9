@@ -40,6 +40,11 @@ const TABLE_SPAN: u64 = 512 * PAGE_SIZE;
 
 #[derive(Clone)]
 pub struct ProcessImage {
+    pub code: (u64, u64),
+    pub data: (u64, u64),
+    pub initial_sp: u64,
+    pub arg_start: u64,
+    pub env_start: u64,
     pub stack_base: u64,
     pub executable: String,
     pub argv: Vec<u8>,
@@ -149,8 +154,11 @@ fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
 
 /// A range of addresses with equal permissions and one backing (Linux
 /// `vm_area_struct`), keyed by its start.
+use crate::mm::commit;
 #[derive(Clone)]
 struct Vma {
+    accounted: bool,
+    noreserve: bool,
     faults: alloc::sync::Weak<FaultQueue>,
     locked: bool,
     dont_fork: bool,
@@ -164,8 +172,13 @@ struct Vma {
 }
 
 impl Vma {
+    fn is_data(&self) -> bool {
+        self.backing.is_private() && self.prot & PROT_WRITE != 0 && self.prot & PROT_EXEC == 0
+    }
     fn continued_by(&self, start: u64, next_start: u64, next: &Self) -> bool {
         self.end == next_start
+            && self.accounted == next.accounted
+            && self.noreserve == next.noreserve
             && self.faults.ptr_eq(&next.faults)
             && self.locked == next.locked
             && self.dont_fork == next.dont_fork
@@ -209,11 +222,15 @@ pub struct UserAddressSpace {
     /// In an `Arc` so that the context switch can use it without the lock.
     context: Arc<arch::MmContext>,
     vmas: BTreeMap<u64, Vma>,
+    total_vm: u64,
+    data_vm: u64,
     /// Everything from `MMAP_BASE` up to here is mapped, so `find_free` need
     /// not look there.
     packed_end: u64,
     /// Number of nonzero leaf entries.
     resident: usize,
+    // Private PTEs still referencing a file cache page, excluding COW copies.
+    file_pages: alloc::collections::BTreeSet<u64>,
     peak_resident: usize,
     pub(crate) private_barrier: bool,
     pub(crate) future_lock: u32,
@@ -391,8 +408,11 @@ impl UserAddressSpace {
         Ok(Self {
             context: Arc::new(arch::MmContext::new(root)),
             vmas: BTreeMap::new(),
+            total_vm: 0,
+            data_vm: 0,
             packed_end: MMAP_BASE,
             resident: 0,
+            file_pages: Default::default(),
             peak_resident: 0,
             private_barrier: false,
             future_lock: 0,
@@ -486,6 +506,7 @@ impl UserAddressSpace {
         for (page, leaf, entry) in leaves {
             // SAFETY: a leaf of this locked address space.
             unsafe { leaf.write_volatile(0) };
+            self.file_pages.remove(&page);
             self.resident -= 1;
             gather.add(page, entry);
         }
@@ -506,9 +527,34 @@ impl UserAddressSpace {
             .map(|(&start, vma)| (start, vma))
     }
 
+    fn check_expansion(&self, bytes: u64, data: u64) -> Result<(), VfsError> {
+        if let Some(task) = crate::sched::current() {
+            let id = task.tgid();
+            if (bytes != 0
+                && self.total_vm.saturating_add(bytes) > crate::syscall::soft_limit(id, 9))
+                || (data != 0
+                    && self.data_vm.saturating_add(data) > crate::syscall::soft_limit(id, 2))
+            {
+                return Err(VfsError::NoMemory);
+            }
+        }
+        Ok(())
+    }
+    fn remove_vma(&mut self, start: u64) -> Vma {
+        let v = self.vmas.remove(&start).expect("existing VMA");
+        self.total_vm -= v.end - start;
+        if v.is_data() {
+            self.data_vm -= v.end - start;
+        }
+        v
+    }
     /// Add a VMA to a free range, joining it with its neighbours if they
     /// continue each other (Linux `vma_merge`).
     fn insert_vma(&mut self, mut start: u64, mut vma: Vma) {
+        self.total_vm += vma.end - start;
+        if vma.is_data() {
+            self.data_vm += vma.end - start;
+        }
         if start <= self.packed_end && vma.end > self.packed_end {
             self.packed_end = vma.end;
         }
@@ -556,7 +602,7 @@ impl UserAddressSpace {
         self.split_vma(end);
         let mut taken = Vec::new();
         while let Some((&key, _)) = self.vmas.range(start..end).next() {
-            taken.push((key, self.vmas.remove(&key).expect("just found")));
+            taken.push((key, self.remove_vma(key)));
         }
         if !taken.is_empty() && self.packed_end > start {
             self.packed_end = start.max(MMAP_BASE);
@@ -570,12 +616,13 @@ impl UserAddressSpace {
         self.split_vma(end);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(&key, _)| key).collect();
         for key in keys {
-            let mut vma = self.vmas.remove(&key).expect("just listed");
+            let mut vma = self.remove_vma(key);
             change(&mut vma);
             self.insert_vma(key, vma);
         }
         // `end` may continue the last one without having been touched itself.
-        if let Some(vma) = self.vmas.remove(&end) {
+        if self.vmas.contains_key(&end) {
+            let vma = self.remove_vma(end);
             self.insert_vma(end, vma);
         }
     }
@@ -605,6 +652,10 @@ impl UserAddressSpace {
         let mut child = Self::new()?;
         for (&start, vma) in &self.vmas {
             if !vma.dont_fork {
+                if vma.accounted {
+                    commit::charge(vma.end - start, self.total_vm)
+                        .map_err(|_| "fork commit limit")?;
+                }
                 child.insert_vma(
                     start,
                     Vma {
@@ -656,6 +707,9 @@ impl UserAddressSpace {
                         target = target.wrapping_add(1);
                     }
                     target_page = page + PAGE_SIZE;
+                    if self.file_pages.contains(&page) {
+                        child.file_pages.insert(page);
+                    }
                     child.resident += 1;
                     child.peak_resident = child.resident;
                 }
@@ -688,6 +742,7 @@ impl UserAddressSpace {
             if write && !pte::writable(entry) {
                 self.make_writable(page)?;
             } else {
+                self.file_pages.remove(&page);
                 arch::flush_spurious_fault(page);
             }
             return Ok(FaultWork::Done);
@@ -722,6 +777,7 @@ impl UserAddressSpace {
         frame: u64,
         file: &Arc<dyn Inode>,
         offset: u64,
+        cached: bool,
     ) -> Result<(), VfsError> {
         let page = address & !(PAGE_SIZE - 1);
         let entry = self.vma(page).and_then(|(start, vma)| match &vma.backing {
@@ -738,7 +794,12 @@ impl UserAddressSpace {
             None => Err(VfsError::AlreadyExists),
         };
         match result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if cached {
+                    self.file_pages.insert(page);
+                }
+                Ok(())
+            }
             Err(error) => {
                 let _ = pmm::release(frame, 1);
                 if error == VfsError::NoMemory {
@@ -769,6 +830,7 @@ impl UserAddressSpace {
             // read-only translation: their writes fault and find this entry.
             // SAFETY: a leaf of this locked address space.
             unsafe { leaf.write_volatile(pte::with_prot(entry, prot)) };
+            self.file_pages.remove(&page);
             arch::flush_spurious_fault(page);
             return Ok(());
         }
@@ -788,6 +850,7 @@ impl UserAddressSpace {
         }
         self.context.flush(page, 1);
         // SAFETY: as above.
+        self.file_pages.remove(&page);
         unsafe { leaf.write_volatile(pte::new(fresh, prot, true, false)) };
         arch::publish_user_page(page);
         let _ = pmm::release(old, 1);
@@ -954,10 +1017,23 @@ impl UserAddressSpace {
         address: u64,
         length: u64,
         prot: u32,
+        max_prot: u32,
+        file: Option<Arc<dyn Inode>>,
+        offset: u64,
+        shared: bool,
+    ) -> Result<(), VfsError> {
+        self.map_with_reservation(address, length, prot, max_prot, file, offset, shared, false)
+    }
+    pub fn map_with_reservation(
+        &mut self,
+        address: u64,
+        length: u64,
+        prot: u32,
         mut max_prot: u32,
         file: Option<Arc<dyn Inode>>,
         offset: u64,
         shared: bool,
+        noreserve: bool,
     ) -> Result<(), VfsError> {
         if !address.is_multiple_of(PAGE_SIZE) || !length.is_multiple_of(PAGE_SIZE) || length == 0 {
             return Err(VfsError::InvalidArgument);
@@ -983,9 +1059,25 @@ impl UserAddressSpace {
             Some(file) => Backing::Private { file, offset },
         };
         self.check_map_growth(1)?;
+        let writable = !shared && prot & PROT_WRITE != 0;
+        self.check_expansion(
+            length,
+            if writable && prot & PROT_EXEC == 0 {
+                length
+            } else {
+                0
+            },
+        )?;
+        let noreserve = commit::noreserve(noreserve);
+        let accounted = writable && !noreserve;
+        if accounted {
+            commit::charge(length, self.total_vm)?;
+        }
         self.insert_vma(
             address,
             Vma {
+                accounted,
+                noreserve,
                 end: address + length,
                 prot: prot & PROT_ALL,
                 max_prot,
@@ -1045,6 +1137,8 @@ impl UserAddressSpace {
             address,
             Vma {
                 end: address + PAGE_SIZE,
+                accounted: false,
+                noreserve: false,
                 prot,
                 max_prot,
                 faults: alloc::sync::Weak::new(),
@@ -1234,7 +1328,10 @@ impl UserAddressSpace {
         if let Some((start, vma)) = self.vma(address) {
             if start == address && vma.end == end {
                 // Undoing one whole mapping is by far the most common case.
-                let vma = self.vmas.remove(&address);
+                let vma = self.remove_vma(address);
+                if vma.accounted {
+                    commit::release(length);
+                }
                 if self.packed_end > address {
                     self.packed_end = address.max(MMAP_BASE);
                 }
@@ -1249,6 +1346,11 @@ impl UserAddressSpace {
         let taken = self.take_vmas(address, end);
         if !taken.is_empty() {
             self.zap(address, end);
+        }
+        for (start, v) in &taken {
+            if v.accounted {
+                commit::release(v.end - start);
+            }
         }
         drop(taken);
         Ok(())
@@ -1330,7 +1432,29 @@ impl UserAddressSpace {
             }
         }
         self.check_map_growth(self.splits(address, end))?;
-        self.update_vmas(address, end, |vma| vma.prot = prot);
+        let mut charge = 0;
+        let mut data = 0;
+        if prot & PROT_WRITE != 0 {
+            for (start, v) in self.overlapping(address, end) {
+                if v.backing.is_private() {
+                    let n = v.end.min(end) - start.max(address);
+                    if !v.accounted && !v.noreserve {
+                        charge += n;
+                    }
+                    if !v.is_data() && prot & PROT_EXEC == 0 {
+                        data += n;
+                    }
+                }
+            }
+        }
+        self.check_expansion(0, data)?;
+        commit::charge(charge, self.total_vm)?;
+        self.update_vmas(address, end, |v| {
+            v.prot = prot;
+            if v.backing.is_private() && !v.noreserve && prot & PROT_WRITE != 0 {
+                v.accounted = true;
+            }
+        });
         for (file, offset) in dirty {
             file.mark_mapped_dirty(offset);
         }
@@ -1427,6 +1551,10 @@ impl UserAddressSpace {
                 })
             })
             .transpose()?;
+        if let Some(t) = &tail {
+            let growth = new_size - old_size;
+            self.check_expansion(growth, if t.is_data() { growth } else { 0 })?;
+        }
         if fixed.is_none() {
             let end = old.checked_add(new_size).ok_or(VfsError::NoMemory)?;
             if Self::valid_range(old, new_size as usize)
@@ -1434,6 +1562,9 @@ impl UserAddressSpace {
                 && let Some(tail) = &tail
             {
                 self.check_map_growth(1)?;
+                if tail.accounted {
+                    commit::charge(new_size - old_size, self.total_vm)?;
+                }
                 self.insert_vma(
                     old_end,
                     Vma {
@@ -1463,6 +1594,9 @@ impl UserAddressSpace {
         for (page, _, _) in self.leaves(old, moved_end) {
             self.leaf(target + (page - old))?;
         }
+        if tail.as_ref().is_some_and(|t| t.accounted) {
+            commit::charge(new_size - old_size, self.total_vm)?;
+        }
         let mut moved = false;
         for (page, leaf, entry) in self.leaves(old, moved_end) {
             let destination = self.leaf(target + (page - old))?;
@@ -1471,6 +1605,9 @@ impl UserAddressSpace {
             unsafe {
                 leaf.write_volatile(0);
                 destination.write_volatile(entry);
+            }
+            if self.file_pages.remove(&page) {
+                self.file_pages.insert(target + (page - old));
             }
             arch::publish_user_page(target + (page - old));
             moved = true;
@@ -1520,6 +1657,7 @@ impl UserAddressSpace {
             None => self.find_free(0, new_size)?,
         };
         self.check_map_growth(1)?;
+        self.check_expansion(new_size, 0)?;
         copy.end = target + new_size;
         self.insert_vma(target, copy);
         Ok(target)
@@ -1752,6 +1890,28 @@ impl UserAddressSpace {
             return (entry != 0).then(|| (1, pte::physical(entry) + address % PAGE_SIZE));
         }
         Some((self.context.root(), address))
+    }
+
+    /// Linux statm counts file/shmem residents, executable image pages,
+    /// and writable private data plus stack. lib and dt are obsolete.
+    pub fn statm(&self) -> (usize, u64, u64) {
+        let text = self.image.as_ref().map_or(0, |i| {
+            i.code
+                .1
+                .div_ceil(PAGE_SIZE)
+                .saturating_sub(i.code.0 / PAGE_SIZE)
+        });
+        let mut shared = self.file_pages.len();
+        let mut data = 0;
+        for (&start, vma) in &self.vmas {
+            if vma.backing.is_private() && vma.prot & PROT_WRITE != 0 {
+                data += (vma.end - start) / PAGE_SIZE;
+            }
+            if matches!(vma.backing, Backing::Shared { .. }) {
+                shared += self.leaves(start, vma.end).count();
+            }
+        }
+        (shared, text, data)
     }
 
     pub fn virtual_pages(&self) -> usize {
@@ -1992,6 +2152,13 @@ impl UserAddressSpace {
 
 impl Drop for UserAddressSpace {
     fn drop(&mut self) {
+        commit::release(
+            self.vmas
+                .iter()
+                .filter(|(_, v)| v.accounted)
+                .map(|(s, v)| v.end - s)
+                .sum(),
+        );
         // Exec and fatal signals leave without shmdt, as does a plain exit.
         crate::ipc::shm::release_address_space(self.context.root());
         // From here on no CPU can reach the tables or anything they map.

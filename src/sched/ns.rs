@@ -394,6 +394,7 @@ pub struct PidNamespace {
     pub inum: u64,
     pub level: u32,
     pub parent: Option<Arc<PidNamespace>>,
+    pub(crate) pid_max: crate::vfs::procfs::IntControl,
     next_pid: AtomicU64,
     pid_to_global: SpinLock<BTreeMap<u64, u64>>,
     global_to_pid: SpinLock<BTreeMap<u64, u64>>,
@@ -414,9 +415,10 @@ pub fn init_pid_ns() -> Arc<PidNamespace> {
     let ns = Arc::new(PidNamespace {
         id: 1,
         inum: PROC_PID_INIT_INO,
+        pid_max: crate::vfs::procfs::IntControl::new("pid_max", 4194304, 301, 4194304),
         level: 0,
         parent: None,
-        next_pid: AtomicU64::new(1),
+        next_pid: AtomicU64::new(2), // Reserve PID 1 for the initial user process.
         pid_to_global: SpinLock::new(BTreeMap::new()),
         global_to_pid: SpinLock::new(BTreeMap::new()),
         init_global_tid: AtomicU64::new(1),
@@ -436,6 +438,12 @@ impl PidNamespace {
             id: NEXT_PID_NS_ID.fetch_add(1, Ordering::Relaxed),
             inum: alloc_inum(),
             level: parent.level + 1,
+            pid_max: crate::vfs::procfs::IntControl::new(
+                "pid_max",
+                parent.pid_max.get(),
+                301,
+                4194304,
+            ),
             parent: Some(parent),
             next_pid: AtomicU64::new(1),
             pid_to_global: SpinLock::new(BTreeMap::new()),
@@ -445,16 +453,34 @@ impl PidNamespace {
         }))
     }
 
+    pub(crate) fn last_pid(&self) -> u64 {
+        self.next_pid.load(Ordering::Acquire) - 1
+    }
+    // Called under the corresponding ID registry lock. Keep low IDs for
+    // early boot after the first wrap, as Linux's RESERVED_PIDS does.
+    pub(super) fn reserve_number(&self, occupied: impl Fn(u64) -> bool) -> Result<u64, VfsError> {
+        let max = u64::from(self.pid_max.get());
+        let next = self.next_pid.load(Ordering::Relaxed);
+        let first = if next >= max { 300 } else { next };
+        let id = (first..max)
+            .chain(300..first)
+            .find(|&id| !occupied(id))
+            .ok_or(VfsError::WouldBlock)?;
+        self.next_pid.store(id + 1, Ordering::Release);
+        Ok(id)
+    }
+
     /// Allocate a namespace-local PID starting from 1 for `global_tid`.
     /// The first allocated task in a child namespace becomes its PID 1 reaper.
-    pub fn allocate_vpid(&self, global_tid: u64) -> u64 {
+    fn allocate_vpid(&self, global_tid: u64) -> Result<u64, VfsError> {
         if let Some(&existing) = self.global_to_pid.lock().get(&global_tid) {
-            return existing;
+            return Ok(existing);
         }
         let vpid = if self.level == 0 {
             global_tid
         } else {
-            self.next_pid.fetch_add(1, Ordering::Relaxed)
+            let map = self.pid_to_global.lock();
+            self.reserve_number(|id| map.contains_key(&id))?
         };
         if vpid == 1 {
             let _ = self.init_global_tid.compare_exchange(
@@ -466,7 +492,7 @@ impl PidNamespace {
         }
         self.pid_to_global.lock().insert(vpid, global_tid);
         self.global_to_pid.lock().insert(global_tid, vpid);
-        vpid
+        Ok(vpid)
     }
 
     /// Allocate a namespace-local PID, failing with `NoMemory` once this
@@ -475,7 +501,7 @@ impl PidNamespace {
         if self.reaper_dead.load(Ordering::Acquire) {
             return Err(VfsError::NoMemory);
         }
-        Ok(self.allocate_vpid(global_tid))
+        self.register_hierarchy(global_tid)
     }
 
     /// Register `global_tid` in this PID namespace and every ancestor up to root.
@@ -491,7 +517,10 @@ impl PidNamespace {
             return Err(VfsError::NoMemory);
         }
         for ns in chain {
-            ns.allocate_vpid(global_tid);
+            if let Err(e) = ns.allocate_vpid(global_tid) {
+                self.cancel_locked(global_tid);
+                return Err(e);
+            }
         }
         Ok(self.nr(global_tid))
     }
@@ -524,6 +553,9 @@ impl PidNamespace {
     /// Unwind a reservation when fork fails before the child is published.
     pub fn cancel_pid(&self, id: u64) {
         let _guard = PID_ALLOCATION.lock();
+        self.cancel_locked(id)
+    }
+    fn cancel_locked(&self, id: u64) {
         for ns in
             core::iter::successors(Some(self), |n| n.parent.as_deref()).take_while(|n| n.level != 0)
         {
@@ -1731,8 +1763,8 @@ pub fn self_test() {
     let child_pid = PidNamespace::new_child(root_pid.clone()).expect("child pid ns");
     assert_eq!(child_pid.level, 1);
     let nested = PidNamespace::new_child(child_pid.clone()).unwrap();
-    let v1 = child_pid.allocate_vpid(500);
-    let v2 = child_pid.allocate_vpid(501);
+    let v1 = child_pid.try_allocate_vpid(500).unwrap();
+    let v2 = child_pid.try_allocate_vpid(501).unwrap();
     assert_eq!(nested.register_hierarchy(502).unwrap(), 1);
     assert_eq!(root_pid.numbers(&nested, 502), "502\t3\t1");
     assert_eq!(nested.nr(500), 0);

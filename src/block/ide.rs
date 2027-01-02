@@ -730,6 +730,7 @@ pub fn init() -> Vec<Arc<dyn BlockDevice>> {
                 for drive in 0..2 {
                     let disk_idx = ch_idx * 2 + (drive as usize);
                     if let Some(disk) = probe_drive(&channel, drive, disk_idx) {
+                        crate::device::pci_bind(dev.address, "ata_piix");
                         found.push(disk);
                     }
                 }

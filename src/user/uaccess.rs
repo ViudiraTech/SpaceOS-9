@@ -110,7 +110,18 @@ pub fn resolve_user_fault(
             queue.sleep(page)?;
             continue;
         }
-        let result = try_resolve_fault(space, address, write, exec);
+        let mut major = false;
+        let result = try_resolve_fault(space, address, write, exec, &mut major);
+        if result == Ok(true)
+            && let Some(task) = sched::current()
+        {
+            let mut t = task.lock();
+            if major {
+                t.major_faults += 1;
+            } else {
+                t.minor_faults += 1;
+            }
+        }
         if result != Err(VfsError::NoMemory) {
             return result;
         }
@@ -143,7 +154,7 @@ pub fn resolve_fault(
 ) -> Result<bool, VfsError> {
     let mut attempts = 0;
     loop {
-        let result = try_resolve_fault(space, address, write, exec);
+        let result = try_resolve_fault(space, address, write, exec, &mut false);
         if result != Err(VfsError::NoMemory)
             || !crate::mm::page_cache::under_pressure()
             || attempts == 16
@@ -167,16 +178,17 @@ fn try_resolve_fault(
     address: u64,
     write: bool,
     exec: bool,
+    major: &mut bool,
 ) -> Result<bool, VfsError> {
     let work = space.lock().fault(address, write, exec)?;
     match work {
         FaultWork::Done => Ok(true),
         FaultWork::Violation => Ok(false),
         FaultWork::ReadFile { file, offset } => {
-            let frame = private_page(&file, offset, write)?;
+            let (frame, cached) = private_page(&file, offset, write, major)?;
             space
                 .lock()
-                .finish_file_fault(address, frame, &file, offset)?;
+                .finish_file_fault(address, frame, &file, offset, cached)?;
             Ok(true)
         }
         FaultWork::MapShared {
@@ -186,9 +198,9 @@ fn try_resolve_fault(
             prot,
         } => {
             if let Some(inode) = ext4_inode(&file) {
-                let frame = inode
-                    .shared_page(offset, prot & PROT_WRITE != 0)?
-                    .into_raw();
+                let cached = inode.shared_page(offset, prot & PROT_WRITE != 0)?;
+                *major = cached.fault_miss;
+                let frame = cached.into_raw();
                 let result = space.lock().map_shared_page(page, frame, &file, offset);
                 if let Err(error) = result {
                     let _ = pmm::release(frame, 1);
@@ -217,21 +229,27 @@ fn ext4_inode(file: &Arc<dyn Inode>) -> Option<Arc<crate::vfs::ext4::Ext4Inode>>
 /// Frame with the contents of a private file mapping's page, with a reference
 /// for the caller. For reading this is the file's cached page itself, if it has
 /// one; the reference makes a later write copy it.
-fn private_page(file: &Arc<dyn Inode>, offset: u64, write: bool) -> Result<u64, VfsError> {
+fn private_page(
+    file: &Arc<dyn Inode>,
+    offset: u64,
+    write: bool,
+    major: &mut bool,
+) -> Result<(u64, bool), VfsError> {
     let cached = match ext4_inode(file) {
         Some(inode) if offset < inode.size()? => Some(inode.cached_page(offset)?),
         _ => None,
     };
     if let Some(page) = cached {
+        *major = page.fault_miss;
         if !write {
-            return Ok(page.into_raw());
+            return Ok((page.into_raw(), true));
         }
         let frame = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
         // SAFETY: a fresh frame, and a page that `page` keeps alive.
         unsafe {
             core::ptr::copy_nonoverlapping(page.as_ptr(), pmm::phys_to_virt(frame) as *mut u8, 4096)
         };
-        return Ok(frame);
+        return Ok((frame, false));
     }
     let frame = pmm::alloc(1).ok_or(VfsError::NoMemory)?;
     // SAFETY: the frame is exclusively ours.
@@ -242,7 +260,7 @@ fn private_page(file: &Arc<dyn Inode>, offset: u64, write: bool) -> Result<u64, 
         let _ = pmm::free(frame, 1);
         return Err(error);
     }
-    Ok(frame)
+    Ok((frame, false))
 }
 
 /// Log who died and what the address space looked like around the fault, so a

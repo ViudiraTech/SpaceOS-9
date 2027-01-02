@@ -586,6 +586,7 @@ pub unsafe extern "C" fn spk_pci_driver_register(driver: *const CDriver) -> c_in
         // treats it as opaque and only passes it back to this API.
         let result = probe(device);
         if result == 0 {
+            crate::device::pci_bind(info.address, &name);
             bound.push(device);
         } else {
             // SAFETY: probe failed and no module state owns the descriptor.
@@ -622,6 +623,7 @@ pub unsafe extern "C" fn spk_pci_driver_unregister(driver: *const CDriver) {
         }
         // SAFETY: remove has run; the descriptor is unreachable from here.
         unsafe {
+            crate::device::pci_unbind((*device).info.address);
             release_device_irq(&mut *device);
             drop(Box::from_raw(device));
         }
@@ -1265,6 +1267,7 @@ pub unsafe extern "C" fn spk_pci_enable_msi(
             // SAFETY: documented out-parameter.
             unsafe { *message_data = payload };
         }
+        crate::device::pci_irq(device.info.address, Some(message.vector.into()));
         device.irq = Some(ApiIrq::Msi { message, token });
         0
     }
@@ -1276,6 +1279,7 @@ pub unsafe extern "C" fn spk_pci_enable_msi(
 }
 
 fn release_device_irq(device: &mut CPciDevice) {
+    crate::device::pci_irq(device.info.address, None);
     match device.irq.take() {
         #[cfg(target_arch = "x86_64")]
         Some(ApiIrq::Msi { message, token }) => {
@@ -1376,6 +1380,7 @@ pub unsafe extern "C" fn spk_pci_enable_msix(
             let command = config.read_u16(0x04)? | 0x400;
             config.write_u16(0x04, command)
         });
+        crate::device::pci_irq(device.info.address, Some(message.vector.into()));
         device.irq = Some(ApiIrq::Msi { message, token });
         device.msix = Some(mapping);
         0

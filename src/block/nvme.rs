@@ -419,12 +419,11 @@ impl Queue {
             if may_sleep && self.vector.is_some() {
                 // Look again now and then, should an interrupt get lost.
                 let slice = deadline.min(now + IRQ_WAIT_SLICE_MICROS);
-                self.wait.wait_event(
+                self.wait.wait_io(
                     || {
                         result = check();
                         result.is_some()
                     },
-                    false,
                     Some(slice),
                 );
             } else {
@@ -1018,6 +1017,7 @@ fn setup_msix(dev: &pci::DeviceInfo, desired_vectors: usize) -> Option<Vec<u8>> 
         return None;
     }
 
+    crate::device::pci_irq(dev.address, messages.first().map(|m| u32::from(m.vector)));
     Some(messages.into_iter().map(|m| m.vector).collect())
 }
 
@@ -1193,6 +1193,7 @@ pub fn init() -> Vec<Arc<dyn BlockDevice>> {
             continue;
         }
         if let Some(mut namespaces) = init_controller(&dev, ctrl_index) {
+            crate::device::pci_bind(dev.address, "nvme");
             ctrl_index += 1;
             found.append(&mut namespaces);
         }

@@ -16,6 +16,7 @@ pub fn run_early() {
     if crate::boot::selftest_filter().is_some() {
         return;
     }
+    let fixtures = mount_fixtures();
     crate::net::self_test::run();
     crate::time::self_test();
     run();
@@ -47,12 +48,32 @@ pub fn run_early() {
     unsafe {
         crate::user::uaccess::kernel_test_scope(crate::sound::self_test::run_early)
     };
+    for path in fixtures {
+        crate::vfs::umount(path).expect("remove test mount");
+    }
+}
+
+fn mount_fixtures() -> Vec<&'static str> {
+    let mut added = Vec::new();
+    for (kind, path) in [("devtmpfs", "/dev"), ("proc", "/proc"), ("sysfs", "/sys")] {
+        if !crate::vfs::list_mounts()
+            .iter()
+            .any(|m| m.mount_point == path)
+        {
+            crate::vfs::mount_by_type(kind, path, kind).expect("mount test fixture");
+            added.push(path);
+        }
+    }
+    added
 }
 
 pub fn spawn_late() {
     crate::sched::spawn_on(
         crate::boot::bsp_cpu_index(),
         || {
+            let task=crate::sched::current().expect("test task");
+            task.set_mount_namespace(crate::vfs::copy_mount_namespace(&task.mount_namespace(),crate::sched::ns::init_user_ns()));
+            let _fixtures=mount_fixtures();
             if let Some(suite) = crate::boot::selftest_filter() {
                 // Single-suite mode: only the named area runs.
                 match suite {

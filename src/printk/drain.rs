@@ -36,7 +36,15 @@ pub fn flush() {
         loop {
             let next = ring::next_for_drain(&mut drain.next);
             let Some(item) = next else { break };
-            tty::write_kernel(&item.bytes[..item.length]);
+            let priority = match item.level {
+                super::Level::Error => 3,
+                super::Level::Warn => 4,
+                super::Level::Info => 6,
+                super::Level::Debug => 7,
+            };
+            if priority < crate::vfs::procfs::CONSOLE_LEVEL.load(Ordering::Acquire) {
+                tty::write_kernel(&item.bytes[..item.length]);
+            }
             drain.next += 1;
         }
         if !PENDING.swap(false, Ordering::AcqRel) {

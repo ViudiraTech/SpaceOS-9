@@ -93,9 +93,21 @@ impl WaitQueueHead {
     /// the uptime clock in microseconds.
     pub fn wait_event(
         &self,
+        ready: impl FnMut() -> bool,
+        interruptible: bool,
+        deadline: Option<u64>,
+    ) -> WaitResult {
+        self.wait_inner(ready, interruptible, deadline, false)
+    }
+    pub fn wait_io(&self, ready: impl FnMut() -> bool, deadline: Option<u64>) -> WaitResult {
+        self.wait_inner(ready, false, deadline, true)
+    }
+    fn wait_inner(
+        &self,
         mut ready: impl FnMut() -> bool,
         interruptible: bool,
         deadline: Option<u64>,
+        io: bool,
     ) -> WaitResult {
         let Some(me) = super::current() else {
             // Before the scheduler runs there is nothing to switch to.
@@ -118,7 +130,13 @@ impl WaitQueueHead {
             if deadline.is_some_and(|deadline| crate::time::uptime_micros() >= deadline) {
                 return self.abandon(tid, WaitResult::TimedOut);
             }
+            if io {
+                me.lock().io_wait = true;
+            }
             park(deadline);
+            if io {
+                me.lock().io_wait = false;
+            }
         }
     }
 

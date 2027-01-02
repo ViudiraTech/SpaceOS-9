@@ -572,9 +572,15 @@ fn register_inner(
             .unwrap_or_default(),
         extra
     );
+    let pci_name = (subsystem == "pci").then(|| String::from(name));
     let uevent_attr = Attribute::writable(
         0o644,
-        move || Ok(uevent_text.as_bytes().to_vec()),
+        move || {
+            if let Some(driver) = pci_name.as_deref().and_then(pci_driver) {
+                return Ok(format!("{uevent_text}DRIVER={driver}\n").into_bytes());
+            }
+            Ok(uevent_text.as_bytes().to_vec())
+        },
         move |buf| {
             let (action, properties) = synthetic_event(buf)?;
             emit_event(id, action, properties)
@@ -930,7 +936,10 @@ fn publish_legacy(name: &str, kind: InodeKind, backend: Arc<dyn Inode>) {
             attrs.push((
                 "mm_stat",
                 Attribute::new(0o444, || {
-                    Ok(crate::block::zram::mm_stat_string().into_bytes())
+                    Ok(crate::block::zram::zram0()
+                        .ok_or(VfsError::NoDevice)?
+                        .mm_stat_string()
+                        .into_bytes())
                 }),
             ));
         }
@@ -1049,59 +1058,37 @@ pub fn init() {
     }
     for pci in crate::pci::devices() {
         let name = format!("{}", pci.address);
-        let driver =
-            if pci.vendor_id == 0x1af4 && (pci.device_id == 0x1050 || pci.device_id == 0x1040) {
-                Some("virtio-pci")
-            } else if pci.class == 0x01 && pci.subclass == 0x06 {
-                Some("ahci")
-            } else if pci.class == 0x01 && pci.subclass == 0x08 {
-                Some("nvme")
-            } else if pci.class == 0x01 && pci.subclass == 0x01 {
-                Some("ata_piix")
-            } else {
-                None
-            };
         let address = pci.address;
         let config_attr = Attribute::new(0o444, move || {
             let config = crate::pci::config_for(address).map_err(|_| VfsError::IoError)?;
             let mut bytes = alloc::vec![0u8; 256];
             for (offset, byte) in bytes.iter_mut().enumerate() {
-                *byte = config.read_u8(offset as u16).unwrap_or(0xFF);
+                *byte = config
+                    .read_u8(offset as u16)
+                    .map_err(|_| VfsError::IoError)?;
             }
             Ok(bytes)
         });
         let mut resource_text = String::new();
-        for slot in 0..6 {
-            use crate::pci::Bar;
-            // `start end flags`, as Linux prints; 0x200 is IORESOURCE_MEM.
-            match pci.bars.get(slot).copied().flatten() {
-                Some(Bar::Memory32 { base, .. }) => resource_text.push_str(&format!(
-                    "0x{:016x} 0x{:016x} 0x{:016x}\n",
-                    base,
-                    u64::from(base) + 0xFFF,
-                    0x40200u64
-                )),
-                Some(Bar::Memory64 { base, .. }) => resource_text.push_str(&format!(
-                    "0x{:016x} 0x{:016x} 0x{:016x}\n",
-                    base,
-                    base + 0xFFF,
-                    0x140204u64
-                )),
-                _ => resource_text
-                    .push_str("0x0000000000000000 0x0000000000000000 0x0000000000000000\n"),
-            }
+        for (start, end, flags) in pci.resources() {
+            resource_text.push_str(&format!("0x{start:016x} 0x{end:016x} 0x{flags:016x}\n"));
         }
         let is_display = pci.class == 0x03;
-        // Subsystem IDs live at 0x2c/0x2e in a type 0 header; bridges carry
-        // them in an optional capability, which Linux reports as 0 if absent.
-        let (subsystem_vendor, subsystem_device) = crate::pci::config_for(address)
-            .ok()
-            .and_then(|config| {
-                (config.read_u8(0x0e).ok()? & 0x7f == 0)
-                    .then(|| Some((config.read_u16(0x2c).ok()?, config.read_u16(0x2e).ok()?)))
-                    .flatten()
-            })
-            .unwrap_or((0, 0));
+        let boot_display = crate::boot::framebuffer()
+            .and_then(|fb| (fb.address() as u64).checked_sub(crate::mm::pmm::hhdm()))
+            .is_some_and(|addr| {
+                pci.resources()
+                    .any(|(start, end, flags)| flags & 0x200 != 0 && (start..=end).contains(&addr))
+            });
+        let subsystem_vendor = pci.subsystem_vendor_id.unwrap_or_default();
+        let subsystem_device = pci.subsystem_device_id.unwrap_or_default();
+        let irq = if pci.interrupt_pin == 0 {
+            0
+        } else if matches!(pci.interrupt_line, 0 | 255) {
+            crate::pci::resolve_irq(pci).map_or(0, |route| route.irq)
+        } else {
+            u32::from(pci.interrupt_line)
+        };
         // Linux drivers/pci/pci-sysfs.c modalias_show().
         let modalias = format!(
             "pci:v{:08X}d{:08X}sv{:08X}sd{:08X}bc{:02X}sc{:02X}i{:02X}",
@@ -1114,7 +1101,7 @@ pub fn init() {
             pci.programming_interface
         );
         // Linux pci_uevent().
-        let mut properties = alloc::vec![
+        let properties = alloc::vec![
             (
                 String::from("PCI_CLASS"),
                 format!(
@@ -1135,13 +1122,17 @@ pub fn init() {
             (String::from("PCI_SLOT_NAME"), name.clone()),
             (String::from("MODALIAS"), modalias.clone()),
         ];
-        if let Some(drv) = driver {
-            properties.insert(0, (String::from("DRIVER"), String::from(drv)));
-        }
         let mut attrs: Vec<(&str, Arc<dyn Inode>)> = alloc::vec![
             ("config", config_attr),
             ("resource", Attribute::text(resource_text)),
-            ("irq", Attribute::text("0\n")),
+            (
+                "irq",
+                Attribute::new(0o444, move || {
+                    let key = format!("{address}");
+                    let current = PCI_IRQS.lock().get(&key).copied().unwrap_or(irq);
+                    Ok(format!("{current}\n").into_bytes())
+                })
+            ),
             (
                 "subsystem_vendor",
                 Attribute::text(format!("0x{:04x}\n", subsystem_vendor))
@@ -1151,10 +1142,6 @@ pub fn init() {
                 Attribute::text(format!("0x{:04x}\n", subsystem_device))
             ),
             ("modalias", Attribute::text(format!("{modalias}\n"))),
-            (
-                "boot_vga",
-                Attribute::text(if is_display { "1\n" } else { "0\n" })
-            ),
             (
                 "vendor",
                 Attribute::text(format!("0x{:04x}\n", pci.vendor_id))
@@ -1175,38 +1162,16 @@ pub fn init() {
                 Attribute::text(format!("0x{:02x}\n", pci.revision))
             )
         ];
-        if let Some(drv) = driver {
+        if is_display {
             attrs.push((
-                "driver",
-                Symlink::new(&format!("../../bus/pci/drivers/{}", drv)),
+                "boot_vga",
+                Attribute::text(format!("{}\n", u8::from(boot_display))),
             ));
         }
         if register_with_uevent(&name, "pci", None, None, attrs, properties).is_ok()
-            && let Some(drv) = driver
+            && let Some(driver) = pci_driver(&name)
         {
-            let sys = sys_root();
-            if let Ok(bus) = descend(sys, &["bus", "pci"]) {
-                let drivers = match bus.lookup("drivers") {
-                    Ok(d) => d,
-                    Err(_) => {
-                        let d = Directory::new(0o555, false);
-                        let _ = bus.insert_node("drivers", d.clone());
-                        d
-                    }
-                };
-                let drv_dir = match drivers.lookup(drv) {
-                    Ok(d) => d,
-                    Err(_) => {
-                        let d = Directory::new(0o555, false);
-                        let _ = drivers.insert_node(drv, d.clone());
-                        d
-                    }
-                };
-                let _ = drv_dir.insert_node(
-                    &name,
-                    Symlink::new(&format!("../../../../devices/{}", name)),
-                );
-            }
+            pci_links(&name, &driver, true);
         }
     }
     publish_acpi_sysfs();
@@ -1227,46 +1192,79 @@ fn publish_acpi_sysfs() {
         let ps_dir = Directory::new(0o555, false);
         for ps in crate::hardware::acpi::power::power_supply_entries() {
             let entry = Directory::new(0o555, false);
-            let _ = entry.insert("type", Attribute::text(format!("{}\n", ps.kind)));
-            let _ = entry.insert(
+            for key in [
+                "type",
                 "present",
-                Attribute::text(format!("{}\n", u8::from(ps.present))),
-            );
-            if let Some(online) = ps.online {
-                let _ = entry.insert("online", Attribute::text(format!("{}\n", u8::from(online))));
-            }
-            if let Some(cap) = ps.capacity {
-                let _ = entry.insert("capacity", Attribute::text(format!("{cap}\n")));
-            }
-            let _ = entry.insert("status", Attribute::text(format!("{}\n", ps.status)));
-            if let Some(volt) = ps.voltage_uv {
-                let _ = entry.insert("voltage_now", Attribute::text(format!("{volt}\n")));
+                "online",
+                "capacity",
+                "status",
+                "voltage_now",
+            ] {
+                if ps.kind == "Mains" && !matches!(key, "type" | "online") {
+                    continue;
+                }
+                if (key == "online" && ps.online.is_none())
+                    || (key == "capacity" && ps.capacity.is_none())
+                    || (key == "voltage_now" && ps.voltage_uv.is_none())
+                {
+                    continue;
+                }
+                let name = ps.name.clone();
+                let _ = entry.insert(
+                    key,
+                    Attribute::new(0o444, move || {
+                        let ps = crate::hardware::acpi::power::power_supply_entries()
+                            .into_iter()
+                            .find(|p| p.name == name)
+                            .ok_or(VfsError::NoDevice)?;
+                        let value = match key {
+                            "type" => String::from(ps.kind),
+                            "present" => format!("{}", u8::from(ps.present)),
+                            "online" => {
+                                format!("{}", u8::from(ps.online.ok_or(VfsError::IoError)?))
+                            }
+                            "capacity" => format!("{}", ps.capacity.ok_or(VfsError::IoError)?),
+                            "status" => String::from(ps.status),
+                            _ => format!("{}", ps.voltage_uv.ok_or(VfsError::IoError)?),
+                        };
+                        Ok(format!("{value}\n").into_bytes())
+                    }),
+                );
             }
             let _ = ps_dir.insert(&ps.name, entry);
         }
         let _ = class_dir.insert_node("power_supply", ps_dir);
-
         let bl_dir = Directory::new(0o555, false);
         for bl in crate::hardware::acpi::power::backlight_entries() {
             let entry = Directory::new(0o555, false);
-            let _ = entry.insert(
-                "actual_brightness",
-                Attribute::text(format!("{}\n", bl.actual_brightness)),
-            );
-            let _ = entry.insert(
-                "brightness",
-                Attribute::text(format!("{}\n", bl.brightness)),
-            );
-            let _ = entry.insert(
-                "max_brightness",
-                Attribute::text(format!("{}\n", bl.max_brightness)),
-            );
+            for key in ["actual_brightness", "brightness", "max_brightness"] {
+                if (key == "actual_brightness" && bl.actual_brightness.is_none())
+                    || (key == "brightness" && bl.brightness.is_none())
+                {
+                    continue;
+                }
+                let name = bl.name.clone();
+                let _ = entry.insert(
+                    key,
+                    Attribute::new(0o444, move || {
+                        let bl = crate::hardware::acpi::power::backlight_entries()
+                            .into_iter()
+                            .find(|b| b.name == name)
+                            .ok_or(VfsError::NoDevice)?;
+                        let value = match key {
+                            "actual_brightness" => bl.actual_brightness,
+                            "brightness" => bl.brightness,
+                            _ => Some(bl.max_brightness),
+                        }
+                        .ok_or(VfsError::IoError)?;
+                        Ok(format!("{value}\n").into_bytes())
+                    }),
+                );
+            }
             let _ = bl_dir.insert(&bl.name, entry);
         }
         let _ = class_dir.insert_node("backlight", bl_dir);
     }
-
-    let cf = crate::hardware::acpi::power::cpufreq_sysfs();
     let cpu_root = Directory::new(0o555, false);
     let _ = cpu_root.insert(
         "online",
@@ -1301,23 +1299,31 @@ fn publish_acpi_sysfs() {
     );
     let system_dir = Directory::new(0o555, false);
     let cpufreq_dir = Directory::new(0o555, false);
-    let _ = cpufreq_dir.insert(
-        "scaling_cur_freq",
-        Attribute::text(format!("{}\n", cf.scaling_cur_freq)),
-    );
-    let _ = cpufreq_dir.insert(
-        "cpuinfo_min_freq",
-        Attribute::text(format!("{}\n", cf.cpuinfo_min_freq)),
-    );
-    let _ = cpufreq_dir.insert(
-        "cpuinfo_max_freq",
-        Attribute::text(format!("{}\n", cf.cpuinfo_max_freq)),
-    );
-    let _ = cpufreq_dir.insert("scaling_governor", Attribute::text(cf.scaling_governor));
-    let _ = cpufreq_dir.insert(
-        "scaling_available_governors",
-        Attribute::text(cf.scaling_available_governors),
-    );
+    let cf = crate::hardware::acpi::power::cpufreq_sysfs();
+    for (key, available) in [
+        ("scaling_cur_freq", cf.scaling_cur_freq != 0),
+        ("cpuinfo_min_freq", cf.cpuinfo_min_freq != 0),
+        ("cpuinfo_max_freq", cf.cpuinfo_max_freq != 0),
+    ] {
+        if !available {
+            continue;
+        }
+        let _ = cpufreq_dir.insert(
+            key,
+            Attribute::new(0o444, move || {
+                let cf = crate::hardware::acpi::power::cpufreq_sysfs();
+                let value = match key {
+                    "scaling_cur_freq" => cf.scaling_cur_freq,
+                    "cpuinfo_min_freq" => cf.cpuinfo_min_freq,
+                    _ => cf.cpuinfo_max_freq,
+                };
+                if value == 0 {
+                    return Err(VfsError::IoError);
+                }
+                Ok(format!("{value}\n").into_bytes())
+            }),
+        );
+    }
     let _ = cpu_root.insert("cpufreq", cpufreq_dir);
     let _ = system_dir.insert("cpu", cpu_root);
     let devices_dir = sys.lookup("devices").ok();
@@ -1400,6 +1406,11 @@ fn synthetic_event(buf: &[u8]) -> Result<(&'static str, EventProperties), VfsErr
 
 fn multicast(device: &Device, action: &str, sequence: u64, extra: EventProperties) {
     let mut env = device.properties.clone();
+    if device.subsystem == "pci"
+        && let Some(driver) = pci_driver(&device.name)
+    {
+        env.push((String::from("DRIVER"), driver));
+    }
     env.push((String::from("SUBSYSTEM"), device.subsystem.clone()));
     env.push((String::from("SEQNUM"), format!("{sequence}")));
     if let Some(node) = &device.node {
@@ -1444,4 +1455,74 @@ fn emit_event(id: u64, action: &'static str, extra: EventProperties) -> Result<(
 
 pub fn change(id: u64) -> Result<(), VfsError> {
     trigger_event(id, "change")
+}
+
+static PCI_IRQS: SpinLock<BTreeMap<String, u32>> = SpinLock::new(BTreeMap::new());
+pub(crate) fn pci_irq(address: crate::pci::Address, irq: Option<u32>) {
+    let key = format!("{address}");
+    let mut irqs = PCI_IRQS.lock();
+    if let Some(n) = irq {
+        irqs.insert(key, n);
+    } else {
+        irqs.remove(&key);
+    }
+}
+static PCI_DRIVERS: SpinLock<BTreeMap<String, String>> = SpinLock::new(BTreeMap::new());
+
+fn pci_driver(name: &str) -> Option<String> {
+    PCI_DRIVERS.lock().get(name).cloned()
+}
+
+/// Early block probes precede sysfs publication. Later probes update both
+/// links in the existing tree, without replacing the device or its children.
+pub fn pci_bind(address: crate::pci::Address, driver: &str) {
+    let name = format!("{address}");
+    {
+        let mut drivers = PCI_DRIVERS.lock();
+        if drivers.contains_key(&name) {
+            return;
+        }
+        drivers.insert(name.clone(), String::from(driver));
+    }
+    if INITIALIZED.load(Ordering::Acquire) {
+        pci_links(&name, driver, true);
+    }
+}
+
+#[cfg(feature = "modules")]
+pub fn pci_unbind(address: crate::pci::Address) {
+    let name = format!("{address}");
+    let driver = PCI_DRIVERS.lock().remove(&name);
+    if let Some(driver) = driver {
+        pci_links(&name, &driver, false);
+    }
+}
+
+fn pci_links(name: &str, driver: &str, bind: bool) {
+    let sys = sys_root();
+    let Ok(node) = descend(sys.clone(), &["devices", name]) else {
+        return;
+    };
+    let Ok(bus) = descend(sys, &["bus", "pci"]) else {
+        return;
+    };
+    let mkdir = |dir: Arc<dyn Inode>, key: &str| {
+        if dir.lookup(key).is_err() {
+            let _ = dir.insert_node(key, Directory::new(0o555, false));
+        }
+        dir.lookup(key)
+    };
+    let Ok(dir) = mkdir(bus, "drivers").and_then(|d| mkdir(d, driver)) else {
+        return;
+    };
+    if bind {
+        let _ = node.insert_node(
+            "driver",
+            Symlink::new(&format!("../../bus/pci/drivers/{driver}")),
+        );
+        let _ = dir.insert_node(name, Symlink::new(&format!("../../../../devices/{name}")));
+    } else {
+        let _ = node.remove_node("driver");
+        let _ = dir.remove_node(name);
+    }
 }

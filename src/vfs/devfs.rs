@@ -151,6 +151,12 @@ impl Inode for KmsgInode {
     }
 
     fn open(&self, flags: u32) -> Result<Option<Arc<dyn Inode>>, VfsError> {
+        if flags & 3 != abi::O_WRONLY
+            && crate::vfs::procfs::DMESG_RESTRICT.get() != 0
+            && !crate::sched::cap::current_capable(crate::sched::cap::CAP_SYSLOG)
+        {
+            return Err(VfsError::NotPermitted);
+        }
         let nonblock = flags & abi::O_NONBLOCK != 0;
         let oldest = crate::printk::oldest_sequence();
         Ok(Some(Arc::new(KmsgSession {

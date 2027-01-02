@@ -49,8 +49,12 @@ pub(super) fn scan(core: &PciCore) -> Result<Vec<DeviceInfo>, PciError> {
 }
 
 fn inspect(core: &PciCore, address: Address) -> Result<Option<DeviceInfo>, PciError> {
-    let config = core.config(address)?;
-    DeviceInfo::read(address, &config)
+    let mut config = core.config(address)?;
+    let mut info = DeviceInfo::read(address, &config)?;
+    if let Some(dev) = &mut info {
+        dev.size_bars(&mut config)?;
+    }
+    Ok(info)
 }
 
 fn enqueue_bridge(core: &PciCore, device: &DeviceInfo, pending: &mut VecDeque<(u16, u8)>) {

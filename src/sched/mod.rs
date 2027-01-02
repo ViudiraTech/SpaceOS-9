@@ -43,7 +43,8 @@ use core::sync::atomic::{
 pub use eevdf::{NICE_0_WEIGHT, nice_to_weight};
 use rbtree::{Node, RBTree};
 use task::Task;
-pub use task::alloc_pid;
+pub(crate) mod resources;
+pub(crate) use resources::alloc_pid;
 pub use task::find as find_task;
 pub use task::find_tgid;
 pub use task::last_tid;
@@ -79,12 +80,66 @@ pub fn sync_accounting() {
     arch::irq_restore(flags);
 }
 
-pub fn cpu_time(cpu: usize) -> [u64; 3] {
+/// IRQ handlers run with interrupts masked and do not sleep. Sample the
+/// running interval too, so an accounting tick inside the handler splits
+/// time at the same instant as the runqueue clock.
+// Encode either elapsed microseconds or (start - elapsed) with the high
+// bit set. Readers on another CPU never combine halves of two samples.
+const IN_IRQ: u64 = 1 << 63;
+pub(crate) struct IrqTime(Option<&'static Cpu>);
+pub(crate) fn irq_enter() -> IrqTime {
+    let cpu = try_scheduler()
+        .and_then(|s| s.cpus.get(smp::current_cpu()))
+        .filter(|c| c.active.load(Ordering::Acquire));
+    if let Some(c) = cpu {
+        let elapsed = c.irq_us.load(Ordering::Relaxed);
+        if elapsed & IN_IRQ != 0 {
+            return IrqTime(None);
+        }
+        c.irq_us.store(
+            IN_IRQ | time::uptime_micros().saturating_sub(elapsed),
+            Ordering::Release,
+        );
+    }
+    IrqTime(cpu)
+}
+impl Drop for IrqTime {
+    fn drop(&mut self) {
+        if let Some(c) = self.0 {
+            let now = time::uptime_micros();
+            let base = c.irq_us.load(Ordering::Relaxed) & !IN_IRQ;
+            c.irq_us.store(now.saturating_sub(base), Ordering::Release);
+        }
+    }
+}
+
+/// The softirq workers can migrate or sleep. Tag the task, not the CPU.
+pub(crate) struct SoftirqTime(Option<TaskRef>);
+pub(crate) fn softirq_enter() -> SoftirqTime {
+    let task = current();
+    if let Some(t) = &task {
+        sync_accounting();
+        if core::mem::replace(&mut t.lock().in_softirq, true) {
+            return SoftirqTime(None);
+        }
+    }
+    SoftirqTime(task)
+}
+impl Drop for SoftirqTime {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            sync_accounting();
+            t.lock().in_softirq = false;
+        }
+    }
+}
+
+pub fn cpu_time(cpu: usize) -> [u64; 7] {
     let Some(sched) = try_scheduler() else {
-        return [0; 3];
+        return [0; 7];
     };
     if cpu >= sched.cpus.len() {
-        return [0; 3];
+        return [0; 7];
     }
     if sched.cpus[cpu].active.load(Ordering::Acquire) {
         let flags = arch::irq_save();
@@ -94,8 +149,12 @@ pub fn cpu_time(cpu: usize) -> [u64; 3] {
     let c = &sched.cpus[cpu];
     [
         c.user_ns.load(Ordering::Relaxed),
+        c.nice_ns.load(Ordering::Relaxed),
         c.system_ns.load(Ordering::Relaxed),
         c.idle_ns.load(Ordering::Relaxed),
+        c.iowait_ns.load(Ordering::Relaxed),
+        c.hardirq_ns.load(Ordering::Relaxed),
+        c.softirq_ns.load(Ordering::Relaxed),
     ]
 }
 pub fn context_switches() -> u64 {
@@ -174,6 +233,13 @@ struct Cpu {
     user_ns: AtomicU64,
     system_ns: AtomicU64,
     idle_ns: AtomicU64,
+    nice_ns: AtomicU64,
+    iowait_ns: AtomicU64,
+    hardirq_ns: AtomicU64,
+    softirq_ns: AtomicU64,
+    irq_us: AtomicU64,
+    io_waiters: AtomicU64,
+
     context_switches: AtomicU64,
     siblings_words: [AtomicU64; 4],
     llc_words: [AtomicU64; 4],
@@ -198,6 +264,7 @@ struct CpuQueue {
     idle: Option<Entity>,
     retired: Option<Entity>,
     clock_us: u64,
+    irq_accounted_us: u64,
     cpu: usize,
     cpu_util: pelt::LoadAvg,
     sum_load_avg: i64,
@@ -243,8 +310,26 @@ impl CpuQueue {
         }
     }
     fn account(&mut self) -> bool {
-        let now = time::uptime_micros();
-        let elapsed_us = now.saturating_sub(self.clock_us);
+        let cpu = &scheduler().cpus[self.cpu];
+        let (now, total) = loop {
+            let sample = cpu.irq_us.load(Ordering::Acquire);
+            let now = time::uptime_micros();
+            if sample == cpu.irq_us.load(Ordering::Acquire) {
+                break (
+                    now,
+                    if sample & IN_IRQ == 0 {
+                        sample
+                    } else {
+                        now.saturating_sub(sample & !IN_IRQ)
+                    },
+                );
+            }
+        };
+        let wall = now.saturating_sub(self.clock_us);
+        let irq = total.saturating_sub(self.irq_accounted_us).min(wall);
+        self.irq_accounted_us += irq;
+        cpu.hardirq_ns.fetch_add(irq * 1000, Ordering::Relaxed);
+        let elapsed_us = wall - irq;
         let elapsed = elapsed_us.saturating_mul(1000);
         self.clock_us = now;
         let busy = self.fair_current().is_some();
@@ -263,21 +348,30 @@ impl CpuQueue {
                 task.runtime_ns = task.runtime_ns.saturating_add(elapsed);
                 if charge_user {
                     task.user_ns = task.user_ns.saturating_add(elapsed);
-                    scheduler().cpus[self.cpu]
-                        .user_ns
-                        .fetch_add(elapsed, Ordering::Relaxed);
+                    (if task.nice > 0 {
+                        &cpu.nice_ns
+                    } else {
+                        &cpu.user_ns
+                    })
+                    .fetch_add(elapsed, Ordering::Relaxed);
                 } else {
                     task.system_ns = task.system_ns.saturating_add(elapsed);
-                    scheduler().cpus[self.cpu]
-                        .system_ns
-                        .fetch_add(elapsed, Ordering::Relaxed);
+                    (if task.in_softirq {
+                        &cpu.softirq_ns
+                    } else {
+                        &cpu.system_ns
+                    })
+                    .fetch_add(elapsed, Ordering::Relaxed);
                 }
                 crate::vfs::cgroup::account_cpu_usage(&task.cgroup, elapsed_us, now, charge_user);
             }
             if node.weight == 0 {
-                scheduler().cpus[self.cpu]
-                    .idle_ns
-                    .fetch_add(elapsed, Ordering::Relaxed);
+                (if cpu.io_waiters.load(Ordering::Acquire) != 0 {
+                    &cpu.iowait_ns
+                } else {
+                    &cpu.idle_ns
+                })
+                .fetch_add(elapsed, Ordering::Relaxed);
             }
             node.last_run_us = now;
         }
@@ -368,6 +462,12 @@ impl CpuQueue {
                     task.on_cpu as u64,
                 );
             }
+            if let Some(start) = task.io_start.take() {
+                scheduler().cpus[task.on_cpu]
+                    .io_waiters
+                    .fetch_sub(1, Ordering::Release);
+                task.io_delay_us += self.clock_us.saturating_sub(start);
+            }
             task.queued_us.get_or_insert(self.clock_us);
             task.state = TaskState::Ready;
             task.on_cpu = self.cpu;
@@ -399,6 +499,8 @@ fn scheduler() -> &'static Scheduler {
 }
 
 pub fn init(num_cpus: usize) {
+    resources::init(task::STACK_SIZE);
+    crate::mm::commit::init();
     assert!((1..=smp::MAX_CPUS).contains(&num_cpus));
     assert!(
         SCHEDULER.load(Ordering::Acquire).is_null(),
@@ -432,6 +534,7 @@ pub fn init(num_cpus: usize) {
                 idle: Some(Node::new(tid, task, 0)),
                 retired: None,
                 clock_us: 0,
+                irq_accounted_us: 0,
                 cpu,
                 cpu_util: pelt::LoadAvg::new(),
                 sum_load_avg: 0,
@@ -459,6 +562,13 @@ pub fn init(num_cpus: usize) {
             user_ns: AtomicU64::new(0),
             system_ns: AtomicU64::new(0),
             idle_ns: AtomicU64::new(0),
+            nice_ns: AtomicU64::new(0),
+            iowait_ns: AtomicU64::new(0),
+            hardirq_ns: AtomicU64::new(0),
+            softirq_ns: AtomicU64::new(0),
+            irq_us: AtomicU64::new(0),
+            io_waiters: AtomicU64::new(0),
+
             context_switches: AtomicU64::new(0),
             siblings_words: make_words(),
             llc_words: make_words(),
@@ -1172,6 +1282,12 @@ fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntar
                 previous.estimate.sleep(&previous.pelt);
                 rq.fair.sleep(&mut previous);
                 task.state = TaskState::Blocked;
+                if task.io_wait {
+                    task.io_start = Some(now);
+                    scheduler().cpus[cpu]
+                        .io_waiters
+                        .fetch_add(1, Ordering::Release);
+                }
                 task.parked_state = task::PARKED_UNTIMED;
                 task.on_cpu_saving.store(true, Ordering::Release);
                 prev_saving_raw = task_ref.as_raw().cast_mut();
@@ -1207,6 +1323,12 @@ fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntar
                 previous.estimate.sleep(&previous.pelt);
                 rq.fair.sleep(&mut previous);
                 task.state = TaskState::Blocked;
+                if task.io_wait {
+                    task.io_start = Some(now);
+                    scheduler().cpus[cpu]
+                        .io_waiters
+                        .fetch_add(1, Ordering::Release);
+                }
                 task.parked_state = task::PARKED_TIMED;
                 task.timer_cpu = cpu;
                 task.timer_deadline = wake_key;

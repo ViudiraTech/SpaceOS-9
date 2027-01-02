@@ -55,13 +55,15 @@ pub fn spawn_init(path: &str) -> Result<u64, &'static str> {
     if let Some(image) = space.image.as_mut() {
         image.executable = resolved.program.path.clone();
     }
-    if sched::alloc_pid() != 1 {
+    let reservation = sched::resources::init_process().map_err(|_| "task resource limit")?;
+    if reservation.id.number != 1 {
         return Err("PID 1 was already allocated");
     }
     let space_arc = Arc::new(Mutex::new(space));
     let entry_va = loaded.initial_pc;
     let tls_tp = loaded.tls_tp;
     let spec = sched::UserTaskSpec {
+        reservation,
         sem_undo: crate::ipc::sysv::Undo::new(),
         usage: Arc::new(SpinLock::new(Default::default())),
         fpu: None,
@@ -150,8 +152,11 @@ pub(super) fn spawn_image(
 
     let entry_va = loaded.initial_pc;
     let tls_tp = loaded.tls_tp;
-    let pid = sched::alloc_pid();
+    let reservation = sched::alloc_pid(&sched::ns::init_ns_proxy(), 0, u64::MAX)
+        .map_err(|_| "task resource limit")?;
+    let pid = reservation.id.number;
     let spec = sched::UserTaskSpec {
+        reservation,
         sem_undo: crate::ipc::sysv::Undo::new(),
         usage: Arc::new(SpinLock::new(Default::default())),
         fpu: None,

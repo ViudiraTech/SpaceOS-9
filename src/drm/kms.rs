@@ -447,6 +447,10 @@ impl State {
             .and_then(|blob| Mode::decode(&blob.data))
     }
 
+    pub(crate) fn dpms(&self, pipe: usize) -> u32 {
+        self.config.connectors[pipe].dpms
+    }
+
     pub(crate) fn active(&self, pipe: usize) -> bool {
         self.config.crtcs[pipe].active
     }

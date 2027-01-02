@@ -15,12 +15,28 @@ pub struct Stats {
     pub write_sectors: u64,
     pub write_us: u64,
     pub inflight: u64,
+    last_us: u64,
     pub busy_us: u64,
     pub weighted_us: u64,
 }
 static STATS: SpinLock<BTreeMap<usize, Stats>> = SpinLock::new(BTreeMap::new());
 pub fn stats(id: usize) -> Stats {
-    STATS.lock().get(&id).copied().unwrap_or_default()
+    let mut snap = STATS.lock().get(&id).copied().unwrap_or_default();
+    snap.advance(crate::time::uptime_micros());
+    snap
+}
+
+impl Stats {
+    fn advance(&mut self, now: u64) {
+        let delta = now.saturating_sub(self.last_us);
+        if self.inflight != 0 {
+            self.busy_us = self.busy_us.saturating_add(delta);
+            self.weighted_us = self
+                .weighted_us
+                .saturating_add(delta.saturating_mul(self.inflight));
+        }
+        self.last_us = now;
+    }
 }
 pub struct Request {
     id: usize,
@@ -30,11 +46,15 @@ pub struct Request {
 }
 impl Request {
     pub fn start(id: usize, write: bool) -> Self {
-        STATS.lock().entry(id).or_default().inflight += 1;
+        let mut all = STATS.lock();
+        let s = all.entry(id).or_default();
+        let start = crate::time::uptime_micros();
+        s.advance(start);
+        s.inflight += 1;
         Self {
             id,
             write,
-            start: crate::time::uptime_micros(),
+            start,
             bytes: 0,
         }
     }
@@ -44,9 +64,11 @@ impl Request {
 }
 impl Drop for Request {
     fn drop(&mut self) {
-        let elapsed = crate::time::uptime_micros().saturating_sub(self.start);
         let mut all = STATS.lock();
         let s = all.entry(self.id).or_default();
+        let now = crate::time::uptime_micros();
+        let elapsed = now.saturating_sub(self.start);
+        s.advance(now);
         s.inflight = s.inflight.saturating_sub(1);
         if self.bytes != 0 {
             if self.write {
@@ -59,7 +81,5 @@ impl Drop for Request {
                 s.read_us += elapsed;
             }
         }
-        s.busy_us += elapsed;
-        s.weighted_us += elapsed;
     }
 }

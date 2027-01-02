@@ -240,6 +240,7 @@ static RECLAIMED_PAGES: AtomicU64 = AtomicU64::new(0);
 /// cache meanwhile; the frame stays valid.
 #[derive(Debug)]
 pub struct CachedPage {
+    pub(crate) fault_miss: bool,
     frame: u64,
 }
 
@@ -548,7 +549,10 @@ impl Mapping {
                 Lookup::Ready(pages) if pages.count == 1 => {
                     let frame = pages.frames[0];
                     core::mem::forget(pages);
-                    return Ok(CachedPage { frame });
+                    return Ok(CachedPage {
+                        frame,
+                        fault_miss: false,
+                    });
                 }
                 Lookup::Ready(_) => return Err(VfsError::TooManyReferences),
                 Lookup::Loading => self.wait_loaded(index),
@@ -721,7 +725,10 @@ impl Mapping {
                 Lookup::Ready(pages) if pages.count == 1 => {
                     let frame = pages.frames[0];
                     core::mem::forget(pages);
-                    let page = CachedPage { frame };
+                    let page = CachedPage {
+                        frame,
+                        fault_miss: false,
+                    };
                     // SAFETY: inside the referenced frame.
                     let copied = unsafe { from.copy_from(source, bytes(frame).add(within), count) };
                     return Ok((page, copied));
@@ -739,6 +746,7 @@ impl Mapping {
             }
             // Fill the page before anyone can see it.
             let page = CachedPage {
+                fault_miss: false,
                 frame: reclaim::alloc_frame()?,
             };
             // SAFETY: the frame is still private; the range is inside it.
@@ -784,7 +792,9 @@ impl Mapping {
         } else {
             self.readahead_around(index, file_pages);
         }
-        self.page(index)
+        let mut page = self.page(index)?;
+        page.fault_miss = present != Some(true);
+        Ok(page)
     }
 
     /// The page that the file end `size` cuts through, if it does. Hold it over

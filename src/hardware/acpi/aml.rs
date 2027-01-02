@@ -255,14 +255,15 @@ pub struct AcpiDeviceInfo {
 pub struct BatteryStatus {
     pub path: String,
     pub present: bool,
-    pub state: u32,
-    pub design_capacity: u32,
-    pub last_full_capacity: u32,
-    pub design_voltage_mv: u32,
-    pub present_rate: u32,
-    pub remaining_capacity: u32,
-    pub present_voltage_mv: u32,
-    pub capacity_percent: u32,
+    pub unit: Option<u32>,
+    pub state: Option<u32>,
+    pub design_capacity: Option<u32>,
+    pub last_full_capacity: Option<u32>,
+    pub design_voltage_mv: Option<u32>,
+    pub present_rate: Option<u32>,
+    pub remaining_capacity: Option<u32>,
+    pub present_voltage_mv: Option<u32>,
+    pub capacity_percent: Option<u32>,
     pub model: Option<String>,
 }
 
@@ -271,7 +272,7 @@ pub struct BatteryStatus {
 pub struct AcpiBacklight {
     pub path: String,
     pub levels: Vec<u32>,
-    pub current: u32,
+    pub current: Option<u32>,
     pub max_brightness: u32,
 }
 
@@ -570,62 +571,44 @@ impl AmlNamespace {
 
     /// Evaluate battery (`PNP0C0A`) information via `_BIF`/`_BIX` and `_BST`.
     pub fn eval_battery(&mut self, device_path: &str) -> Option<BatteryStatus> {
+        // _STA bit 4 is the battery pack, bit 0 is the controller.
         let sta = self
             .eval_child(device_path, "_STA")
-            .and_then(|v| v.as_integer())
-            .map_or(0x1F, |v| v as u32);
-        let present = (sta & 0x10) != 0 || (sta & 0x01) != 0;
-
-        let (design_cap, last_full, design_volt, model) =
-            if let Some(bix) = self.eval_child(device_path, "_BIX") {
-                let pkg = bix.as_package()?;
-                // _BIX has Revision at index 0, shifting _BIF fields by +1.
-                let design = pkg.get(2).and_then(AmlValue::as_integer).unwrap_or(0) as u32;
-                let full = pkg.get(3).and_then(AmlValue::as_integer).unwrap_or(0) as u32;
-                let volt = pkg.get(5).and_then(AmlValue::as_integer).unwrap_or(0) as u32;
-                let model = pkg.get(16).and_then(AmlValue::as_str).map(String::from);
-                (design, full, volt, model)
-            } else if let Some(bif) = self.eval_child(device_path, "_BIF") {
-                let pkg = bif.as_package()?;
-                let design = pkg.get(1).and_then(AmlValue::as_integer).unwrap_or(0) as u32;
-                let full = pkg.get(2).and_then(AmlValue::as_integer).unwrap_or(0) as u32;
-                let volt = pkg.get(4).and_then(AmlValue::as_integer).unwrap_or(0) as u32;
-                let model = pkg.get(9).and_then(AmlValue::as_str).map(String::from);
-                (design, full, volt, model)
-            } else {
-                (0, 0, 0, None)
-            };
-
-        let (state, rate, remaining, present_volt) =
-            if let Some(bst) = self.eval_child(device_path, "_BST") {
-                if let Some(pkg) = bst.as_package() {
-                    (
-                        pkg.first().and_then(AmlValue::as_integer).unwrap_or(0) as u32,
-                        pkg.get(1).and_then(AmlValue::as_integer).unwrap_or(0) as u32,
-                        pkg.get(2).and_then(AmlValue::as_integer).unwrap_or(0) as u32,
-                        pkg.get(3).and_then(AmlValue::as_integer).unwrap_or(0) as u32,
-                    )
-                } else {
-                    (0, 0, 0, 0)
-                }
-            } else {
-                (0, 0, 0, 0)
-            };
-
-        let denom = if last_full != 0 && last_full != u32::MAX {
-            last_full
-        } else if design_cap != 0 && design_cap != u32::MAX {
-            design_cap
-        } else {
-            0
+            .and_then(|v| v.as_integer());
+        let bst = self.eval_child(device_path, "_BST");
+        let present = sta.map_or_else(|| bst.is_some(), |v| v & 0x10 != 0);
+        let (info, shift) = match self.eval_child(device_path, "_BIX") {
+            Some(value) => (Some(value), 1),
+            None => (self.eval_child(device_path, "_BIF"), 0),
         };
-        let capacity_percent = if denom != 0 && remaining != u32::MAX {
-            ((u64::from(remaining).saturating_mul(100)) / u64::from(denom)).min(100) as u32
-        } else {
-            0
+        let field = |v: &Option<AmlValue>, i: usize| {
+            v.as_ref()?
+                .as_package()?
+                .get(i)?
+                .as_integer()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n != u32::MAX)
         };
+        let unit = field(&info, shift);
+        let design_cap = field(&info, shift + 1);
+        let last_full = field(&info, shift + 2);
+        let design_volt = field(&info, shift + 4);
+        let model = info
+            .as_ref()
+            .and_then(|v| v.as_package())
+            .and_then(|pkg| pkg.get(if shift == 1 { 16 } else { 9 }))
+            .and_then(AmlValue::as_str)
+            .map(String::from);
+        let state = field(&bst, 0);
+        let rate = field(&bst, 1);
+        let remaining = field(&bst, 2);
+        let present_volt = field(&bst, 3);
+        let capacity_percent = remaining.zip(last_full).and_then(|(n, d)| {
+            (d != 0).then(|| (u64::from(n) * 100 / u64::from(d)).min(100) as u32)
+        });
 
         Some(BatteryStatus {
+            unit,
             path: normalize_path(device_path),
             present,
             state,
@@ -672,11 +655,14 @@ impl AmlNamespace {
             }
             levels.sort_unstable();
             levels.dedup();
-            let max_brightness = levels.last().copied().unwrap_or(100);
+            let Some(max_brightness) = levels.last().copied() else {
+                continue;
+            };
             let current = self
                 .eval_child(&path, "_BQC")
                 .and_then(|v| v.as_integer())
-                .map_or(max_brightness, |v| (v as u32).min(max_brightness));
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v <= max_brightness);
             out.push(AcpiBacklight {
                 path,
                 levels,

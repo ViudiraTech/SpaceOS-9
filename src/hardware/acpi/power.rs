@@ -55,8 +55,8 @@ pub struct PowerSupplyInfo {
 pub struct BacklightInfo {
     pub name: String,
     pub acpi_path: String,
-    pub actual_brightness: u32,
-    pub brightness: u32,
+    pub actual_brightness: Option<u32>,
+    pub brightness: Option<u32>,
     pub max_brightness: u32,
 }
 
@@ -178,7 +178,7 @@ pub fn init() {
     probe_cpufreq_locked(&mut state);
 
     let Some(rsdp_addr) = crate::boot::rsdp_address() else {
-        crate::kinfo!("acpi: power: no RSDP present (cpufreq fallback active)");
+        crate::kinfo!("acpi: power: no RSDP present");
         return;
     };
     let Ok(acpi) = Acpi::from_rsdp(rsdp_addr) else {
@@ -282,9 +282,6 @@ pub fn init() {
         if max_mhz != 0 {
             state.cpufreq_max_khz = max_mhz.saturating_mul(1000);
             state.cpufreq_min_khz = min_mhz.saturating_mul(1000);
-            if state.cpufreq_cur_khz == 0 {
-                state.cpufreq_cur_khz = state.cpufreq_max_khz;
-            }
         }
     }
 
@@ -417,10 +414,8 @@ pub fn cpufreq_info() -> CpuFreqInfo {
         probe_cpufreq_locked(&mut state);
     }
     #[cfg(target_arch = "x86_64")]
-    if state.safe_perf_msr
-        && let Some(cur_khz) = read_perf_status_khz(state.cpufreq_bus_khz)
-    {
-        state.cpufreq_cur_khz = cur_khz;
+    if state.safe_perf_msr && state.cpufreq_bus_khz != 0 {
+        state.cpufreq_cur_khz = read_perf_status_khz(state.cpufreq_bus_khz).unwrap_or_default();
     }
     CpuFreqInfo {
         cur_khz: state.cpufreq_cur_khz,
@@ -452,15 +447,11 @@ pub fn set_governor(name: &str) -> Result<(), &'static str> {
         "powersave" => state.cpufreq_min_khz,
         _ => state.cpufreq_min_khz.saturating_add(state.cpufreq_max_khz) / 2,
     };
-    if target_khz != 0 {
-        state.cpufreq_cur_khz = target_khz;
-    }
 
     #[cfg(target_arch = "x86_64")]
     if state.safe_perf_msr {
         if let Some(pstate) = select_pstate_for_governor(&state.pstates, canon) {
             write_perf_ctl(u64::from(pstate.control));
-            state.cpufreq_cur_khz = pstate.core_freq_mhz.saturating_mul(1000);
         } else if state.cpufreq_bus_khz != 0 && target_khz != 0 {
             let ratio = (target_khz / state.cpufreq_bus_khz).clamp(1, 0xFF);
             write_perf_ctl(u64::from(ratio) << 8);
@@ -494,7 +485,7 @@ pub fn power_supply_entries() -> Vec<PowerSupplyInfo> {
     };
 
     for (idx, path) in ac_paths.iter().enumerate() {
-        let online = ns.eval_ac_adapter(path).unwrap_or(true);
+        let online = ns.eval_ac_adapter(path);
         let name = if idx == 0 {
             String::from("AC")
         } else {
@@ -503,8 +494,12 @@ pub fn power_supply_entries() -> Vec<PowerSupplyInfo> {
         entries.push(PowerSupplyInfo {
             name,
             kind: "Mains",
-            status: if online { "Online" } else { "Offline" },
-            online: Some(online),
+            status: match online {
+                Some(true) => "Online",
+                Some(false) => "Offline",
+                None => "Unknown",
+            },
+            online,
             present: true,
             capacity: None,
             voltage_uv: None,
@@ -537,13 +532,13 @@ pub fn backlight_entries() -> Vec<BacklightInfo> {
                 let bqc = format!("{path}._BQC");
                 ns.eval_object(&bqc).and_then(|v| v.as_integer())
             })
-            .map_or(cached, |v| (v as u32).min(max_brightness));
-        state.backlights[idx].current = actual;
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v <= max_brightness);
         out.push(BacklightInfo {
             name: format!("acpi_video{idx}"),
             acpi_path: path,
             actual_brightness: actual,
-            brightness: actual,
+            brightness: cached,
             max_brightness,
         });
     }
@@ -566,7 +561,7 @@ pub fn set_backlight_brightness(name: &str, value: u32) -> Result<(), &'static s
         let _ = ns.set_backlight(&path, clamped);
     }
     if let Some(bl) = state.backlights.get_mut(idx) {
-        bl.current = clamped;
+        bl.current = Some(clamped);
     }
     Ok(())
 }
@@ -575,11 +570,11 @@ fn battery_to_power_supply(idx: usize, bat: &BatteryStatus) -> PowerSupplyInfo {
     // ACPI _BST state bits: bit 0 = discharging, bit 1 = charging, bit 2 = critical.
     let status = if !bat.present {
         "Not charging"
-    } else if bat.state & 0x02 != 0 {
+    } else if bat.state.is_some_and(|v| v & 2 != 0) {
         "Charging"
-    } else if bat.state & 0x01 != 0 {
+    } else if bat.state.is_some_and(|v| v & 1 != 0) {
         "Discharging"
-    } else if bat.capacity_percent >= 99 {
+    } else if bat.capacity_percent == Some(100) {
         "Full"
     } else {
         "Unknown"
@@ -590,10 +585,16 @@ fn battery_to_power_supply(idx: usize, bat: &BatteryStatus) -> PowerSupplyInfo {
         status,
         online: None,
         present: bat.present,
-        capacity: Some(bat.capacity_percent),
-        voltage_uv: Some(bat.present_voltage_mv.saturating_mul(1000)),
-        energy_now_uwh: Some(bat.remaining_capacity.saturating_mul(1000)),
-        energy_full_uwh: Some(bat.last_full_capacity.saturating_mul(1000)),
+        capacity: bat.capacity_percent,
+        voltage_uv: bat.present_voltage_mv.and_then(|v| v.checked_mul(1000)),
+        energy_now_uwh: bat
+            .remaining_capacity
+            .filter(|_| bat.unit == Some(0))
+            .and_then(|v| v.checked_mul(1000)),
+        energy_full_uwh: bat
+            .last_full_capacity
+            .filter(|_| bat.unit == Some(0))
+            .and_then(|v| v.checked_mul(1000)),
     }
 }
 
@@ -692,56 +693,22 @@ fn probe_cpufreq_locked(state: &mut AcpiPowerState) {
     state.safe_perf_msr = is_intel && eist && !hypervisor;
 
     if let Some(leaf16) = query(0x16, 0) {
-        let base_mhz = leaf16.eax & 0xFFFF;
         let max_mhz = leaf16.ebx & 0xFFFF;
         let bus_mhz = leaf16.ecx & 0xFFFF;
         if bus_mhz != 0 {
             state.cpufreq_bus_khz = bus_mhz.saturating_mul(1000);
         }
-        if base_mhz != 0 {
-            let base_khz = base_mhz.saturating_mul(1000);
-            let max_khz = max_mhz.max(base_mhz).saturating_mul(1000);
-            state.cpufreq_cur_khz = base_khz;
-            state.cpufreq_max_khz = max_khz;
-            state.cpufreq_min_khz = (base_khz / 3).max(800_000).min(base_khz);
+        if max_mhz != 0 {
+            state.cpufreq_max_khz = max_mhz.saturating_mul(1000);
         }
     }
-
-    if state.cpufreq_bus_khz == 0 {
-        state.cpufreq_bus_khz = 100_000; // Standard 100 MHz BCLK.
-    }
-    if state.safe_perf_msr
-        && let Some(cur_khz) = read_perf_status_khz(state.cpufreq_bus_khz)
-    {
-        state.cpufreq_cur_khz = cur_khz;
-        if state.cpufreq_max_khz < cur_khz {
-            state.cpufreq_max_khz = cur_khz;
-        }
-        if state.cpufreq_min_khz == 0 {
-            state.cpufreq_min_khz = (cur_khz / 2).max(800_000).min(cur_khz);
-        }
-    }
-    if state.cpufreq_cur_khz == 0 {
-        let fallback_khz = crate::time::counter_frequency()
-            .map(|hz| (hz / 1000) as u32)
-            .filter(|&k| k >= 100_000)
-            .unwrap_or(2_000_000);
-        state.cpufreq_cur_khz = fallback_khz;
-        state.cpufreq_max_khz = fallback_khz;
-        state.cpufreq_min_khz = (fallback_khz / 2).max(400_000).min(fallback_khz);
+    if state.safe_perf_msr && state.cpufreq_bus_khz != 0 {
+        state.cpufreq_cur_khz = read_perf_status_khz(state.cpufreq_bus_khz).unwrap_or_default();
     }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn probe_cpufreq_locked(state: &mut AcpiPowerState) {
-    let fallback_khz = crate::time::counter_frequency()
-        .map(|hz| (hz / 1000) as u32)
-        .filter(|&k| k >= 100_000)
-        .unwrap_or(1_500_000);
-    state.cpufreq_cur_khz = fallback_khz;
-    state.cpufreq_max_khz = fallback_khz;
-    state.cpufreq_min_khz = (fallback_khz / 2).max(400_000).min(fallback_khz);
-}
+fn probe_cpufreq_locked(_state: &mut AcpiPowerState) {}
 
 #[cfg(target_arch = "x86_64")]
 fn read_perf_status_khz(bus_khz: u32) -> Option<u32> {
@@ -971,8 +938,8 @@ pub fn self_test() {
 
     let bat = ns.eval_battery("\\_SB_.BAT0").expect("battery eval failed");
     assert!(bat.present);
-    assert_eq!(bat.capacity_percent, 75);
-    assert_eq!(bat.present_voltage_mv, 11_200);
+    assert_eq!(bat.capacity_percent, Some(75));
+    assert_eq!(bat.present_voltage_mv, Some(11_200));
     assert_eq!(ns.eval_ac_adapter("\\_SB_.AC0_"), Some(true));
 
     // 2. Validate real booted ACPI DSDT when firmware supplies RSDP.
@@ -992,7 +959,9 @@ pub fn self_test() {
     // 3. Validate cpufreq governor switching and sysfs views.
     let cf = cpufreq_sysfs();
     assert!(cf.cpuinfo_max_freq >= cf.cpuinfo_min_freq);
-    assert!(cf.scaling_cur_freq > 0);
+    if cf.scaling_cur_freq != 0 {
+        assert!(cpufreq_info().bus_khz > 0);
+    }
     set_governor("performance").expect("set performance governor");
     assert_eq!(cpufreq_sysfs().scaling_governor, "performance");
     set_governor("schedutil").expect("restore schedutil governor");

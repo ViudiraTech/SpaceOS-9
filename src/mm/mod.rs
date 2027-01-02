@@ -15,6 +15,7 @@ pub fn settled_free_frames() -> usize {
     pmm::stats().free
 }
 
+pub(crate) mod commit;
 pub mod dma;
 pub mod page_cache;
 pub mod pmm;

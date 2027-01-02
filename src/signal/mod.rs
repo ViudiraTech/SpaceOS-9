@@ -2328,9 +2328,7 @@ pub fn prepare_exec(task: &sched::TaskRef) -> Result<(), VfsError> {
             // Kernel waits for the old leader to become inactive, discards
             // its zombie record and takes over its PID.
             let _ = sched::take_zombie(stats.tgid);
-            task.lock()
-                .ltid
-                .store(stats.tgid, core::sync::atomic::Ordering::Release);
+            task.lock().assume_leader();
         }
     }
     {

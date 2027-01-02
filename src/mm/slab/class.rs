@@ -119,6 +119,9 @@ pub(super) fn class_for(layout: Layout) -> Option<usize> {
 }
 
 #[inline]
+pub(crate) fn payload_size(layout: Layout) -> usize {
+    class_for(layout).map_or_else(|| layout.size().div_ceil(4096) * 4096, |i| CLASSES[i].size)
+}
 fn object_offset(size: usize) -> usize {
     size_of::<Slab>().next_multiple_of(size)
 }

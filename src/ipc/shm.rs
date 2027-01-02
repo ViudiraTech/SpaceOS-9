@@ -145,7 +145,7 @@ pub fn shmget(key: i32, size: u64, flags: u32) -> i64 {
         Ok((memory, _)) => memory,
         Err(error) => return error.to_errno(),
     };
-    if let Err(error) = Inode::truncate(memory.as_ref(), rounded) {
+    if let Err(error) = memory.setup_shared(rounded, flags & 0o10000 != 0) {
         return error.to_errno();
     }
     let id = creds();

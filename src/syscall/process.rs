@@ -765,16 +765,6 @@ fn clone_inner(
         return -abi::EINVAL;
     };
 
-    let pid = crate::sched::alloc_pid();
-    let tgid = if thread { parent_stats.tgid } else { pid };
-    let ltid = pid;
-    let ppid = if thread || flags & CLONE_PARENT != 0 {
-        parent_stats.ppid
-    } else {
-        parent_stats.tgid
-    };
-    let exit_signal = if thread { 0 } else { (flags & 0xff) as u32 };
-
     let child_space = if flags & CLONE_VM != 0 {
         parent_space.clone()
     } else {
@@ -859,6 +849,31 @@ fn clone_inner(
             Arc::new(next)
         }
     };
+    let limit = if parent_creds.uid == 0
+        || crate::sched::cap::current_capable(crate::sched::cap::CAP_SYS_ADMIN)
+        || crate::sched::cap::current_capable(crate::sched::cap::CAP_SYS_RESOURCE)
+    {
+        u64::MAX
+    } else {
+        super::linux::soft_limit(parent_stats.tgid, 6)
+    };
+    let reservation = match crate::sched::alloc_pid(&child_ns_proxy, parent_creds.uid, limit) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::vfs::cgroup::uncharge_pid(&child_cg);
+            return e.to_errno();
+        }
+    };
+    let pid = reservation.id.number;
+    let tgid = if thread { parent_stats.tgid } else { pid };
+    let ltid = pid;
+    let ppid = if thread || flags & CLONE_PARENT != 0 {
+        parent_stats.ppid
+    } else {
+        parent_stats.tgid
+    };
+    let exit_signal = if thread { 0 } else { (flags & 0xff) as u32 };
+
     let pid_ns = child_ns_proxy.pid.clone();
     let child_id = match pid_ns.register_hierarchy(ltid) {
         Ok(id) => id,
@@ -893,7 +908,9 @@ fn clone_inner(
             p.landlock.clone(),
         )
     };
+    let _fork_pid = reservation.id.clone();
     let spec = crate::sched::UserTaskSpec {
+        reservation,
         sem_undo: if flags & CLONE_SYSVSEM != 0 {
             parent
                 .lock()
@@ -961,6 +978,9 @@ fn clone_inner(
     } else {
         None
     };
+    if !thread {
+        crate::syscall::inherit_limits(parent_stats.tgid, tgid);
+    }
     let result = crate::sched::spawn_user(
         move || {
             if let Some(creator) = creator {
@@ -1010,7 +1030,6 @@ fn clone_inner(
     );
     match result {
         Ok(child) => {
-            crate::syscall::inherit_limits(parent_stats.tgid, tgid);
             if let Some(pidfd_ptr) = pidfd_out {
                 let inode = crate::vfs::fd::PidFdInode::new(child.downgrade());
                 let file = Arc::new(crate::vfs::fd::OpenFile::new(
@@ -1043,6 +1062,9 @@ fn clone_inner(
             parent_id as i64
         }
         Err(_) => {
+            if !thread {
+                crate::syscall::drop_limits(tgid);
+            }
             pid_ns.cancel_pid(ltid);
             crate::vfs::cgroup::uncharge_pid(&child_cg);
             -abi::ENOMEM
@@ -1122,12 +1144,16 @@ pub fn setpgid(pid: i64, pgid: i64) -> i64 {
     };
     let group_exists = crate::sched::tasks().into_iter().any(|task| {
         let stats = task.stats();
-        stats.user && stats.tgid == new_pgid && stats.sid == target_stats.sid
+        stats.user
+            && (stats.pgid == new_pgid || (new_pgid == target_pid && stats.tgid == target_pid))
+            && stats.sid == target_stats.sid
     });
     if !group_exists {
         return -abi::EPERM;
     }
-    target.lock().pgid = new_pgid;
+    for member in crate::sched::tasks_in_group(target_pid) {
+        member.lock().set_group(new_pgid, target_stats.sid);
+    }
     0
 }
 
@@ -1139,10 +1165,10 @@ pub fn setsid() -> i64 {
     if stats.tgid == stats.pgid {
         return -abi::EPERM;
     }
-    let mut task = current.lock();
-    task.sid = stats.tgid;
-    task.pgid = stats.tgid;
-    task.ns_proxy.pid.nr(stats.tgid) as i64
+    for member in crate::sched::tasks_in_group(stats.tgid) {
+        member.lock().set_group(stats.tgid, stats.tgid);
+    }
+    current.ns_proxy().pid.nr(stats.tgid) as i64
 }
 
 pub fn getsid(pid: i64) -> i64 {

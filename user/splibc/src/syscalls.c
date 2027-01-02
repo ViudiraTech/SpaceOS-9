@@ -85,6 +85,10 @@ void sync(void) {
     (void)__sc0(SYS_SYNC);
 }
 
+int mount(const char *source, const char *target, const char *type, unsigned long flags, const void *data) {
+    return __sc5(SYS_MOUNT, (long)source, (long)target, (long)type, flags, (long)data);
+}
+
 int umount2(const char *target, int flags) {
     return __sc2(SYS_UMOUNT2, (long)target, flags);
 }

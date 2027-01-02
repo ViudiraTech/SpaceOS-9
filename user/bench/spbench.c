@@ -19,6 +19,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sys/mount.h>
 #include <fcntl.h>
 #ifndef FUTEX_WAIT_PRIVATE
 #define FUTEX_WAIT_PRIVATE 128
@@ -595,6 +596,13 @@ static const struct test tests[] = {
 
 int main(int argc, char **argv)
 {
+	if (getpid() == 1) {
+		unsigned long flags = MS_NOSUID | MS_NODEV | MS_NOEXEC;
+		if ((access("/dev/console", F_OK) && mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, NULL)) ||
+		    mount("proc", "/proc", "proc", flags, NULL) ||
+		    mount("sysfs", "/sys", "sysfs", flags, NULL))
+			return 1;
+	}
 	int poweroff = 0;
 	self_path = argv[0];
 	for (int i = 1; i < argc; i++) {

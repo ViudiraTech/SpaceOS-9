@@ -486,6 +486,8 @@ pub fn init() {
     {
         if let Err(error) = probe(device, position) {
             crate::kwarn!("input: virtio-input {} failed: {:?}", device.address, error);
+        } else {
+            crate::device::pci_bind(device.address, "virtio-pci");
         }
     }
 }

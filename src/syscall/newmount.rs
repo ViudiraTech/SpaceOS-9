@@ -443,6 +443,7 @@ pub fn fsmount(fd: i32, flags: u32, attr_flags: u64) -> i64 {
         let mount = Arc::new(MountFile {
             root,
             tree: SpinLock::new(Some(alloc::vec![DetachedMount {
+                propagation: Default::default(),
                 rel: String::new(),
                 device,
                 fs,
@@ -541,9 +542,13 @@ pub fn open_tree_attr(dirfd: i32, path: u64, flags: u32, uattr: u64, size: usize
             let recursive = flags & AT_RECURSIVE != 0;
             match &opened.clone {
                 Some(mount) => mount.apply(change, recursive),
-                None => {
-                    vfs::mount_setattr_path(&opened.resolved, change.set, change.clear, recursive)?
-                }
+                None => vfs::mount_setattr_path(
+                    &opened.resolved,
+                    change.set,
+                    change.clear,
+                    recursive,
+                    change.propagation,
+                )?,
             }
         }
         install(opened.inode, opened.resolved, abi::O_PATH, opened.cloexec)
@@ -616,6 +621,7 @@ unsafe impl crate::user::uaccess::UserPod for MountAttr {}
 /// Mount flags a `struct mount_attr` sets and clears.
 #[derive(Clone, Copy)]
 struct AttrChange {
+    propagation: u64,
     set: u64,
     clear: u64,
 }
@@ -627,6 +633,7 @@ impl MountFile {
             for (index, m) in tree.iter_mut().enumerate() {
                 if index == 0 || recursive {
                     m.flags = (m.flags & !change.clear) | change.set;
+                    m.propagation.change(change.propagation);
                 }
             }
         }
@@ -664,7 +671,11 @@ fn read_mount_attr(uattr: u64, size: usize) -> Result<Option<AttrChange>, VfsErr
     if attr.attr_clr & MOUNT_ATTR__ATIME != 0 {
         clear |= abi::MS_NOATIME | abi::MS_STRICTATIME;
     }
-    Ok(Some(AttrChange { set, clear }))
+    Ok(Some(AttrChange {
+        set,
+        clear,
+        propagation: attr.propagation,
+    }))
 }
 
 pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, uattr: u64, size: usize) -> i64 {
@@ -696,7 +707,13 @@ pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, uattr: u64, size: usize)
             mount.apply(change, recursive);
             return Ok(0);
         }
-        vfs::mount_setattr_path(&resolved, change.set, change.clear, recursive)?;
+        vfs::mount_setattr_path(
+            &resolved,
+            change.set,
+            change.clear,
+            recursive,
+            change.propagation,
+        )?;
         Ok(0)
     })())
 }

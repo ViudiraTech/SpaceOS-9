@@ -77,8 +77,8 @@ fn ensure_root() -> Arc<Directory> {
                             pcm.device,
                             pcm.id,
                             pcm.name,
-                            u8::from(!pcm.playback.is_empty()),
-                            u8::from(!pcm.capture.is_empty())
+                            pcm.playback.len(),
+                            pcm.capture.len()
                         ));
                     }
                 }
@@ -241,13 +241,14 @@ fn pcm_directory(card: Weak<Card>, device: u32, direction: Direction) -> Arc<Dir
                     return Ok(Vec::new());
                 };
                 let runtime = substream.runtime.lock();
-                let avail = substream.avail.load(Ordering::Acquire);
+                if !substream.opened.load(Ordering::Acquire) {return Ok(b"closed\n".to_vec());}
+                let status = super::pcm::fill_status(&substream, &runtime, None);
+                let owner = crate::sched::ns::current_ns_proxy().pid.nr(substream.owner_pid.load(Ordering::Acquire));
                 Ok(format!(
-                    "state: {}\nowner_pid : 0\ntstamp: {} ns\ndelay: 0\navail: {}\navail_max: {}\n",
+                    "state: {}\nowner_pid : {owner}\ntstamp: {} ns\ndelay: {}\navail: {}\navail_max: {}\n",
                     state_name(runtime.state),
                     runtime.tstamp.tv_sec * 1_000_000_000 + runtime.tstamp.tv_nsec,
-                    avail,
-                    runtime.avail_max.max(avail)
+                    status.delay, status.avail, status.avail_max
                 )
                 .into_bytes())
             }),

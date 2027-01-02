@@ -1620,7 +1620,10 @@ pub fn inotify_init1(flags: u32) -> i64 {
     if flags & !(IN_CLOEXEC | IN_NONBLOCK) != 0 {
         return -abi::EINVAL;
     }
-    let instance = inotify::Inotify::create(flags & IN_NONBLOCK != 0);
+    let instance = match inotify::Inotify::create(flags & IN_NONBLOCK != 0) {
+        Ok(i) => i,
+        Err(e) => return e.to_errno(),
+    };
     let file = Arc::new(OpenFile::new(
         instance,
         alloc::string::String::from("anon_inode:inotify"),

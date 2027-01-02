@@ -90,7 +90,9 @@ pub fn setup(
         executable.push(0);
         let execfn = push(space, &mut sp, base, &executable)?;
         let (envp, env_flat) = strings(space, &mut sp, base, env)?;
+        let env_start = sp;
         let (args, argv_flat) = strings(space, &mut sp, base, argv)?;
+        let arg_start = sp;
         #[cfg(target_arch = "x86_64")]
         let platform_str = b"x86_64\0";
         #[cfg(target_arch = "aarch64")]
@@ -154,6 +156,11 @@ pub fn setup(
                 .map_err(|_| "stack vector copy failed")?;
         }
         space.image = Some(ProcessImage {
+            code: loaded.code,
+            data: loaded.data,
+            initial_sp: sp,
+            arg_start,
+            env_start,
             stack_base,
             executable: String::from(name),
             argv: argv_flat,

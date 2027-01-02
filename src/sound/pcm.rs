@@ -244,6 +244,7 @@ pub struct Substream {
     pub caps: Mutex<PcmCaps>,
     pub wait: WaitQueue,
     pub opened: AtomicBool,
+    pub(super) owner_pid: AtomicU64,
     pub generation: AtomicU64,
     pub avail: AtomicU64,
     pub avail_min: AtomicU64,
@@ -278,6 +279,7 @@ impl Substream {
             caps: Mutex::new(PcmCaps::default_hardware()),
             wait: WaitQueue::new(),
             opened: AtomicBool::new(false),
+            owner_pid: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             avail: AtomicU64::new(0),
             avail_min: AtomicU64::new(1),
@@ -637,7 +639,7 @@ fn clock_from_uptime(micros: u64, kind: i32) -> uapi::timespec {
 
 /// Build the status structure.  `config` is present for `STATUS_EXT`, whose
 /// `audio_tstamp_data` is read/write; legacy `STATUS` leaves it zero.
-fn fill_status(
+pub(super) fn fill_status(
     substream: &Substream,
     runtime: &Runtime,
     config: Option<u32>,
@@ -2740,6 +2742,8 @@ pub struct PcmSession {
 
 impl PcmSession {
     pub(crate) fn session(substream: Arc<Substream>, nonblock: bool) -> Arc<Self> {
+        let pid = crate::sched::current().map_or(0, |t| t.ltid());
+        substream.owner_pid.store(pid, Ordering::Release);
         Arc::new_cyclic(|weak| Self {
             substream,
             nonblock: AtomicBool::new(nonblock),
@@ -2765,6 +2769,7 @@ impl Drop for PcmSession {
             if let Some(ops) = self.substream.ops.lock().clone() {
                 ops.close(&self.substream);
             }
+            self.substream.owner_pid.store(0, Ordering::Release);
             self.substream.opened.store(false, Ordering::Release);
             wake(&self.substream);
         }

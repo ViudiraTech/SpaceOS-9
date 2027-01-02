@@ -116,6 +116,16 @@ config IPC_NS
 
 config PID_NS
 	def_bool NAMESPACES
+	help
+	  Allocate IDs in each ancestor namespace, enforcing its pid_max.
+	  Threads share the system threads-max ceiling and are charged
+	  against the real user's RLIMIT_NPROC.
+
+config MNT_NS
+	def_bool NAMESPACES
+	help
+	  Mount namespace copies, shared peer groups, slave propagation
+	  and private or unbindable mount trees.
 
 config USER_NS
 	def_bool NAMESPACES
@@ -378,8 +388,8 @@ comment "Built in: VFS, tmpfs, devtmpfs, devpts, proc, sysfs and securityfs"
 config VFS
 	def_bool y
 	help
-	  Linux ABI VFS, file descriptor tables, pipes, RamFS, DevFS and
-	  ProcFS.
+	  Linux ABI path lookup, mount namespaces, file descriptors,
+	  pipes and filesystem registration. PID 1 mounts proc and sysfs.
 
 if VFS
 
@@ -389,14 +399,28 @@ config TMPFS
 config DEVTMPFS
 	def_bool y
 
+config DEVTMPFS_MOUNT
+	bool "Automount devtmpfs at /dev after mounting the root filesystem"
+	depends on DEVTMPFS
+	default y
+	help
+	  Populate the initial mount namespace with /dev before starting
+	  PID 1. Disable this if userspace mounts devtmpfs itself. The
+	  device registry remains available in either case. Override the
+	  default with devtmpfs.mount=0 or devtmpfs.mount=1 at boot.
+
 config DEVPTS_FS
 	def_bool UNIX98_PTYS
 
 config PROC_FS
 	def_bool y
+	help
+	  Process, scheduler, memory and sysctl views. Mount as proc at /proc.
 
 config SYSFS
 	def_bool y
+	help
+	  Device topology, class links and driver attributes. Mount at /sys.
 
 config SECURITYFS
 	def_bool SECURITY
@@ -438,6 +462,14 @@ config EEVDF_SCHED
 	def_bool y
 	help
 	  Earliest Eligible Virtual Deadline First scheduling per CPU.
+
+config OVERCOMMIT_MEMORY
+	def_bool y
+	help
+	  Runtime admission policy via vm.overcommit_memory. The default
+	  is heuristic (0). Always allow (1) and strict accounting (2)
+	  are available through procfs. The strict budget combines swap
+	  with vm.overcommit_ratio or vm.overcommit_kbytes.
 
 config USER_SPACE
 	def_bool y

@@ -842,6 +842,7 @@ fn setup_irq(device: &DeviceInfo, caps: &[pci::Capability]) -> (IrqKind, u32) {
                 wr32(table + 12, 0);
                 cfg.write_u16(cap_off + 2, (control | 0x8000) & !0x4000)
                     .ok()?;
+                crate::device::pci_irq(device.address, Some(u32::from(msg.vector)));
                 Some(u32::from(msg.vector))
             })();
             if let Some(vector) = setup {
@@ -1090,6 +1091,7 @@ pub fn init() {
             continue;
         }
         if probe_device(dev).is_some() {
+            crate::device::pci_bind(dev.address, "virtio-pci");
             DEVICE_COUNT.fetch_add(1, Ordering::Release);
         }
     }

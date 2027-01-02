@@ -17,6 +17,8 @@ use crate::vfs::{Inode, VfsError};
 use alloc::{sync::Arc, vec, vec::Vec};
 
 pub struct LoadedElf {
+    pub code: (u64, u64),
+    pub data: (u64, u64),
     pub entry: u64,
     pub initial_pc: u64,
     pub phdr: u64,
@@ -301,7 +303,21 @@ pub fn load_elf(space: &mut UserAddressSpace, image: Image) -> Result<LoadedElf,
                 tls_tp = tp;
             }
         }
+        // Linux binfmt_elf uses the first load address, the end of the
+        // executable file range, and the last load address/file end.
+        let mut code = (u64::MAX, 0u64);
+        let mut data = (0u64, 0u64);
+        for s in main.segments.iter().filter(|s| s.kind == PT_LOAD) {
+            code.0 = code.0.min(s.address);
+            if s.flags & 1 != 0 {
+                code.1 = code.1.max(s.address + s.filesz);
+            }
+            data.0 = data.0.max(s.address);
+            data.1 = data.1.max(s.address + s.filesz);
+        }
         Ok(LoadedElf {
+            code,
+            data,
             entry: main.entry,
             initial_pc,
             phdr,

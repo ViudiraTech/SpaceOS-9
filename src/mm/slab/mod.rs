@@ -20,6 +20,7 @@ mod magazine;
 use core::alloc::{GlobalAlloc, Layout};
 pub use magazine::{enable as enable_magazines, shrink};
 
+pub(crate) use class::payload_size;
 pub struct KernelHeap;
 
 #[global_allocator]

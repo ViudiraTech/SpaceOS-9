@@ -303,11 +303,10 @@ impl VirtioBlkQueue {
                 }
                 if irq_armed && crate::sched::current().is_some() && crate::arch::irqs_enabled() {
                     let slice_deadline = deadline.min(now.saturating_add(IRQ_WAIT_SLICE_MICROS));
-                    let res = self.irq.wait.wait_event(
-                        || rd16(used_idx_addr) != expected_old,
-                        false,
-                        Some(slice_deadline),
-                    );
+                    let res = self
+                        .irq
+                        .wait
+                        .wait_io(|| rd16(used_idx_addr) != expected_old, Some(slice_deadline));
                     if res == WaitResult::Ready {
                         completed = true;
                         break;
@@ -667,6 +666,7 @@ fn configure_irq(device: &DeviceInfo, caps: &[pci::Capability], isr: u64) -> Arc
                 wr32(table + 12, 0);
                 cfg.write_u16(cap_off + 2, (control | 0x8000) & !0x4000)
                     .ok()?;
+                crate::device::pci_irq(device.address, Some(u32::from(msg.vector)));
                 Some(u32::from(msg.vector))
             })();
             if let Some(vector) = setup {
@@ -944,6 +944,7 @@ pub fn init() {
             continue;
         }
         if let Some(blk) = probe_device(dev) {
+            crate::device::pci_bind(dev.address, "virtio-pci");
             super::register_device(blk);
             DEVICE_COUNT.fetch_add(1, Ordering::Release);
         }

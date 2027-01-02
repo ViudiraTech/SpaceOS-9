@@ -1520,6 +1520,7 @@ pub fn init() {
         // card's `device` link as on Linux.
         config.parent = Some(format!("{}", pci.address));
         let registered = drm::register(config, gpu.clone())?;
+        crate::device::pci_bind(pci.address, "virtio-pci");
         *gpu.drm.lock() = Arc::downgrade(&registered);
         Ok(())
     })();

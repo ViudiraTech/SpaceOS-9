@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -17,7 +17,11 @@ use std::time::Duration;
 const PHASE_FILE: &str = "/spk-test-phase";
 const SPK: &str = "/usr/bin/spk";
 
+#[path = "support/init_mounts.rs"]
+mod init_mounts;
+
 fn main() {
+    init_mounts::setup().expect("mount PID 1 filesystems");
     match std::panic::catch_unwind(run) {
         Ok(Ok(())) => {}
         Ok(Err(message)) => fail(&message),

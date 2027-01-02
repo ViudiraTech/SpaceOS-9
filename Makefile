@@ -71,6 +71,10 @@ else
 CARGO_FEATURE_LIST :=
 endif
 
+ifeq ($(CONFIG_DEVTMPFS_MOUNT),y)
+CARGO_FEATURE_LIST += devtmpfs-mount
+endif
+
 ifeq ($(CONFIG_RISCV_SV48),y)
 CARGO_FEATURE_LIST += riscv-sv48
 endif

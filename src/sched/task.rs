@@ -49,13 +49,6 @@ pub const TIF_RSEQ_UPDATE: u32 = 1 << 5;
 use crate::signal::{SignalState, ThreadSignals};
 use crate::vfs::FsContext;
 
-static NEXT_PID: AtomicU64 = AtomicU64::new(1);
-
-/// Allocate a Linux PID/TID. Kernel tasks never consume this namespace.
-pub fn alloc_pid() -> u64 {
-    NEXT_PID.fetch_add(1, Ordering::Relaxed)
-}
-
 /// Opaque ownership handle; callers can inspect metadata without borrowing the
 /// scheduler-private context or changing task/queue identity.
 #[derive(Clone)]
@@ -99,19 +92,21 @@ pub fn find(tid: u64) -> Option<TaskRef> {
     }
 }
 
-/// Linux `/proc/<pid>`: locate a process by thread-group id.  User tasks are
-/// preferred so an idle/kernel task with the same numeric id cannot shadow
-/// PID 1 or a user process.
+/// Linux thread-group IDs are independent of the scheduler's internal keys.
 pub fn find_tgid(tgid: u64) -> Option<TaskRef> {
-    let tasks = all();
-    tasks
-        .iter()
-        .find(|task| {
-            let stats = task.stats();
-            stats.user && stats.tgid == tgid
-        })
-        .cloned()
-        .or_else(|| tasks.into_iter().find(|task| task.stats().tgid == tgid))
+    if tgid == 0 {
+        return None;
+    }
+    let mut group = None;
+    for t in all() {
+        if t.tgid() == tgid {
+            if t.ltid() == tgid {
+                return Some(t);
+            }
+            group = Some(t);
+        }
+    }
+    group
 }
 pub fn all() -> Vec<TaskRef> {
     let weak: Vec<_> = TASKS.lock().iter().map(|(_, w)| w.clone()).collect();
@@ -241,6 +236,9 @@ pub fn comm_from_path(path: &str) -> [u8; 16] {
 
 #[derive(Clone, Copy, Debug)]
 pub struct TaskStats {
+    pub policy: u32,
+    pub io_delay_us: u64,
+    pub in_iowait: bool,
     pub tid: u64,
     pub tgid: u64,
     pub ltid: u64,
@@ -259,6 +257,8 @@ pub struct TaskStats {
     pub wake_delay_ns: u64,
     pub max_wake_delay_ns: u64,
     pub wakeups: u64,
+    pub minor_faults: u64,
+    pub major_faults: u64,
     pub user_ns: u64,
     pub system_ns: u64,
     pub switches: u64,
@@ -511,6 +511,10 @@ impl TaskRef {
             u64::from(creds.gid) | (u64::from(creds.egid) << 32),
             Ordering::Release,
         );
+        let user = task.ns_proxy.user.clone();
+        if let Some(c) = &mut task.charge {
+            c.transfer(&user, creds.uid)
+        }
         task.creds = creds;
     }
     pub fn groups(&self) -> Vec<u32> {
@@ -563,12 +567,16 @@ impl TaskRef {
         self.lock().ns_proxy.clone()
     }
     pub fn set_ns_proxy(&self, proxy: Arc<super::ns::NsProxy>) {
-        self.lock().ns_proxy = proxy;
+        self.enter_namespaces(proxy, false);
     }
     /// Switch namespaces. Entering a user namespace gives every capability in
     /// it and none outside of it (`set_cred_user_ns`).
     pub fn enter_namespaces(&self, proxy: Arc<super::ns::NsProxy>, new_user: bool) {
         let mut task = self.lock();
+        let uid = task.creds.uid;
+        if let Some(c) = &mut task.charge {
+            c.transfer(&proxy.user, uid)
+        }
         task.ns_proxy = proxy;
         if new_user {
             task.caps = super::cap::CapSet::root();
@@ -741,6 +749,9 @@ impl TaskRef {
     pub fn stats(&self) -> TaskStats {
         let task = self.lock();
         TaskStats {
+            policy: task.policy & !0x4000_0000,
+            io_delay_us: task.io_delay_us,
+            in_iowait: task.io_start.is_some(),
             tid: task.tid,
             tgid: task.tgid,
             ltid: task.ltid.load(Ordering::Relaxed),
@@ -759,6 +770,8 @@ impl TaskRef {
             wake_delay_ns: task.wake_delay_ns,
             max_wake_delay_ns: task.max_wake_delay_ns,
             wakeups: task.wakeups,
+            minor_faults: task.minor_faults,
+            major_faults: task.major_faults,
             user_ns: task.user_ns,
             system_ns: task.system_ns,
             switches: task.switches,
@@ -773,7 +786,7 @@ impl TaskRef {
         }
     }
 }
-const STACK_SIZE: usize = 64 * 1024;
+pub(super) const STACK_SIZE: usize = 64 * 1024;
 const STACK_CANARY: u64 = 0x5350_4143_4553_544b;
 static NEXT_TID: AtomicU64 = AtomicU64::new(1);
 
@@ -843,6 +856,8 @@ pub(crate) type TaskLock = SpinLock<Task>;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Usage {
+    pub minor_faults: u64,
+    pub major_faults: u64,
     pub user_ns: u64,
     pub system_ns: u64,
     peak_pages: usize,
@@ -852,6 +867,8 @@ pub(crate) struct Usage {
 
 impl Usage {
     pub fn merge(&mut self, other: Self) {
+        self.minor_faults += other.minor_faults;
+        self.major_faults += other.major_faults;
         self.user_ns += other.user_ns;
         self.system_ns += other.system_ns;
         self.peak_pages = self.peak_pages.max(other.peak_pages);
@@ -867,6 +884,8 @@ impl Usage {
         ru[2] = self.system_ns / 1_000_000_000;
         ru[3] = self.system_ns % 1_000_000_000 / 1000;
         ru[4] = self.peak_pages as u64 * 4;
+        ru[8] = self.minor_faults;
+        ru[9] = self.major_faults;
         ru[16] = self.voluntary;
         ru[17] = self.involuntary;
         ru
@@ -883,6 +902,8 @@ pub(crate) struct GroupUsage {
 impl Task {
     fn thread_usage(&self) -> Usage {
         Usage {
+            minor_faults: self.minor_faults,
+            major_faults: self.major_faults,
             user_ns: self.user_ns,
             system_ns: self.system_ns,
             peak_pages: 0,
@@ -958,6 +979,8 @@ impl TaskRef {
 }
 
 pub(crate) struct Task {
+    charge: Option<super::resources::ThreadCharge>,
+    ids: [Option<Arc<super::resources::Pid>>; 4],
     pub tid: u64,
     pub tgid: u64,
     pub ltid: AtomicU64,
@@ -992,6 +1015,8 @@ pub(crate) struct Task {
     pub wake_delay_ns: u64,
     pub max_wake_delay_ns: u64,
     pub wakeups: u64,
+    pub minor_faults: u64,
+    pub major_faults: u64,
     pub user_ns: u64,
     pub system_ns: u64,
     pub switches: u64,
@@ -1021,6 +1046,10 @@ pub(crate) struct Task {
     pub(crate) wake_q_next: AtomicPtr<TaskLock>,
     /// A wakeup that arrived before the task parked; consumed by `park`.
     pub wake_token: bool,
+    pub in_softirq: bool,
+    pub io_wait: bool,
+    pub io_start: Option<u64>,
+    pub io_delay_us: u64,
     /// Linux `vfork_done`: completed when this vfork child execs or exits.
     pub vfork_done: Option<Arc<super::Completion>>,
     /// Active user syscall trap frame pointer on this task's kernel stack,
@@ -1206,10 +1235,19 @@ impl Task {
         }
         let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
         let start_ns = crate::time::uptime_micros().saturating_mul(1000);
+        let (charge, id) = if idle {
+            (None, None)
+        } else {
+            let r = super::resources::kernel_thread().map_err(|_| "kernel thread limit")?;
+            (Some(r.charge), Some(r.id))
+        };
+        let pid = id.as_ref().map_or(0, |p| p.number);
         let result = TaskRef(Arc::new(SpinLock::new(Self {
             tid,
-            tgid: tid,
-            ltid: AtomicU64::new(tid),
+            charge,
+            ids: [id, None, None, None],
+            tgid: pid,
+            ltid: AtomicU64::new(pid),
             ppid: AtomicU64::new(0),
             uid_euid: AtomicU64::new(0),
             gid_egid: AtomicU64::new(0),
@@ -1243,6 +1281,8 @@ impl Task {
             wakeups: 0,
             queued_us: None,
             waking_us: None,
+            minor_faults: 0,
+            major_faults: 0,
             user_ns: 0,
             system_ns: 0,
             switches: 0,
@@ -1267,6 +1307,10 @@ impl Task {
             on_cpu_saving: AtomicBool::new(false),
             wake_q_next: AtomicPtr::new(core::ptr::null_mut()),
             wake_token: false,
+            in_softirq: false,
+            io_wait: false,
+            io_start: None,
+            io_delay_us: 0,
             vfork_done: None,
             syscall_frame: 0,
             context: UnsafeCell::new(context),
@@ -1332,6 +1376,13 @@ impl Task {
         let init_root = spec.address_space.lock().root_physical();
         let result = TaskRef(Arc::new(SpinLock::new(Self {
             tid,
+            charge: Some(spec.reservation.charge),
+            ids: [
+                Some(spec.reservation.id),
+                super::resources::lookup(spec.tgid),
+                super::resources::lookup(spec.pgid),
+                super::resources::lookup(spec.sid),
+            ],
             tgid: spec.tgid,
             ltid: AtomicU64::new(spec.ltid),
             ppid: AtomicU64::new(spec.ppid),
@@ -1367,6 +1418,8 @@ impl Task {
             wakeups: 0,
             queued_us: None,
             waking_us: None,
+            minor_faults: 0,
+            major_faults: 0,
             user_ns: 0,
             system_ns: 0,
             switches: 0,
@@ -1391,6 +1444,10 @@ impl Task {
             on_cpu_saving: AtomicBool::new(false),
             wake_q_next: AtomicPtr::new(core::ptr::null_mut()),
             wake_token: false,
+            in_softirq: false,
+            io_wait: false,
+            io_start: None,
+            io_delay_us: 0,
             vfork_done: spec.vfork_done,
             syscall_frame: 0,
             context: UnsafeCell::new(context),
@@ -1418,7 +1475,20 @@ impl Task {
     }
 }
 
+impl Task {
+    pub(crate) fn set_group(&mut self, pgid: u64, sid: u64) {
+        self.ids[2] = super::resources::lookup(pgid);
+        self.ids[3] = super::resources::lookup(sid);
+        self.pgid = pgid;
+        self.sid = sid;
+    }
+    pub(crate) fn assume_leader(&mut self) {
+        self.ltid.store(self.tgid, Ordering::Release);
+        self.ids[0] = self.ids[1].clone();
+    }
+}
 pub(crate) struct UserTaskSpec {
+    pub reservation: super::resources::Reservation,
     pub sem_undo: Arc<crate::ipc::sysv::Undo>,
     pub tgid: u64,
     pub ltid: u64,
@@ -1500,14 +1570,4 @@ extern "C" fn task_entry() -> ! {
     arch::enable_interrupts();
     entry.call();
     super::exit(0)
-}
-
-impl Drop for Task {
-    fn drop(&mut self) {
-        if self.user && self.ns_proxy.pid.level != 0 {
-            self.ns_proxy
-                .pid
-                .unregister(self.ltid.load(Ordering::Relaxed));
-        }
-    }
 }

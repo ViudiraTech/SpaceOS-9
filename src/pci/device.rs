@@ -25,8 +25,7 @@ pub struct BridgeBuses {
     pub subordinate: u8,
 }
 
-/// A snapshot of firmware-assigned resources. BAR sizes are deliberately not
-/// guessed: sizing requires a destructive config write after driver quiescence.
+/// Firmware addresses and sizes sampled before any driver is probed.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceInfo {
     pub address: Address,
@@ -43,6 +42,7 @@ pub struct DeviceInfo {
     pub interrupt_pin: u8,
     pub interrupt_line: u8,
     pub bars: [Option<Bar>; 6],
+    pub sizes: [u64; 6],
     pub bridge: Option<BridgeBuses>,
 }
 
@@ -128,7 +128,79 @@ impl DeviceInfo {
             interrupt_pin: config.read_u8(0x3d)?,
             interrupt_line: config.read_u8(0x3c)?,
             bars,
+            sizes: [0; 6],
             bridge,
         }))
+    }
+}
+
+impl DeviceInfo {
+    /// Probe assigned BARs under the exclusive ECAM guard. Never size a BAR
+    /// from a sysfs read. Save both halves before writing a 64-bit BAR.
+    pub(super) fn size_bars(&mut self, cfg: &mut ConfigSpace<'_>) -> Result<(), PciError> {
+        let command = cfg.read_u16(4)?;
+        cfg.write_u16(4, command & !3)?;
+        let result = (|| {
+            for (index, bar) in self.bars.iter().enumerate() {
+                let (bits, mask) = match bar {
+                    Some(Bar::Io { .. }) => (32, !3u64),
+                    Some(Bar::Memory32 { .. }) => (32, !15),
+                    Some(Bar::Memory64 { .. }) => (64, !15),
+                    _ => continue,
+                };
+                let off = 0x10 + index as u16 * 4;
+                let low = cfg.read_u32(off)?;
+                let high = if bits == 64 {
+                    Some(cfg.read_u32(off + 4)?)
+                } else {
+                    None
+                };
+                let probe = (|| {
+                    cfg.write_u32(off, u32::MAX)?;
+                    if high.is_some() {
+                        cfg.write_u32(off + 4, u32::MAX)?;
+                    }
+                    let mut value = u64::from(cfg.read_u32(off)?);
+                    if high.is_some() {
+                        value |= u64::from(cfg.read_u32(off + 4)?) << 32;
+                    }
+                    Ok::<_, PciError>(value)
+                })();
+                let restore_low = cfg.write_u32(off, low);
+                if let Some(high) = high {
+                    cfg.write_u32(off + 4, high)?;
+                }
+                restore_low?;
+                let value = probe?;
+                if value as u32 == u32::MAX {
+                    continue;
+                }
+                let decoded = value & mask;
+                self.sizes[index] = decoded & decoded.wrapping_neg();
+            }
+            Ok(())
+        })();
+        cfg.write_u16(4, command)?;
+        result
+    }
+
+    pub fn resources(&self) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
+        self.bars.iter().zip(self.sizes).map(|(bar, size)| {
+            let (start, flags) = match *bar {
+                Some(Bar::Io { base }) => (u64::from(base), 0x101),
+                Some(Bar::Memory32 { base, prefetchable }) => (
+                    u64::from(base),
+                    0x200 | if prefetchable { 0x2008 } else { 0 },
+                ),
+                Some(Bar::Memory64 { base, prefetchable }) => {
+                    (base, 0x100204 | if prefetchable { 0x2008 } else { 0 })
+                }
+                _ => return (0, 0, 0),
+            };
+            if start == 0 || size == 0 {
+                return (0, 0, 0);
+            }
+            (start, start.saturating_add(size - 1), flags)
+        })
     }
 }

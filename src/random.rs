@@ -32,7 +32,15 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Bits the pool must hold before the CRNG counts as initialized.
-const READY_BITS: u32 = 256;
+pub(crate) const READY_BITS: u32 = 256;
+
+pub(crate) fn entropy_available() -> u32 {
+    if ready() {
+        READY_BITS
+    } else {
+        POOL.lock().bits.min(READY_BITS)
+    }
+}
 /// After initialization, reseed from the pool at most this often.
 const RESEED_INTERVAL_MICROS: u64 = 60_000_000;
 /// Interrupts folded into a per-CPU fast pool before it is credited 1 bit.

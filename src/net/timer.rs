@@ -127,6 +127,7 @@ fn run_due() {
         }
         due
     };
+    let _time = (!due.is_empty()).then(crate::sched::softirq_enter);
     if !due.is_empty() {
         crate::irq::account_softirq(crate::irq::TIMER_SOFTIRQ);
     }

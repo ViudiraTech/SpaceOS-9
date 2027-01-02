@@ -803,7 +803,13 @@ static int next_key(void) {
     return key == '\r' ? '\n' : key;
 }
 
+#include <init_mounts.h>
+
 int main(void) {
+    if (init_mounts()) {
+        printf("PID 1: early mount failed (errno %d)\n", errno);
+        return 1;
+    }
     load_module("/usb.ko");
     load_module("/simplefb.ko");
     graphics();

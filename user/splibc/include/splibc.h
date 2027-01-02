@@ -523,6 +523,7 @@ int delete_module(const char *name, int flags);
 #define RB_POWER_OFF 0x4321fedcu
 
 void sync(void);
+int mount(const char *source, const char *target, const char *type, unsigned long flags, const void *data);
 int umount2(const char *target, int flags);
 int reboot(unsigned int cmd);
 

@@ -222,7 +222,7 @@ pub fn devices() {
     ));
 }
 pub fn processes() {
-    let tid = crate::sched::current().unwrap().stats().tid;
+    let tid = crate::sched::current().unwrap().ltid();
     assert_eq!(readlink_abs("/proc/self").unwrap(), format!("{}", tid));
     assert_eq!(
         readlink_abs("/proc/thread-self").unwrap(),
@@ -236,10 +236,11 @@ pub fn processes() {
     assert!(readlink_abs("/proc/self/fd/1").is_ok());
 
     // Verify exited task disappears from /proc and retained proc inode returns NotFound
-    let child_tid = crate::sched::spawn(|| {}, 0).unwrap();
+    let child_key = crate::sched::spawn(|| crate::sched::sleep_micros(50000), 0).unwrap();
+    let child_tid = crate::sched::find_task(child_key).unwrap().ltid();
     let proc_dir = lookup_abs(&format!("/proc/{}", child_tid), true).ok();
     for _ in 0..200 {
-        if crate::sched::find_task(child_tid).is_none() {
+        if crate::sched::find_task(child_key).is_none() {
             break;
         }
         crate::sched::sleep_micros(500);

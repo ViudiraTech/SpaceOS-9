@@ -1694,7 +1694,13 @@ static void load_kernel_modules(void) {
     }
 }
 
+#include <init_mounts.h>
+
 int main(int argc, char **argv, char **envp) {
+    if (init_mounts()) {
+        printf("PID 1: early mount failed (errno %d)\n", errno);
+        return 1;
+    }
     (void)argc;
     (void)argv;
     (void)envp;

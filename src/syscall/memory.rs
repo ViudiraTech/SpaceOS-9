@@ -90,7 +90,7 @@ pub fn mmap(hint: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         let anonymous_shared = if file.is_none() && shared {
             let (memfd, _) =
                 crate::ipc::memfd::MemFd::create(alloc::string::String::from("dev/zero"), 0)?;
-            crate::vfs::Inode::truncate(memfd.as_ref(), length)?;
+            memfd.setup_shared(length, flags & MAP_NORESERVE != 0)?;
             Some(memfd)
         } else {
             None
@@ -143,7 +143,7 @@ pub fn mmap(hint: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: u64)
                     space.restrict_permissions(address, length, 5)?;
                 }
             } else {
-                space.map_lazy(
+                space.map_with_reservation(
                     address,
                     length,
                     prot,
@@ -151,10 +151,20 @@ pub fn mmap(hint: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: u64)
                     Some(file.inode.clone()),
                     offset,
                     false,
+                    flags & MAP_NORESERVE != 0,
                 )?;
             }
         } else {
-            space.map_lazy(address, length, prot, 7, None, 0, false)?;
+            space.map_with_reservation(
+                address,
+                length,
+                prot,
+                7,
+                None,
+                0,
+                false,
+                flags & MAP_NORESERVE != 0,
+            )?;
         }
         if flags & MAP_LOCKED != 0 {
             space.set_lock(address, address + length, true, limit)?

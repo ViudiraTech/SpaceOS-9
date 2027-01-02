@@ -88,6 +88,16 @@ impl CompressedPage {
         }
     }
 
+    // Like zram's pool counter, exclude the slot table itself. Account
+    // the heap size class, including internal fragmentation of each box.
+    fn allocated(&self) -> u64 {
+        let bytes: &[u8] = match self {
+            Self::Compressed(b) => b,
+            Self::Raw(b) => &b[..],
+            _ => return 0,
+        };
+        crate::mm::slab::payload_size(core::alloc::Layout::for_value(bytes)) as u64
+    }
     pub fn is_zero(&self) -> bool {
         matches!(self, Self::Zero)
     }
@@ -382,6 +392,9 @@ pub struct ZramStats {
 }
 
 struct ZramState {
+    peak_bytes: u64,
+    allocated: u64,
+    huge_pages_since: u64,
     total_pages: u64,
     pages: BTreeMap<u64, CompressedPage>,
     orig_data_size: u64,
@@ -398,6 +411,9 @@ impl ZramState {
         Self {
             total_pages,
             pages: BTreeMap::new(),
+            peak_bytes: 0,
+            allocated: 0,
+            huge_pages_since: 0,
             orig_data_size: 0,
             compr_data_size: 0,
             zero_pages: 0,
@@ -409,6 +425,7 @@ impl ZramState {
     }
 
     fn subtract_page(&mut self, page: &CompressedPage) {
+        self.allocated -= page.allocated();
         self.orig_data_size = self.orig_data_size.saturating_sub(PAGE_SIZE as u64);
         self.compr_data_size = self
             .compr_data_size
@@ -422,6 +439,7 @@ impl ZramState {
     }
 
     fn add_page(&mut self, page: &CompressedPage) {
+        self.allocated += page.allocated();
         self.orig_data_size = self.orig_data_size.saturating_add(PAGE_SIZE as u64);
         self.compr_data_size = self
             .compr_data_size
@@ -439,7 +457,11 @@ impl ZramState {
             self.subtract_page(&old);
         }
         self.add_page(&compressed);
+        if matches!(compressed, CompressedPage::Raw(_)) {
+            self.huge_pages_since += 1;
+        }
         self.pages.insert(page_idx, compressed);
+        self.peak_bytes = self.peak_bytes.max(self.snapshot_stats().mem_used_total);
     }
 
     fn discard_page(&mut self, page_idx: u64) {
@@ -450,13 +472,11 @@ impl ZramState {
 
     fn snapshot_stats(&self) -> ZramStats {
         let pages_stored = self.pages.len() as u64;
-        // Account for per-entry BTreeMap metadata alongside compressed payload bytes.
-        let metadata_bytes = pages_stored.saturating_mul(32);
         ZramStats {
             disksize: self.total_pages.saturating_mul(PAGE_SIZE as u64),
             orig_data_size: self.orig_data_size,
             compr_data_size: self.compr_data_size,
-            mem_used_total: self.compr_data_size.saturating_add(metadata_bytes),
+            mem_used_total: self.allocated,
             zero_pages: self.zero_pages,
             same_pages: self.same_pages,
             pages_stored,
@@ -503,6 +523,9 @@ impl ZramDevice {
             st.zero_pages = 0;
             st.same_pages = 0;
             st.huge_pages = 0;
+            st.peak_bytes = 0;
+            st.allocated = 0;
+            st.huge_pages_since = 0;
         } else if new_pages < st.total_pages {
             let drop_keys: Vec<u64> = st.pages.range(new_pages..).map(|(&k, _)| k).collect();
             for k in drop_keys {
@@ -523,6 +546,9 @@ impl ZramDevice {
         st.zero_pages = 0;
         st.same_pages = 0;
         st.huge_pages = 0;
+        st.peak_bytes = 0;
+        st.allocated = 0;
+        st.huge_pages_since = 0;
     }
 
     /// Discard a single 4 KiB compressed slot (reclaiming its heap memory).
@@ -541,13 +567,14 @@ impl ZramDevice {
         let snap = st.snapshot_stats();
         let total_same = snap.zero_pages.saturating_add(snap.same_pages);
         format!(
-            "{} {} {} 0 {} {} 0 {}\n",
+            "{} {} {} 0 {} {} 0 {} {}\n",
             snap.orig_data_size,
             snap.compr_data_size,
             snap.mem_used_total,
-            snap.mem_used_total,
+            st.peak_bytes,
             total_same,
-            st.huge_pages
+            st.huge_pages,
+            st.huge_pages_since
         )
     }
 }
@@ -708,13 +735,6 @@ pub fn zram0() -> Option<Arc<ZramDevice>> {
 /// Snapshot `/dev/zram0` statistics (suitable for `/sys/block/zram0/mm_stat`).
 pub fn stats() -> ZramStats {
     zram0().map(|dev| dev.stats()).unwrap_or_default()
-}
-
-/// Format `/sys/block/zram0/mm_stat` text for `/dev/zram0`.
-pub fn mm_stat_string() -> String {
-    zram0()
-        .map(|dev| dev.mm_stat_string())
-        .unwrap_or_else(|| String::from("0 0 0 0 0 0 0 0\n"))
 }
 
 // ============================================================================

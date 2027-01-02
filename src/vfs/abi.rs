@@ -120,6 +120,7 @@ pub const MS_NOATIME: u64 = 1024;
 pub const MS_NODIRATIME: u64 = 2048;
 pub const MS_BIND: u64 = 4096;
 pub const MS_MOVE: u64 = 8192;
+pub const MS_SILENT: u64 = 1 << 15;
 pub const MS_REC: u64 = 16384;
 pub const MS_UNBINDABLE: u64 = 1 << 17;
 pub const MS_PRIVATE: u64 = 1 << 18;
