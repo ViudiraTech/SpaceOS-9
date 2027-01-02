@@ -66,19 +66,19 @@
 #define SD_CTL_RESET 0x00000001u
 #define SD_CTL_RUN 0x00000002u
 #define SD_CTL_IOCE 0x00000004u
-#define SD_CTL_DIR 0x00080000u
 #define SD_CTL_TAG(tag) (((tag) & 0xfu) << 20)
 #define SD_INT_MASK 0x1cu
 
-/* Intel ICH6 stream descriptor layout: inputs SDI0-3 at 0x80, outputs
- * SDO0-3 at 0x100.  INTSTS uses bits 0-3 for inputs and 4-7 for outputs. */
-#define HDA_PLAY_SD 0x100u
-#define HDA_CAP_SD 0x080u
-#define HDA_PLAY_BIT 4
-#define HDA_CAP_BIT 0
-#define HDA_STREAM_TAG 1
+#define HDA_SD_BASE 0x80u
+#define HDA_SD_STRIDE 0x20u
+#define HDA_GCAP_ISS(gcap) (((gcap) >> 8) & 0xfu)
+#define HDA_GCAP_OSS(gcap) (((gcap) >> 12) & 0xfu)
+
+/* Nonzero, distinct tags for the dedicated output and input descriptors. */
+#define HDA_STREAM_TAG(capture) ((capture) ? 2u : 1u)
 
 #define AC_VERB_GET_PARAMETERS 0x0f00u
+#define AC_VERB_GET_CONNECT_LIST 0x0f02u
 #define AC_VERB_GET_CONFIG_DEFAULT 0x0f1cu
 #define AC_VERB_SET_STREAM_FORMAT 0x0200u
 #define AC_VERB_SET_AMP_GAIN_MUTE 0x0300u
@@ -91,21 +91,39 @@
 #define AC_PAR_NODE_COUNT 0x04u
 #define AC_PAR_FUNCTION_TYPE 0x05u
 #define AC_PAR_AUDIO_WIDGET_CAP 0x09u
+#define AC_PAR_PCM 0x0au
+#define AC_PAR_STREAM 0x0bu
 #define AC_PAR_PIN_CAP 0x0cu
-#define AC_PAR_AMP_IN_CAP 0x11u
+#define AC_PAR_CONN_LIST_LEN 0x0eu
+#define AC_PAR_AMP_IN_CAP 0x0du
 #define AC_PAR_AMP_OUT_CAP 0x12u
 
 #define AC_WID_AUD_OUT 0x0u
 #define AC_WID_AUD_IN 0x1u
+#define AC_WID_MIXER 0x2u
+#define AC_WID_SELECTOR 0x3u
 #define AC_WID_PIN 0x4u
 
-#define AC_WCAP_IN_AMP 0x00000002u
-#define AC_WCAP_OUT_AMP 0x00000004u
-#define AC_WCAP_DIGITAL 0x00000200u
+#define AC_WCAP_STEREO (1u << 0)
+#define AC_WCAP_IN_AMP (1u << 1)
+#define AC_WCAP_OUT_AMP (1u << 2)
+#define AC_WCAP_AMP_OVRD (1u << 3)
+#define AC_WCAP_FORMAT_OVRD (1u << 4)
+#define AC_WCAP_CONN_LIST (1u << 8)
+#define AC_WCAP_DIGITAL (1u << 9)
+#define AC_WCAP_POWER (1u << 10)
 
-#define AC_PINCAP_OUT 0x10u
-#define AC_PINCAP_IN 0x20u
-#define AC_JACK_PORT_NONE 0x1u
+#define AC_PINCAP_OUT (1u << 4)
+#define AC_PINCAP_IN (1u << 5)
+#define AC_PINCAP_EAPD (1u << 16)
+#define AC_JACK_LINE_OUT 0u
+#define AC_JACK_LINE_IN 8u
+#define AC_JACK_LOC_REAR 1u
+#define AC_JACK_CONN_3_5MM 1u
+#define AC_JACK_CONN_UNKNOWN 0u
+#define AC_SUPFMT_PCM 1u
+#define AC_SUPPCM_BITS_16 (1u << 17)
+#define AC_SUPPCM_BITS_32 (1u << 20)
 
 #define AC_PINCTL_OUT_EN 0x40u
 #define AC_PINCTL_IN_EN 0x20u
@@ -116,6 +134,15 @@
 #define AC_AMP_IN_BOTH 0x7000u
 #define AC_AMP_MUTE 0x0080u
 #define AC_AMP_GAIN_MASK 0x007fu
+#define AC_AMPCAP_MUTE (1u << 31)
+#define HDA_NODES 128u
+#define HDA_CONNECTIONS 256u
+
+struct hda_route {
+    unsigned char nodes[HDA_NODES];
+    unsigned char select[HDA_NODES];
+    unsigned int length;
+};
 
 struct hda_chip {
     void *mmio;
@@ -132,6 +159,12 @@ struct hda_chip {
     unsigned int adc;
     unsigned int pin_out;
     unsigned int pin_in;
+    unsigned int input_streams;
+    unsigned int pcm_caps[2];
+    unsigned int widgets[HDA_NODES];
+    struct hda_route routes[2];
+    unsigned int pin_out_caps;
+    unsigned int dac_amp_caps;
 
     volatile unsigned int *corb;
     volatile unsigned long long *rirb;
@@ -150,20 +183,8 @@ struct hda_chip {
     unsigned short format[2];
     unsigned int running[2];
 
-    unsigned char gains[2];
     unsigned char master_vol[2];
     unsigned char master_mute[2];
-    unsigned char out_gain_max;
-    unsigned char out_gain_default;
-    unsigned char out_gain_offset;
-    unsigned char out_gain_qdb;
-    unsigned char in_gain_max;
-    unsigned char in_gain_default;
-    unsigned char pin_out_amp;
-    unsigned char pin_out_gain;
-    unsigned char pin_in_amp;
-    unsigned char pin_in_gain;
-    unsigned char codec_ready;
     spk_spinlock codec_lock;
     spk_spinlock reg_lock;
     volatile unsigned int period_pending[2];
@@ -372,316 +393,308 @@ static void hda_init_rings(struct hda_chip *chip)
     chip->rirb_seen = 0;
 }
 
-static void hda_query_amp_caps(struct hda_chip *chip, unsigned int nid,
-                               unsigned int param, unsigned char *max_out,
-                               unsigned char *def_out,
-                               unsigned char *offset_out,
-                               unsigned char *qdb_out)
+static unsigned int hda_param(struct hda_chip *chip, unsigned int nid,
+                              unsigned int param)
 {
-    unsigned int amp = hda_verb(chip, nid, AC_VERB_GET_PARAMETERS, param);
-    unsigned int steps;
-    unsigned int offset;
-    unsigned int qdb;
-
-    if (amp == 0xffffffffu || amp == 0u) {
-        *max_out = 0x4au;
-        *def_out = 0x4au;
-        if (offset_out) {
-            *offset_out = 0x4au;
-        }
-        if (qdb_out) {
-            *qdb_out = 4u;
-        }
-        return;
-    }
-    steps = (amp >> 8) & AC_AMP_GAIN_MASK;
-    offset = amp & AC_AMP_GAIN_MASK;
-    qdb = ((amp >> 16) & AC_AMP_GAIN_MASK) + 1u;
-    if (offset > steps) {
-        offset = steps;
-    }
-    *max_out = (unsigned char)steps;
-    *def_out = (unsigned char)(offset > 0u ? offset : steps);
-    if (offset_out) {
-        *offset_out = (unsigned char)offset;
-    }
-    if (qdb_out) {
-        *qdb_out = (unsigned char)qdb;
-    }
+    return hda_verb(chip, nid, AC_VERB_GET_PARAMETERS, param);
 }
 
-static unsigned int hda_pct_to_step(struct hda_chip *chip, unsigned char pct)
+static unsigned int hda_amp_caps(struct hda_chip *chip, unsigned int nid,
+                                 unsigned int param)
 {
-    /* Piece-wise perceptual dB attenuation curve in 0.25 dB units (0%..100%). */
-    static const unsigned short attn_qdb[21] = {
-        200, 172, 152, 132, 116, 100, 88, 78, 68, 60,
-        52,  44,  38,  32,  26,  20,  16, 12,  8,  4,  0,
-    };
-    unsigned int max_step = chip->out_gain_max ? (unsigned int)chip->out_gain_max : 0x4au;
-    unsigned int ref_step = chip->out_gain_offset ? (unsigned int)chip->out_gain_offset : max_step;
-    unsigned int qdb_step = chip->out_gain_qdb ? (unsigned int)chip->out_gain_qdb : 4u;
-    unsigned int idx;
-    unsigned int rem;
-    unsigned int attn;
-    unsigned int delta_steps;
-
-    if (pct == 0u) {
-        return AC_AMP_MUTE;
+    unsigned int wcaps = chip->widgets[nid];
+    unsigned int amp = param == AC_PAR_AMP_OUT_CAP ? AC_WCAP_OUT_AMP : AC_WCAP_IN_AMP;
+    if (!(wcaps & amp)) {
+        return 0;
     }
-    if (pct >= 100u) {
-        return ref_step;
-    }
-    if (ref_step == 0u) {
-        unsigned int linear = ((unsigned int)pct * max_step + 50u) / 100u;
-        return linear == 0u ? AC_AMP_MUTE : linear;
-    }
-    idx = (unsigned int)pct / 5u;
-    rem = (unsigned int)pct % 5u;
-    attn = ((unsigned int)attn_qdb[idx] * (5u - rem) +
-            (unsigned int)attn_qdb[idx + 1u] * rem) / 5u;
-    delta_steps = (attn + qdb_step / 2u) / qdb_step;
-    if (delta_steps >= ref_step) {
-        return 1u;
-    }
-    return ref_step - delta_steps;
+    return hda_param(chip, wcaps & AC_WCAP_AMP_OVRD ? nid : chip->afg, param);
 }
 
-static void hda_apply_master_amp(struct hda_chip *chip)
+static unsigned int hda_amp_steps(unsigned int caps)
 {
-    unsigned int gain_l =
-        (chip->master_mute[0] || chip->master_vol[0] == 0u)
-            ? AC_AMP_MUTE
-            : hda_pct_to_step(chip, chip->master_vol[0]);
-    unsigned int gain_r =
-        (chip->master_mute[1] || chip->master_vol[1] == 0u)
-            ? AC_AMP_MUTE
-            : hda_pct_to_step(chip, chip->master_vol[1]);
-    chip->gains[0] = (unsigned char)((gain_l & AC_AMP_MUTE) ? 0u : (gain_l & AC_AMP_GAIN_MASK));
-    if (gain_l == gain_r) {
-        hda_verb(chip, chip->dac, AC_VERB_SET_AMP_GAIN_MUTE,
-                 AC_AMP_OUT_BOTH | gain_l);
-    } else {
-        hda_verb(chip, chip->dac, AC_VERB_SET_AMP_GAIN_MUTE,
-                 AC_AMP_OUT_LEFT | gain_l);
-        hda_verb(chip, chip->dac, AC_VERB_SET_AMP_GAIN_MUTE,
-                 AC_AMP_OUT_RIGHT | gain_r);
+    return (caps >> 8) & AC_AMP_GAIN_MASK;
+}
+
+static unsigned int hda_amp_unity(unsigned int caps)
+{
+    unsigned int offset = caps & AC_AMP_GAIN_MASK;
+    unsigned int steps = hda_amp_steps(caps);
+    return offset < steps ? offset : steps;
+}
+
+static int hda_apply_master_amp(struct hda_chip *chip)
+{
+    unsigned int caps = chip->dac_amp_caps;
+    unsigned int steps = hda_amp_steps(caps);
+    unsigned int channel;
+    if (caps == 0u || caps == 0xffffffffu) {
+        return 0;
     }
-    if (chip->pin_out_amp) {
-        unsigned int pin_mute = (chip->master_mute[0] && chip->master_mute[1])
-                                    ? AC_AMP_MUTE
-                                    : (unsigned int)chip->pin_out_gain;
-        hda_verb(chip, chip->pin_out, AC_VERB_SET_AMP_GAIN_MUTE,
-                 AC_AMP_OUT_BOTH | pin_mute);
+    for (channel = 0; channel < 2; channel++) {
+        unsigned int gain = (chip->master_vol[channel] * steps + 50u) / 100u;
+        if ((caps & AC_AMPCAP_MUTE) && chip->master_mute[channel]) {
+            gain |= AC_AMP_MUTE;
+        }
+        if (hda_verb(chip, chip->dac, AC_VERB_SET_AMP_GAIN_MUTE,
+                     (channel ? AC_AMP_OUT_RIGHT : AC_AMP_OUT_LEFT) | gain) == 0xffffffffu) {
+            return -5;
+        }
     }
+    return 0;
 }
 
 static int hda_sub_nodes(struct hda_chip *chip, unsigned int nid,
                          unsigned int *start_out, unsigned int *count_out)
 {
-    unsigned int val = hda_verb(chip, nid, AC_VERB_GET_PARAMETERS, AC_PAR_NODE_COUNT);
-    if (val == 0xffffffffu) {
-        *start_out = 0u;
-        *count_out = 0u;
-        return -1;
+    unsigned int val = hda_param(chip, nid, AC_PAR_NODE_COUNT);
+    unsigned int start = (val >> 16) & 0x7fffu;
+    unsigned int count = val & 0x7fffu;
+    if (start == 0u || count == 0u || start + count > HDA_NODES) {
+        return -19;
     }
-    *start_out = (val >> 16) & 0xffu;
-    *count_out = val & 0xffu;
+    *start_out = start;
+    *count_out = count;
     return 0;
+}
+
+static int hda_connections(struct hda_chip *chip, unsigned int nid,
+                            unsigned char *connections)
+{
+    unsigned int len = hda_param(chip, nid, AC_PAR_CONN_LIST_LEN);
+    unsigned int shift = (len & 0x80u) ? 16u : 8u;
+    unsigned int per_verb = 32u / shift;
+    unsigned int range = 1u << (shift - 1u);
+    unsigned int prev = 0, packed = 0, count = 0, i;
+    if (len == 0xffffffffu) {
+        return -5;
+    }
+    for (i = 0; i < (len & 0x7fu); i++) {
+        unsigned int entry, last, first;
+        if (i % per_verb == 0) {
+            packed = hda_verb(chip, nid, AC_VERB_GET_CONNECT_LIST, i);
+            if (packed == 0xffffffffu) {
+                return -5;
+            }
+        }
+        entry = packed & (2u * range - 1u);
+        packed >>= shift;
+        last = entry & (range - 1u);
+        if (last == 0u || last >= HDA_NODES ||
+            ((entry & range) && (prev == 0u || prev >= last))) {
+            return -22;
+        }
+        first = (entry & range) ? prev + 1u : last;
+        for (; first <= last; first++) {
+            if (count == HDA_CONNECTIONS) {
+                return -22;
+            }
+            connections[count++] = (unsigned char)first;
+        }
+        prev = last;
+    }
+    return (int)count;
+}
+
+static unsigned int hda_widget_type(unsigned int caps)
+{
+    return (caps >> 20) & 0xfu;
+}
+
+static unsigned int hda_pcm_caps(struct hda_chip *chip, unsigned int nid)
+{
+    unsigned int override = chip->widgets[nid] & AC_WCAP_FORMAT_OVRD;
+    unsigned int source = override ? nid : chip->afg;
+    unsigned int pcm = hda_param(chip, source, AC_PAR_PCM);
+    unsigned int streams = hda_param(chip, source, AC_PAR_STREAM);
+    if (streams == 0xffffffffu || !(streams & AC_SUPFMT_PCM) ||
+        pcm == 0xffffffffu || !(pcm & AC_SUPPCM_BITS_16) || !(pcm & 0x7ffu)) {
+        return 0;
+    }
+    return pcm;
+}
+
+static unsigned int hda_capture_pin(struct hda_chip *chip, unsigned int nid)
+{
+    unsigned int pin = hda_param(chip, nid, AC_PAR_PIN_CAP);
+    unsigned int config = hda_verb(chip, nid, AC_VERB_GET_CONFIG_DEFAULT, 0);
+    unsigned int dev = (config >> 20) & 0xfu;
+    return pin != 0xffffffffu && (pin & AC_PINCAP_IN) && config != 0xffffffffu &&
+           (config >> 30) == 0u && dev == AC_JACK_LINE_IN;
+}
+
+/* Follow the codec's input lists backwards, towards the signal source.
+ * A visited node has a parent (or is the root), so loops cannot extend the walk. */
+static int hda_find_route(struct hda_chip *chip, unsigned int root, int capture,
+                          struct hda_route *route, unsigned int *pcm)
+{
+    unsigned char parent[HDA_NODES] = { 0 }, select[HDA_NODES];
+    unsigned char queue[HDA_NODES], connections[HDA_CONNECTIONS];
+    unsigned int head = 0, tail = 0;
+    queue[tail++] = (unsigned char)root;
+    parent[root] = (unsigned char)root;
+    while (head < tail) {
+        unsigned int nid = queue[head++];
+        unsigned int caps = chip->widgets[nid];
+        unsigned int type = hda_widget_type(caps);
+        int end = capture ? type == AC_WID_PIN && hda_capture_pin(chip, nid)
+                          : type == AC_WID_AUD_OUT && (caps & AC_WCAP_STEREO) &&
+                            (*pcm = hda_pcm_caps(chip, nid)) != 0u;
+        int i, count;
+        if (end) {
+            unsigned int length = 1, node = nid;
+            while (node != root) {
+                length++;
+                node = parent[node];
+            }
+            route->length = length;
+            route->nodes[--length] = (unsigned char)nid;
+            while (nid != root) {
+                unsigned int index = select[nid];
+                nid = parent[nid];
+                route->nodes[--length] = (unsigned char)nid;
+                route->select[length] = (unsigned char)index;
+            }
+            return 0;
+        }
+        if (!(caps & AC_WCAP_CONN_LIST) ||
+            (nid != root && type != AC_WID_SELECTOR && type != AC_WID_MIXER)) {
+            continue;
+        }
+        count = hda_connections(chip, nid, connections);
+        if (type == AC_WID_MIXER) {
+            unsigned int amp = hda_amp_caps(chip, nid, AC_PAR_AMP_IN_CAP);
+            /* Multiple mixer inputs must be individually muteable. */
+            if (count > 1 && (count > 16 || amp == 0xffffffffu || !(amp & AC_AMPCAP_MUTE))) {
+                continue;
+            }
+        } else if ((caps & AC_WCAP_IN_AMP) && count > 16) {
+            continue;
+        }
+        for (i = 0; i < count; i++) {
+            unsigned int next = connections[i];
+            unsigned int next_caps = chip->widgets[next];
+            if (parent[next] || next_caps == 0xffffffffu || (next_caps & AC_WCAP_DIGITAL)) {
+                continue;
+            }
+            parent[next] = (unsigned char)nid;
+            select[next] = (unsigned char)i;
+            queue[tail++] = (unsigned char)next;
+        }
+    }
+    return -19;
 }
 
 static int hda_discover_codec(struct hda_chip *chip)
 {
-    unsigned int fg_start = 0;
-    unsigned int fg_count = 0;
-    unsigned int start = 0;
-    unsigned int count = 0;
-    unsigned int index;
-    unsigned int dac_cap = 0;
-    unsigned int adc_cap = 0;
-    unsigned int pin_out_cap = 0;
-    unsigned int pin_in_cap = 0;
-    unsigned int fallback_dac = 0, fallback_dac_cap = 0;
-    unsigned int fallback_adc = 0, fallback_adc_cap = 0;
-    unsigned int fallback_pin_out = 0, fallback_pin_out_cap = 0;
-    unsigned int fallback_pin_in = 0, fallback_pin_in_cap = 0;
+    unsigned int start, count, nid, rank = 0;
 
     chip->afg = 0;
-    chip->dac = 0;
     chip->adc = 0;
-    chip->pin_out = 0;
-    chip->pin_in = 0;
-    if (hda_sub_nodes(chip, 0u, &fg_start, &fg_count) != 0 ||
-        fg_start == 0u || fg_count == 0u || fg_start + fg_count > 256u) {
-        fg_start = 1u;
-        fg_count = 8u;
+    if (hda_sub_nodes(chip, 0, &start, &count) != 0) {
+        return -19;
     }
-    for (index = fg_start; index < fg_start + fg_count; index++) {
-        unsigned int type = hda_verb(chip, index, AC_VERB_GET_PARAMETERS,
-                                     AC_PAR_FUNCTION_TYPE);
-        if (type != 0xffffffffu && (type & 0xffu) == 0x01u && chip->afg == 0u) {
-            chip->afg = index;
+    for (nid = start; nid < start + count; nid++) {
+        if ((hda_param(chip, nid, AC_PAR_FUNCTION_TYPE) & 0xffu) == 1u) {
+            chip->afg = nid;
             break;
         }
     }
-    if (chip->afg == 0u) {
+    if (chip->afg == 0u ||
+        hda_verb(chip, chip->afg, AC_VERB_SET_POWER_STATE, 0) == 0xffffffffu ||
+        hda_sub_nodes(chip, chip->afg, &start, &count) != 0) {
         return -19;
     }
-    hda_verb(chip, chip->afg, AC_VERB_SET_POWER_STATE, 0);
-    if (hda_sub_nodes(chip, chip->afg, &start, &count) != 0 ||
-        start == 0u || count == 0u || start + count > 256u) {
-        start = chip->afg + 1u;
-        count = 8u;
+    for (nid = 0; nid < HDA_NODES; nid++) {
+        chip->widgets[nid] = 0xffffffffu;
     }
-    for (index = start; index < start + count; index++) {
-        unsigned int cap = hda_verb(chip, index, AC_VERB_GET_PARAMETERS,
-                                    AC_PAR_AUDIO_WIDGET_CAP);
-        unsigned int type;
-        unsigned int is_digital;
-        if (cap == 0xffffffffu) {
+    for (nid = start; nid < start + count; nid++) {
+        chip->widgets[nid] = hda_param(chip, nid, AC_PAR_AUDIO_WIDGET_CAP);
+    }
+    for (nid = start; nid < start + count; nid++) {
+        unsigned int caps = chip->widgets[nid];
+        unsigned int type = hda_widget_type(caps);
+        if ((caps & (AC_WCAP_DIGITAL | AC_WCAP_STEREO)) != AC_WCAP_STEREO) {
             continue;
         }
-        type = (cap >> 20) & 0xfu;
-        is_digital = (cap & AC_WCAP_DIGITAL) ? 1u : 0u;
-        if (type == AC_WID_AUD_OUT) {
-            if (!is_digital && chip->dac == 0u) {
-                chip->dac = index;
-                dac_cap = cap;
-            } else if (fallback_dac == 0u) {
-                fallback_dac = index;
-                fallback_dac_cap = cap;
-            }
-        } else if (type == AC_WID_AUD_IN) {
-            if (!is_digital && chip->adc == 0u) {
-                chip->adc = index;
-                adc_cap = cap;
-            } else if (fallback_adc == 0u) {
-                fallback_adc = index;
-                fallback_adc_cap = cap;
-            }
-        } else if (type == AC_WID_PIN) {
-            unsigned int pincap = hda_verb(chip, index, AC_VERB_GET_PARAMETERS,
-                                           AC_PAR_PIN_CAP);
-            unsigned int defcfg = hda_verb(chip, index, AC_VERB_GET_CONFIG_DEFAULT, 0);
-            unsigned int conn = (defcfg != 0xffffffffu) ? ((defcfg >> 30) & 0x3u) : 0u;
-            unsigned int connected = (!is_digital && conn != AC_JACK_PORT_NONE) ? 1u : 0u;
-            if (pincap == 0xffffffffu) {
+        if (type == AC_WID_PIN) {
+            unsigned int cfg = hda_verb(chip, nid, AC_VERB_GET_CONFIG_DEFAULT, 0);
+            unsigned int loc = (cfg >> 24) & 0x3fu;
+            unsigned int conn = (cfg >> 16) & 0xfu;
+            unsigned int pin, pcm;
+            unsigned int score = 1u + 2u * (loc == AC_JACK_LOC_REAR) + (conn == AC_JACK_CONN_3_5MM);
+            if ((cfg >> 30) != 0u || ((cfg >> 20) & 0xfu) != AC_JACK_LINE_OUT ||
+                (conn != AC_JACK_CONN_3_5MM && conn != AC_JACK_CONN_UNKNOWN) || score <= rank) {
                 continue;
             }
-            if ((pincap & AC_PINCAP_OUT) != 0u) {
-                if (connected && chip->pin_out == 0u) {
-                    chip->pin_out = index;
-                    pin_out_cap = cap;
-                } else if (fallback_pin_out == 0u) {
-                    fallback_pin_out = index;
-                    fallback_pin_out_cap = cap;
-                }
+            pin = hda_param(chip, nid, AC_PAR_PIN_CAP);
+            if (pin == 0xffffffffu || !(pin & AC_PINCAP_OUT) ||
+                hda_find_route(chip, nid, 0, &chip->routes[0], &pcm) != 0) {
+                continue;
             }
-            if ((pincap & AC_PINCAP_IN) != 0u) {
-                if (connected && chip->pin_in == 0u) {
-                    chip->pin_in = index;
-                    pin_in_cap = cap;
-                } else if (fallback_pin_in == 0u) {
-                    fallback_pin_in = index;
-                    fallback_pin_in_cap = cap;
+            rank = score;
+            chip->pin_out = nid;
+            chip->pin_out_caps = pin;
+            chip->dac = chip->routes[0].nodes[chip->routes[0].length - 1u];
+            chip->pcm_caps[0] = pcm;
+        } else if (type == AC_WID_AUD_IN && chip->input_streams && chip->adc == 0u) {
+            unsigned int pcm = hda_pcm_caps(chip, nid);
+            if (pcm != 0u && hda_find_route(chip, nid, 1, &chip->routes[1], &pcm) == 0) {
+                chip->adc = nid;
+                chip->pin_in = chip->routes[1].nodes[chip->routes[1].length - 1u];
+                chip->pcm_caps[1] = pcm;
+            }
+        }
+    }
+    if (!rank) {
+        return -19;
+    }
+    /* Do not expose simultaneous streams that would reprogram the same widget. */
+    if (chip->adc != 0u) {
+        unsigned int out, in;
+        for (out = 0; out < chip->routes[0].length; out++) {
+            for (in = 0; in < chip->routes[1].length; in++) {
+                if (chip->routes[0].nodes[out] == chip->routes[1].nodes[in]) {
+                    chip->adc = 0;
                 }
             }
         }
     }
-    if (chip->dac == 0u && fallback_dac != 0u) {
-        chip->dac = fallback_dac;
-        dac_cap = fallback_dac_cap;
+    chip->dac_amp_caps = hda_amp_caps(chip, chip->dac, AC_PAR_AMP_OUT_CAP);
+    if (chip->dac_amp_caps == 0xffffffffu) {
+        chip->dac_amp_caps = 0;
     }
-    if (chip->adc == 0u && fallback_adc != 0u) {
-        chip->adc = fallback_adc;
-        adc_cap = fallback_adc_cap;
+    if (hda_amp_steps(chip->dac_amp_caps)) {
+        unsigned int pct = (100u * hda_amp_unity(chip->dac_amp_caps) +
+                            hda_amp_steps(chip->dac_amp_caps) / 2u) / hda_amp_steps(chip->dac_amp_caps);
+        chip->master_vol[0] = chip->master_vol[1] = (unsigned char)pct;
     }
-    if (chip->pin_out == 0u && fallback_pin_out != 0u) {
-        chip->pin_out = fallback_pin_out;
-        pin_out_cap = fallback_pin_out_cap;
-    }
-    if (chip->pin_in == 0u && fallback_pin_in != 0u) {
-        chip->pin_in = fallback_pin_in;
-        pin_in_cap = fallback_pin_in_cap;
-    }
-    /* QEMU hda-duplex: AFG 1, DAC 2, line-out 3, ADC 4, line-in 5. */
-    if (chip->dac == 0) {
-        chip->dac = 2;
-        dac_cap = hda_verb(chip, chip->dac, AC_VERB_GET_PARAMETERS,
-                           AC_PAR_AUDIO_WIDGET_CAP);
-    }
-    if (chip->pin_out == 0) {
-        chip->pin_out = 3;
-        pin_out_cap = hda_verb(chip, chip->pin_out, AC_VERB_GET_PARAMETERS,
-                               AC_PAR_AUDIO_WIDGET_CAP);
-    }
-    if (chip->adc == 0) {
-        chip->adc = 4;
-        adc_cap = hda_verb(chip, chip->adc, AC_VERB_GET_PARAMETERS,
-                           AC_PAR_AUDIO_WIDGET_CAP);
-    }
-    if (chip->pin_in == 0) {
-        chip->pin_in = 5;
-        pin_in_cap = hda_verb(chip, chip->pin_in, AC_VERB_GET_PARAMETERS,
-                              AC_PAR_AUDIO_WIDGET_CAP);
-    }
-    (void)dac_cap;
-    (void)adc_cap;
-    hda_query_amp_caps(chip, chip->dac, AC_PAR_AMP_OUT_CAP,
-                       &chip->out_gain_max, &chip->out_gain_default,
-                       &chip->out_gain_offset, &chip->out_gain_qdb);
-    hda_query_amp_caps(chip, chip->adc, AC_PAR_AMP_IN_CAP,
-                       &chip->in_gain_max, &chip->in_gain_default, 0, 0);
-    chip->pin_out_amp = (pin_out_cap & AC_WCAP_OUT_AMP) ? 1u : 0u;
-    if (chip->pin_out_amp) {
-        unsigned char dummy_max = 0;
-        hda_query_amp_caps(chip, chip->pin_out, AC_PAR_AMP_OUT_CAP,
-                           &dummy_max, &chip->pin_out_gain, 0, 0);
-    }
-    chip->pin_in_amp = (pin_in_cap & AC_WCAP_IN_AMP) ? 1u : 0u;
-    if (chip->pin_in_amp) {
-        unsigned char dummy_max = 0;
-        hda_query_amp_caps(chip, chip->pin_in, AC_PAR_AMP_IN_CAP,
-                           &dummy_max, &chip->pin_in_gain, 0, 0);
-    }
-    chip->gains[0] = chip->out_gain_default;
-    chip->gains[1] = chip->in_gain_default;
-    chip->master_vol[0] = 100u;
-    chip->master_vol[1] = 100u;
-    chip->master_mute[0] = 0u;
-    chip->master_mute[1] = 0u;
-    chip->codec_ready = 1;
     return 0;
 }
 
 /* Rate encoding: base 48 kHz or 44.1 kHz, multiplier/divisor fields store
  * value-1, sample size and channels are encoded in the low bits. */
-static unsigned short hda_rate_bits(unsigned int rate)
-{
-    switch (rate) {
-    case 8000: return 0x0500;   /* 48/6 */
-    case 11025: return 0x4300;  /* 44.1/4 */
-    case 12000: return 0x0300;  /* 48/4 */
-    case 16000: return 0x0200;  /* 48/3 */
-    case 22050: return 0x4100;  /* 44.1/2 */
-    case 24000: return 0x0100;  /* 48/2 */
-    case 32000: return 0x0a00;  /* 48*2/3 */
-    case 44100: return 0x4000;  /* 44.1 */
-    case 48000: return 0x0000;  /* 48 */
-    case 88200: return 0x4800;  /* 44.1*2 */
-    case 96000: return 0x0800;  /* 48*2 */
-    case 176400: return 0x5800; /* 44.1*4 */
-    case 192000: return 0x1800; /* 48*4 */
-    default: return 0xffff;
-    }
-}
+static const struct {
+    unsigned int hz;
+    unsigned short format;
+} hda_rates[] = {
+    { 8000, 0x0500 }, { 11025, 0x4300 }, { 16000, 0x0200 },
+    { 22050, 0x4100 }, { 32000, 0x0a00 }, { 44100, 0x4000 },
+    { 48000, 0x0000 }, { 88200, 0x4800 }, { 96000, 0x0800 },
+    { 176400, 0x5800 }, { 192000, 0x1800 },
+};
+#define HDA_RATE_COUNT (sizeof(hda_rates) / sizeof(hda_rates[0]))
 
-static unsigned short hda_format(unsigned int rate, unsigned int channels,
-                                 unsigned int bits)
+static unsigned short hda_format(unsigned int pcm, unsigned int rate,
+                                 unsigned int channels, unsigned int bits)
 {
-    unsigned short format = hda_rate_bits(rate);
-    if (format == 0xffff || channels == 0 || channels > 8) {
+    unsigned int i;
+    unsigned short format;
+    for (i = 0; i < HDA_RATE_COUNT && hda_rates[i].hz != rate; i++) {}
+    if (i == HDA_RATE_COUNT || !(pcm & (1u << i)) || channels == 0 || channels > 2 ||
+        !(pcm & (bits == 32u ? AC_SUPPCM_BITS_32 : AC_SUPPCM_BITS_16))) {
         return 0;
     }
+    format = hda_rates[i].format;
     format |= (unsigned short)((channels - 1) & 0xfu);
     switch (bits) {
     case 16: format |= 1u << 4; break;
@@ -693,12 +706,72 @@ static unsigned short hda_format(unsigned int rate, unsigned int channels,
     return format;
 }
 
-static void hda_program_converter(struct hda_chip *chip, unsigned int nid,
-                                  unsigned int tag)
+static int hda_set(struct hda_chip *chip, unsigned int nid,
+                   unsigned int verb, unsigned int value)
 {
-    hda_verb(chip, nid, AC_VERB_SET_POWER_STATE, 0);
-    hda_verb(chip, nid, AC_VERB_SET_CHANNEL_STREAMID,
-             ((tag & 0xfu) << 4) | 0u);
+    return hda_verb(chip, nid, verb, value) == 0xffffffffu ? -5 : 0;
+}
+
+static int hda_configure_route(struct hda_chip *chip, int capture)
+{
+    const struct hda_route *route = &chip->routes[capture];
+    unsigned int i;
+    for (i = 0; i < route->length; i++) {
+        unsigned int nid = route->nodes[i];
+        unsigned int caps = chip->widgets[nid];
+        unsigned int in_amp = hda_amp_caps(chip, nid, AC_PAR_AMP_IN_CAP);
+        unsigned int out_amp = hda_amp_caps(chip, nid, AC_PAR_AMP_OUT_CAP);
+        if (in_amp == 0xffffffffu || out_amp == 0xffffffffu) {
+            return -5;
+        }
+        if ((caps & AC_WCAP_POWER) && hda_set(chip, nid, AC_VERB_SET_POWER_STATE, 0)) {
+            return -5;
+        }
+        if (i + 1u < route->length) {
+            unsigned int sel = route->select[i];
+            unsigned int type = hda_widget_type(caps);
+            unsigned char list[HDA_CONNECTIONS];
+            int count = hda_connections(chip, nid, list);
+            if (count <= (int)sel || list[sel] != route->nodes[i + 1u]) {
+                return -5;
+            }
+            if (type != AC_WID_MIXER && count > 1 &&
+                hda_set(chip, nid, AC_VERB_SET_CONNECT_SEL, sel)) {
+                return -5;
+            }
+            if (caps & AC_WCAP_IN_AMP) {
+                unsigned int j;
+                if (count > 16) {
+                    return -5;
+                }
+                if (type == AC_WID_MIXER && count > 1) {
+                    if (!(in_amp & AC_AMPCAP_MUTE)) {
+                        return -5;
+                    }
+                    for (j = 0; j < (unsigned int)count; j++) {
+                        if (j != sel && hda_set(chip, nid, AC_VERB_SET_AMP_GAIN_MUTE,
+                                               AC_AMP_IN_BOTH | (j << 8) | AC_AMP_MUTE)) {
+                            return -5;
+                        }
+                    }
+                }
+                if (hda_set(chip, nid, AC_VERB_SET_AMP_GAIN_MUTE,
+                            AC_AMP_IN_BOTH | (sel << 8) | hda_amp_unity(in_amp))) {
+                    return -5;
+                }
+            }
+        } else if (capture && (caps & AC_WCAP_IN_AMP) &&
+                   hda_set(chip, nid, AC_VERB_SET_AMP_GAIN_MUTE,
+                           AC_AMP_IN_BOTH | hda_amp_unity(in_amp))) {
+            return -5;
+        }
+        if (nid != chip->dac && (caps & AC_WCAP_OUT_AMP) &&
+            hda_set(chip, nid, AC_VERB_SET_AMP_GAIN_MUTE,
+                    AC_AMP_OUT_BOTH | hda_amp_unity(out_amp))) {
+            return -5;
+        }
+    }
+    return 0;
 }
 
 static int hda_configure_codec(struct hda_chip *chip, int capture,
@@ -706,48 +779,40 @@ static int hda_configure_codec(struct hda_chip *chip, int capture,
 {
     unsigned int nid = capture ? chip->adc : chip->dac;
     unsigned int pin = capture ? chip->pin_in : chip->pin_out;
+    unsigned int pin_ctl = capture ? AC_PINCTL_IN_EN : AC_PINCTL_OUT_EN;
 
-    hda_verb(chip, chip->afg, AC_VERB_SET_POWER_STATE, 0);
-    if (!capture) {
-        hda_verb(chip, nid, AC_VERB_SET_STREAM_FORMAT, format);
-        hda_program_converter(chip, nid, HDA_STREAM_TAG);
-        hda_verb(chip, pin, AC_VERB_SET_PIN_WIDGET_CONTROL, AC_PINCTL_OUT_EN);
-        hda_apply_master_amp(chip);
-        hda_verb(chip, pin, AC_VERB_SET_EAPD_BTLENABLE, 0x02);
-        hda_verb(chip, pin, AC_VERB_SET_POWER_STATE, 0);
-    } else {
-        hda_verb(chip, nid, AC_VERB_SET_STREAM_FORMAT, format);
-        hda_program_converter(chip, nid, HDA_STREAM_TAG);
-        hda_verb(chip, nid, AC_VERB_SET_AMP_GAIN_MUTE,
-                 AC_AMP_IN_BOTH | chip->gains[1]);
-        hda_verb(chip, pin, AC_VERB_SET_PIN_WIDGET_CONTROL, AC_PINCTL_IN_EN);
-        if (chip->pin_in_amp) {
-            hda_verb(chip, pin, AC_VERB_SET_AMP_GAIN_MUTE,
-                     AC_AMP_IN_BOTH | chip->pin_in_gain);
-        }
-        hda_verb(chip, pin, AC_VERB_SET_POWER_STATE, 0);
+    if (hda_set(chip, chip->afg, AC_VERB_SET_POWER_STATE, 0) ||
+        hda_configure_route(chip, capture) ||
+        hda_set(chip, nid, AC_VERB_SET_STREAM_FORMAT, format) ||
+        hda_set(chip, nid, AC_VERB_SET_CHANNEL_STREAMID, HDA_STREAM_TAG(capture) << 4) ||
+        hda_set(chip, pin, AC_VERB_SET_PIN_WIDGET_CONTROL, pin_ctl)) {
+        return -5;
+    }
+    if (!capture && (hda_apply_master_amp(chip) ||
+        ((chip->pin_out_caps & AC_PINCAP_EAPD) &&
+         hda_set(chip, pin, AC_VERB_SET_EAPD_BTLENABLE, 0x02)))) {
+        return -5;
     }
     return 0;
 }
 
-static unsigned int hda_stream_offset(int capture)
+static unsigned int hda_stream_offset(const struct hda_chip *chip, int capture)
 {
-    return capture ? HDA_CAP_SD : HDA_PLAY_SD;
+    return HDA_SD_BASE + HDA_SD_STRIDE * (capture ? 0u : chip->input_streams);
 }
 
-static unsigned int hda_int_bit(int capture)
+static unsigned int hda_int_bit(const struct hda_chip *chip, int capture)
 {
-    return 1u << (capture ? HDA_CAP_BIT : HDA_PLAY_BIT);
+    return capture ? (chip->adc != 0u ? 1u : 0u) : (1u << chip->input_streams);
 }
 
 static void hda_stream_stop(struct hda_chip *chip, int capture);
 static void hda_stream_reset(struct hda_chip *chip, int capture);
 static void hda_stream_setup(struct hda_chip *chip, int capture);
 
-static int hda_setup_bdl(struct hda_chip *chip, int capture)
+static int hda_setup_bdl(struct hda_chip *chip, int capture, unsigned short format)
 {
     struct snd_pcm_substream *substream = capture ? chip->capture : chip->playback;
-    unsigned int offset = hda_stream_offset(capture);
     unsigned long long buffer_addr;
     unsigned int buffer_bytes;
     unsigned int period_bytes;
@@ -795,12 +860,7 @@ static int hda_setup_bdl(struct hda_chip *chip, int capture)
         (snd_pcm_get_format(substream) == 10 ? 4u : 2u);
     chip->period_bytes[capture] = period_bytes;
     chip->cbl[capture] = buffer_bytes;
-    chip->format[capture] = hda_format(
-        snd_pcm_get_rate(substream), snd_pcm_get_channels(substream),
-        snd_pcm_get_format(substream) == 10 ? 32u : 16u);
-
-    (void)offset;
-    (void)bdl_phys;
+    chip->format[capture] = format;
     hda_stream_reset(chip, capture);
     hda_stream_setup(chip, capture);
     return 0;
@@ -808,7 +868,7 @@ static int hda_setup_bdl(struct hda_chip *chip, int capture)
 
 static void hda_stream_reset(struct hda_chip *chip, int capture)
 {
-    unsigned int offset = hda_stream_offset(capture);
+    unsigned int offset = hda_stream_offset(chip, capture);
     unsigned int timeout;
 
     hda_writel(chip, offset + SD_CTL, SD_CTL_RESET);
@@ -838,14 +898,13 @@ static void hda_stream_reset(struct hda_chip *chip, int capture)
  */
 static void hda_stream_setup(struct hda_chip *chip, int capture)
 {
-    unsigned int offset = hda_stream_offset(capture);
+    unsigned int offset = hda_stream_offset(chip, capture);
     unsigned char ctl2;
 
     hda_writeb(chip, offset + SD_STS, SD_INT_MASK);
     ctl2 = hda_readb(chip, offset + SD_CTL + 2u);
     ctl2 = (unsigned char)((ctl2 & ~0xf8u) |
-                           ((SD_CTL_TAG(HDA_STREAM_TAG) >> 16) & 0xf0u) |
-                           (capture ? ((SD_CTL_DIR >> 16) & 0x08u) : 0u));
+                           ((SD_CTL_TAG(HDA_STREAM_TAG(capture)) >> 16) & 0xf0u));
     hda_writeb(chip, offset + SD_CTL + 2u, ctl2);
     if (chip->bdl_entries[capture] == 0) {
         return;
@@ -861,7 +920,7 @@ static void hda_stream_setup(struct hda_chip *chip, int capture)
 
 static void hda_stream_stop(struct hda_chip *chip, int capture)
 {
-    unsigned int offset = hda_stream_offset(capture);
+    unsigned int offset = hda_stream_offset(chip, capture);
     unsigned long flags;
     unsigned int timeout;
     unsigned char ctl;
@@ -885,7 +944,7 @@ static void hda_stream_stop(struct hda_chip *chip, int capture)
     }
     hda_writeb(chip, offset + SD_STS, SD_INT_MASK);
     hda_writel(chip, HDA_INTCTL,
-               hda_readl(chip, HDA_INTCTL) & ~hda_int_bit(capture));
+               hda_readl(chip, HDA_INTCTL) & ~hda_int_bit(chip, capture));
     spk_spin_unlock_irqrestore(&chip->reg_lock, flags);
 }
 
@@ -930,9 +989,9 @@ static void hda_irq(int irq, void *data)
             spk_spin_unlock_irqrestore(&chip->reg_lock, flags);
             break;
         }
-        if (status & hda_int_bit(0)) {
-            unsigned char stream = hda_readb(chip, HDA_PLAY_SD + SD_STS);
-            hda_writeb(chip, HDA_PLAY_SD + SD_STS, SD_INT_MASK);
+        if (status & hda_int_bit(chip, 0)) {
+            unsigned char stream = hda_readb(chip, hda_stream_offset(chip, 0) + SD_STS);
+            hda_writeb(chip, hda_stream_offset(chip, 0) + SD_STS, SD_INT_MASK);
             active = 1;
             if ((stream & 0x04u) != 0 && chip->playback != 0 && chip->running[0]) {
                 if (__atomic_exchange_n(&chip->period_pending[0], 1u, __ATOMIC_ACQ_REL) == 0u) {
@@ -943,9 +1002,9 @@ static void hda_irq(int irq, void *data)
                 }
             }
         }
-        if (status & hda_int_bit(1)) {
-            unsigned char stream = hda_readb(chip, HDA_CAP_SD + SD_STS);
-            hda_writeb(chip, HDA_CAP_SD + SD_STS, SD_INT_MASK);
+        if (status & hda_int_bit(chip, 1)) {
+            unsigned char stream = hda_readb(chip, hda_stream_offset(chip, 1) + SD_STS);
+            hda_writeb(chip, hda_stream_offset(chip, 1) + SD_STS, SD_INT_MASK);
             active = 1;
             if ((stream & 0x04u) != 0 && chip->capture != 0 && chip->running[1]) {
                 if (__atomic_exchange_n(&chip->period_pending[1], 1u, __ATOMIC_ACQ_REL) == 0u) {
@@ -982,8 +1041,8 @@ static void hda_irq(int irq, void *data)
 static int hda_open_common(struct snd_pcm_substream *substream, int capture)
 {
     struct hda_chip *chip = g_hda;
-    unsigned long long formats =
-        (1ull << SNDRV_PCM_FORMAT_S16_LE) | (1ull << SNDRV_PCM_FORMAT_S32_LE);
+    unsigned long long formats = 1ull << SNDRV_PCM_FORMAT_S16_LE;
+    unsigned int pcm, low = 0, high = 0, i;
     if (chip == 0) {
         return -19;
     }
@@ -992,9 +1051,18 @@ static int hda_open_common(struct snd_pcm_substream *substream, int capture)
     } else {
         chip->playback = substream;
     }
+    pcm = chip->pcm_caps[capture];
+    if (pcm & AC_SUPPCM_BITS_32) {
+        formats |= 1ull << SNDRV_PCM_FORMAT_S32_LE;
+    }
+    for (i = 0; i < HDA_RATE_COUNT; i++) {
+        if (pcm & (1u << i)) {
+            high = hda_rates[i].hz;
+            if (!low) low = high;
+        }
+    }
     snd_pcm_set_formats(substream, formats);
-    snd_pcm_hw_constraint_minmax(substream, SNDRV_PCM_HW_PARAM_RATE,
-                                 8000, 192000);
+    snd_pcm_hw_constraint_minmax(substream, SNDRV_PCM_HW_PARAM_RATE, low, high);
     snd_pcm_hw_constraint_minmax(substream, SNDRV_PCM_HW_PARAM_CHANNELS, 1, 2);
     snd_pcm_hw_constraint_minmax(substream, SNDRV_PCM_HW_PARAM_PERIODS, 2, 32);
     snd_pcm_hw_constraint_minmax(substream, SNDRV_PCM_HW_PARAM_BUFFER_BYTES,
@@ -1054,7 +1122,7 @@ static int hda_hw_params(struct snd_pcm_substream *substream,
     }
     capture = (substream == chip->capture);
     bits = snd_pcm_get_format(substream) == SNDRV_PCM_FORMAT_S32_LE ? 32u : 16u;
-    format = hda_format(snd_pcm_get_rate(substream),
+    format = hda_format(chip->pcm_caps[capture], snd_pcm_get_rate(substream),
                         snd_pcm_get_channels(substream), bits);
     if (format == 0) {
         return -22;
@@ -1062,7 +1130,7 @@ static int hda_hw_params(struct snd_pcm_substream *substream,
     if (hda_configure_codec(chip, capture, format) != 0) {
         return -5;
     }
-    return hda_setup_bdl(chip, capture);
+    return hda_setup_bdl(chip, capture, format);
 }
 
 static int hda_hw_free(struct snd_pcm_substream *substream)
@@ -1089,7 +1157,7 @@ static int hda_prepare(struct snd_pcm_substream *substream)
         return -19;
     }
     capture = (substream == chip->capture);
-    offset = hda_stream_offset(capture);
+    offset = hda_stream_offset(chip, capture);
     __atomic_add_fetch(&chip->stream_gen[capture], 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&chip->period_pending[capture], 0u, __ATOMIC_RELEASE);
     (void)offset;
@@ -1108,7 +1176,7 @@ static int hda_trigger(struct snd_pcm_substream *substream, int cmd)
         return -19;
     }
     capture = (substream == chip->capture);
-    offset = hda_stream_offset(capture);
+    offset = hda_stream_offset(chip, capture);
     switch (cmd) {
     case SNDRV_PCM_TRIGGER_START:
     case SNDRV_PCM_TRIGGER_RESUME:
@@ -1119,7 +1187,7 @@ static int hda_trigger(struct snd_pcm_substream *substream, int cmd)
         chip->running[capture] = 1;
         hda_writel(chip, HDA_INTCTL,
                    hda_readl(chip, HDA_INTCTL) | HDA_INT_GLOBAL |
-                   hda_int_bit(capture));
+                   hda_int_bit(chip, capture));
         /*
          * Re-assert the stream tag first (it must be valid on the RUN edge),
          * then set RUN|IOCE with a byte write so SD_STS (+0x03, W1C) is never
@@ -1127,8 +1195,7 @@ static int hda_trigger(struct snd_pcm_substream *substream, int cmd)
          * snd_hdac_stream_updateb(SD_CTL, 0, SD_CTL_DMA_START | SD_INT_MASK).
          */
         value = hda_readb(chip, offset + SD_CTL + 2u);
-        value = (value & ~0xf8u) | ((SD_CTL_TAG(HDA_STREAM_TAG) >> 16) & 0xf0u) |
-                (capture ? ((SD_CTL_DIR >> 16) & 0x08u) : 0u);
+        value = (value & ~0xf8u) | ((SD_CTL_TAG(HDA_STREAM_TAG(capture)) >> 16) & 0xf0u);
         hda_writeb(chip, offset + SD_CTL + 2u, (unsigned char)value);
         value = hda_readb(chip, offset + SD_CTL);
         hda_writeb(chip, offset + SD_CTL,
@@ -1158,7 +1225,7 @@ static snd_pcm_uframes_t hda_pointer(struct snd_pcm_substream *substream)
         return 0;
     }
     capture = (substream == chip->capture);
-    offset = hda_stream_offset(capture);
+    offset = hda_stream_offset(chip, capture);
     lpib = hda_readl(chip, offset + SD_LPIB);
     if (chip->frame_bytes[capture] == 0) {
         return 0;
@@ -1230,8 +1297,7 @@ static int hda_volume_put(struct snd_kcontrol *kcontrol,
     }
     chip->master_vol[0] = (unsigned char)left;
     chip->master_vol[1] = (unsigned char)right;
-    hda_apply_master_amp(chip);
-    return 1;
+    return hda_apply_master_amp(chip) ? -5 : 1;
 }
 
 static int hda_switch_info(struct snd_kcontrol *kcontrol,
@@ -1267,8 +1333,7 @@ static int hda_switch_put(struct snd_kcontrol *kcontrol,
     }
     chip->master_mute[0] = m0;
     chip->master_mute[1] = m1;
-    hda_apply_master_amp(chip);
-    return 1;
+    return hda_apply_master_amp(chip) ? -5 : 1;
 }
 
 static struct snd_kcontrol_new hda_master_volume = {
@@ -1298,7 +1363,7 @@ static int hda_probe(struct spk_pci_device *device)
     struct hda_chip *chip;
     unsigned long long phys;
     unsigned long len;
-    unsigned int gctl;
+    unsigned int gctl, gcap;
     unsigned int statests = 0;
     unsigned int timeout;
     int result;
@@ -1308,7 +1373,7 @@ static int hda_probe(struct spk_pci_device *device)
     }
     len = spk_pci_resource_len(device, 0);
     phys = spk_pci_resource_start(device, 0);
-    if (len < 0x2000u || phys == 0) {
+    if (len < 0x1000u || phys == 0) {
         return -19;
     }
     if (spk_pci_enable_device(device) != 0) {
@@ -1335,12 +1400,12 @@ static int hda_probe(struct spk_pci_device *device)
         spk_kfree(chip);
         return -12;
     }
-    chip->out_gain_max = 0x4au;
-    chip->out_gain_default = 0x4au;
-    chip->in_gain_max = 0x4au;
-    chip->in_gain_default = 0x4au;
-    chip->gains[0] = chip->out_gain_default;
-    chip->gains[1] = chip->in_gain_default;
+    gcap = hda_readw(chip, HDA_GCAP);
+    if (gcap == 0xffffu || !(gcap & 1u) || HDA_GCAP_OSS(gcap) == 0u) {
+        result = -19;
+        goto fail_mmio;
+    }
+    chip->input_streams = HDA_GCAP_ISS(gcap);
 
     /* Reset sequence matching Linux snd_hdac_bus_reset_link(): clear STATESTS
      * only if not already in reset, hold reset low >= 521 us, then bring link
@@ -1397,6 +1462,7 @@ static int hda_probe(struct spk_pci_device *device)
         }
     }
     if (result != 0) {
+        spk_pr_info("hda: no supported analog line-out route\n");
         goto fail_rings;
     }
     if (spk_pci_enable_msi(device, hda_irq, chip, 0, 0) != 0) {
@@ -1410,23 +1476,21 @@ static int hda_probe(struct spk_pci_device *device)
         result = -12;
         goto fail_irq;
     }
-    if (snd_pcm_new(chip->card, "HDA PCM", 0, 1, 1, &chip->pcm) != 0) {
+    if (snd_pcm_new(chip->card, "HDA PCM", 0, 1, chip->adc != 0u, &chip->pcm) != 0) {
         result = -12;
         goto fail_card;
     }
     if (snd_pcm_set_ops(chip->pcm, SNDRV_PCM_STREAM_PLAYBACK,
                         &hda_playback_ops) != 0 ||
-        snd_pcm_set_ops(chip->pcm, SNDRV_PCM_STREAM_CAPTURE,
-                        &hda_capture_ops) != 0) {
+        (chip->adc != 0u && snd_pcm_set_ops(chip->pcm, SNDRV_PCM_STREAM_CAPTURE,
+                                           &hda_capture_ops) != 0)) {
         result = -5;
         goto fail_card;
     }
-    hda_master_volume.private_data = chip;
-    hda_master_switch.private_data = chip;
-    if (snd_ctl_add(chip->card,
-                    snd_ctl_new1(&hda_master_volume, chip)) != 0 ||
-        snd_ctl_add(chip->card,
-                    snd_ctl_new1(&hda_master_switch, chip)) != 0) {
+    if ((hda_amp_steps(chip->dac_amp_caps) &&
+         snd_ctl_add(chip->card, snd_ctl_new1(&hda_master_volume, chip)) != 0) ||
+        ((chip->dac_amp_caps & AC_AMPCAP_MUTE) &&
+         snd_ctl_add(chip->card, snd_ctl_new1(&hda_master_switch, chip)) != 0)) {
         result = -12;
         goto fail_card;
     }
@@ -1436,7 +1500,8 @@ static int hda_probe(struct spk_pci_device *device)
         result = -5;
         goto fail_card;
     }
-    spk_pr_info("hda: Intel High Definition Audio attached\n");
+    spk_printk("hda: codec %u line-out pin %x DAC %x\n",
+               chip->codec, chip->pin_out, chip->dac);
     return 0;
 
 fail_card:
@@ -1466,7 +1531,9 @@ static void hda_remove(struct spk_pci_device *device)
     hda_writel(chip, HDA_INTCTL, 0);
     hda_writew(chip, HDA_WAKEEN, 0);
     hda_stream_stop(chip, 0);
-    hda_stream_stop(chip, 1);
+    if (chip->adc != 0u) {
+        hda_stream_stop(chip, 1);
+    }
     hda_stop_rings(chip);
     g_hda = 0;
     snd_card_free(chip->card);
@@ -1483,7 +1550,7 @@ static void hda_remove(struct spk_pci_device *device)
 }
 
 static const struct spk_pci_device_id hda_ids[] = {
-    { 0x8086u, 0x2668u, 0, 0, 0, 0, 0 },
+    { 0x8086u, 0xffffffffu, 0, 0, 0x040300u, 0xffffffu, 0 },
     { 0, 0, 0, 0, 0, 0, 0 },
 };
 
