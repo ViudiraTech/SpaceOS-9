@@ -58,6 +58,9 @@ pub(crate) use task::{UserTaskSpec, has_children, take_zombie, zombies};
 pub use wait::{Completion, WaitQueue, WaitQueueHead, WaitResult, WakeQueue};
 
 type Entity = Box<Node<TaskRef>>;
+// Boot-time controls for isolating wakeup policy from timer dispatch order.
+static EARLY_TIMERS: AtomicBool = AtomicBool::new(true);
+static WAKE_REQUEST: AtomicBool = AtomicBool::new(cfg!(feature = "eevdf-wake-request"));
 static SCHEDULER: AtomicPtr<Scheduler> = AtomicPtr::new(core::ptr::null_mut());
 /// Linux `current`: the task each CPU runs, published under that CPU's
 /// runqueue lock whenever `CpuQueue::current` changes. The runqueue node keeps
@@ -422,7 +425,7 @@ impl CpuQueue {
             }
             (
                 policy,
-                cfg!(feature = "eevdf-wake-request")
+                WAKE_REQUEST.load(Ordering::Relaxed)
                     && !fresh
                     && t.waking_us.is_some()
                     && t.requested_ns == 0
@@ -509,6 +512,15 @@ fn scheduler() -> &'static Scheduler {
 }
 
 pub fn init(num_cpus: usize) {
+    for arg in crate::boot::cmdline().split_ascii_whitespace() {
+        match arg {
+            "sched.early_timers=0" => EARLY_TIMERS.store(false, Ordering::Relaxed),
+            "sched.early_timers=1" => EARLY_TIMERS.store(true, Ordering::Relaxed),
+            "sched.wake_request=0" => WAKE_REQUEST.store(false, Ordering::Relaxed),
+            "sched.wake_request=1" => WAKE_REQUEST.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+    }
     resources::init(task::STACK_SIZE);
     crate::mm::commit::init();
     assert!((1..=smp::MAX_CPUS).contains(&num_cpus));
@@ -1413,6 +1425,9 @@ fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntar
                 .saturating_add(now.saturating_sub(start).saturating_mul(1000));
         }
         if let Some(start) = task.waking_us.take() {
+            if let Some((deadline, tick)) = task.timer_tick_us.take() {
+                task.timer_stats.record(deadline, tick, start, now);
+            }
             let delay = now.saturating_sub(start).saturating_mul(1000);
             task.wake_delay_ns = task.wake_delay_ns.saturating_add(delay);
             task.max_wake_delay_ns = task.max_wake_delay_ns.max(delay);
@@ -1750,7 +1765,11 @@ pub fn tick() {
                 break;
             }
             if let Some(entity) = rq.timers.pop_first() {
-                entity.value.lock().parked_state = task::PARKED_NONE;
+                {
+                    let mut task = entity.value.lock();
+                    task.parked_state = task::PARKED_NONE;
+                    task.timer_tick_us = Some((entity.key.0 as u64, now));
+                }
                 expired_timers[expired_len] = Some(entity);
                 expired_len += 1;
             }
@@ -1763,12 +1782,17 @@ pub fn tick() {
         )
     };
     rearm_cpu_timer(cpu, now, ready_len, remaining_ns, earliest);
-    for slot in &mut expired_timers[..expired_len] {
-        if let Some(entity) = slot.take() {
-            wake_entity(entity);
+    let mut dispatch = || {
+        for slot in &mut expired_timers[..expired_len] {
+            if let Some(entity) = slot.take() {
+                wake_entity(entity);
+            }
         }
+    };
+    let early = EARLY_TIMERS.load(Ordering::Relaxed);
+    if early {
+        dispatch();
     }
-
     if cpu == 0 {
         time::tick_update_vdso();
         let last = LAST_LOAD_US.load(Ordering::Relaxed);
@@ -1814,6 +1838,9 @@ pub fn tick() {
                 LOAD_AVG[i].store(next, Ordering::Relaxed);
             }
         }
+    }
+    if !early {
+        dispatch();
     }
     if cpu == 0 {
         crate::ipc::pollwait::timer_tick(now);

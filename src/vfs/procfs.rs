@@ -505,14 +505,18 @@ impl Node {
                         stats.runtime_ns, stats.run_delay_ns, stats.switches
                     ),
                     "sched" => format!(
-                        "se.sum_exec_runtime_ns : {}\nse.nr_migrations : {}\nnr_switches : {}\nse.statistics.wait_sum_ns : {}\nse.statistics.nr_wakeups : {}\nwakeup_to_run_sum_ns : {}\nwakeup_to_run_max_ns : {}\n",
+                        "se.sum_exec_runtime_ns : {}\nse.nr_migrations : {}\nnr_switches : {}\nse.statistics.wait_sum_ns : {}\nse.statistics.nr_wakeups : {}\nwakeup_to_run_sum_ns : {}\nwakeup_to_run_max_ns : {}\ntimer_activations : {}\ntimer_late_sum_us : {}\ntimer_dispatch_sum_us : {}\ntimer_schedule_sum_us : {}\n",
                         stats.runtime_ns,
                         stats.migrations,
                         stats.switches,
                         stats.run_delay_ns,
                         stats.wakeups,
                         stats.wake_delay_ns,
-                        stats.max_wake_delay_ns
+                        stats.max_wake_delay_ns,
+                        stats.timer_stats.count,
+                        stats.timer_stats.late_us,
+                        stats.timer_stats.dispatch_us,
+                        stats.timer_stats.schedule_us
                     ),
                     "statm" => {
                         let (shared, text, data) = space.as_ref().map_or((0, 0, 0), |s| s.statm());

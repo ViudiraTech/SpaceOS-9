@@ -254,6 +254,7 @@ pub struct TaskStats {
     pub affinity: CpuMask,
     pub runtime_ns: u64,
     pub run_delay_ns: u64,
+    pub timer_stats: TimerStats,
     pub wake_delay_ns: u64,
     pub max_wake_delay_ns: u64,
     pub wakeups: u64,
@@ -767,6 +768,7 @@ impl TaskRef {
             affinity: task.affinity,
             runtime_ns: task.runtime_ns,
             run_delay_ns: task.run_delay_ns,
+            timer_stats: task.timer_stats,
             wake_delay_ns: task.wake_delay_ns,
             max_wake_delay_ns: task.max_wake_delay_ns,
             wakeups: task.wakeups,
@@ -1012,6 +1014,7 @@ pub(crate) struct Task {
     pub(crate) affinity: CpuMask,
     pub runtime_ns: u64,
     pub run_delay_ns: u64,
+    pub timer_stats: TimerStats,
     pub wake_delay_ns: u64,
     pub max_wake_delay_ns: u64,
     pub wakeups: u64,
@@ -1066,6 +1069,7 @@ pub(crate) struct Task {
     pub(crate) policy: u32,
     pub(crate) requested_ns: u64,
     pub(crate) queued_us: Option<u64>,
+    pub(crate) timer_tick_us: Option<(u64, u64)>,
     pub(crate) waking_us: Option<u64>,
     pub(crate) landlock: Option<Arc<crate::syscall::landlock::Domain>>,
     pub(crate) seccomp: crate::seccomp::Seccomp,
@@ -1276,6 +1280,8 @@ impl Task {
             affinity,
             runtime_ns: 0,
             run_delay_ns: 0,
+            timer_tick_us: None,
+            timer_stats: TimerStats::default(),
             wake_delay_ns: 0,
             max_wake_delay_ns: 0,
             wakeups: 0,
@@ -1413,6 +1419,8 @@ impl Task {
             affinity,
             runtime_ns: 0,
             run_delay_ns: 0,
+            timer_tick_us: None,
+            timer_stats: TimerStats::default(),
             wake_delay_ns: 0,
             max_wake_delay_ns: 0,
             wakeups: 0,
@@ -1570,4 +1578,21 @@ extern "C" fn task_entry() -> ! {
     arch::enable_interrupts();
     entry.call();
     super::exit(0)
+}
+
+/// Only include completed timer activations, excluding early signal or I/O wakes.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct TimerStats {
+    pub count: u64,
+    pub late_us: u64,
+    pub dispatch_us: u64,
+    pub schedule_us: u64,
+}
+impl TimerStats {
+    pub(super) fn record(&mut self, deadline: u64, tick: u64, wake: u64, run: u64) {
+        self.count += 1;
+        self.late_us += tick.saturating_sub(deadline);
+        self.dispatch_us += wake.saturating_sub(tick);
+        self.schedule_us += run.saturating_sub(wake);
+    }
 }

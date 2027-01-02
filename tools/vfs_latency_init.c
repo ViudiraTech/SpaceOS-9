@@ -87,7 +87,22 @@ static long wake_ns(void) {
   CHECK(line);
   return strtol(strchr(line, ':') + 1, NULL, 10);
 }
+struct timers {
+  long n, late, dispatch, schedule;
+};
+static struct timers read_timers(void) {
+  struct timers t;
+  char *start = strstr(read_text("/proc/self/sched"), "timer_activations");
+  CHECK(start &&
+        sscanf(start,
+               "timer_activations : %ld timer_late_sum_us : %ld "
+               "timer_dispatch_sum_us : %ld timer_schedule_sum_us : %ld",
+               &t.n, &t.late, &t.dispatch, &t.schedule) == 4);
+  return t;
+}
 static void sample(int mode) {
+  printf("BEGIN mode=%d\n", mode);
+  struct timers before_timer = read_timers();
   long *control = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   CHECK(control != MAP_FAILED);
@@ -117,13 +132,18 @@ static void sample(int mode) {
     if (jitter[i] >= PERIOD)
       missed++;
   }
+  struct timers end_timer = read_timers();
   long wait = delay_ns() - before;
   long wake = wake_ns() - wake_before;
   qsort(jitter, N, sizeof(long), compare);
   printf("LAT mode=%d n=%d p50=%ld p95=%ld p99=%ld max=%ld missed=%ld "
-         "runqueue_us=%ld wake_us=%ld\n",
+         "runqueue_us=%ld wake_us=%ld activations=%ld late_us=%ld "
+         "dispatch_us=%ld schedule_us=%ld\n",
          mode, N, jitter[199], jitter[379], jitter[395], jitter[N - 1], missed,
-         wait / 1000, wake / 1000);
+         wait / 1000, wake / 1000, end_timer.n - before_timer.n,
+         end_timer.late - before_timer.late,
+         end_timer.dispatch - before_timer.dispatch,
+         end_timer.schedule - before_timer.schedule);
   for (int i = 0; i < count; i++) {
     int status;
     CHECK(waitpid(kids[i], &status, 0) == kids[i] && status == 0);
