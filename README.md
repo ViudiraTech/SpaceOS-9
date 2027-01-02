@@ -7,7 +7,7 @@
 
 <h1 align="center">SpaceOS-9</h1>
 
-<p align="center">An operating system with its own Rust kernel and desktop.</p>
+<p align="center">An independent Rust operating system that runs compatible Linux applications without the Linux kernel.</p>
 
 <p align="center">
   <a href="https://github.com/ViudiraTech/SpaceOS-9/actions/workflows/ci.yml"><img src="https://github.com/ViudiraTech/SpaceOS-9/actions/workflows/ci.yml/badge.svg?branch=develop" alt="CI"></a>
@@ -17,26 +17,41 @@
 
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a></p>
 
-<p align="center"><img src="docs/images/desktop.jpg" alt="The SpaceOS-9 desktop with the file manager open" width="860"></p>
+<p align="center"><a href="https://github.com/ViudiraTech/SpaceOS-9/releases/latest">Download</a> · <a href="docs/DEVELOPMENT.md">Documentation</a> · <a href="docs/SPACEOS9_SUBSYSTEM_DESIGN.md">Architecture</a></p>
 
-## Try SpaceOS-9
+<p align="center"><img src="docs/images/desktop.jpg" alt="SpaceOS-9 desktop" width="860"></p>
 
-Download the x86_64 desktop from [GitHub Releases](https://github.com/ViudiraTech/SpaceOS-9/releases/latest). You'll need the boot ISO and the compressed system disk from the same release. The [getting started guide](docs/GETTING_STARTED.md) walks you through checking the downloads, starting QEMU and creating your account.
+## Why SpaceOS?
 
-SpaceOS-9 is an early-stage project. Try it in a virtual machine and keep important files backed up outside it. The downloadable desktop targets x86_64 (64-bit Intel and AMD). The kernel also boots on AArch64 and 64-bit RISC-V in QEMU.
+SpaceOS-9 combines SpaceKernel, an independently developed Rust monolithic kernel, with the native SPUI desktop and Linux ABI support. It is an operating system in its own right, not a Linux distribution.
 
-## What you can do
+## Download & quick start
 
-- Browse files, open a terminal, edit text, view images, play music and try Minesweeper from the Start menu.
-- Change themes and accent colors in Settings and add optional apps with [Space Store or the terminal](docs/SOFTWARE.md).
-- Try compatible Linux applications. SpaceKernel runs some Linux programs as distributed, including systemd, Xorg and Bash from Arch Linux in the desktop image. Compatibility varies by application and its dependencies.
+Download the x86_64 single-ISO offline installer from [GitHub Releases](https://github.com/ViudiraTech/SpaceOS-9/releases/latest) (latest: v9.0.3). Start in a virtual machine and follow the [installation guide](docs/GETTING_STARTED.md). Installation erases the selected disk.
 
-## Help and project documentation
+## Key features
 
-- [Start the desktop and troubleshoot boot problems](docs/GETTING_STARTED.md)
-- [Install software, change themes and check for updates](docs/SOFTWARE.md)
-- [Report a problem](https://github.com/ViudiraTech/SpaceOS-9/issues)
-- [Build from source and explore the project documentation](docs/DEVELOPMENT.md)
+- **Kernel and compatibility.** SpaceKernel implements Linux interfaces without using the Linux kernel. The desktop uses Linux binaries including systemd, Xorg and Bash. Application and dependency compatibility varies.
+- **Desktop and installer.** SPUI provides the native desktop. The graphical installer runs offline and installs to a target disk.
+- **Graphics.** DRM/KMS and VirtIO GPU support include tested 2D and VirGL paths. Venus kernel interfaces have been tested; complete Vulkan application rendering is not established by those tests.
+- **Scheduling and architectures.** EEVDF, SMP and resource management are implemented. The downloadable desktop targets x86_64; AArch64 and RISC-V 64 kernel builds and QEMU boots are supported, with different levels of device validation.
+
+## Architecture & Linux compatibility
+
+SpaceKernel provides the kernel interfaces used by Linux user programs, while SPUI and system services run in user space. Compatibility depends on the application, drivers and configuration. See the [subsystem design](docs/SPACEOS9_SUBSYSTEM_DESIGN.md), [graphics notes](docs/DRM.md) and [scheduler documentation](docs/SCHEDULER.md).
+
+## Project status
+
+The latest public release is v9.0.3. The `develop` branch contains later changes, including optional scheduler experiments, and is not the released image. SpaceOS follows a rolling update model and uses MAJOR.MINOR.PATCH release numbers. The 9.0.x series is being stabilized. Older releases remain available without a commitment to long-term maintenance. Experimental features may change.
+
+## Documentation
+
+- [Getting started / 上手指南](docs/GETTING_STARTED.md) · [简体中文](docs/GETTING_STARTED.zh-CN.md)
+- [Build and development](docs/DEVELOPMENT.md) · [Software](docs/SOFTWARE.md) · [Graphics](docs/DRM.md)
+
+## Contributing
+
+Testing, compatibility reports, bug reports, kernel and driver work, documentation, translations and pull requests are welcome. See the [contributor guide](docs/DEVELOPMENT.md) and [open an issue](https://github.com/ViudiraTech/SpaceOS-9/issues). If you find SpaceOS-9 interesting, consider giving it a star to follow its development.
 
 ## License
 
