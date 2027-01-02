@@ -236,7 +236,11 @@ pub extern "C" fn kmain() -> ! {
     step(BootStep::Scheduler, &mut || sched::init(boot::cpu_count()));
     step(BootStep::Cpus, &mut || smp::start());
     kinfo!("sched: per-CPU EEVDF ready");
-    step(BootStep::Services, &mut || vfs::start_services());
+    step(BootStep::Services, &mut || {
+        vfs::start_services();
+        #[cfg(target_arch = "x86_64")]
+        hardware::acpi::fixed_button::init();
+    });
     tty::start_splash();
     #[cfg(feature = "modules")]
     module::hw::start_workqueue();

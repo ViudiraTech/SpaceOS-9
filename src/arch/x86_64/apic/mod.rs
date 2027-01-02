@@ -151,6 +151,20 @@ pub fn request_gsi(
     trigger: Trigger,
     handler: Handler,
 ) -> Result<Route, IrqError> {
+    let route = request_gsi_masked(gsi, polarity, trigger, handler)?;
+    if let Err(error) = set_mask(route, false) {
+        let _ = release_route(route);
+        return Err(error);
+    }
+    Ok(route)
+}
+
+pub fn request_gsi_masked(
+    gsi: u32,
+    polarity: Polarity,
+    trigger: Trigger,
+    handler: Handler,
+) -> Result<Route, IrqError> {
     if !local::ready() {
         return Err(IrqError::NoController);
     }
@@ -169,10 +183,6 @@ pub fn request_gsi(
         polarity,
         trigger,
     ) {
-        let _ = irq::unregister(u32::from(vector));
-        return Err(error);
-    }
-    if let Err(error) = ioapic::set_mask(gsi, false) {
         let _ = irq::unregister(u32::from(vector));
         return Err(error);
     }

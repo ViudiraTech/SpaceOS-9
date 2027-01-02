@@ -12,6 +12,8 @@
 
 pub mod aml;
 mod fadt;
+#[cfg(target_arch = "x86_64")]
+pub mod fixed_button;
 mod madt;
 mod mcfg;
 pub mod power;

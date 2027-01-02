@@ -248,6 +248,16 @@ impl Fadt {
         self.gas_at(208)
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn x_gpe0_blk(&self) -> Option<GenericAddress> {
+        self.gas_at(220)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn x_gpe1_blk(&self) -> Option<GenericAddress> {
+        self.gas_at(232)
+    }
+
     pub fn sleep_control_reg(&self) -> Option<GenericAddress> {
         self.gas_at(244)
     }
