@@ -7,7 +7,7 @@
 
 <h1 align="center">SpaceOS-9</h1>
 
-<p align="center">拥有自研 Rust 内核和桌面的操作系统。</p>
+<p align="center">独立 Rust 操作系统，无需 Linux 内核运行兼容的 Linux 应用。</p>
 
 <p align="center">
   <a href="https://github.com/ViudiraTech/SpaceOS-9/actions/workflows/ci.yml"><img src="https://github.com/ViudiraTech/SpaceOS-9/actions/workflows/ci.yml/badge.svg?branch=develop" alt="CI"></a>
@@ -17,26 +17,41 @@
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a></p>
 
-<p align="center"><img src="docs/images/desktop.jpg" alt="SpaceOS-9 桌面，开着文件管理器" width="860"></p>
+<p align="center"><a href="https://github.com/ViudiraTech/SpaceOS-9/releases/latest">Download</a> · <a href="docs/DEVELOPMENT.md">Documentation</a> · <a href="docs/SPACEOS9_SUBSYSTEM_DESIGN.md">Architecture</a></p>
 
-## 试用 SpaceOS-9
+<p align="center"><img src="docs/images/desktop.jpg" alt="SpaceOS-9 desktop" width="860"></p>
 
-从 [GitHub 发布页面](https://github.com/ViudiraTech/SpaceOS-9/releases/latest)下载 x86_64 桌面版。请选用同一版本的启动 ISO 和压缩系统盘。[上手指南](docs/GETTING_STARTED.zh-CN.md)会带你验证下载文件、用 QEMU 启动系统并创建账户。
+## 为什么选择 SpaceOS？
 
-SpaceOS-9 仍处于早期阶段，建议先在虚拟机里体验，并在虚拟机外备份重要文件。桌面版镜像面向 x86_64（64 位 Intel 和 AMD 电脑）。内核也能在 QEMU 中以 AArch64 和 64 位 RISC-V 架构启动。
+SpaceOS-9 将独立开发的 Rust 宏内核 SpaceKernel、原生 SPUI 桌面和 Linux ABI 支持结合在一起，是独立操作系统，而非 Linux 发行版。
 
-## 可以做什么
+## 下载与快速开始
 
-- 从开始菜单浏览文件、打开终端、编辑文本、看图、听音乐或玩扫雷。
-- 在设置中更换主题和强调色，也可以用 [Space 商店或终端](docs/SOFTWARE.zh-CN.md)安装选装应用。
-- 试用兼容的 Linux 软件。桌面版的 systemd、Xorg 和 Bash 等组件直接使用 Arch Linux 提供的程序。其他应用能否运行，取决于它使用的系统功能和依赖。
+从 [GitHub Releases](https://github.com/ViudiraTech/SpaceOS-9/releases/latest) 下载 x86_64 单 ISO 离线安装器（最新版 v9.0.3）。建议先在虚拟机中体验，参阅[安装指南](docs/GETTING_STARTED.zh-CN.md)。安装会清空所选磁盘。
 
-## 帮助与项目文档
+## 核心功能
 
-- [启动桌面并排查启动问题](docs/GETTING_STARTED.zh-CN.md)
-- [安装软件、更换主题与检查更新](docs/SOFTWARE.zh-CN.md)
-- [反馈问题](https://github.com/ViudiraTech/SpaceOS-9/issues)
-- [从源码构建与项目技术文档（英文索引）](docs/DEVELOPMENT.md)
+- **内核与兼容性。** SpaceKernel 不使用 Linux 内核，实现 Linux 接口。桌面使用 systemd、Xorg 和 Bash 等 Linux 二进制程序，应用与依赖的兼容性各不相同。
+- **桌面与安装器。** SPUI 提供原生桌面。图形安装器支持离线安装到目标磁盘。
+- **图形。** DRM/KMS 和 VirtIO GPU 包含经过测试的 2D 与 VirGL 路径。Venus 内核接口经过测试，这些测试尚不能证明完整 Vulkan 应用渲染。
+- **调度与架构。** 已实现 EEVDF、SMP 和资源管理。公开桌面版面向 x86_64，内核支持 AArch64 和 RISC-V 64 构建及 QEMU 启动，设备验证范围有所不同。
+
+## 架构与 Linux 兼容性
+
+SpaceKernel 提供 Linux 用户程序所需的内核接口，SPUI 与系统服务运行于用户态。兼容性取决于应用、驱动和配置。参阅[子系统设计](docs/SPACEOS9_SUBSYSTEM_DESIGN.md)、[图形文档](docs/DRM.md)和[调度文档](docs/SCHEDULER.md)。
+
+## 项目状态
+
+最新公开发行版为 v9.0.3。`develop` 包含之后的更改，包括可选调度实验，并非发行镜像。项目采用滚动更新，发行版本号格式为 MAJOR.MINOR.PATCH。9.0.x 正逐步稳定，历史发行版保留下载，不承诺长期维护。实验功能可能变化。
+
+## 文档
+
+- [Getting started / 上手指南](docs/GETTING_STARTED.md) · [简体中文](docs/GETTING_STARTED.zh-CN.md)
+- [Build and development](docs/DEVELOPMENT.md) · [Software](docs/SOFTWARE.md) · [Graphics](docs/DRM.md)
+
+## 参与贡献
+
+欢迎测试、兼容性反馈、Bug 报告、内核和驱动开发、文档、翻译与 Pull Request。请参阅[贡献指南](docs/DEVELOPMENT.md)或[提交问题](https://github.com/ViudiraTech/SpaceOS-9/issues)。如果你对项目感兴趣，欢迎点 Star 关注开发。
 
 ## 许可证
 
