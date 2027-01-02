@@ -347,6 +347,25 @@ fn is_idle_core(sched: &Scheduler, cpu: usize, siblings: CpuMask) -> bool {
         .all(|peer| !smp::online(peer) || nr_running(sched, peer) == 0)
 }
 
+/// Keep affinity when the waking RT entity can immediately preempt.
+/// Avoid CPUs with higher priority work or exhausted local RT bandwidth.
+pub(super) fn select_rt_cpu(
+    sched: &Scheduler,
+    mask: CpuMask,
+    previous: usize,
+    priority: usize,
+) -> Option<usize> {
+    let allowed = |c: usize| c < sched.cpus.len() && mask.contains(c) && smp::online(c);
+    let ceiling = |c: usize| sched.cpus[c].rt_ceiling.load(Ordering::Acquire);
+    if allowed(previous) && ceiling(previous) < priority && nr_running(sched, previous) == 0 {
+        return Some(previous);
+    }
+    mask.cpus().filter(|&c| allowed(c)).min_by_key(|&c| {
+        let prio = ceiling(c);
+        (prio >= priority, prio, nr_running(sched, c), c != previous)
+    })
+}
+
 /// Linux `select_task_rq_fair`: wake-affine check -> idle physical core / idle LLC
 /// sibling fast path -> hierarchical `find_idlest_group` -> `find_idlest_cpu`.
 pub(super) fn select_task_rq_fair(
@@ -744,13 +763,11 @@ pub(super) fn balance(sched: &Scheduler, cpu: usize, idle: bool) {
         let force_hot = failed_count >= CACHE_HOT_BYPASS_FAILED;
 
         while moved_total < MIGRATION_BUDGET && remaining_amount > 0 {
-            let source_count =
-                source.fair.ready.len() + usize::from(source.fair_current().is_some());
-            let target_count =
-                target.fair.ready.len() + usize::from(target.fair_current().is_some());
+            let source_count = source.nr_ready + usize::from(source.fair_current().is_some());
+            let target_count = target.nr_ready + usize::from(target.fair_current().is_some());
             let allow_n_plus_1_rotate = target_count >= 1
                 && source_count == target_count + 1
-                && source.fair.ready.len() >= 1
+                && source.nr_ready >= 1
                 && (source.sum_load_avg.max(0) as u64).saturating_mul(100)
                     > (target.sum_load_avg.max(0) as u64)
                         .max(1)
@@ -762,7 +779,7 @@ pub(super) fn balance(sched: &Scheduler, cpu: usize, idle: bool) {
             }
             let target_is_idle = target_count == 0;
             let mut budget = SCAN_BUDGET;
-            let key = source.fair.ready.find(&mut budget, &mut |node| {
+            let candidate = source.steal(&mut budget, target_is_idle, |node| {
                 let task = node.value.lock();
                 if task.state != TaskState::Ready || !task.affinity.contains(cpu) {
                     return false;
@@ -791,15 +808,13 @@ pub(super) fn balance(sched: &Scheduler, cpu: usize, idle: bool) {
                     failed_count,
                 )
             });
-            let Some(key) = key else {
+            let Some(mut node) = candidate else {
                 break;
             };
 
-            let mut node = source.fair.ready.remove(key).unwrap();
             let node_load = node.pelt.load_avg.max(u64::from(node.weight));
             let node_util = u64::from(node.estimate.demand(&node.pelt));
             source.detach_pelt(&mut node, now, true);
-            source.fair.save_lag(&mut node, source.fair_current());
             node.value.lock().migrations += 1;
             target.admit(node, false);
 
@@ -867,42 +882,58 @@ fn publish_next_balance(sched: &Scheduler, cpu: usize) {
 pub(super) fn newidle_pull(rq: &mut CpuQueue, sched: &Scheduler) -> bool {
     let cpu = rq.cpu;
     let llc = load_mask(&sched.cpus[cpu].llc_words);
-    let donor = llc
-        .cpus()
-        .chain((0..sched.cpus.len()).filter(|&c| !llc.contains(c)))
-        .filter(|&other| other != cpu && smp::online(other))
-        .filter(|&other| sched.cpus[other].runnable.load(Ordering::Acquire) >= 2)
-        .max_by_key(|&other| {
-            (
-                sched.cpus[other].runnable.load(Ordering::Acquire),
-                cpu_load_metric(sched, other),
-            )
-        });
-    let Some(donor) = donor else {
-        return false;
-    };
-    let Some(mut source) = sched.cpus[donor].queue.try_lock() else {
-        return false;
-    };
-    let now = time::uptime_micros();
-    source.account();
-    let mut budget = SCAN_BUDGET;
-    let key = source.fair.ready.find(&mut budget, &mut |node| {
-        let task = node.value.lock();
-        task.state == TaskState::Ready && task.affinity.contains(cpu)
-    });
-    let Some(key) = key else {
-        return false;
-    };
-    let mut node = source.fair.ready.remove(key).unwrap();
-    source.detach_pelt(&mut node, now, true);
-    source.fair.save_lag(&mut node, source.fair_current());
-    node.value.lock().migrations += 1;
-    source.publish();
-    drop(source);
-
-    rq.admit(node, false);
-    true
+    // A saturated but pinned donor used to terminate the whole search.
+    // Keep a bounded shortlist, preferring the local LLC at equal load.
+    let mut best = [(0usize, false, 0u64, 0usize); MIGRATION_BUDGET];
+    for (other, c) in sched.cpus.iter().enumerate() {
+        if other == cpu || !smp::online(other) {
+            continue;
+        }
+        let nr = c.runnable.load(Ordering::Acquire);
+        if nr < 2 {
+            continue;
+        }
+        let mut rank = (
+            nr,
+            llc.contains(other),
+            cpu_load_metric(sched, other),
+            other,
+        );
+        for slot in &mut best {
+            if rank > *slot {
+                core::mem::swap(slot, &mut rank);
+            }
+        }
+    }
+    for (nr, _, _, donor) in best {
+        if nr == 0 {
+            break;
+        }
+        let Some(mut source) = sched.cpus[donor].queue.try_lock() else {
+            continue;
+        };
+        if source.nr_ready + usize::from(source.fair_current().is_some()) < 2 {
+            continue;
+        }
+        source.account();
+        let mut budget = SCAN_BUDGET;
+        let Some(mut node) = source.steal(&mut budget, true, |node| {
+            let Some(task) = node.value.try_lock() else {
+                return false;
+            };
+            task.state == TaskState::Ready && task.affinity.contains(cpu)
+        }) else {
+            continue;
+        };
+        let now = source.clock_us;
+        source.detach_pelt(&mut node, now, true);
+        node.value.lock().migrations += 1;
+        source.publish();
+        drop(source);
+        rq.admit(node, false);
+        return true;
+    }
+    false
 }
 
 /// Complete a deferred active load balance once `finish_switch()` has safely switched
@@ -935,8 +966,8 @@ pub(super) fn finish_active_balance(sched: &Scheduler, donor_cpu: usize) {
         (&mut *high, &mut *low)
     };
 
-    let source_total = source.fair.ready.len() + usize::from(source.fair_current().is_some());
-    let dst_total = dst.fair.ready.len() + usize::from(dst.fair_current().is_some());
+    let source_total = source.nr_ready + usize::from(source.fair_current().is_some());
+    let dst_total = dst.nr_ready + usize::from(dst.fair_current().is_some());
     if source_total < 2 || dst_total != 0 {
         return;
     }
@@ -945,16 +976,14 @@ pub(super) fn finish_active_balance(sched: &Scheduler, donor_cpu: usize) {
     source.account();
     dst.account();
     let mut budget = SCAN_BUDGET;
-    let key = source.fair.ready.find(&mut budget, &mut |node| {
+    let candidate = source.steal(&mut budget, true, |node| {
         let task = node.value.lock();
         task.state == TaskState::Ready && task.affinity.contains(target)
     });
-    let Some(key) = key else {
+    let Some(mut node) = candidate else {
         return;
     };
-    let mut node = source.fair.ready.remove(key).unwrap();
     source.detach_pelt(&mut node, now, true);
-    source.fair.save_lag(&mut node, source.fair_current());
     node.value.lock().migrations += 1;
     dst.admit(node, false);
     source.publish();

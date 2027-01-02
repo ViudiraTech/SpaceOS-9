@@ -58,10 +58,8 @@ pub struct CgroupNode {
     procs: SpinLock<BTreeSet<u64>>,
 
     // CPU controller state.
-    depth: usize,
-    service: AtomicU64,
-    direct: AtomicU64,
-    floor: AtomicU64,
+    pub(crate) pressure: sched::pressure::Pressure,
+    pub(crate) runqueues: Vec<SpinLock<sched::GroupSlot>>,
     wait_us: AtomicU64,
     cpu_weight: AtomicU32,
     cpu_quota_us: SpinLock<Option<u64>>,
@@ -126,13 +124,14 @@ impl CgroupNode {
         Arc::new(Self {
             id,
             name,
-            depth: parent
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .map_or(0, |p| p.depth + 1),
-            service: AtomicU64::new(0),
-            direct: AtomicU64::new(0),
-            floor: AtomicU64::new(0),
+            pressure: sched::pressure::Pressure::new(),
+            runqueues: if sched::groups_enabled() {
+                (0..crate::boot::cpu_count())
+                    .map(|_| SpinLock::new(sched::GroupSlot::new(id)))
+                    .collect()
+            } else {
+                Vec::new()
+            },
             wait_us: AtomicU64::new(0),
             parent,
             children: SpinLock::new(BTreeMap::new()),
@@ -311,6 +310,10 @@ impl CgroupNode {
 
         self.bandwidth_enabled
             .store(quota.is_some(), Ordering::Release);
+        drop(current);
+        if sched::groups_enabled() {
+            sched::bandwidth_changed();
+        }
         Ok(())
     }
 
@@ -692,66 +695,27 @@ pub fn uncharge_memory(cg: &Arc<CgroupNode>, bytes: u64) {
 
 /// Allocation-free scheduler path. Unlimited groups need only atomic charges.
 pub fn account_cpu_usage(cg: &Arc<CgroupNode>, delta_us: u64, now_us: u64, is_user: bool) {
-    charge_cpu(cg, delta_us, now_us, is_user, false, false)
+    charge_cpu(cg, delta_us, now_us, is_user, false)
 }
 
-/// Virtual service is shared across CPUs. Each parent arbitrates between
-/// child subtrees and its direct tasks. The floor prevents sleepers and
-/// newly created groups from banking service while they are absent.
 impl CgroupNode {
-    fn charge_service(&self, direct: bool, delta: u64) {
-        let (clock, weight) = if direct {
-            (&self.direct, DEFAULT_CPU_WEIGHT)
+    pub(crate) fn quota_left(&self, now: u64) -> Option<(u64, u64)> {
+        if !self.bandwidth_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.cpu_quota_us.lock();
+        let quota = (*guard)?;
+        let end = self
+            .window_start_us
+            .load(Ordering::Relaxed)
+            .saturating_add(self.cpu_period_us.load(Ordering::Relaxed));
+        let used = if now < end {
+            self.window_usage_us.load(Ordering::Relaxed)
         } else {
-            (&self.service, self.cpu_weight())
+            0
         };
-        clock.fetch_add(
-            delta.saturating_mul(102400) / u64::from(weight),
-            Ordering::Relaxed,
-        );
+        Some((quota.saturating_sub(used), end))
     }
-
-    pub(crate) fn selected(self: &Arc<Self>) {
-        let mut node = self.clone();
-        let mut clock = &self.direct;
-        let mut floor = &self.floor;
-        clock.fetch_max(floor.load(Ordering::Relaxed), Ordering::Relaxed);
-        floor.fetch_max(clock.load(Ordering::Relaxed), Ordering::Relaxed);
-        while let Some(parent) = node.parent() {
-            clock = &node.service;
-            floor = &parent.floor;
-            clock.fetch_max(floor.load(Ordering::Relaxed), Ordering::Relaxed);
-            floor.fetch_max(clock.load(Ordering::Relaxed), Ordering::Relaxed);
-            node = parent;
-        }
-    }
-
-    pub(crate) fn precedes(self: &Arc<Self>, other: &Arc<Self>) -> bool {
-        if self.id == other.id {
-            return false;
-        }
-        let (mut a, mut b) = (self.clone(), other.clone());
-        let (mut x, mut y) = (
-            a.direct.load(Ordering::Relaxed),
-            b.direct.load(Ordering::Relaxed),
-        );
-        while a.id != b.id {
-            let (da, db) = (a.depth, b.depth);
-            if da >= db {
-                x = a.service.load(Ordering::Relaxed);
-                let Some(p) = a.parent() else { return false };
-                a = p;
-            }
-            if db >= da {
-                y = b.service.load(Ordering::Relaxed);
-                let Some(p) = b.parent() else { return true };
-                b = p;
-            }
-        }
-        let floor = a.floor.load(Ordering::Relaxed);
-        x.max(floor) < y.max(floor)
-    }
-
     pub(crate) fn add_wait(self: &Arc<Self>, delay: u64) {
         let mut cur = Some(self.clone());
         while let Some(node) = cur {
@@ -766,12 +730,8 @@ pub(crate) fn charge_cpu(
     delta_us: u64,
     now_us: u64,
     is_user: bool,
-    groups: bool,
     rt: bool,
 ) {
-    if groups && !rt {
-        cg.charge_service(true, delta_us);
-    }
     if delta_us == 0 {
         return;
     }
@@ -782,9 +742,6 @@ pub(crate) fn charge_cpu(
             node.cpu_user_us.fetch_add(delta_us, Ordering::Relaxed);
         } else {
             node.cpu_system_us.fetch_add(delta_us, Ordering::Relaxed);
-        }
-        if groups && !rt && !node.is_root() {
-            node.charge_service(false, delta_us);
         }
         if !rt && node.bandwidth_enabled.load(Ordering::Acquire) {
             account_bandwidth(&node, delta_us, now_us);
@@ -899,6 +856,7 @@ enum ControlFile {
     CpuWeight,
     CpuMax,
     CpuStat,
+    Pressure(usize),
     MemoryMax,
     MemoryCurrent,
     MemoryPeak,
@@ -929,6 +887,9 @@ impl ControlFile {
         ("cpu.max", ControlFile::CpuMax, CTRL_CPU),
         // Linux keeps cpu.stat in cgroup_base_files with CFTYPE_NOT_ON_ROOT so
         // usage accounting is readable even when +cpu is not delegated.
+        ("cpu.pressure", ControlFile::Pressure(0), 0),
+        ("io.pressure", ControlFile::Pressure(1), 0),
+        ("memory.pressure", ControlFile::Pressure(2), 0),
         ("cpu.stat", ControlFile::CpuStat, 0),
         ("memory.max", ControlFile::MemoryMax, CTRL_MEMORY),
         ("memory.current", ControlFile::MemoryCurrent, CTRL_MEMORY),
@@ -980,6 +941,7 @@ impl ControlFile {
             ControlFile::Events => 4,
             ControlFile::CpuWeight => 5,
             ControlFile::CpuMax => 6,
+            ControlFile::Pressure(i) => 21 + i as u64,
             ControlFile::CpuStat => 7,
             ControlFile::MemoryMax => 8,
             ControlFile::MemoryCurrent => 9,
@@ -1040,6 +1002,7 @@ impl CgroupFileInode {
                     None => format!("max {}\n", period),
                 }
             }
+            ControlFile::Pressure(i) => self.node.pressure.report(i, false),
             ControlFile::CpuStat => {
                 let usage = self.node.cpu_usage_us();
                 let user = self.node.cpu_user_us.load(Ordering::Acquire);

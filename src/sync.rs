@@ -83,7 +83,39 @@ pub struct SpinLock<T> {
 
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 
+// Disabled unless sched_trace was requested. No scheduler, allocation,
+// or lock calls are allowed from these probes, including during AP boot.
+pub(crate) static TRACE_SPIN: AtomicBool = AtomicBool::new(false);
+pub(crate) static LONGEST_SPIN_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LONGEST_MASKED_LOCK_NS: AtomicU64 = AtomicU64::new(0);
+#[cold]
+fn trace_clock() -> u64 {
+    crate::time::uptime_nanos()
+}
+#[inline]
+fn spin_start() -> u64 {
+    if TRACE_SPIN.load(Ordering::Relaxed) {
+        trace_clock()
+    } else {
+        0
+    }
+}
+#[inline]
+fn spin_sample(start: u64, max: &AtomicU64) {
+    if start != 0 {
+        record_spin(start, max);
+    }
+}
+#[cold]
+fn record_spin(start: u64, max: &AtomicU64) {
+    let delta = crate::time::uptime_nanos().saturating_sub(start);
+    if delta > max.load(Ordering::Relaxed) {
+        max.fetch_max(delta, Ordering::Relaxed);
+    }
+}
+
 pub struct Guard<'a, T> {
+    masked_start: u64,
     lock: &'a SpinLock<T>,
     flags: u64,
     // Restoring interrupt state on another CPU would corrupt that CPU's state.
@@ -107,8 +139,11 @@ impl<T> SpinLock<T> {
     #[inline]
     pub fn lock(&self) -> Guard<'_, T> {
         let flags = arch::irq_save();
+        let masked_start = spin_start();
         ticket_lock(&self.tickets);
+        spin_sample(masked_start, &LONGEST_SPIN_NS);
         Guard {
+            masked_start,
             lock: self,
             flags,
             _not_send: PhantomData,
@@ -128,6 +163,7 @@ impl<T> SpinLock<T> {
         let flags = arch::irq_save();
         if ticket_try_lock(&self.tickets) {
             Some(Guard {
+                masked_start: spin_start(),
                 lock: self,
                 flags,
                 _not_send: PhantomData,
@@ -160,6 +196,7 @@ impl<T> Drop for Guard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         ticket_unlock(&self.lock.tickets);
+        spin_sample(self.masked_start, &LONGEST_MASKED_LOCK_NS);
         arch::irq_restore(self.flags);
     }
 }

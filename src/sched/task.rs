@@ -588,7 +588,7 @@ impl TaskRef {
         self.lock().cgroup.clone()
     }
     pub fn set_cgroup(&self, cgroup: Arc<crate::vfs::cgroup::CgroupNode>) {
-        self.lock().cgroup = cgroup;
+        super::classes::move_group(self, cgroup);
     }
     pub fn child_subreaper(&self) -> bool {
         self.lock().child_subreaper
@@ -1052,6 +1052,8 @@ pub(crate) struct Task {
     /// A wakeup that arrived before the task parked; consumed by `park`.
     pub wake_token: bool,
     pub in_softirq: bool,
+    pub(super) psi_flags: u8,
+    pub(super) stalling: bool,
     pub io_wait: bool,
     pub io_start: Option<u64>,
     pub io_delay_us: u64,
@@ -1070,7 +1072,11 @@ pub(crate) struct Task {
     pub(crate) mount_ns: crate::vfs::SharedMountNamespace,
     pub(crate) policy: u32,
     pub(crate) rt_priority: u32,
-    pub(crate) rt_order: u64,
+    pub(crate) rt_tail: bool,
+    pub(crate) rt_next: Option<super::Entity>,
+    pub(crate) rt_lane: usize,
+    pub(crate) queue_key: super::rbtree::Key,
+    pub(crate) sleep_group: Option<Arc<crate::vfs::cgroup::CgroupNode>>,
     pub(crate) rr_left: u64,
     pub(crate) requested_ns: u64,
     pub(crate) queued_us: Option<u64>,
@@ -1319,6 +1325,8 @@ impl Task {
             wake_q_next: AtomicPtr::new(core::ptr::null_mut()),
             wake_token: false,
             in_softirq: false,
+            psi_flags: 0,
+            stalling: false,
             io_wait: false,
             io_start: None,
             io_delay_us: 0,
@@ -1338,7 +1346,11 @@ impl Task {
             mount_ns: crate::vfs::init_mount_namespace(),
             policy: 0,
             rt_priority: 0,
-            rt_order: 0,
+            rt_tail: true,
+            rt_next: None,
+            rt_lane: 0,
+            queue_key: (0, 0),
+            sleep_group: None,
             rr_left: super::RR_NS,
             requested_ns: 0,
             landlock: None,
@@ -1461,6 +1473,8 @@ impl Task {
             wake_q_next: AtomicPtr::new(core::ptr::null_mut()),
             wake_token: false,
             in_softirq: false,
+            psi_flags: 0,
+            stalling: false,
             io_wait: false,
             io_start: None,
             io_delay_us: 0,
@@ -1476,7 +1490,11 @@ impl Task {
             mount_ns: spec.mount_ns,
             policy: spec.policy,
             rt_priority: spec.rt_priority,
-            rt_order: 0,
+            rt_tail: true,
+            rt_next: None,
+            rt_lane: 0,
+            queue_key: (0, 0),
+            sleep_group: None,
             rr_left: super::RR_NS,
             requested_ns: spec.requested_ns,
             landlock: spec.landlock,

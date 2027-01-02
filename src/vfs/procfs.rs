@@ -225,6 +225,8 @@ enum View {
     IpConf(u32),
     IpSetting(u32, usize),
     Root(u8),
+    Pressure,
+    Stall(usize),
     Sys,
     SysKernel,
     SysKernelFile(String),
@@ -748,6 +750,10 @@ impl Node {
                 };
                 Ok(text.into_bytes())
             }
+            View::Stall(i) => Ok(super::cgroup::root_cgroup()
+                .pressure
+                .report(*i, true)
+                .into_bytes()),
             View::File(None, name) => Ok(system(name)?.into_bytes()),
             View::SysKernelFile(name) => Ok(sys_kernel(name)?.into_bytes()),
             View::SysKernelRandomFile(name) => Ok(sys_kernel_random(name)?.into_bytes()),
@@ -1399,6 +1405,7 @@ impl Inode for Node {
     fn metadata(&self) -> Result<Stat, VfsError> {
         let kind = match &self.view {
             View::Root(_)
+            | View::Pressure
             | View::Sys
             | View::SysKernel
             | View::SysKernelRandom
@@ -1423,7 +1430,8 @@ impl Inode for Node {
                 }
                 InodeKind::Regular
             }
-            View::SysKernelFile(_)
+            View::Stall(_)
+            | View::SysKernelFile(_)
             | View::SysKernelRandomFile(_)
             | View::SysFsFile(_)
             | View::SysFsInotifyFile(_)
@@ -1529,6 +1537,7 @@ impl Inode for Node {
             && matches!(
                 self.view,
                 View::File(..)
+                    | View::Stall(_)
                     | View::SysKernelFile(_)
                     | View::UnixQueueLimit
                     | View::SysKernelRandomFile(_)
@@ -1645,6 +1654,7 @@ impl Inode for Node {
                     if !sched::set_rt_bandwidth(name == "sched_rt_period_us", value) {
                         return Err(VfsError::InvalidArgument);
                     }
+                    sched::bandwidth_changed();
                     return Ok(b.len());
                 }
                 if name == "pid_max" {
@@ -1829,7 +1839,17 @@ impl Inode for Node {
             return Ok(self.make(View::Control(c), 0x10000 + self.id * 16 + i as u64));
         }
         match &self.view {
+            View::Pressure => {
+                let i = ["cpu", "io", "memory"]
+                    .iter()
+                    .position(|&n| n == name)
+                    .ok_or(VfsError::NotFound)?;
+                Ok(self.make(View::Stall(i), 61 + i as u64))
+            }
             View::Root(_hidepid) => {
+                if name == "pressure" {
+                    return Ok(self.make(View::Pressure, 60));
+                }
                 if name == "self" || name == "thread-self" {
                     return Ok(self.make(
                         View::Link(None, String::from(name)),
@@ -2026,6 +2046,10 @@ impl Inode for Node {
     }
     fn readdir(&self) -> Result<Vec<DirEntry>, VfsError> {
         let mut names: Vec<String> = match &self.view {
+            View::Pressure => ["cpu", "io", "memory"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
             View::Root(hidepid) => {
                 let hidepid = *hidepid;
                 let mut process_ids: Vec<u64> = sched::tasks()
@@ -2040,7 +2064,7 @@ impl Inode for Node {
                 SYSTEM
                     .iter()
                     .copied()
-                    .chain(["self", "thread-self", "sys"])
+                    .chain(["self", "thread-self", "sys", "pressure"])
                     .map(String::from)
                     .chain(process_ids.into_iter().map(|pid| format!("{}", pid)))
                     .collect()

@@ -6,15 +6,23 @@
 | --- | --- | --- |
 | sched.early_timers | 1 | 在时间维护和轮询通知前分发已到期的睡眠任务 |
 | sched.wake_request | 0 | 对符合条件的唤醒应用短 EEVDF 请求 |
-| sched.low_latency | 0 | 重新读取到期时间，将调度层最短定时器间隔降至 1 µs，待抢占时最多推迟一次 IRQ 出口负载均衡。硬件驱动仍可限制最小间隔 |
-| sched.groups | 0 | 按层级累计加权服务时间，跨祖先检查 cpu.max，在获选组内按虚拟时间与截止时间调度。cpu.stat 增加 wait_usec |
+| sched.low_latency | 0 | 重新读取到期时间，将调度层最短定时器间隔降至 1 µs，次核仅有一个任务时将无竞争记账间隔放宽至 16 ms。硬件驱动仍可限制最小间隔 |
+| sched.groups | 0 | 每 CPU 逐级按 EEVDF 选择子树和组内任务，跨祖先检查 cpu.max。cpu.stat 增加 wait_usec |
 | sched.rt | 0 | 允许 FIFO/RR 优先级 1–99。RR 量子 100 ms，每 CPU 每 1 s 最多给实时类 950 ms，按调度记账点执行 |
 
 组权重决定兄弟子树竞争份额，直接任务集合按权重 100 参与竞争。CPU 时间、组内运行队列等待时间均向祖先累计。wait_usec 是各任务出队时的等待时长之和，可超过墙钟时间，不能当成 Linux PSI。实时任务计入 CPU 用量，独立于普通任务配额。应用需自行请求实时调度，权限取决于 CAP_SYS_NICE、目标所有者和 RLIMIT_RTPRIO。SCHED_DEADLINE 未开放。
 
-启用 sched.rt 后，/proc/sys/kernel/sched_rt_period_us 和 sched_rt_runtime_us 控制每 CPU 的预算。周期须为正，运行时间须为正且不超过周期，或设为 -1 取消限流。设置在下一记账点生效。测试先确认默认值，然后将每 100 ms 的预算设为 50 ms，检查非法写入、普通任务进展和线程 CPU 时间，再恢复原值。另加 test.rt_default=1 可仅测默认预算。在高 IRQ 开销下，线程可能无法耗满默认预算，即使普通任务长时间等候也不会触发限流。
+启用 sched.rt 后，/proc/sys/kernel/sched_rt_period_us 和 sched_rt_runtime_us 控制每 CPU 的预算。周期须为正，运行时间须为正且不超过周期，或设为 -1 取消限流。设置在下一记账点生效。测试先确认默认值，然后将每 100 ms 的预算设为 50 ms，检查非法写入、普通任务进展和线程 CPU 时间，再恢复原值。另加 test.rt_default=1 可仅测默认预算。普通任务排队期间，SpaceOS 还累计实时类占用 CPU 的墙钟时间，包含期间的中断。两种计时任一达到预算即限流。这项本地策略为普通任务保留运行机会，线程 CPU 统计仍扣除硬中断时间。时钟中断延迟、跨 CPU 并发扣费和不可抢占区都可能导致预算超额。
 
-实验路径共用现有就绪树和迁移机制。类仲裁需要遍历本 CPU 就绪树，未实现 Linux 的专用 RT push/pull 队列。预算耗尽与补充在记账点检测，存在定时器粒度及不可抢占区造成的误差。尚未验证大规模多核扩展性、真实音频 xrun 和裸机最坏延迟。
+## 调度路径与观测
+
+- 实时类每 CPU 使用 99 个优先级对应的 FIFO 链和一个位图。选取最高优先级与队首出队为常数时间。抢占保留队首，主动让出和 RR 量子耗尽排到队尾。修改已排队实时任务的优先级可能需要沿原优先级链查找。
+- 每个 cgroup 预先为每个 CPU 分配组调度记录，组调度关闭时不分配该组队列。内部节点按子树权重竞争，叶队列按任务 nice 和请求时间调度。组的配额耗尽后，受限叶队列进入按补充时刻排序的树。每次选取只访问候选路径和需要处理的限流、补充事件。
+- CPU 0 承担时间与轮询维护。空闲次核等待第一个本地定时事件，无事件时关闭调度时钟。调度器将睡眠截止时间、实时预算、轮转和组配额纳入下一次定时。IRQ 出口若已需要抢占，负载均衡最多延后一次。迁移时遵守亲和性，空闲拉取可跳过锁竞争或任务固定的供给 CPU。未实现 Linux 全套 RT push/pull 机制。
+- 通过 `/proc/pressure/{cpu,io,memory}` 及 cgroup v2 的 `cpu.pressure`、`io.pressure`、`memory.pressure` 读取 some、full、avg10、avg60、avg300、total。调度状态变更和读取时按 CPU 非空闲时长加权汇总，total 单位为微秒。系统级 CPU full 按 Linux 约定为零。I/O 覆盖标记为 I/O 等待的阻塞，内存覆盖可识别当前任务的页缓存回收。当前接口提供统计读取，尚不支持 Linux PSI 写触发器与 poll 通知。
+- 启动参数 `sched_trace` 开启有界调度事件记录。具备 CAP_SYS_ADMIN 的进程可读 `/proc/sched_trace`。定时器迟到、运行队列等待、跨核唤醒与调度耗时分别记录。跟踪本身会改变延迟，跑基准时应关闭。
+
+**TODO P2** 进一步验证并优化 SMT、共享缓存和 NUMA 拓扑决策。大规模多核、真实音频 xrun 和裸机最坏延迟仍需实测。
 
 ## 复现
 
@@ -50,3 +58,4 @@ CLASS_TESTS="GROUP_PASS RT_PASS" bash tools/vfs_latency_qemu.sh all.iso
 - [Linux timerlat](https://docs.kernel.org/trace/timerlat-tracer.html) 和 [高分辨率定时器](https://docs.kernel.org/timers/highres.html)
 - [Linux EEVDF](https://docs.kernel.org/scheduler/sched-eevdf.html) 与 [cgroup v2 CPU 控制器](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu)
 - [Linux RT 调度类](https://github.com/torvalds/linux/blob/master/kernel/sched/rt.c) 与 [PipeWire RT 模块](https://docs.pipewire.org/page_module_rt.html)
+- [Linux 分组调度](https://github.com/torvalds/linux/blob/v6.18/kernel/sched/fair.c)、[PSI](https://github.com/torvalds/linux/blob/v6.18/kernel/sched/psi.c) 和 [NO_HZ](https://docs.kernel.org/timers/no_hz.html)

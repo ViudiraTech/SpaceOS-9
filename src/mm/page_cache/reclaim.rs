@@ -184,6 +184,7 @@ fn scan(target: usize) -> usize {
 /// if there is no other way, so callers must be able to sleep and must not hold
 /// locks that file systems need.
 pub fn reclaim_pages(target: usize) -> usize {
+    let _stall = sched::pressure::reclaim();
     let freed = scan(target);
     if freed >= target {
         return freed;

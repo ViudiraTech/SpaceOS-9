@@ -18,6 +18,9 @@ impl Trace {
         let enabled = crate::boot::cmdline()
             .split_whitespace()
             .any(|s| s == "sched_trace");
+        if enabled {
+            crate::sync::TRACE_SPIN.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         Self(VecDeque::with_capacity(if enabled { 512 } else { 0 }))
     }
 
@@ -38,11 +41,23 @@ impl Trace {
 
 pub(crate) fn snapshot() -> String {
     let mut out = String::from("# time_us cpu event tid arg\n");
+    use core::sync::atomic::Ordering::Relaxed;
+    if crate::sync::TRACE_SPIN.load(Relaxed) {
+        let _ = writeln!(
+            out,
+            "# spin_wait_max_ns {} masked_lock_max_ns {}",
+            crate::sync::LONGEST_SPIN_NS.load(Relaxed),
+            crate::sync::LONGEST_MASKED_LOCK_NS.load(Relaxed)
+        );
+    }
     let Some(sched) = super::try_scheduler() else {
         return out;
     };
     let mut copy = Vec::with_capacity(512);
     for (idx, cpu) in sched.cpus.iter().enumerate() {
+        if crate::sync::TRACE_SPIN.load(Relaxed) {
+            let _ = writeln!(out, "# cpu {idx} irq_max_us {}", cpu.irq_peak.load(Relaxed));
+        }
         {
             let rq = cpu.queue.lock();
             let (a, b) = rq.trace.0.as_slices();

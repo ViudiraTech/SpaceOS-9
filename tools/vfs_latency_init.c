@@ -370,12 +370,24 @@ static long field(const char *path, const char *key) {
   CHECK(s);
   return strtol(s + strlen(key), NULL, 10);
 }
+static long pressure_total(const char *path, int full) {
+  char *text = read_text(path);
+  const char *line = strstr(text, full ? "full avg10=" : "some avg10=");
+  CHECK(line && strstr(line, " avg60=") && strstr(line, " avg300="));
+  const char *total = strstr(line, " total=");
+  CHECK(total);
+  return strtol(total + 7, NULL, 10);
+}
 static void group_test(void) {
   pin();
   CHECK(!mkdir("/cg", 0755));
   CHECK(!mount("none", "/cg", "cgroup2", 0, NULL));
   set_control("/cg/cgroup.subtree_control", "+cpu");
   CHECK(!mkdir("/cg/a", 0755) && !mkdir("/cg/b", 0755));
+  long initial = pressure_total("/proc/pressure/cpu", 0);
+  CHECK(pressure_total("/proc/pressure/cpu", 1) == 0);
+  CHECK(pressure_total("/proc/pressure/io", 0) >= 0);
+  CHECK(pressure_total("/proc/pressure/memory", 0) >= 0);
   set_control("/cg/a/cpu.weight", "100");
   set_control("/cg/b/cpu.weight", "300");
   volatile long *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
@@ -413,8 +425,9 @@ static void group_test(void) {
   if (!child) {
     set_control("/cg/a/child/cgroup.procs", "0");
     long end = us() + 1000000;
-    while (us() < end) {
-    }
+    // An uncontested yield must still consume the parent's CPU budget.
+    while (us() < end)
+      CHECK(!sched_yield());
     _exit(0);
   }
   reap(child);
@@ -422,6 +435,35 @@ static void group_test(void) {
   long periods = field("/cg/a/cpu.stat", "nr_throttled");
   printf("GROUP_QUOTA usage=%ld throttles=%ld\n", delta, periods);
   CHECK(delta > 120000 && delta < 320000 && periods >= 7);
+  long some = pressure_total("/cg/a/cpu.pressure", 0);
+  long full = pressure_total("/cg/a/cpu.pressure", 1);
+  long global = pressure_total("/proc/pressure/cpu", 0) - initial;
+  printf("PSI cpu_some=%ld group_some=%ld group_full=%ld\n", global, some,
+         full);
+  CHECK(global > 0 && some >= full && full > 0);
+  // This group has now been contending for more than one PSI period.
+  const char *cpu = read_text("/cg/a/cpu.pressure");
+  CHECK(!strncmp(cpu, "some avg10=", 11) && strtod(cpu + 11, NULL) > 0);
+  CHECK(pressure_total("/cg/a/child/cpu.pressure", 1) > 0);
+  // Move a runnable thread, then let it exit from the new group.
+  shared[0] = 0;
+  shared[1] = 0;
+  child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    shared[1] = 1;
+    while (!shared[0])
+      sched_yield();
+    CHECK(strstr(read_text("/proc/self/cgroup"), "/b"));
+    _exit(0);
+  }
+  while (!shared[1])
+    sched_yield();
+  char pid[32];
+  snprintf(pid, sizeof(pid), "%d", child);
+  set_control("/cg/b/cgroup.procs", pid);
+  shared[0] = 1;
+  reap(child);
   puts("GROUP_PASS");
 }
 static void rt_test(void) {
@@ -478,8 +520,23 @@ static void rt_test(void) {
   while (us() < until) {
   }
   CHECK(!shared[6]);
+  // Move the second queued task to a higher priority. It must preempt
+  // both the current FIFO task and its older peer, without losing the peer.
+  pid_t high = fork();
+  CHECK(high >= 0);
+  if (!high) {
+    shared[7] = 1;
+    _exit(0);
+  }
+  struct sched_param boosted = {.sched_priority = 80};
+  CHECK(!sched_setparam(high, &boosted));
+  long limit = us() + 100000;
+  while (!shared[7] && us() < limit) {
+  }
+  CHECK(shared[7] && !shared[6]);
   CHECK(!sched_yield());
   CHECK(shared[6]);
+  reap(high);
   reap(child);
   CHECK(!sched_setscheduler(0, SCHED_RR, &param));
   long start = us();
@@ -594,6 +651,12 @@ int main(void) {
   if (strstr(read_text("/proc/cmdline"), "test.latency=1"))
     for (int mode = 0; mode <= 4; mode++)
       sample(mode);
+  if (strstr(read_text("/proc/cmdline"), "sched_trace")) {
+    char *snapshot = read_text("/proc/sched_trace");
+    CHECK(strstr(snapshot, "spin_wait_max_ns") &&
+          strstr(snapshot, "irq_max_us"));
+    puts("TRACE_PASS");
+  }
   printf("FINAL %s", read_text("/proc/stat"));
   puts("VFS_TEST_PASS");
   sync();
