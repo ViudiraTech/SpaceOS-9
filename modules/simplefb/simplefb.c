@@ -367,13 +367,11 @@ static int simplefb_init(void)
         .width = sf.fb.width,
         .height = sf.fb.height,
         .refresh_hz = 60,
-        /* 96 DPI when the firmware gives no physical size. */
-        .width_mm = sf.fb.width * 254 / 960,
-        .height_mm = sf.fb.height * 254 / 960,
     };
     sf.display = spk_display_register("simpledrm", "DRM driver for the firmware framebuffer", &mode,
                                       sf.formats, sf.format_count,
-                                      SPK_DISPLAY_PREFER_SHADOW | SPK_DISPLAY_TAKES_CONSOLE, &ops, 0);
+                                      SPK_DISPLAY_PREFER_SHADOW | SPK_DISPLAY_TAKES_CONSOLE |
+                                          SPK_DISPLAY_USES_SYSFB, &ops, 0);
     if (!sf.display)
         return -ENODEV;
     spk_printk("simplefb: %ux%u %u bpp pitch %u, native %s\n", sf.fb.width, sf.fb.height,

@@ -61,35 +61,45 @@ pub struct Scanout {
     format: u32,
 }
 
-/// GET_DISPLAY_INFO and, with VIRTIO_GPU_F_EDID, each scanout's EDID.
-pub fn discover(gpu: &Arc<Gpu>) -> Result<Vec<Output>, VfsError> {
-    let count = gpu.transport.config32(8).min(16) as usize;
-    if count == 0 {
-        return Err(VfsError::NoDevice);
+pub(super) const FEATURE_EDID: u64 = 1 << 1;
+
+/// GET_EDID's response carries at most eight blocks. Malformed/empty EDID
+/// affects only the corresponding connector, not the scanout topology.
+fn read_edid(gpu: &Gpu, index: usize) -> Result<Vec<u8>, VfsError> {
+    let reply = gpu.call(0x10a, 0, &[index as u32, 0], 32 + 1024)?;
+    if u32_at(&reply, 0)? != 0x1104 {
+        return Err(VfsError::IoError);
     }
+    let size = u32_at(&reply, 24)? as usize;
+    let edid = if size <= 1024 {
+        reply.get(32..32 + size).and_then(drm::edid::Edid::new)
+    } else {
+        None
+    };
+    Ok(edid.map_or_else(Vec::new, |data| data.bytes().to_vec()))
+}
+
+/// GET_DISPLAY_INFO and, with VIRTIO_GPU_F_EDID, each attached sink's EDID.
+pub(super) fn discover(gpu: &Gpu, count: usize) -> Result<(Vec<Output>, bool), VfsError> {
     let reply = gpu.call(0x100, 0, &[], 24 + 16 * 24)?;
-    let mut outputs = Vec::new();
+    if count == 0 || count > 16 || reply.len() < 24 + 16 * 24 || u32_at(&reply, 0)? != 0x1101 {
+        return Err(VfsError::IoError);
+    }
+    let mut outputs = Vec::with_capacity(count);
+    let mut retry = false;
     for index in 0..count {
         let o = 24 + index * 24;
-        let mut width = u32_at(&reply, o + 8)?;
-        let mut height = u32_at(&reply, o + 12)?;
+        let width = u32_at(&reply, o + 8)?;
+        let height = u32_at(&reply, o + 12)?;
         let connected = u32_at(&reply, o + 16)? != 0;
-        if width == 0 || width > 8192 {
-            width = 1024;
-        }
-        if height == 0 || height > 8192 {
-            height = 768;
-        }
-        let edid = if gpu.transport.features & 2 != 0 {
-            match gpu.call(0x10a, 0, &[index as u32, 0], 1056) {
-                Ok(reply) => {
-                    let size = u32_at(&reply, 24)? as usize;
-                    if size > 1024 || size % 128 != 0 || 32 + size > reply.len() {
-                        return Err(VfsError::IoError);
-                    }
-                    reply[32..32 + size].to_vec()
+        let edid = if connected && gpu.transport.features & FEATURE_EDID != 0 {
+            match read_edid(gpu, index) {
+                Ok(data) => data,
+                Err(VfsError::InvalidArgument) => Vec::new(),
+                Err(_) => {
+                    retry = true;
+                    Vec::new()
                 }
-                Err(_) => Vec::new(),
             }
         } else {
             Vec::new()
@@ -101,21 +111,45 @@ pub fn discover(gpu: &Arc<Gpu>) -> Result<Vec<Output>, VfsError> {
             edid,
         });
     }
-    Ok(outputs)
+    Ok((outputs, retry))
 }
 
-/// One DRM pipe per scanout: a virtual connector with the host's preferred
-/// size, a primary plane and a 64x64 cursor plane.
-pub fn pipes(outputs: &[Output]) -> Vec<PipeConfig> {
+impl Output {
+    pub(super) fn connector(&self) -> drm::ConnectorInfo {
+        if !self.connected {
+            return drm::ConnectorInfo::default();
+        }
+        let edid = drm::edid::Edid::new(&self.edid);
+        let (width_mm, height_mm) = edid.as_ref().map_or((0, 0), drm::edid::Edid::size_mm);
+        let mut modes = edid.as_ref().map_or_else(Vec::new, drm::edid::Edid::modes);
+        modes.retain(mode_supported);
+        if modes.is_empty() {
+            modes = drm::edid::virtual_fallback(self.width, self.height);
+        }
+        drm::ConnectorInfo {
+            connected: true,
+            modes,
+            width_mm,
+            height_mm,
+            edid: self.edid.clone(),
+        }
+    }
+}
+
+fn mode_supported(mode: &Mode) -> bool {
+    // The host presents a progressive RGB rectangle, without interlace,
+    // doublescan, pixel repetition or stereoscopic scanout.
+    const UNSUPPORTED: u32 = (1 << 4) | (1 << 5) | (3 << 12) | (0x1f << 14);
+    mode.hdisplay <= 8192 && mode.vdisplay <= 8192 && mode.flags & UNSUPPORTED == 0
+}
+
+pub(super) fn pipes(outputs: &[Output], has_edid: bool) -> Vec<PipeConfig> {
     outputs
         .iter()
         .map(|output| PipeConfig {
             connector_type: ConnectorType::Virtual,
-            connected: output.connected,
-            modes: alloc::vec![Mode::fixed(output.width as u16, output.height as u16, 60)],
-            width_mm: 0,
-            height_mm: 0,
-            edid: output.edid.clone(),
+            has_edid,
+            display: output.connector(),
             formats: FORMATS.to_vec(),
             cursor: Some((CURSOR_SIZE, CURSOR_SIZE)),
         })
@@ -245,6 +279,18 @@ impl Gpu {
 }
 
 impl drm::Driver for Gpu {
+    fn check(
+        &self,
+        _pipe: usize,
+        mode: Option<&Mode>,
+        _update: &PlaneUpdate,
+    ) -> Result<(), VfsError> {
+        if mode.is_some_and(|m| !mode_supported(m)) {
+            return Err(VfsError::InvalidArgument);
+        }
+        Ok(())
+    }
+
     fn set_mode(&self, pipe: usize, mode: Option<&Mode>) -> Result<(), VfsError> {
         match mode {
             // The scanout is programmed with its framebuffer in update_plane.

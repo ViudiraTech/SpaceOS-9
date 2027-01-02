@@ -354,6 +354,8 @@ struct spk_display_ops {
 };
 #define SPK_DISPLAY_PREFER_SHADOW 1
 #define SPK_DISPLAY_TAKES_CONSOLE 2
+/* Backed by the firmware framebuffer returned by spk_sysfb_get(). */
+#define SPK_DISPLAY_USES_SYSFB 4
 
 struct spk_display;
 struct spk_display *spk_display_register(const char *name, const char *description,

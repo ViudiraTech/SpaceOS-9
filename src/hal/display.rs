@@ -112,6 +112,8 @@ pub struct DisplayOps {
 
 pub const DISPLAY_PREFER_SHADOW: c_int = 1;
 pub const DISPLAY_TAKES_CONSOLE: c_int = 2;
+/// The backing is the first firmware framebuffer returned by spk_sysfb_get.
+pub const DISPLAY_USES_SYSFB: c_int = 4;
 
 struct HalDriver {
     ops: DisplayOps,
@@ -249,17 +251,34 @@ pub unsafe extern "C" fn spk_display_register(
             mode.refresh_hz
         },
     );
+    let uses_sysfb = flags & DISPLAY_USES_SYSFB != 0;
+    let edid = if uses_sysfb {
+        crate::boot::framebuffer()
+            .filter(|fb| fb.width == u64::from(mode.width) && fb.height == u64::from(mode.height))
+            .and_then(crate::boot::framebuffer_edid)
+            .and_then(drm::edid::Edid::new)
+    } else {
+        None
+    };
+    let (width_mm, height_mm) = if uses_sysfb {
+        edid.as_ref().map_or((0, 0), drm::edid::Edid::size_mm)
+    } else {
+        (mode.width_mm, mode.height_mm)
+    };
     let mut config = DeviceConfig::new(
         &text(name),
         &text(description),
         "20261115",
         alloc::vec![PipeConfig {
             connector_type: ConnectorType::Unknown,
-            connected: true,
-            modes: alloc::vec![fixed],
-            width_mm: mode.width_mm,
-            height_mm: mode.height_mm,
-            edid: Vec::new(),
+            has_edid: uses_sysfb,
+            display: drm::ConnectorInfo {
+                connected: true,
+                modes: alloc::vec![fixed],
+                width_mm,
+                height_mm,
+                edid: edid.map_or_else(Vec::new, |data| data.bytes().to_vec()),
+            },
             formats,
             cursor: None,
         }],

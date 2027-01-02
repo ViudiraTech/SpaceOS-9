@@ -51,6 +51,7 @@ pub fn run() -> &'static str {
     let mut name = [0; 10];
     scratch.lock().read_bytes(0x11000, &mut name[..9]).unwrap();
     assert_eq!(&name[..9], b"virtio_gp");
+    edid_interfaces(&gpu, &first, &scratch);
     let mut dumb = empty(32);
     put32(&mut dumb, 0, 64);
     put32(&mut dumb, 4, 64);
@@ -159,7 +160,7 @@ pub fn run() -> &'static str {
         "error fence must report POLLIN|POLLERR"
     );
     vfs::fd::close(err_fd as usize).unwrap();
-    modeset(&gpu, &first, &scratch);
+    modeset(&first, &scratch);
     let mut verified_virgl = false;
     let mut verified_venus = false;
     if gpu.transport.features & 1 != 0 {
@@ -235,6 +236,94 @@ pub fn run() -> &'static str {
         "virtio-gpu(kms+reclaim)"
     }
 }
+fn edid_interfaces(gpu: &Gpu, file: &Arc<dyn Inode>, space: &Arc<Mutex<UserAddressSpace>>) {
+    let card = gpu.drm_device().unwrap();
+    let outputs = gpu.outputs.lock().clone();
+    let has_edid = gpu.transport.features & super::display::FEATURE_EDID != 0;
+    for (pipe, output) in outputs.iter().enumerate() {
+        let mut conn = empty(80);
+        put32(&mut conn, 48, 0x100 + pipe as u32 * 8);
+        put32(&mut conn, 36, 16);
+        put64(&mut conn, 16, 0x11000);
+        put64(&mut conn, 24, 0x11100);
+        call(file, drm::ioctl::MODE_GETCONNECTOR, &mut conn, space).unwrap();
+        let mut ids = [0; 64];
+        let mut values = [0; 128];
+        space.lock().read_bytes(0x11000, &mut ids).unwrap();
+        space.lock().read_bytes(0x11100, &mut values).unwrap();
+        let mut blob_id = None;
+        for i in 0..u32_at(&conn, 36).unwrap() as usize {
+            let mut prop = empty(64);
+            put32(&mut prop, 16, u32_at(&ids, i * 4).unwrap());
+            call(file, drm::ioctl::MODE_GETPROPERTY, &mut prop, space).unwrap();
+            if prop[24..29] == *b"EDID\0" {
+                assert_eq!(u32_at(&prop, 20).unwrap() & 20, 20);
+                blob_id = Some(u64_at(&values, i * 8).unwrap() as u32);
+            }
+        }
+        assert_eq!(blob_id.is_some(), has_edid);
+        assert_eq!(
+            u32_at(&conn, 60).unwrap(),
+            if output.connected { 1 } else { 2 }
+        );
+        let expected = output.connector();
+        assert_eq!(u32_at(&conn, 64).unwrap(), expected.width_mm);
+        assert_eq!(u32_at(&conn, 68).unwrap(), expected.height_mm);
+        assert_eq!(u32_at(&conn, 32).unwrap() as usize, expected.modes.len());
+        let sysfs = format!(
+            "/sys/class/drm/card{}-Virtual-{}/edid",
+            card.minor,
+            pipe + 1
+        );
+        assert_eq!(vfs::read_file(&sysfs).unwrap(), output.edid);
+        if output.edid.is_empty() {
+            assert_eq!(blob_id.unwrap_or(0), 0);
+        } else {
+            let mut blob = empty(16);
+            put32(&mut blob, 0, blob_id.unwrap());
+            put32(&mut blob, 4, 1024);
+            put64(&mut blob, 8, 0x12000);
+            call(file, drm::ioctl::MODE_GETPROPBLOB, &mut blob, space).unwrap();
+            let length = u32_at(&blob, 4).unwrap() as usize;
+            assert_eq!(length, output.edid.len());
+            let mut bytes = empty(length);
+            space.lock().read_bytes(0x12000, &mut bytes).unwrap();
+            assert_eq!(bytes, output.edid);
+        }
+        // Exercise blob lifetime on a private KMS state. Don't inject EDID or
+        // a fabricated unplug into the running device.
+        if !output.edid.is_empty() {
+            let mut config = card.config.clone();
+            config.pipes[pipe].display = expected.clone();
+            let mut state = drm::kms::State::new(&mut config);
+            let old = state.edid(pipe).unwrap();
+            let id = *state
+                .blobs
+                .iter()
+                .find(|(_, blob)| Arc::ptr_eq(blob, &old))
+                .unwrap()
+                .0;
+            assert!(!state.update_connector(pipe, expected.clone()));
+            state.reset_scanout();
+            assert!(Arc::ptr_eq(&state.edid(pipe).unwrap(), &old));
+            assert!(state.update_connector(pipe, drm::ConnectorInfo::default()));
+            assert!(!state.blobs.contains_key(&id));
+            assert!(!state.display(pipe).connected);
+            assert_eq!(old.data, output.edid);
+            assert!(state.update_connector(pipe, expected.clone()));
+            assert_eq!(state.edid(pipe).unwrap().data, output.edid);
+        }
+        crate::kinfo!(
+            "DRM_EDID_OK scanout={} bytes={} modes={} connected={} feature={}",
+            pipe,
+            output.edid.len(),
+            expected.modes.len(),
+            output.connected,
+            has_edid
+        );
+    }
+}
+
 fn context(file: &Arc<dyn Inode>, capset: u32, space: &Arc<Mutex<UserAddressSpace>>) {
     let mut params = vec![0; 32];
     put64(&mut params, 0, 1);
@@ -533,29 +622,10 @@ fn crtc_state(
     (u32_at(&get, 16).unwrap(), u32_at(&get, 32).unwrap())
 }
 
-fn modeset(gpu: &Arc<Gpu>, file: &Arc<dyn Inode>, space: &Arc<Mutex<UserAddressSpace>>) {
+fn modeset(file: &Arc<dyn Inode>, space: &Arc<Mutex<UserAddressSpace>>) {
     const OBJ_CRTC: u32 = 0xcccc_cccc;
     const OBJ_CONNECTOR: u32 = 0xc0c0_c0c0;
     const OBJ_PLANE: u32 = 0xeeee_eeee;
-    let output = gpu.outputs.lock()[0].clone();
-    let mut dumb = empty(32);
-    put32(&mut dumb, 0, output.height);
-    put32(&mut dumb, 4, output.width);
-    put32(&mut dumb, 8, 32);
-    call(file, 0xb2, &mut dumb, space).unwrap();
-    let handle = u32_at(&dumb, 16).unwrap();
-    let mut fb = empty(104);
-    for (o, v) in [
-        (4, output.width),
-        (8, output.height),
-        (12, 0x34325258),
-        (20, handle),
-        (36, output.width * 4),
-    ] {
-        put32(&mut fb, o, v);
-    }
-    call(file, 0xb8, &mut fb, space).unwrap();
-    let framebuffer = u32_at(&fb, 0).unwrap();
     // Objects of the first pipe.
     let mut cap = empty(16);
     put64(&mut cap, 0, 3);
@@ -579,12 +649,37 @@ fn modeset(gpu: &Arc<Gpu>, file: &Arc<dyn Inode>, space: &Arc<Mutex<UserAddressS
     space.lock().read_bytes(0x18480, &mut word).unwrap();
     let plane = u32::from_le_bytes(word);
     let mut connector = empty(80);
-    put64(&mut connector, 8, 0x18000);
-    put32(&mut connector, 32, 1);
     put32(&mut connector, 48, connector_id);
     call(file, 0xa7, &mut connector, space).unwrap();
+    let count = u32_at(&connector, 32).unwrap();
+    assert!((1..=512).contains(&count));
+    put64(&mut connector, 8, 0x13000);
+    call(file, 0xa7, &mut connector, space).unwrap();
+    let mut timing = [0; 68];
+    space.lock().read_bytes(0x13000, &mut timing).unwrap();
+    let timing = drm::Mode::decode(&timing).expect("connector preferred timing");
+    let (width, height) = (u32::from(timing.hdisplay), u32::from(timing.vdisplay));
+    let mut dumb = empty(32);
+    put32(&mut dumb, 0, height);
+    put32(&mut dumb, 4, width);
+    put32(&mut dumb, 8, 32);
+    call(file, 0xb2, &mut dumb, space).unwrap();
+    let handle = u32_at(&dumb, 16).unwrap();
+    let pitch = u32_at(&dumb, 20).unwrap();
+    let mut fb = empty(104);
+    for (o, v) in [
+        (4, width),
+        (8, height),
+        (12, 0x34325258),
+        (20, handle),
+        (36, pitch),
+    ] {
+        put32(&mut fb, o, v);
+    }
+    call(file, 0xb8, &mut fb, space).unwrap();
+    let framebuffer = u32_at(&fb, 0).unwrap();
     let mut blob = empty(16);
-    put64(&mut blob, 0, 0x18000);
+    put64(&mut blob, 0, 0x13000);
     put32(&mut blob, 8, 68);
     call(file, 0xbd, &mut blob, space).unwrap();
     let mode = u32_at(&blob, 12).unwrap();
@@ -610,12 +705,12 @@ fn modeset(gpu: &Arc<Gpu>, file: &Arc<dyn Inode>, space: &Arc<Mutex<UserAddressS
         framebuffer as u64,
         0,
         0,
-        (output.width as u64) << 16,
-        (output.height as u64) << 16,
+        (width as u64) << 16,
+        (height as u64) << 16,
         0,
         0,
-        output.width as u64,
-        output.height as u64,
+        width as u64,
+        height as u64,
     ];
     for (address, words) in [
         (0x18100, objects.as_slice()),
@@ -705,7 +800,7 @@ fn modeset(gpu: &Arc<Gpu>, file: &Arc<dyn Inode>, space: &Arc<Mutex<UserAddressS
     assert_eq!(u64_at(&event, 8).unwrap(), 0x392);
     space
         .lock()
-        .write_bytes(0x18300 + 12 * 8, &(output.width as u64 + 1).to_le_bytes())
+        .write_bytes(0x18300 + 12 * 8, &(width as u64 + 1).to_le_bytes())
         .unwrap();
     put32(&mut atomic, 0, 0x500);
     assert_eq!(

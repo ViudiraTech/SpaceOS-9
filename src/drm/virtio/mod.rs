@@ -134,6 +134,7 @@ pub struct Gpu {
     /// lastclose.
     display_owned: AtomicBool,
     servicing: AtomicBool,
+    display_probe_retry: AtomicU64,
     live_resources: AtomicU32,
     /// What each scanout shows, to reprogram only on change.
     scanouts: SpinLock<Vec<Option<display::Scanout>>>,
@@ -585,8 +586,11 @@ impl Gpu {
             .first()
             .cloned()
             .ok_or(VfsError::NoDevice)?;
-        let width = output.width.min(2048);
-        let height = output.height.min(2048);
+        let (width, height) = if output.width != 0 && output.height != 0 {
+            (output.width.min(2048), output.height.min(2048))
+        } else {
+            (1024, 768) // Console allocation only, not connector data.
+        };
         let resource = self.create_2d(width, height)?;
         let region =
             crate::mm::vmm::reserve(resource.pages.len()).map_err(|_| VfsError::NoMemory)?;
@@ -705,6 +709,37 @@ impl Gpu {
             self.console_version.store(version, Ordering::Relaxed);
         }
     }
+    fn refresh_connectors(&self) {
+        if self.transport.failed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(device) = self.drm.lock().upgrade() else {
+            return;
+        };
+        let retry = self.display_probe_retry.load(Ordering::Relaxed);
+        if !self.transport.clear_display_event()
+            && (retry == 0 || crate::time::uptime_micros() < retry)
+        {
+            return;
+        }
+        let count = self.outputs.lock().len();
+        match display::discover(self, count) {
+            Ok((outputs, false)) => {
+                let info = outputs.iter().map(display::Output::connector).collect();
+                *self.outputs.lock() = outputs;
+                let _ = device.update_connectors(info);
+                self.display_probe_retry.store(0, Ordering::Relaxed);
+            }
+            _ => {
+                // A failed transaction isn't evidence that a sink unplugged.
+                self.display_probe_retry.store(
+                    crate::time::uptime_micros().saturating_add(250_000),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+    }
+
     pub fn service(&self) {
         // The periodic service task and a self-test/kernel caller can race.
         // Only one of them may take the retired list or drive the display
@@ -725,6 +760,7 @@ impl Gpu {
         for file in files {
             file.complete_events();
         }
+        self.refresh_connectors();
         self.console_service();
         // Completing an earlier request can drop its retained resources and
         // therefore queue another Resource in `retired`.  Drain until the list
@@ -1460,6 +1496,7 @@ pub fn init() {
         console_visible: AtomicBool::new(false),
         display_owned: AtomicBool::new(false),
         servicing: AtomicBool::new(false),
+        display_probe_retry: AtomicU64::new(0),
         live_resources: AtomicU32::new(0),
         scanouts: SpinLock::new(Vec::new()),
         overlay: crate::sync::Mutex::new(overlay::Overlay::default()),
@@ -1482,7 +1519,16 @@ pub fn init() {
             }
             gpu.capsets.lock().push(Capset { id, version, size });
         }
-        let outputs = display::discover(&gpu)?;
+        let count = gpu.transport.config32(8).min(16) as usize;
+        gpu.transport.clear_display_event();
+        let (outputs, retry) = display::discover(&gpu, count)?;
+        if retry {
+            gpu.display_probe_retry.store(1, Ordering::Relaxed);
+        }
+        let pipes = display::pipes(
+            &outputs,
+            gpu.transport.features & display::FEATURE_EDID != 0,
+        );
         *gpu.scanouts.lock() = vec![None; outputs.len()];
         *gpu.cursors.lock() = vec![display::Cursor::default(); outputs.len()];
         *gpu.outputs.lock() = outputs;
@@ -1502,12 +1548,8 @@ pub fn init() {
         {
             gpu.install_console()?;
         }
-        let mut config = DeviceConfig::new(
-            "virtio_gpu",
-            "SpaceKernel VirtIO GPU",
-            "20261024",
-            display::pipes(&gpu.outputs.lock()),
-        );
+        let mut config =
+            DeviceConfig::new("virtio_gpu", "SpaceKernel VirtIO GPU", "20261024", pipes);
         config.version = (0, 1, 0);
         // Like Linux virtio-gpu: dumb buffers live in guest memory and are
         // transferred to the host on DIRTYFB, so clients should shadow.

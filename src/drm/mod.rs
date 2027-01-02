@@ -27,6 +27,9 @@
 //!   mode's refresh rate (Linux `drm_crtc_vblank_start_timer`), which paces
 //!   page-flip events, WAIT_VBLANK and CRTC_QUEUE_SEQUENCE.
 
+pub mod dp_aux;
+pub(crate) mod edid;
+pub use edid::ddc;
 pub mod file;
 pub mod gem;
 pub mod ioctl;
@@ -98,6 +101,7 @@ pub struct Mode {
     pub vsync_end: u16,
     pub vtotal: u16,
     pub vrefresh: u32,
+    pub flags: u32,
     pub preferred: bool,
 }
 
@@ -118,6 +122,7 @@ impl Mode {
             vsync_end: height.saturating_add(8),
             vtotal,
             vrefresh: refresh,
+            flags: 2 | 8, // -hsync -vsync
             preferred: true,
         }
     }
@@ -149,14 +154,18 @@ impl Mode {
             bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
         }
         bytes[24..28].copy_from_slice(&self.vrefresh.to_le_bytes());
-        // flags: -hsync -vsync; type: DRIVER (| PREFERRED).
-        bytes[28..32].copy_from_slice(&(2u32 | 8).to_le_bytes());
+        bytes[28..32].copy_from_slice(&self.flags.to_le_bytes());
         let kind: u32 = 1 << 6 | if self.preferred { 1 << 3 } else { 0 };
         bytes[32..36].copy_from_slice(&kind.to_le_bytes());
-        let name = alloc::format!("{}x{}", self.hdisplay, self.vdisplay);
+        let name = self.name();
         let length = name.len().min(31);
         bytes[36..36 + length].copy_from_slice(&name.as_bytes()[..length]);
         bytes
+    }
+
+    pub(crate) fn name(&self) -> String {
+        let suffix = if self.flags & (1 << 4) != 0 { "i" } else { "" };
+        alloc::format!("{}x{}{}", self.hdisplay, self.vdisplay, suffix)
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
@@ -176,6 +185,7 @@ impl Mode {
             vsync_end: u16_at(18),
             vtotal: u16_at(20),
             vrefresh: u32_at(24),
+            flags: u32_at(28),
             preferred: u32_at(32) & (1 << 3) != 0,
         };
         (mode.hdisplay != 0 && mode.vdisplay != 0).then_some(mode)
@@ -213,19 +223,25 @@ pub enum ConnectorType {
 #[derive(Clone)]
 pub struct PipeConfig {
     pub connector_type: ConnectorType,
-    /// A monitor is attached (modes are only reported when connected).
-    pub connected: bool,
-    pub modes: Vec<Mode>,
-    pub width_mm: u32,
-    pub height_mm: u32,
-    pub edid: Vec<u8>,
+    pub has_edid: bool,
+    pub display: ConnectorInfo,
     /// Formats the primary plane accepts (native and emulated).
     pub formats: Vec<u32>,
     /// Cursor plane size, if the hardware has one.
     pub cursor: Option<(u32, u32)>,
 }
 
-/// Static description of a device, given at registration.
+/// Probe results for a connector, independent of its current CRTC routing.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ConnectorInfo {
+    pub connected: bool,
+    pub modes: Vec<Mode>,
+    pub width_mm: u32,
+    pub height_mm: u32,
+    pub edid: Vec<u8>,
+}
+
+/// Description and initial probe results, given at registration.
 #[derive(Clone)]
 pub struct DeviceConfig {
     pub name: String,
@@ -426,13 +442,11 @@ fn allocate_minor() -> Option<u32> {
 }
 
 /// Register a device and publish /dev/dri/cardN with its sysfs connectors.
-pub fn register(config: DeviceConfig, driver: Arc<dyn Driver>) -> Result<Arc<Device>, VfsError> {
-    if config.pipes.is_empty()
-        || config
-            .pipes
-            .iter()
-            .any(|p| p.modes.is_empty() || p.formats.is_empty())
-    {
+pub fn register(
+    mut config: DeviceConfig,
+    driver: Arc<dyn Driver>,
+) -> Result<Arc<Device>, VfsError> {
+    if config.pipes.is_empty() || config.pipes.iter().any(|p| p.formats.is_empty()) {
         return Err(VfsError::InvalidArgument);
     }
     if config.claims_firmware_fb {
@@ -443,7 +457,7 @@ pub fn register(config: DeviceConfig, driver: Arc<dyn Driver>) -> Result<Arc<Dev
     let device = Arc::new(Device {
         id: NEXT_DEVICE.fetch_add(1, Ordering::Relaxed),
         minor,
-        kms: SpinLock::new(kms::State::new(&config)),
+        kms: SpinLock::new(kms::State::new(&mut config)),
         vblank: (0..pipes).map(|_| vblank::Crtc::new()).collect(),
         config,
         driver,
@@ -468,13 +482,11 @@ pub fn register(config: DeviceConfig, driver: Arc<dyn Driver>) -> Result<Arc<Dev
     vblank::start_thread();
     DEVICES.lock().push(device.clone());
     crate::kinfo!(
-        "drm: card{} '{}' ({}), {} pipe(s), {}x{}",
+        "drm: card{} '{}' ({}), {} pipe(s)",
         minor,
         device.config.name,
         device.config.description,
-        pipes,
-        device.config.pipes[0].modes[0].hdisplay,
-        device.config.pipes[0].modes[0].vdisplay
+        pipes
     );
     Ok(device)
 }
@@ -509,6 +521,32 @@ pub fn devices() -> Vec<Arc<Device>> {
 }
 
 impl Device {
+    /// Publish a probe of all fixed connector objects before sending hotplug.
+    pub(crate) fn update_connectors(&self, displays: Vec<ConnectorInfo>) -> Result<(), VfsError> {
+        if self.gone.load(Ordering::Acquire) {
+            return Err(VfsError::NoDevice);
+        }
+        if displays.len() != self.config.pipes.len() {
+            return Err(VfsError::InvalidArgument);
+        }
+        let changed = {
+            let mut kms = self.kms.lock();
+            let mut changed = false;
+            for (pipe, info) in displays.into_iter().enumerate() {
+                changed |= kms.update_connector(pipe, info);
+            }
+            changed
+        };
+        if changed {
+            // The primary card is published first, ahead of render and connectors.
+            let primary = self.nodes.lock().first().copied();
+            if let Some(id) = primary {
+                crate::device::change_with_property(id, "HOTPLUG", "1")?;
+            }
+        }
+        Ok(())
+    }
+
     /// Run `f` with the modeset lock (sleeping, process context).
     pub(crate) fn modeset<R>(&self, f: impl FnOnce() -> R) -> R {
         while self

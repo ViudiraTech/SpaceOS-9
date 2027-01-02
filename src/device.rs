@@ -1457,6 +1457,14 @@ pub fn change(id: u64) -> Result<(), VfsError> {
     trigger_event(id, "change")
 }
 
+pub(crate) fn change_with_property(id: u64, key: &str, value: &str) -> Result<(), VfsError> {
+    emit_event(
+        id,
+        "change",
+        alloc::vec![(String::from(key), String::from(value))],
+    )
+}
+
 static PCI_IRQS: SpinLock<BTreeMap<String, u32>> = SpinLock::new(BTreeMap::new());
 pub(crate) fn pci_irq(address: crate::pci::Address, irq: Option<u32>) {
     let key = format!("{address}");

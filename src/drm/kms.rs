@@ -357,9 +357,15 @@ pub(crate) struct State {
     next_blob: u32,
     pub(crate) fbs: BTreeMap<u32, Arc<Framebuffer>>,
     next_fb: u32,
-    /// Immutable per-pipe blobs: IN_FORMATS (primary, cursor) and EDID.
+    /// Immutable per-pipe IN_FORMATS blobs (primary, cursor).
     formats_blob: Vec<(u32, u32)>,
-    edid_blob: Vec<u32>,
+    displays: Vec<Display>,
+}
+
+struct Display {
+    has_edid: bool,
+    edid_blob: u32,
+    info: Arc<super::ConnectorInfo>,
 }
 
 fn format_blob(formats: &[u32]) -> Vec<u8> {
@@ -393,7 +399,7 @@ fn format_blob(formats: &[u32]) -> Vec<u8> {
 }
 
 impl State {
-    pub(crate) fn new(config: &super::DeviceConfig) -> Self {
+    pub(crate) fn new(config: &mut super::DeviceConfig) -> Self {
         let pipes = config.pipes.len();
         let mut state = Self {
             config: Config {
@@ -408,20 +414,74 @@ impl State {
             fbs: BTreeMap::new(),
             next_fb: 0x2_0000,
             formats_blob: Vec::new(),
-            edid_blob: Vec::new(),
+            displays: Vec::new(),
         };
-        for pipe in &config.pipes {
+        for (index, pipe) in config.pipes.iter_mut().enumerate() {
             let primary = state.add_blob(format_blob(&pipe.formats), 0);
             let cursor = state.add_blob(format_blob(&[super::fourcc::ARGB8888]), 0);
             state.formats_blob.push((primary, cursor));
-            let edid = if pipe.edid.is_empty() {
-                0
-            } else {
-                state.add_blob(pipe.edid.clone(), 0)
-            };
-            state.edid_blob.push(edid);
+            state.displays.push(Display {
+                has_edid: pipe.has_edid,
+                edid_blob: 0,
+                info: Arc::new(super::ConnectorInfo::default()),
+            });
+            state.update_connector(index, core::mem::take(&mut pipe.display));
         }
         state
+    }
+
+    /// Reset client scanout state on lastclose without discarding connector
+    /// probes or recycling their public blob IDs.
+    pub(crate) fn reset_scanout(&mut self) -> Vec<usize> {
+        let active = self
+            .config
+            .crtcs
+            .iter()
+            .enumerate()
+            .filter_map(|(pipe, crtc)| crtc.active.then_some(pipe))
+            .collect();
+        self.config.planes.fill(PlaneState::default());
+        self.config.crtcs.fill(CrtcState::default());
+        self.config.connectors.fill(ConnectorState::default());
+        self.cursor_hot.fill((0, 0));
+        self.cursor_fb.fill(0);
+        self.fbs.clear();
+        self.blobs.retain(|_, blob| blob.owner == 0);
+        active
+    }
+
+    pub(crate) fn update_connector(&mut self, pipe: usize, mut info: super::ConnectorInfo) -> bool {
+        if !info.connected {
+            info = super::ConnectorInfo::default();
+        }
+        let mut bytes = core::mem::take(&mut info.edid);
+        if !self.displays[pipe].has_edid {
+            bytes.clear();
+        }
+        let old = self.displays[pipe].edid_blob;
+        let same_edid = self.blobs.get(&old).map_or(&[][..], |b| b.data.as_slice()) == bytes;
+        if same_edid && *self.displays[pipe].info == info {
+            return false;
+        }
+        if !same_edid {
+            let id = if bytes.is_empty() {
+                0
+            } else {
+                self.add_blob(bytes, 0)
+            };
+            self.displays[pipe].edid_blob = id;
+            self.blobs.remove(&old);
+        }
+        self.displays[pipe].info = Arc::new(info);
+        true
+    }
+
+    pub(crate) fn display(&self, pipe: usize) -> Arc<super::ConnectorInfo> {
+        self.displays[pipe].info.clone()
+    }
+
+    pub(crate) fn edid(&self, pipe: usize) -> Option<Arc<Blob>> {
+        self.blobs.get(&self.displays[pipe].edid_blob).cloned()
     }
 
     fn add_blob(&mut self, data: Vec<u8>, owner: u64) -> u32 {
@@ -491,7 +551,7 @@ fn object_props(state: &State, pipe: usize, kind: u32, atomic: bool) -> Vec<Prop
         .iter()
         .copied()
         .filter(|p| atomic || p.flags() & PROP_ATOMIC == 0)
-        .filter(|p| *p != Prop::Edid || state.edid_blob[pipe] != 0)
+        .filter(|p| *p != Prop::Edid || state.displays[pipe].has_edid)
         .collect()
 }
 
@@ -504,7 +564,7 @@ fn prop_value(state: &State, pipe: usize, kind: u32, prop: Prop) -> u64 {
             .crtc
             .map_or(0, |c| object_id(c, KIND_CRTC) as u64),
         (KIND_CONNECTOR, Prop::Dpms) => state.config.connectors[pipe].dpms as u64,
-        (KIND_CONNECTOR, Prop::Edid) => state.edid_blob[pipe] as u64,
+        (KIND_CONNECTOR, Prop::Edid) => state.displays[pipe].edid_blob as u64,
         (KIND_CRTC, Prop::Active) => state.config.crtcs[pipe].active as u64,
         (KIND_CRTC, Prop::ModeId) => state.blob_id(&state.config.crtcs[pipe].mode),
         (_, Prop::Type) => {
@@ -1101,30 +1161,34 @@ pub(crate) fn get_connector(c: &Caller, arg: &mut Ioctl) -> Result<(), VfsError>
     if kind != KIND_CONNECTOR {
         return Err(VfsError::NotFound);
     }
-    let info = &c.device.config.pipes[pipe];
+    let (info, routed, ids, values) = {
+        let state = c.device.kms.lock();
+        let (ids, values): (Vec<u32>, Vec<u64>) =
+            object_props(&state, pipe, KIND_CONNECTOR, c.atomic)
+                .iter()
+                .map(|p| (*p as u32, prop_value(&state, pipe, KIND_CONNECTOR, *p)))
+                .unzip();
+        (
+            state.display(pipe),
+            state.config.connectors[pipe].crtc,
+            ids,
+            values,
+        )
+    };
     let encoders = [object_id(pipe, KIND_ENCODER)];
     ioctl::copy_out_u32(arg.u64(0), arg.u32(40), &encoders)?;
     arg.set_u32(40, 1);
-    // A disconnected output reports no modes (Linux probe helpers).
-    let modes: &[Mode] = if info.connected { &info.modes } else { &[] };
+    let modes = &info.modes;
     if arg.u64(8) != 0 && !modes.is_empty() && arg.u32(32) as usize >= modes.len() {
         let bytes: Vec<u8> = modes.iter().flat_map(|m| m.encode()).collect();
         crate::user::uaccess::write(arg.u64(8), &bytes)?;
     }
     arg.set_u32(32, modes.len() as u32);
-    let (ids, values): (Vec<u32>, Vec<u64>) = {
-        let state = c.device.kms.lock();
-        object_props(&state, pipe, KIND_CONNECTOR, c.atomic)
-            .iter()
-            .map(|p| (*p as u32, prop_value(&state, pipe, KIND_CONNECTOR, *p)))
-            .unzip()
-    };
     ioctl::copy_out_u32(arg.u64(16), arg.u32(36), &ids)?;
     ioctl::copy_out_u64(arg.u64(24), arg.u32(36), &values)?;
     arg.set_u32(36, ids.len() as u32);
-    let routed = c.device.kms.lock().config.connectors[pipe].crtc;
     arg.set_u32(44, if routed.is_some() { encoders[0] } else { 0 });
-    arg.set_u32(52, info.connector_type as u32);
+    arg.set_u32(52, c.device.config.pipes[pipe].connector_type as u32);
     arg.set_u32(56, pipe as u32 + 1); // connector_type_id
     arg.set_u32(60, if info.connected { 1 } else { 2 }); // connected / disconnected
     arg.set_u32(64, info.width_mm);

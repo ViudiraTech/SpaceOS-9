@@ -324,6 +324,31 @@ fn exercise(
         (1, 1),
         "one mode, connected"
     );
+    let firmware_edid = crate::boot::framebuffer_edid(fb).and_then(super::edid::Edid::new);
+    let expected = firmware_edid
+        .as_ref()
+        .map_or(&[][..], super::edid::Edid::bytes);
+    let (w_mm, h_mm) = firmware_edid
+        .as_ref()
+        .map_or((0, 0), super::edid::Edid::size_mm);
+    assert_eq!((at32(&info, 64), at32(&info, 68)), (w_mm, h_mm));
+    let (_, blob) = client
+        .property(connector, super::kms::OBJ_CONNECTOR, "EDID")
+        .unwrap();
+    let edid_path = format!("/sys/class/drm/card{}-Unknown-1/edid", device.minor);
+    assert_eq!(vfs::read_file(&edid_path).unwrap(), expected);
+    if expected.is_empty() {
+        assert_eq!(blob, 0);
+    } else {
+        let result = client.ioctl(nr::MODE_GETPROPBLOB, |b| {
+            put32(b, 0, blob as u32);
+            put32(b, 4, expected.len() as u32);
+            put64(b, 8, SCRATCH + 0x300);
+        });
+        assert_eq!(at32(&result, 4) as usize, expected.len());
+        assert_eq!(client.peek(SCRATCH + 0x300, expected.len()), expected);
+    }
+    crate::kinfo!("DRM_FIRMWARE_EDID_OK bytes={}", expected.len());
     let mode = client.peek(SCRATCH + 0x100, 68);
     let width = u16::from_le_bytes([mode[4], mode[5]]) as u32;
     let height = u16::from_le_bytes([mode[14], mode[15]]) as u32;

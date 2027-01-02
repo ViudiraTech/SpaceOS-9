@@ -185,6 +185,38 @@ pub fn framebuffer() -> Option<&'static limine::framebuffer::Framebuffer> {
     FRAMEBUFFER.response()?.framebuffers().first().copied()
 }
 
+// Revision 0 of the Limine framebuffer protocol, including the nullable EDID
+// pointer. limine 0.6.5's `edid()` constructs a slice even when it is null.
+#[repr(C)]
+struct FramebufferEdidView {
+    address: *mut (),
+    width: u64,
+    height: u64,
+    pitch: u64,
+    bpp: u16,
+    model_and_masks: [u8; 7],
+    reserved: [u8; 7],
+    edid_size: u64,
+    edid: *const u8,
+}
+
+const _: () = assert!(
+    core::mem::size_of::<FramebufferEdidView>()
+        == core::mem::size_of::<limine::framebuffer::Framebuffer>()
+);
+
+pub(crate) fn framebuffer_edid(fb: &limine::framebuffer::Framebuffer) -> Option<&[u8]> {
+    // SAFETY: both structs describe the same protocol layout. Limine keeps
+    // the framebuffer response and its referenced data in bootloader memory.
+    let view = unsafe { &*core::ptr::from_ref(fb).cast::<FramebufferEdidView>() };
+    let len = usize::try_from(view.edid_size).ok()?;
+    if !(128..=crate::drm::edid::MAX_LEN).contains(&len) || view.edid.is_null() {
+        return None;
+    }
+    // SAFETY: a nonempty EDID supplied by Limine spans edid_size bytes.
+    Some(unsafe { core::slice::from_raw_parts(view.edid, len) })
+}
+
 pub fn counter_frequency() -> Option<u64> {
     COUNTER_FREQUENCY
         .response()

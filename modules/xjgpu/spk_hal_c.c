@@ -84,8 +84,6 @@ struct spk_display *xjgpu_hal_register_display(const char *name, const char *des
         .width      = width,
         .height     = height,
         .refresh_hz = 60,
-        .width_mm   = width * 254u / 960u,
-        .height_mm  = height * 254u / 960u,
     };
     return spk_display_register(name, desc, &mode, formats, 3u,
                                 SPK_DISPLAY_PREFER_SHADOW | SPK_DISPLAY_TAKES_CONSOLE,

@@ -420,6 +420,17 @@ impl Transport {
             }
         }
     }
+    pub(super) fn clear_display_event(&self) -> bool {
+        const DISPLAY: u32 = 1;
+        if self.config32(0) & DISPLAY == 0 {
+            return false;
+        }
+        // A change while we query the scanouts must be left pending for the
+        // next pass, so acknowledge before probing, not after.
+        wr32(self.config + 4, DISPLAY);
+        true
+    }
+
     pub fn submit(
         &self,
         cursor: bool,
@@ -515,9 +526,13 @@ impl Transport {
         }
     }
     pub fn interrupt(&self) {
-        let _cause = rd8(self.isr);
+        let cause = rd8(self.isr);
         self.irq_count.fetch_add(1, Ordering::Relaxed);
         self.poll();
+        // MSI-X device-config notifications can arrive without an ISR bit.
+        if cause & 2 != 0 || self.config32(0) & 1 != 0 {
+            crate::drm::syncobj::fence_event();
+        }
     }
     pub fn wait(&self, request: &Request) -> Result<Vec<u8>, VfsError> {
         /// The host usually answers within tens of microseconds; spinning

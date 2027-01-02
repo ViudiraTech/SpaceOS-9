@@ -186,20 +186,23 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
             15 => "Virtual",
             _ => "Unknown",
         };
-        let modes: alloc::string::String = info
-            .modes
-            .iter()
-            .map(|m| format!("{}x{}\n", m.hdisplay, m.vdisplay))
-            .collect();
         let weak = Arc::downgrade(device);
         let power = weak.clone();
-        let status = if info.connected {
-            "connected\n"
-        } else {
-            "disconnected\n"
-        };
+        let modes = weak.clone();
+        let status = weak.clone();
+        let edid = weak.clone();
         let mut attributes: Vec<(&str, Arc<dyn Inode>)> = vec![
-            ("status", Attribute::text(status)),
+            (
+                "status",
+                Attribute::new(0o444, move || {
+                    let dev = status.upgrade().ok_or(VfsError::NoDevice)?;
+                    Ok(if dev.kms.lock().display(pipe).connected {
+                        b"connected\n".to_vec()
+                    } else {
+                        b"disconnected\n".to_vec()
+                    })
+                }),
+            ),
             (
                 "enabled",
                 Attribute::new(0o444, move || {
@@ -211,7 +214,19 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
                     })
                 }),
             ),
-            ("modes", Attribute::text(modes)),
+            (
+                "modes",
+                Attribute::new(0o444, move || {
+                    let dev = modes.upgrade().ok_or(VfsError::NoDevice)?;
+                    let info = dev.kms.lock().display(pipe);
+                    let mut bytes = Vec::new();
+                    for mode in &info.modes {
+                        bytes.extend_from_slice(mode.name().as_bytes());
+                        bytes.push(b'\n');
+                    }
+                    Ok(bytes)
+                }),
+            ),
             (
                 "dpms",
                 Attribute::new(0o444, move || {
@@ -223,13 +238,14 @@ pub(crate) fn publish(device: &Arc<Device>) -> Result<(), VfsError> {
                 }),
             ),
         ];
-        if !info.edid.is_empty() {
-            let edid = info.edid.clone();
-            attributes.push((
-                "edid",
-                Attribute::new(0o444, move || Ok(edid.clone())) as Arc<dyn Inode>,
-            ));
-        }
+        attributes.push((
+            "edid",
+            Attribute::new(0o444, move || {
+                let dev = edid.upgrade().ok_or(VfsError::NoDevice)?;
+                let blob = dev.kms.lock().edid(pipe);
+                Ok(blob.map_or_else(Vec::new, |b| b.data.clone()))
+            }),
+        ));
         let connector = crate::device::register_child(
             primary.as_ref().ok_or(VfsError::NoDevice)?,
             &format!("{}-{}-{}", name, kind, pipe + 1),
@@ -1056,10 +1072,7 @@ impl Drop for File {
 /// Turn every pipe off and give the display back to the console.
 fn lastclose(device: &Arc<Device>) {
     device.modeset(|| {
-        let active: Vec<usize> = (0..device.config.pipes.len())
-            .filter(|&p| device.kms.lock().active(p))
-            .collect();
-        *device.kms.lock() = kms::State::new(&device.config);
+        let active = device.kms.lock().reset_scanout();
         for pipe in active {
             let _ = device.driver.set_mode(pipe, None);
             super::vblank::crtc_off(device, pipe);
