@@ -205,16 +205,20 @@ pub fn clock_nanosleep(clock: u32, flags: u32, request: u64, remaining: u64) -> 
     let requested = time[0]
         .saturating_mul(1_000_000_000)
         .saturating_add(time[1]);
-    let duration = if flags & TIMER_ABSTIME != 0 {
+    // Both clocks use uptime directly. Never rebase an absolute deadline
+    // on a second clock sample after a possible preemption.
+    let deadline = if flags & TIMER_ABSTIME == 0 {
+        crate::time::uptime_nanos()
+            .saturating_add(requested)
+            .div_ceil(1000)
+    } else if matches!(clock, CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
+        requested.div_ceil(1000)
+    } else {
         let Ok(now) = clock_now(clock) else {
             return -abi::EINVAL;
         };
-        requested.saturating_sub(now)
-    } else {
-        requested
+        crate::time::uptime_micros().saturating_add(requested.saturating_sub(now).div_ceil(1000))
     };
-    let start = crate::time::uptime_micros();
-    let deadline = start.saturating_add(duration.div_ceil(1000));
     loop {
         let now = crate::time::uptime_micros();
         if now >= deadline {

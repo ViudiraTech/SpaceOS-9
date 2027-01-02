@@ -59,6 +59,7 @@ pub use wait::{Completion, WaitQueue, WaitQueueHead, WaitResult, WakeQueue};
 
 type Entity = Box<Node<TaskRef>>;
 // Boot-time controls for isolating wakeup policy from timer dispatch order.
+static LOW_LATENCY: AtomicBool = AtomicBool::new(false);
 static EARLY_TIMERS: AtomicBool = AtomicBool::new(true);
 static WAKE_REQUEST: AtomicBool = AtomicBool::new(cfg!(feature = "eevdf-wake-request"));
 static SCHEDULER: AtomicPtr<Scheduler> = AtomicPtr::new(core::ptr::null_mut());
@@ -223,6 +224,7 @@ struct Cpu {
     active: AtomicBool,
     has_retired: AtomicBool,
     prev_saving: AtomicPtr<task::TaskLock>,
+    defer_balance: AtomicBool,
     next_timer_us: AtomicU64,
     ticks: AtomicU64,
     load: AtomicU64,
@@ -514,6 +516,7 @@ fn scheduler() -> &'static Scheduler {
 pub fn init(num_cpus: usize) {
     for arg in crate::boot::cmdline().split_ascii_whitespace() {
         match arg {
+            "sched.low_latency=1" => LOW_LATENCY.store(true, Ordering::Relaxed),
             "sched.early_timers=0" => EARLY_TIMERS.store(false, Ordering::Relaxed),
             "sched.early_timers=1" => EARLY_TIMERS.store(true, Ordering::Relaxed),
             "sched.wake_request=0" => WAKE_REQUEST.store(false, Ordering::Relaxed),
@@ -571,6 +574,7 @@ pub fn init(num_cpus: usize) {
             active: AtomicBool::new(false),
             has_retired: AtomicBool::new(false),
             prev_saving: AtomicPtr::new(core::ptr::null_mut()),
+            defer_balance: AtomicBool::new(false),
             next_timer_us: AtomicU64::new(u64::MAX),
             ticks: AtomicU64::new(0),
             load: AtomicU64::new(0),
@@ -1140,6 +1144,15 @@ fn wake_task_inner(task: &TaskRef, sync_wake: bool) -> bool {
     }
 }
 
+fn timer_floor(now: u64) -> u64 {
+    if LOW_LATENCY.load(Ordering::Relaxed) {
+        // Architecture clockevent drivers clamp to their minimum delta.
+        now.saturating_add(1)
+    } else {
+        now.saturating_add(50)
+    }
+}
+
 fn rearm_cpu_timer(
     cpu: usize,
     now: u64,
@@ -1172,9 +1185,7 @@ fn rearm_cpu_timer(
         10_000
     };
     let tick_target = now.saturating_add(tick_interval);
-    let target = earliest.map_or(tick_target, |d| {
-        d.max(now.saturating_add(50)).min(tick_target)
-    });
+    let target = earliest.map_or(tick_target, |d| d.max(timer_floor(now)).min(tick_target));
     scheduler().cpus[cpu]
         .next_timer_us
         .store(target, Ordering::Release);
@@ -1182,7 +1193,7 @@ fn rearm_cpu_timer(
 }
 
 fn maybe_arm_earlier_timer(cpu: usize, now: u64, deadline: u64) {
-    let target = deadline.max(now.saturating_add(50));
+    let target = deadline.max(timer_floor(now));
     let cur = scheduler().cpus[cpu].next_timer_us.load(Ordering::Acquire);
     if target < cur {
         scheduler().cpus[cpu]
@@ -1756,6 +1767,11 @@ pub fn tick() {
                 sched.cpus[cpu].set_need_resched();
             }
         }
+        let now = if LOW_LATENCY.load(Ordering::Relaxed) {
+            time::uptime_micros()
+        } else {
+            now
+        };
         for _ in 0..expired_timers.len() {
             if rq
                 .timers
@@ -1856,7 +1872,17 @@ pub(crate) fn irq_exit() {
     if !sched.cpus[cpu].active.load(Ordering::Acquire) {
         return;
     }
-    loadbalance::balance(sched, cpu, false);
+    // Give a pending context switch one interrupt of head start. Even a
+    // continuous stream of wakeups cannot defer two consecutive passes.
+    if !LOW_LATENCY.load(Ordering::Relaxed)
+        || !sched.cpus[cpu].need_resched()
+        || sched.cpus[cpu].defer_balance.swap(true, Ordering::Relaxed)
+    {
+        sched.cpus[cpu]
+            .defer_balance
+            .store(false, Ordering::Relaxed);
+        loadbalance::balance(sched, cpu, false);
+    }
     if sched.cpus[cpu].active_balance.load(Ordering::Relaxed) >= 0 {
         sched.cpus[cpu].set_need_resched();
     }
