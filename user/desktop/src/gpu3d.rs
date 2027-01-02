@@ -1378,28 +1378,25 @@ impl GpuCursor {
         ptr_x: i16,
         ptr_y: i16,
         serial: u32,
-    ) -> bool {
-        let mut changed = false;
+    ) -> (bool, bool) {
+        let mut moved = false;
         let nx = i32::from(ptr_x);
         let ny = i32::from(ptr_y);
         if nx != self.x || ny != self.y {
             self.x = nx;
             self.y = ny;
-            changed = true;
+            moved = true;
         }
         if serial != 0 && serial == self.last_serial && self.synced_xfixes {
-            return changed;
+            return (moved, false);
         }
-        let cw = usize::from(w).min(CURSOR_SIZE as usize);
-        let ch = usize::from(h).min(CURSOR_SIZE as usize);
         let sw = usize::from(w);
-        let has_visible = sw > 0
-            && ch > 0
-            && pixels.len() >= sw * ch
-            && (0..ch).any(|y| pixels[y * sw..y * sw + cw].iter().any(|&p| (p >> 24) > 8));
-        if !has_visible {
-            return changed;
+        if pixels.len() != sw * usize::from(h) {
+            return (moved, false);
         }
+        let cw = sw.min(CURSOR_SIZE as usize);
+        let ch = usize::from(h).min(CURSOR_SIZE as usize);
+        // A transparent cursor is a valid shape: upload it to erase the old arrow.
         let dst = self.tex.res.pixels_u32_mut();
         dst.fill(0);
         for y in 0..ch {
@@ -1414,7 +1411,7 @@ impl GpuCursor {
         self.hot_y = i32::from(hot_y).min(self.h as i32);
         self.last_serial = serial;
         self.synced_xfixes = true;
-        true
+        (moved, true)
     }
 }
 
@@ -2030,8 +2027,7 @@ impl DirectCompositor {
         let Ok(reply) = cookie.reply() else {
             return false;
         };
-        let old_serial = self.cursor.last_serial;
-        let changed = self.cursor.update_from_xfixes(
+        let (moved, shape_changed) = self.cursor.update_from_xfixes(
             self.drm_fd.as_raw_fd(),
             &reply.cursor_image,
             reply.width,
@@ -2042,12 +2038,10 @@ impl DirectCompositor {
             reply.y,
             reply.cursor_serial,
         );
-        changed
-            && self.cursor.present(
-                self.drm_fd.as_raw_fd(),
-                self.crtc_id,
-                old_serial != self.cursor.last_serial || old_serial == 0,
-            )
+        (moved || shape_changed)
+            && self
+                .cursor
+                .present(self.drm_fd.as_raw_fd(), self.crtc_id, shape_changed)
     }
 
     pub fn move_cursor(&mut self, ptr_x: i32, ptr_y: i32) -> bool {
