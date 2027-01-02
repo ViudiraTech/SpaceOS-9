@@ -7,8 +7,25 @@ static GROUPS: AtomicBool = AtomicBool::new(false);
 static RT: AtomicBool = AtomicBool::new(false);
 static ORDER: AtomicU64 = AtomicU64::new(1);
 pub(crate) const RR_NS: u64 = 100_000_000;
-const PERIOD_US: u64 = 1_000_000;
-const RUNTIME_US: u64 = 950_000;
+// Publish period and runtime atomically. Charging never needs a sysctl lock.
+static BANDWIDTH: AtomicU64 = AtomicU64::new((1_000_000 << 32) | 950_000);
+pub(crate) fn rt_bandwidth() -> (i32, i32) {
+    let value = BANDWIDTH.load(Ordering::Acquire);
+    ((value >> 32) as i32, value as i32)
+}
+pub(crate) fn set_rt_bandwidth(period: bool, value: i32) -> bool {
+    BANDWIDTH
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            let p = if period { value } else { (old >> 32) as i32 };
+            let r = if period { old as i32 } else { value };
+            // Zero runtime would leave queued RT tasks with no way to run.
+            if p <= 0 || r == 0 || r < -1 || r > p {
+                return None;
+            }
+            Some(((p as u64) << 32) | u64::from(r as u32))
+        })
+        .is_ok()
+}
 
 pub(crate) fn groups_enabled() -> bool {
     GROUPS.load(Ordering::Relaxed)
@@ -38,15 +55,17 @@ pub(super) struct Budget {
 
 impl Budget {
     pub(super) fn charge(&mut self, now: u64, delta: u64) -> bool {
+        let (period, runtime) = rt_bandwidth();
+        let period = period as u64;
         let old = self.throttled;
         let elapsed = now.saturating_sub(self.start);
-        if elapsed >= PERIOD_US {
-            self.start = now - elapsed % PERIOD_US;
+        if elapsed >= period {
+            self.start = now - elapsed % period;
             self.used = delta.min(now - self.start);
         } else {
             self.used = self.used.saturating_add(delta);
         }
-        self.throttled = self.used >= RUNTIME_US;
+        self.throttled = runtime > 0 && runtime < period as i32 && self.used >= runtime as u64;
         old != self.throttled
     }
 }

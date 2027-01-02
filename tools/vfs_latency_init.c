@@ -501,6 +501,23 @@ static void rt_test(void) {
   CHECK(shared[1] && shared[2] && shared[0] - start < 350000);
   param.sched_priority = 0;
   CHECK(!sched_setscheduler(0, SCHED_OTHER, &param));
+  const char *period = "/proc/sys/kernel/sched_rt_period_us";
+  const char *runtime = "/proc/sys/kernel/sched_rt_runtime_us";
+  CHECK(atoi(read_text(period)) == 1000000 &&
+        atoi(read_text(runtime)) == 950000);
+  int defaults =
+      strstr(read_text("/proc/cmdline"), "test.rt_default=1") != NULL;
+  if (!defaults) {
+    // Make budget exhaustion observable even with substantial IRQ time in TCG.
+    set_control(runtime, "50000");
+    set_control(period, "100000");
+    int fd = open(runtime, O_WRONLY);
+    CHECK(fd >= 0);
+    CHECK(write(fd, "100001", 6) == -1 && errno == EINVAL);
+    close(fd);
+    CHECK(atoi(read_text(period)) == 100000 &&
+          atoi(read_text(runtime)) == 50000);
+  }
   child = fork();
   CHECK(child >= 0);
   if (!child) {
@@ -523,6 +540,11 @@ static void rt_test(void) {
   reap(child);
   printf("FIFO cpu=%ld first_normal=%ld done=%ld\n", shared[5], first, done);
   CHECK(!done);
+  if (!defaults) {
+    CHECK(shared[5] > 700000 && shared[5] < 1300000 && first < 350000);
+    set_control(period, "1000000");
+    set_control(runtime, "950000");
+  }
   puts("RT_PASS");
 }
 int main(void) {

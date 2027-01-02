@@ -120,7 +120,12 @@ const SYS_KERNEL: &[&str] = &[
     "core_pattern",
     "unprivileged_userns_clone",
     "unprivileged_bpf_disabled",
+    "sched_rt_period_us",
+    "sched_rt_runtime_us",
 ];
+fn kernel_control_enabled(name: &str) -> bool {
+    !matches!(name, "sched_rt_period_us" | "sched_rt_runtime_us") || sched::rt_enabled()
+}
 const SYS_KERNEL_RANDOM: &[&str] = &["boot_id", "uuid", "poolsize", "entropy_avail"];
 const SYS_VM: &[&str] = &[
     "overcommit_memory",
@@ -1295,6 +1300,8 @@ fn sys_kernel(name: &str) -> Result<String, VfsError> {
         "hostname" => format!("{}\n", sched::ns::current_ns_proxy().uts.nodename()),
         "domainname" => format!("{}\n", sched::ns::current_ns_proxy().uts.domainname()),
         "cap_last_cap" => format!("{}\n", sched::cap::CAP_LAST_CAP),
+        "sched_rt_period_us" => format!("{}\n", sched::rt_bandwidth().0),
+        "sched_rt_runtime_us" => format!("{}\n", sched::rt_bandwidth().1),
         "pid_max" => format!("{}\n", sched::ns::current_ns_proxy().pid.pid_max.get()),
         "threads-max" => format!("{}\n", sched::resources::THREADS_MAX.get()),
         "ngroups_max" => format!("{}\n", crate::syscall::identity::NGROUPS_MAX),
@@ -1626,6 +1633,20 @@ impl Inode for Node {
                 let trimmed = core::str::from_utf8(b)
                     .map_err(|_| VfsError::InvalidArgument)?
                     .trim_end_matches(['\n', '\r']);
+                if matches!(name.as_str(), "sched_rt_period_us" | "sched_rt_runtime_us") {
+                    if !sched::cap::ns_capable(&sched::ns::init_user_ns(), sched::cap::CAP_SYS_NICE)
+                    {
+                        return Err(VfsError::PermissionDenied);
+                    }
+                    let value = trimmed
+                        .trim()
+                        .parse::<i32>()
+                        .map_err(|_| VfsError::InvalidArgument)?;
+                    if !sched::set_rt_bandwidth(name == "sched_rt_period_us", value) {
+                        return Err(VfsError::InvalidArgument);
+                    }
+                    return Ok(b.len());
+                }
                 if name == "pid_max" {
                     return sched::ns::current_ns_proxy().pid.pid_max.set(b);
                 } else if name == "threads-max" {
@@ -1853,6 +1874,9 @@ impl Inode for Node {
                 if name == "random" {
                     return Ok(self.make(View::SysKernelRandom, 40));
                 }
+                if !kernel_control_enabled(name) {
+                    return Err(VfsError::NotFound);
+                }
                 let index = SYS_KERNEL
                     .iter()
                     .position(|entry| *entry == name)
@@ -2029,6 +2053,7 @@ impl Inode for Node {
             ],
             View::SysKernel => SYS_KERNEL
                 .iter()
+                .filter(|name| kernel_control_enabled(name))
                 .copied()
                 .chain(["random"])
                 .map(String::from)

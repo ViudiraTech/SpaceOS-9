@@ -16,7 +16,7 @@
 
 pub mod cap;
 mod classes;
-pub(crate) use classes::{RR_NS, groups_enabled, rt_enabled};
+pub(crate) use classes::{RR_NS, groups_enabled, rt_bandwidth, rt_enabled, set_rt_bandwidth};
 mod eevdf;
 mod idle;
 mod lb_model;
