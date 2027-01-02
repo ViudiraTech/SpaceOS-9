@@ -401,7 +401,7 @@ impl CpuQueue {
     /// Queue a runnable entity. Returns whether it should preempt this CPU.
     fn admit(&mut self, mut entity: Entity, fresh: bool) -> bool {
         self.account();
-        let policy = {
+        let (policy, adaptive) = {
             let t = entity.value.lock();
             let slice = eevdf::requested_slice(cpu_count(), t.requested_ns);
             if entity.slice_ns != slice {
@@ -420,7 +420,14 @@ impl CpuQueue {
                 entity.remaining_ns = 0;
                 entity.weight = weight;
             }
-            policy
+            (
+                policy,
+                cfg!(feature = "eevdf-wake-request")
+                    && !fresh
+                    && t.waking_us.is_some()
+                    && t.requested_ns == 0
+                    && policy == 0,
+            )
         };
         if fresh {
             let used = self.sum_util_avg.clamp(0, 1024) as u32;
@@ -440,6 +447,9 @@ impl CpuQueue {
         self.sum_runnable_avg += i64::from(entity.pelt.runnable_avg);
         self.sum_util_avg += i64::from(entity.pelt.util_avg);
         self.fair.place(&mut entity, self.fair_current(), fresh);
+        if adaptive {
+            eevdf::RunQueue::wake_request(&mut entity);
+        }
         {
             let mut task = entity.value.lock();
             if task.on_cpu != self.cpu {
@@ -1753,6 +1763,12 @@ pub fn tick() {
         )
     };
     rearm_cpu_timer(cpu, now, ready_len, remaining_ns, earliest);
+    for slot in &mut expired_timers[..expired_len] {
+        if let Some(entity) = slot.take() {
+            wake_entity(entity);
+        }
+    }
+
     if cpu == 0 {
         time::tick_update_vdso();
         let last = LAST_LOAD_US.load(Ordering::Relaxed);
@@ -1799,12 +1815,6 @@ pub fn tick() {
             }
         }
     }
-    for slot in &mut expired_timers[..expired_len] {
-        if let Some(entity) = slot.take() {
-            wake_entity(entity);
-        }
-    }
-
     if cpu == 0 {
         crate::ipc::pollwait::timer_tick(now);
     }

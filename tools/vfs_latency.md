@@ -31,3 +31,10 @@ not be added. Timer delivery, guest execution and host pauses can all
 influence the remaining lateness. This probe does not count ALSA XRUNs.
 For comparisons alternate baseline and candidate runs on the same idle
 host. Keep the CPU count, accelerator, memory and build profile identical.
+
+For a scheduler comparison, build once with `CONFIG_EEVDF_WAKE_REQUEST=n`
+and once with `CONFIG_EEVDF_WAKE_REQUEST=y` in the environment. The default
+is off. When enabled, the first request of a waking SCHED_NORMAL task with
+no explicit runtime is capped at the PELT runnable fraction of a base slice,
+with a floor of one quarter of the base slice. This is an experimental
+SpaceOS policy. The existing EEVDF eligibility check still applies.

@@ -83,6 +83,7 @@ impl<V> RunQueue<V> {
     }
     pub fn renew(node: &mut Node<V>) {
         node.protected = false;
+        node.wake_request = false;
         node.remaining_ns = node.slice_ns;
         node.deadline = node.vruntime
             + i128::from(node.slice_ns) * i128::from(NICE_0_WEIGHT) / i128::from(node.weight);
@@ -154,12 +155,29 @@ impl<V> RunQueue<V> {
         }
     }
 
+    /// Use runnable demand (including time waiting for a CPU) so contention
+    /// alone cannot make a CPU-bound task look like a short sleeper. Shorten
+    /// only the unconsumed part of this request. The next renewal restores
+    /// the normal slice, and neither lag nor vruntime receives a bonus.
+    pub fn wake_request(node: &mut Node<V>) {
+        let demand = u64::from(node.pelt.runnable_avg).clamp(256, 1024);
+        let budget = node.slice_ns * demand / 1024;
+        if budget < node.remaining_ns {
+            node.wake_request = true;
+            node.remaining_ns = budget;
+            node.deadline = node.vruntime
+                + i128::from(budget) * i128::from(NICE_0_WEIGHT) / i128::from(node.weight);
+            node.key.0 = node.deadline;
+        }
+    }
+
     pub fn preempts(&self, waking: &Node<V>, current: &mut Node<V>) -> bool {
         let v = self.virtual_time(Some(current));
         if waking.vruntime > v {
             return false;
         }
-        if waking.slice_ns < current.slice_ns
+        if (waking.slice_ns < current.slice_ns
+            || (waking.wake_request && waking.remaining_ns < current.remaining_ns))
             && (waking.deadline < current.deadline || current.vruntime > v)
         {
             current.protected = false;

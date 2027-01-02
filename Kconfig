@@ -463,6 +463,16 @@ config EEVDF_SCHED
 	help
 	  Earliest Eligible Virtual Deadline First scheduling per CPU.
 
+config EEVDF_WAKE_REQUEST
+	bool "Shorten the first EEVDF request after sleep (experimental)"
+	depends on EEVDF_SCHED
+	default n
+	help
+	  Scale the remaining request of normal tasks with no explicit
+	  runtime by their recent runnable demand. This can reduce wait
+	  time under CPU contention but increase latency under mixed I/O.
+	  Compare workloads with tools/vfs_latency_qemu.sh before enabling.
+
 config OVERCOMMIT_MEMORY
 	def_bool y
 	help

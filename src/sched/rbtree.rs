@@ -28,6 +28,7 @@ pub struct Node<V> {
     pub weight: u32,
     pub slice_ns: u64,
     pub protected: bool,
+    pub wake_request: bool,
     // The task itself can be owned by a timer or wait queue while its
     // accounting record remains in the source EEVDF timeline.
     pub shadow: Option<Box<Node<()>>>,
@@ -63,6 +64,7 @@ impl<V> Node<V> {
             weight,
             slice_ns: super::eevdf::SLICE_NS,
             protected: false,
+            wake_request: false,
             shadow: None,
             remaining_ns: 0,
             remainder: 0,

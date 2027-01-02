@@ -71,6 +71,10 @@ else
 CARGO_FEATURE_LIST :=
 endif
 
+ifeq ($(CONFIG_EEVDF_WAKE_REQUEST),y)
+CARGO_FEATURE_LIST += eevdf-wake-request
+endif
+
 ifeq ($(CONFIG_DEVTMPFS_MOUNT),y)
 CARGO_FEATURE_LIST += devtmpfs-mount
 endif

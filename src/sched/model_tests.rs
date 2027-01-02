@@ -23,6 +23,7 @@ pub fn run() {
     randomized_tree();
     delayed_dequeue();
     slice_preemption();
+    wake_budget();
     utilization_estimation();
     weighted_service();
     placement();
@@ -404,4 +405,27 @@ fn utilization_estimation() {
     }
     assert!(fits_capacity(600, 1024));
     assert!(!fits_capacity(600, 640));
+}
+
+fn wake_budget() {
+    for demand in [0, 128, 512, 1024] {
+        let mut n = Node::new(2, (), 1024);
+        n.pelt.runnable_avg = demand;
+        n.vruntime = 32000;
+        n.lag = -100;
+        RunQueue::renew(&mut n);
+        RunQueue::wake_request(&mut n);
+        let first = n.remaining_ns;
+        assert!(first > 0 && first <= SLICE_NS);
+        assert_eq!(n.deadline, n.vruntime + i128::from(first));
+        assert_eq!((n.vruntime, n.lag), (32000, -100));
+        assert_eq!(first == SLICE_NS, demand == 1024);
+        RunQueue::account(&mut n, first - 1);
+        RunQueue::wake_request(&mut n);
+        assert_eq!(n.remaining_ns, 1);
+        RunQueue::account(&mut n, 1);
+        assert_eq!(n.remaining_ns, SLICE_NS);
+        assert!(!n.wake_request);
+        assert_eq!(n.vruntime, 32000 + i128::from(first));
+    }
 }
