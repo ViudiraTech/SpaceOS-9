@@ -891,10 +891,19 @@ fn clone_inner(
     } else {
         parent.mount_namespace()
     };
-    let (inherited_policy, inherited_nice, requested_ns, inherited_landlock) = {
+    let (inherited_policy, inherited_rt, inherited_nice, requested_ns, inherited_landlock) = {
         let p = parent.lock();
         (
-            p.policy & !0x4000_0000,
+            if p.policy & 0x4000_0000 != 0 && p.rt_priority != 0 {
+                0
+            } else {
+                p.policy & !0x4000_0000
+            },
+            if p.policy & 0x4000_0000 != 0 {
+                0
+            } else {
+                p.rt_priority
+            },
             if p.policy & 0x4000_0000 != 0 {
                 p.nice.max(0)
             } else {
@@ -966,6 +975,7 @@ fn clone_inner(
         mount_ns,
         seccomp: parent.seccomp(),
         policy: inherited_policy,
+        rt_priority: inherited_rt,
         requested_ns,
         landlock: inherited_landlock,
         signals,

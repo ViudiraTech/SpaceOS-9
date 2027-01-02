@@ -237,6 +237,7 @@ pub fn comm_from_path(path: &str) -> [u8; 16] {
 #[derive(Clone, Copy, Debug)]
 pub struct TaskStats {
     pub policy: u32,
+    pub rt_priority: u32,
     pub io_delay_us: u64,
     pub in_iowait: bool,
     pub tid: u64,
@@ -750,6 +751,7 @@ impl TaskRef {
     pub fn stats(&self) -> TaskStats {
         let task = self.lock();
         TaskStats {
+            rt_priority: task.rt_priority,
             policy: task.policy & !0x4000_0000,
             io_delay_us: task.io_delay_us,
             in_iowait: task.io_start.is_some(),
@@ -1067,6 +1069,9 @@ pub(crate) struct Task {
     pub(crate) fs: Arc<SpinLock<FsContext>>,
     pub(crate) mount_ns: crate::vfs::SharedMountNamespace,
     pub(crate) policy: u32,
+    pub(crate) rt_priority: u32,
+    pub(crate) rt_order: u64,
+    pub(crate) rr_left: u64,
     pub(crate) requested_ns: u64,
     pub(crate) queued_us: Option<u64>,
     pub(crate) timer_tick_us: Option<(u64, u64)>,
@@ -1332,6 +1337,9 @@ impl Task {
             fs: crate::vfs::kernel_fs(),
             mount_ns: crate::vfs::init_mount_namespace(),
             policy: 0,
+            rt_priority: 0,
+            rt_order: 0,
+            rr_left: super::RR_NS,
             requested_ns: 0,
             landlock: None,
             seccomp: crate::seccomp::Seccomp::Disabled,
@@ -1467,6 +1475,9 @@ impl Task {
             fs: spec.fs,
             mount_ns: spec.mount_ns,
             policy: spec.policy,
+            rt_priority: spec.rt_priority,
+            rt_order: 0,
+            rr_left: super::RR_NS,
             requested_ns: spec.requested_ns,
             landlock: spec.landlock,
             seccomp: spec.seccomp,
@@ -1520,6 +1531,7 @@ pub(crate) struct UserTaskSpec {
     pub fs: Arc<SpinLock<FsContext>>,
     pub mount_ns: crate::vfs::SharedMountNamespace,
     pub policy: u32,
+    pub rt_priority: u32,
     pub requested_ns: u64,
     pub landlock: Option<Arc<crate::syscall::landlock::Domain>>,
     pub seccomp: crate::seccomp::Seccomp,

@@ -58,6 +58,11 @@ pub struct CgroupNode {
     procs: SpinLock<BTreeSet<u64>>,
 
     // CPU controller state.
+    depth: usize,
+    service: AtomicU64,
+    direct: AtomicU64,
+    floor: AtomicU64,
+    wait_us: AtomicU64,
     cpu_weight: AtomicU32,
     cpu_quota_us: SpinLock<Option<u64>>,
     bandwidth_enabled: AtomicBool,
@@ -70,7 +75,7 @@ pub struct CgroupNode {
     nr_periods: AtomicU64,
     nr_throttled: AtomicU64,
     throttled_usec: AtomicU64,
-    throttled_in_window: AtomicBool,
+    throttle_start: AtomicU64,
 
     // Memory controller state.
     memory_max: SpinLock<Option<u64>>,
@@ -121,6 +126,14 @@ impl CgroupNode {
         Arc::new(Self {
             id,
             name,
+            depth: parent
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map_or(0, |p| p.depth + 1),
+            service: AtomicU64::new(0),
+            direct: AtomicU64::new(0),
+            floor: AtomicU64::new(0),
+            wait_us: AtomicU64::new(0),
             parent,
             children: SpinLock::new(BTreeMap::new()),
             subtree_control: SpinLock::new(0),
@@ -138,7 +151,7 @@ impl CgroupNode {
             nr_periods: AtomicU64::new(0),
             nr_throttled: AtomicU64::new(0),
             throttled_usec: AtomicU64::new(0),
-            throttled_in_window: AtomicBool::new(false),
+            throttle_start: AtomicU64::new(0),
             memory_max: SpinLock::new(None),
             memory_current: AtomicU64::new(0),
             memory_peak: AtomicU64::new(0),
@@ -290,11 +303,12 @@ impl CgroupNode {
             return Err(VfsError::InvalidArgument);
         }
         let mut current = self.cpu_quota_us.lock();
+        self.finish_throttle(crate::time::uptime_micros());
         *current = quota;
         self.cpu_period_us.store(period, Ordering::Release);
         self.window_start_us.store(0, Ordering::Relaxed);
         self.window_usage_us.store(0, Ordering::Relaxed);
-        self.throttled_in_window.store(false, Ordering::Relaxed);
+
         self.bandwidth_enabled
             .store(quota.is_some(), Ordering::Release);
         Ok(())
@@ -332,8 +346,27 @@ impl CgroupNode {
         self.nr_throttled.load(Ordering::Acquire)
     }
 
+    // All reads and changes of the current interval hold cpu_quota_us.
+    fn ongoing_throttle(&self, now: u64) -> u64 {
+        let start = self.throttle_start.load(Ordering::Relaxed);
+        if start == 0 {
+            return 0;
+        }
+        let end = self
+            .window_start_us
+            .load(Ordering::Relaxed)
+            .saturating_add(self.cpu_period_us.load(Ordering::Relaxed));
+        now.min(end).saturating_sub(start)
+    }
+    fn finish_throttle(&self, now: u64) {
+        self.throttled_usec
+            .fetch_add(self.ongoing_throttle(now), Ordering::Relaxed);
+        self.throttle_start.store(0, Ordering::Relaxed);
+    }
     pub fn throttled_usec(&self) -> u64 {
+        let _guard = self.cpu_quota_us.lock();
         self.throttled_usec.load(Ordering::Acquire)
+            + self.ongoing_throttle(crate::time::uptime_micros())
     }
 
     pub fn cpu_usage_us(&self) -> u64 {
@@ -659,6 +692,86 @@ pub fn uncharge_memory(cg: &Arc<CgroupNode>, bytes: u64) {
 
 /// Allocation-free scheduler path. Unlimited groups need only atomic charges.
 pub fn account_cpu_usage(cg: &Arc<CgroupNode>, delta_us: u64, now_us: u64, is_user: bool) {
+    charge_cpu(cg, delta_us, now_us, is_user, false, false)
+}
+
+/// Virtual service is shared across CPUs. Each parent arbitrates between
+/// child subtrees and its direct tasks. The floor prevents sleepers and
+/// newly created groups from banking service while they are absent.
+impl CgroupNode {
+    fn charge_service(&self, direct: bool, delta: u64) {
+        let (clock, weight) = if direct {
+            (&self.direct, DEFAULT_CPU_WEIGHT)
+        } else {
+            (&self.service, self.cpu_weight())
+        };
+        clock.fetch_add(
+            delta.saturating_mul(102400) / u64::from(weight),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn selected(self: &Arc<Self>) {
+        let mut node = self.clone();
+        let mut clock = &self.direct;
+        let mut floor = &self.floor;
+        clock.fetch_max(floor.load(Ordering::Relaxed), Ordering::Relaxed);
+        floor.fetch_max(clock.load(Ordering::Relaxed), Ordering::Relaxed);
+        while let Some(parent) = node.parent() {
+            clock = &node.service;
+            floor = &parent.floor;
+            clock.fetch_max(floor.load(Ordering::Relaxed), Ordering::Relaxed);
+            floor.fetch_max(clock.load(Ordering::Relaxed), Ordering::Relaxed);
+            node = parent;
+        }
+    }
+
+    pub(crate) fn precedes(self: &Arc<Self>, other: &Arc<Self>) -> bool {
+        if self.id == other.id {
+            return false;
+        }
+        let (mut a, mut b) = (self.clone(), other.clone());
+        let (mut x, mut y) = (
+            a.direct.load(Ordering::Relaxed),
+            b.direct.load(Ordering::Relaxed),
+        );
+        while a.id != b.id {
+            let (da, db) = (a.depth, b.depth);
+            if da >= db {
+                x = a.service.load(Ordering::Relaxed);
+                let Some(p) = a.parent() else { return false };
+                a = p;
+            }
+            if db >= da {
+                y = b.service.load(Ordering::Relaxed);
+                let Some(p) = b.parent() else { return true };
+                b = p;
+            }
+        }
+        let floor = a.floor.load(Ordering::Relaxed);
+        x.max(floor) < y.max(floor)
+    }
+
+    pub(crate) fn add_wait(self: &Arc<Self>, delay: u64) {
+        let mut cur = Some(self.clone());
+        while let Some(node) = cur {
+            node.wait_us.fetch_add(delay, Ordering::Relaxed);
+            cur = node.parent();
+        }
+    }
+}
+
+pub(crate) fn charge_cpu(
+    cg: &Arc<CgroupNode>,
+    delta_us: u64,
+    now_us: u64,
+    is_user: bool,
+    groups: bool,
+    rt: bool,
+) {
+    if groups && !rt {
+        cg.charge_service(true, delta_us);
+    }
     if delta_us == 0 {
         return;
     }
@@ -670,7 +783,10 @@ pub fn account_cpu_usage(cg: &Arc<CgroupNode>, delta_us: u64, now_us: u64, is_us
         } else {
             node.cpu_system_us.fetch_add(delta_us, Ordering::Relaxed);
         }
-        if node.bandwidth_enabled.load(Ordering::Acquire) {
+        if groups && !rt && !node.is_root() {
+            node.charge_service(false, delta_us);
+        }
+        if !rt && node.bandwidth_enabled.load(Ordering::Acquire) {
             account_bandwidth(&node, delta_us, now_us);
         }
         cur = node.parent();
@@ -707,9 +823,10 @@ fn account_bandwidth(node: &CgroupNode, delta_us: u64, now_us: u64) {
                 start + elapsed * period
             }
         };
+        node.finish_throttle(now_us);
         node.window_start_us.store(next, Ordering::Release);
         node.window_usage_us.store(delta_us, Ordering::Release);
-        node.throttled_in_window.store(false, Ordering::Release);
+
         delta_us
     } else {
         node.window_usage_us
@@ -717,19 +834,21 @@ fn account_bandwidth(node: &CgroupNode, delta_us: u64, now_us: u64) {
             .saturating_add(delta_us)
     };
 
-    if used >= quota && !node.throttled_in_window.swap(true, Ordering::AcqRel) {
+    if used >= quota && node.throttle_start.load(Ordering::Relaxed) == 0 {
+        node.throttle_start.store(now_us.max(1), Ordering::Relaxed);
         node.nr_throttled.fetch_add(1, Ordering::Relaxed);
-        let win_start = node.window_start_us.load(Ordering::Acquire);
-        let elapsed = now_us.saturating_sub(win_start);
-        let remaining = period.saturating_sub(elapsed);
-        node.throttled_usec.fetch_add(remaining, Ordering::Relaxed);
     }
 }
 
 /// Return `true` if `cg` or any ancestor has exhausted its `cpu.max` quota for
 /// the current period containing `now_us`.
 pub fn is_cpu_throttled(cg: &Arc<CgroupNode>, now_us: u64) -> bool {
-    for node in ancestors(cg) {
+    let mut cur = Some(cg.clone());
+    while let Some(node) = cur {
+        cur = node.parent();
+        if !node.bandwidth_enabled.load(Ordering::Acquire) {
+            continue;
+        }
         if let Some(quota) = *node.cpu_quota_us.lock() {
             let period = node.cpu_period_us.load(Ordering::Acquire).max(1);
             let start = node.window_start_us.load(Ordering::Acquire);
@@ -937,6 +1056,12 @@ impl CgroupFileInode {
                         self.node.nr_periods.load(Ordering::Acquire),
                         nr,
                         throttled
+                    ));
+                }
+                if sched::groups_enabled() {
+                    out.push_str(&format!(
+                        "wait_usec {}\n",
+                        self.node.wait_us.load(Ordering::Relaxed)
                     ));
                 }
                 out
@@ -1441,7 +1566,7 @@ pub fn self_test() {
     account_cpu_time(&grand_node, 5_000, 1_011_000);
     assert!(is_cpu_throttled(&grand_node, 1_011_000));
     assert_eq!(child_node.nr_throttled(), 1);
-    assert!(child_node.throttled_usec() > 0);
+    assert_eq!(child_node.ongoing_throttle(1_012_000), 1000);
     // Next period unthrottles automatically.
     assert!(!is_cpu_throttled(&grand_node, 1_106_000));
 

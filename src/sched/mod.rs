@@ -15,6 +15,8 @@
 //! stack pointer are saved. No ordinary spinlock guard survives a switch.
 
 pub mod cap;
+mod classes;
+pub(crate) use classes::{RR_NS, groups_enabled, rt_enabled};
 mod eevdf;
 mod idle;
 mod lb_model;
@@ -263,6 +265,7 @@ impl Cpu {
     }
 }
 struct CpuQueue {
+    budget: classes::Budget,
     fair: eevdf::RunQueue<TaskRef>,
     timers: RBTree<TaskRef>,
     current: Option<Entity>,
@@ -339,6 +342,7 @@ impl CpuQueue {
         self.clock_us = now;
         let busy = self.fair_current().is_some();
         let _ = self.cpu_util.update(now, eevdf::NICE_0_WEIGHT, busy, busy);
+        let mut rt = false;
         let mut expired = false;
         let mut delta = pelt::LoadDelta::default();
         if let Some(node) = self.current.as_mut() {
@@ -368,7 +372,36 @@ impl CpuQueue {
                     })
                     .fetch_add(elapsed, Ordering::Relaxed);
                 }
-                crate::vfs::cgroup::account_cpu_usage(&task.cgroup, elapsed_us, now, charge_user);
+                rt = task.rt_priority != 0;
+                if rt {
+                    expired = false;
+                    if task.policy & !0x4000_0000 == 2 {
+                        if elapsed >= task.rr_left {
+                            task.rotate_rt();
+                            task.rr_left = RR_NS;
+                            expired = true;
+                            if self.fair.ready.len() > 0 {
+                                cpu.set_need_resched();
+                            }
+                        } else {
+                            task.rr_left -= elapsed;
+                        }
+                    }
+                }
+                crate::vfs::cgroup::charge_cpu(
+                    &task.cgroup,
+                    elapsed_us,
+                    now,
+                    charge_user,
+                    groups_enabled(),
+                    rt,
+                );
+                if !rt
+                    && groups_enabled()
+                    && crate::vfs::cgroup::is_cpu_throttled(&task.cgroup, now)
+                {
+                    cpu.set_need_resched();
+                }
             }
             if node.weight == 0 {
                 (if cpu.io_waiters.load(Ordering::Acquire) != 0 {
@@ -379,6 +412,12 @@ impl CpuQueue {
                 .fetch_add(elapsed, Ordering::Relaxed);
             }
             node.last_run_us = now;
+        }
+        if rt_enabled()
+            && self.budget.charge(now, if rt { elapsed_us } else { 0 })
+            && (rt || self.fair.ready.len() > 0)
+        {
+            cpu.set_need_resched();
         }
         self.apply_pelt_delta(delta);
         self.sync_empty_ready_pelt();
@@ -466,6 +505,9 @@ impl CpuQueue {
                 );
             }
             if task.queued_us.is_none() {
+                if task.rt_priority != 0 {
+                    task.rotate_rt();
+                }
                 self.trace.push(
                     self.clock_us,
                     if fresh {
@@ -491,6 +533,9 @@ impl CpuQueue {
         self.fair.ready.insert(entity);
         self.publish();
         let waking = self.fair.ready.get(key).unwrap();
+        if let Some(preempt) = self.class_preempts(waking) {
+            return preempt;
+        }
         self.current
             .as_deref_mut()
             .filter(|n| n.weight != 0)
@@ -521,7 +566,7 @@ pub fn init(num_cpus: usize) {
             "sched.early_timers=1" => EARLY_TIMERS.store(true, Ordering::Relaxed),
             "sched.wake_request=0" => WAKE_REQUEST.store(false, Ordering::Relaxed),
             "sched.wake_request=1" => WAKE_REQUEST.store(true, Ordering::Relaxed),
-            _ => {}
+            _ => classes::configure(arg),
         }
     }
     resources::init(task::STACK_SIZE);
@@ -553,6 +598,7 @@ pub fn init(num_cpus: usize) {
             incoming: SpinLock::new(None),
             pending_wakes: AtomicUsize::new(0),
             queue: SpinLock::new(CpuQueue {
+                budget: classes::Budget::default(),
                 fair: eevdf::RunQueue::new(),
                 timers: RBTree::new(),
                 current: None,
@@ -1246,6 +1292,9 @@ fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntar
                     nice_to_weight(task.nice)
                 };
                 let slice = eevdf::requested_slice(cpu_count(), task.requested_ns);
+                if voluntary && task.rt_priority != 0 {
+                    task.rotate_rt();
+                }
                 task.queued_us = Some(now);
                 if weight != previous.weight || previous.slice_ns != slice {
                     previous.slice_ns = slice;
@@ -1403,9 +1452,13 @@ fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntar
                 .store(true, Ordering::Release);
         }
     }
-    let mut picked = rq.fair.pick_next();
+    let mut picked = rq.pick();
     if picked.is_none() && loadbalance::newidle_pull(&mut rq, scheduler()) {
-        picked = rq.fair.pick_next();
+        picked = rq.pick();
+    }
+    // A CPU with only throttled entities must still revisit their budgets.
+    if picked.is_none() && rq.fair.ready.len() > 0 {
+        maybe_arm_earlier_timer(cpu, now, now.saturating_add(1_000));
     }
     let mut next = picked
         .or_else(|| rq.idle.take())
@@ -1431,6 +1484,9 @@ fn dispatch(mut rq: Guard<'static, CpuQueue>, disposition: Disposition, voluntar
     {
         let mut task = next.value.lock();
         if let Some(start) = task.queued_us.take() {
+            if groups_enabled() {
+                task.cgroup.add_wait(now.saturating_sub(start));
+            }
             task.run_delay_ns = task
                 .run_delay_ns
                 .saturating_add(now.saturating_sub(start).saturating_mul(1000));
@@ -1757,7 +1813,18 @@ pub fn tick() {
         let expired = rq.account();
         let virtual_time = rq.fair.virtual_time(rq.fair_current());
         rq.publish();
-        if let Some(candidate) = rq.fair.ready.eligible(virtual_time) {
+        if (groups_enabled() || rt_enabled())
+            && rq.fair.ready.len() > 0
+            && (expired || rq.fair_current().is_none())
+        {
+            sched.cpus[cpu].set_need_resched();
+        }
+        if let Some(candidate) = rq.fair.ready.eligible(virtual_time)
+            && !(rt_enabled()
+                && rq
+                    .fair_current()
+                    .is_some_and(|n| n.value.lock().rt_priority > 0))
+        {
             if expired
                 || rq.fair_current().is_none_or(|current| {
                     current.vruntime > virtual_time

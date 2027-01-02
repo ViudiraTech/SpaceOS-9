@@ -584,7 +584,11 @@ impl Node {
                         let _ = write!(
                             out,
                             " {} {} {threads} 0 {} {} {pages} {}",
-                            20 + stats.nice,
+                            if stats.rt_priority > 0 {
+                                -1 - stats.rt_priority as i32
+                            } else {
+                                20 + stats.nice
+                            },
                             stats.nice,
                             stats.start_ns / 10_000_000,
                             virtual_pages * 4096,
@@ -602,9 +606,10 @@ impl Node {
                         ); // 26..34
                         let _ = write!(
                             out,
-                            " 0 0 0 {} {} 0 {} {} 0 0",
+                            " 0 0 0 {} {} {} {} {} 0 0",
                             stats.exit_signal as i32,
                             stats.cpu,
+                            stats.rt_priority,
                             stats.policy,
                             stats.io_delay_us / 10_000
                         ); // 35..44

@@ -189,7 +189,7 @@ impl<V> RunQueue<V> {
                 .is_some_and(|best| best.key == waking.key)
     }
 
-    pub fn pick_next(&mut self) -> Option<Box<Node<V>>> {
+    pub fn complete_delayed(&mut self) {
         loop {
             let v = self.virtual_time(None);
             let live = self.ready.eligible(v).map(|n| n.key);
@@ -201,10 +201,15 @@ impl<V> RunQueue<V> {
                 self.completed.insert(record);
                 continue;
             }
-            let mut next = self.ready.remove(live?)?;
-            next.protected = true;
-            return Some(next);
+            break;
         }
+    }
+    pub fn pick_next(&mut self) -> Option<Box<Node<V>>> {
+        self.complete_delayed();
+        let key = self.ready.eligible(self.virtual_time(None))?.key;
+        let mut next = self.ready.remove(key)?;
+        next.protected = true;
+        Some(next)
     }
 }
 
