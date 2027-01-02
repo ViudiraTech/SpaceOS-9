@@ -1,0 +1,50 @@
+# 调度对照与验收
+
+通过启动命令行独立开启三条实验路径。未指定时沿用正常调度行为。单调时钟和 BOOTTIME 绝对睡眠直接使用请求时间，所有配置都包含这项正确性修复。
+
+| 命令行 | 缺省值 | 行为 |
+| --- | --- | --- |
+| sched.early_timers | 1 | 在时间维护和轮询通知前分发已到期的睡眠任务 |
+| sched.wake_request | 0 | 对符合条件的唤醒应用短 EEVDF 请求 |
+| sched.low_latency | 0 | 重新读取到期时间，将调度层最短定时器间隔降至 1 µs，待抢占时最多推迟一次 IRQ 出口负载均衡。硬件驱动仍可限制最小间隔 |
+| sched.groups | 0 | 按层级累计加权服务时间，跨祖先检查 cpu.max，在获选组内按虚拟时间与截止时间调度。cpu.stat 增加 wait_usec |
+| sched.rt | 0 | 允许 FIFO/RR 优先级 1–99。RR 量子 100 ms，每 CPU 每 1 s 最多给实时类 950 ms，按调度记账点执行 |
+
+组权重决定兄弟子树竞争份额，直接任务集合按权重 100 参与竞争。CPU 时间、组内运行队列等待时间均向祖先累计。wait_usec 是各任务出队时的等待时长之和，可超过墙钟时间，不能当成 Linux PSI。实时任务计入 CPU 用量，独立于普通任务配额。应用需自行请求实时调度，权限取决于 CAP_SYS_NICE、目标所有者和 RLIMIT_RTPRIO。SCHED_DEADLINE 未开放。
+
+实验路径共用现有就绪树和迁移机制。类仲裁需要遍历本 CPU 就绪树，未实现 Linux 的专用 RT push/pull 队列。预算耗尽与补充在记账点检测，存在定时器粒度及不可抢占区造成的误差。尚未验证大规模多核扩展性、真实音频 xrun 和裸机最坏延迟。
+
+## 复现
+
+使用相同内核，仅替换 ISO 的命令行。每个镜像保留以下引导参数。
+
+```
+console=ttyS0 root=/dev/nvme0n1 rootfstype=ext4 init=/init
+```
+
+在仓库根目录构建一次内核后，用 make iso ISO_NO_KERNEL=1 WITH_ROOTFS=0 和相应 CMDLINE 重打包。将每次生成的 ISO 分开保存。测试根盘由 tools/vfs_latency_qemu.sh 临时创建，宿主需能读取本 cgroup 的 /sys/fs/cgroup/cpu.stat。
+
+四组均加 test.latency=1。baseline、timer-only、wake-only、both 对应 early_timers 和 wake_request 取值 00、10、01、11。
+
+```sh
+python3 tools/sched_matrix.py --rounds 4 --cpus 2 --images \
+    baseline=00.iso timer-only=10.iso wake-only=01.iso both=11.iso > matrix.csv
+```
+
+功能镜像用 test.groups=1 sched.groups=1 或 test.rt=1 sched.rt=1。联合测试同时使用这两对参数并加 sched.low_latency=1。
+
+```sh
+CLASS_TESTS=GROUP_PASS bash tools/vfs_latency_qemu.sh groups.iso
+CLASS_TESTS=RT_PASS bash tools/vfs_latency_qemu.sh rt.iso
+CLASS_TESTS="GROUP_PASS RT_PASS" bash tools/vfs_latency_qemu.sh all.iso
+```
+
+独立性能镜像均加 test.latency=1。low 开启 sched.low_latency=1。bg 加 sched.groups=1 test.bg=1，把后台子进程放入权重 25、cpu.max 为 150000 100000 的组，在双核中最多使用 1.5 核。fifo 加 sched.rt=1 test.fifo=1，仅测量线程申请 FIFO 20。combined 合并三组。基准镜像不加这些参数。两套矩阵分别比较，避免混淆内核版本和工作进程启动同步的差异。
+
+每种负载连续测 400 个 5 ms 绝对周期。mode 0–4 分别为空闲、三个计算进程、4 MiB 映射触页后解除映射、64 KiB 同步写和两计算加一内存一同步。missed 表示迟到至少一个周期。p50/p95/p99/max 单位为 µs。若目标已过期，睡眠会直接返回，activations 可小于 400。late_us、dispatch_us、schedule_us 是实际定时唤醒中从截止到 tick 采样、采样到开始唤醒、开始唤醒到调度选择的累计时间，末段不含上下文恢复与用户态返回。宿主 cpu.stat 增量取自收到 BEGIN 到 LAT 的窗口，涵盖同一 cgroup 的其他任务。批次数按负载类型累加。保持各镜像串行运行，轮换顺序，保留原始记录。
+
+## 实现参考
+
+- [Linux timerlat](https://docs.kernel.org/trace/timerlat-tracer.html) 和 [高分辨率定时器](https://docs.kernel.org/timers/highres.html)
+- [Linux EEVDF](https://docs.kernel.org/scheduler/sched-eevdf.html) 与 [cgroup v2 CPU 控制器](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu)
+- [Linux RT 调度类](https://github.com/torvalds/linux/blob/master/kernel/sched/rt.c) 与 [PipeWire RT 模块](https://docs.pipewire.org/page_module_rt.html)

@@ -13,6 +13,7 @@
 #include <sys/reboot.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,13 +40,19 @@ static char *read_text(const char *path) {
   close(fd);
   return buf;
 }
-static void worker(int mode, long *control) {
+static int isolate_workers;
+static int realtime_probe;
+static void set_control(const char *path, const char *value);
+static void worker(int mode, long *control, int index) {
+  if (isolate_workers)
+    set_control("/bench/bg/cgroup.procs", "0");
   char buf[65536] = {1};
   int fd = -1;
   if (mode == 3) {
     fd = open("/load", O_CREAT | O_RDWR | O_TRUNC, 0600);
     CHECK(fd >= 0);
   }
+  __atomic_add_fetch(control + 5, 1, __ATOMIC_RELEASE);
   while (!__atomic_load_n(control, __ATOMIC_ACQUIRE))
     sched_yield();
   long work = 0;
@@ -68,7 +75,7 @@ static void worker(int mode, long *control) {
     }
     work++;
   }
-  printf("WORK mode=%d pid=%d batches=%ld\n", mode, getpid(), work);
+  control[1 + index] = work;
   _exit(work == 0);
 }
 static int compare(const void *a, const void *b) {
@@ -112,8 +119,13 @@ static void sample(int mode) {
     kids[i] = fork();
     CHECK(kids[i] >= 0);
     if (!kids[i])
-      worker(mode == 4 ? (i < 2 ? 1 : i) : mode, control);
+      worker(mode == 4 ? (i < 2 ? 1 : i) : mode, control, i);
   }
+  while (__atomic_load_n(control + 5, __ATOMIC_ACQUIRE) != count)
+    sched_yield();
+  struct sched_param param = {.sched_priority = 20};
+  if (realtime_probe)
+    CHECK(!sched_setscheduler(0, SCHED_FIFO, &param));
   enum { N = 400, PERIOD = 5000 };
   long jitter[N], missed = 0;
   long wake_before = wake_ns();
@@ -135,6 +147,10 @@ static void sample(int mode) {
   struct timers end_timer = read_timers();
   long wait = delay_ns() - before;
   long wake = wake_ns() - wake_before;
+  if (realtime_probe) {
+    param.sched_priority = 0;
+    CHECK(!sched_setscheduler(0, SCHED_OTHER, &param));
+  }
   qsort(jitter, N, sizeof(long), compare);
   printf("LAT mode=%d n=%d p50=%ld p95=%ld p99=%ld max=%ld missed=%ld "
          "runqueue_us=%ld wake_us=%ld activations=%ld late_us=%ld "
@@ -147,6 +163,8 @@ static void sample(int mode) {
   for (int i = 0; i < count; i++) {
     int status;
     CHECK(waitpid(kids[i], &status, 0) == kids[i] && status == 0);
+    printf("WORK mode=%d pid=%d batches=%ld\n",
+           mode == 4 ? (i < 2 ? 1 : i) : mode, kids[i], control[1 + i]);
   }
   munmap(control, 4096);
 }
@@ -331,6 +349,182 @@ static void pid_wrap(void) {
   }
   CHECK(0);
 }
+static void set_control(const char *path, const char *value) {
+  int fd = open(path, O_WRONLY);
+  CHECK(fd >= 0);
+  CHECK(write(fd, value, strlen(value)) == (ssize_t)strlen(value));
+  close(fd);
+}
+static void pin(void) {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(0, &set);
+  CHECK(!sched_setaffinity(0, sizeof(set), &set));
+}
+static void reap(pid_t p) {
+  int st;
+  CHECK(waitpid(p, &st, 0) == p && st == 0);
+}
+static long field(const char *path, const char *key) {
+  char *s = strstr(read_text(path), key);
+  CHECK(s);
+  return strtol(s + strlen(key), NULL, 10);
+}
+static void group_test(void) {
+  pin();
+  CHECK(!mkdir("/cg", 0755));
+  CHECK(!mount("none", "/cg", "cgroup2", 0, NULL));
+  set_control("/cg/cgroup.subtree_control", "+cpu");
+  CHECK(!mkdir("/cg/a", 0755) && !mkdir("/cg/b", 0755));
+  set_control("/cg/a/cpu.weight", "100");
+  set_control("/cg/b/cpu.weight", "300");
+  volatile long *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(shared != MAP_FAILED);
+  pid_t p[3];
+  for (int i = 0; i < 3; i++) {
+    p[i] = fork();
+    CHECK(p[i] >= 0);
+    if (!p[i]) {
+      set_control(i == 0 ? "/cg/b/cgroup.procs" : "/cg/a/cgroup.procs", "0");
+      shared[i + 1] = 1;
+      while (!shared[0])
+        sched_yield();
+      while (us() < shared[0]) {
+      }
+      _exit(0);
+    }
+  }
+  while (!(shared[1] && shared[2] && shared[3]))
+    sched_yield();
+  shared[0] = us() + 1200000;
+  for (int i = 0; i < 3; i++)
+    reap(p[i]);
+  long a = field("/cg/a/cpu.stat", "usage_usec");
+  long b = field("/cg/b/cpu.stat", "usage_usec");
+  printf("GROUP_WEIGHT a=%ld b=%ld\n", a, b);
+  CHECK(a > 0 && b > 2 * a && b < 4 * a);
+  CHECK(field("/cg/a/cpu.stat", "wait_usec") > 0);
+  set_control("/cg/a/cgroup.subtree_control", "+cpu");
+  CHECK(!mkdir("/cg/a/child", 0755));
+  set_control("/cg/a/cpu.max", "20000 100000");
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    set_control("/cg/a/child/cgroup.procs", "0");
+    long end = us() + 1000000;
+    while (us() < end) {
+    }
+    _exit(0);
+  }
+  reap(child);
+  long delta = field("/cg/a/cpu.stat", "usage_usec") - a;
+  long periods = field("/cg/a/cpu.stat", "nr_throttled");
+  printf("GROUP_QUOTA usage=%ld throttles=%ld\n", delta, periods);
+  CHECK(delta > 120000 && delta < 320000 && periods >= 7);
+  puts("GROUP_PASS");
+}
+static void rt_test(void) {
+  pin();
+  struct sched_param param = {.sched_priority = 100};
+  CHECK(sched_setscheduler(0, SCHED_FIFO, &param) == -1 && errno == EINVAL);
+  param.sched_priority = 21;
+  CHECK(!sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &param));
+  param.sched_priority = 0;
+  CHECK(!sched_getparam(0, &param) && param.sched_priority == 21);
+  struct timespec interval;
+  CHECK(!sched_rr_get_interval(0, &interval) && !interval.tv_sec &&
+        !interval.tv_nsec);
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    CHECK(sched_getscheduler(0) == SCHED_OTHER);
+    struct rlimit lim = {10, 10};
+    CHECK(!setrlimit(RLIMIT_RTPRIO, &lim));
+    CHECK(!setuid(1000));
+    CHECK(sched_setscheduler(0, SCHED_FIFO, &param) == -1 && errno == EPERM);
+    param.sched_priority = 10;
+    CHECK(!sched_setscheduler(0, SCHED_FIFO, &param));
+    _exit(0);
+  }
+  reap(child);
+  struct {
+    uint32_t size, policy;
+    uint64_t flags;
+    int32_t nice;
+    uint32_t priority;
+    uint64_t runtime, deadline, period;
+  } attr = {.size = 48, .policy = SCHED_RR, .priority = 21};
+  CHECK(!syscall(SYS_sched_setattr, 0, &attr, 0));
+  memset(&attr, 0, sizeof(attr));
+  CHECK(!syscall(SYS_sched_getattr, 0, &attr, sizeof(attr), 0));
+  CHECK(attr.policy == SCHED_RR && attr.priority == 21 && !attr.flags);
+  param.sched_priority = 22;
+  CHECK(!sched_setparam(0, &param));
+  CHECK(!sched_rr_get_interval(0, &interval) && !interval.tv_sec &&
+        interval.tv_nsec == 100000000);
+  volatile long *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(shared != MAP_FAILED);
+  // Equal-priority FIFO keeps its place until it blocks or yields.
+  CHECK(!sched_setscheduler(0, SCHED_FIFO, &param));
+  child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    shared[6] = 1;
+    _exit(0);
+  }
+  long until = us() + 30000;
+  while (us() < until) {
+  }
+  CHECK(!shared[6]);
+  CHECK(!sched_yield());
+  CHECK(shared[6]);
+  reap(child);
+  CHECK(!sched_setscheduler(0, SCHED_RR, &param));
+  long start = us();
+  child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    CHECK(sched_getscheduler(0) == SCHED_RR);
+    CHECK(!sched_getparam(0, &param) && param.sched_priority == 22);
+    shared[0] = us();
+    while (us() < start + 450000)
+      shared[1]++;
+    _exit(0);
+  }
+  while (us() < start + 450000)
+    shared[2]++;
+  reap(child);
+  printf("RR first=%ld child=%ld parent=%ld\n", shared[0] - start, shared[1],
+         shared[2]);
+  CHECK(shared[1] && shared[2] && shared[0] - start < 350000);
+  param.sched_priority = 0;
+  CHECK(!sched_setscheduler(0, SCHED_OTHER, &param));
+  child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    param.sched_priority = 20;
+    CHECK(!sched_setscheduler(0, SCHED_FIFO, &param));
+    struct timespec before, after;
+    CHECK(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &before));
+    shared[3] = us();
+    while (us() < shared[3] + 2100000) {
+    }
+    CHECK(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &after));
+    shared[5] = (after.tv_sec - before.tv_sec) * 1000000 +
+                (after.tv_nsec - before.tv_nsec) / 1000;
+    shared[4] = 1;
+    _exit(0);
+  }
+  while (!shared[3])
+    sched_yield();
+  long first = us() - shared[3], done = shared[4];
+  reap(child);
+  printf("FIFO cpu=%ld first_normal=%ld done=%ld\n", shared[5], first, done);
+  CHECK(!done);
+  puts("RT_PASS");
+}
 int main(void) {
   if (getpid() != 1)
     return 1;
@@ -361,6 +555,20 @@ int main(void) {
     resources();
   if (strstr(read_text("/proc/cmdline"), "test.pidwrap=1"))
     pid_wrap();
+  if (strstr(read_text("/proc/cmdline"), "test.groups=1"))
+    group_test();
+  if (strstr(read_text("/proc/cmdline"), "test.rt=1"))
+    rt_test();
+  isolate_workers = strstr(read_text("/proc/cmdline"), "test.bg=1") != NULL;
+  realtime_probe = strstr(read_text("/proc/cmdline"), "test.fifo=1") != NULL;
+  if (isolate_workers) {
+    CHECK(!mkdir("/bench", 0755));
+    CHECK(!mount("none", "/bench", "cgroup2", 0, NULL));
+    set_control("/bench/cgroup.subtree_control", "+cpu");
+    CHECK(!mkdir("/bench/bg", 0755));
+    set_control("/bench/bg/cpu.weight", "25");
+    set_control("/bench/bg/cpu.max", "150000 100000");
+  }
   if (strstr(read_text("/proc/cmdline"), "test.latency=1"))
     for (int mode = 0; mode <= 4; mode++)
       sample(mode);

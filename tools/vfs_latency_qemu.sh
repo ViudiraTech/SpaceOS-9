@@ -16,6 +16,12 @@ mke2fs -q -F -t ext4 -b 4096 -J size=16 -E lazy_itable_init=0,lazy_journal_init=
 status=0
 timeout 150 qemu-system-x86_64 "$@" -machine q35 -cpu max -m 1024 -smp "${VCPUS:-2}" -nic none -display none -serial stdio -monitor none -no-reboot -boot d -cdrom "$iso" -drive file="$work/root.img",if=none,id=root,format=raw -device nvme,drive=root,serial=SPTEST 2>&1 | tee "$work/serial" || status=$?
 test "$status" = 0
+if [ -n "${CLASS_TESTS:-}" ]; then
+    for marker in $CLASS_TESTS VFS_TEST_PASS; do
+        grep -q "^$marker" "$work/serial"
+    done
+    exit 0
+fi
 if [ "${LATENCY_ONLY:-0}" = 1 ]; then
     grep -q "^VFS_TEST_PASS" "$work/serial"
 else
