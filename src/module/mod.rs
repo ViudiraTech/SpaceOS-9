@@ -16,6 +16,7 @@
 
 pub mod api;
 mod elf;
+pub(crate) mod fs;
 pub mod hw;
 pub(crate) mod livepatch;
 pub mod nouveau;
@@ -171,6 +172,7 @@ pub fn load(image: &[u8], params: &str) -> Result<(), i32> {
             -(abi::EINVAL as i32)
         };
         kwarn!("module: {} init failed with {}", pending.name, result);
+        fs::discard_pending();
         pending.release();
         return Err(code);
     }
@@ -204,7 +206,10 @@ pub fn load(image: &[u8], params: &str) -> Result<(), i32> {
         loaded_us: time::uptime_micros(),
         refcount: AtomicUsize::new(0),
     });
-    MODULES.lock().push(module);
+    let mut modules = MODULES.lock();
+    fs::publish(&module);
+    modules.push(module);
+    drop(modules);
     if let Some(patch) = patch {
         livepatch::activate(patch);
     }
@@ -225,6 +230,7 @@ pub fn unload(name: &str, force: bool) -> Result<(), i32> {
         if !force && modules[index].refcount.load(Ordering::Acquire) != 0 {
             return Err(-(abi::EBUSY as i32));
         }
+        fs::unpublish(&modules[index])?;
         modules.remove(index)
     };
     if name == livepatch::MODULE_NAME {

@@ -224,7 +224,7 @@ pub fn fsopen(fstype: u64, flags: u32) -> i64 {
             return Err(VfsError::InvalidArgument);
         }
         let fstype = uaccess::string(fstype, 256)?;
-        if !vfs::FS_TYPES.contains(&fstype.as_str()) {
+        if !vfs::fs_type_available(&fstype) {
             return Err(VfsError::NoDevice);
         }
         let ctx = Arc::new(FsContextFile {
@@ -370,7 +370,7 @@ pub fn fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> i64 {
                     ctx.phase = Phase::Failed;
                     return Err(VfsError::Busy);
                 }
-                match vfs::create_fs(&source, &ctx.fstype, &data) {
+                match vfs::create_fs_flags(&source, &ctx.fstype, &data, ctx.readonly) {
                     Ok(fs) => {
                         ctx.source = Some(source);
                         ctx.fs = Some(fs);
@@ -389,6 +389,12 @@ pub fn fsconfig(fd: i32, cmd: u32, key: u64, value: u64, aux: i32) -> i64 {
                 }
                 require_admin()?;
                 let fs = ctx.fs.clone().ok_or(VfsError::InvalidArgument)?;
+                if fs
+                    .fixed_readonly()
+                    .is_some_and(|fixed| fixed != ctx.readonly)
+                {
+                    return Err(VfsError::NotSupported);
+                }
                 if ctx.fstype == "cgroup2" {
                     vfs::cgroup::apply_root_flags(vfs::cgroup::parse_options(
                         &ctx.options.join(","),
@@ -427,16 +433,16 @@ pub fn fsmount(fd: i32, flags: u32, attr_flags: u64) -> i64 {
             if ctx.phase != Phase::AwaitMount {
                 return Err(VfsError::InvalidArgument);
             }
+            let fs = ctx.fs.clone().ok_or(VfsError::InvalidArgument)?;
+            if fs.fixed_readonly() == Some(false) && attr_flags & MOUNT_ATTR_RDONLY != 0 {
+                return Err(VfsError::NotSupported);
+            }
             ctx.phase = Phase::Reconfigure;
             ctx.options.clear();
-            (
-                ctx.fs.clone().ok_or(VfsError::InvalidArgument)?,
-                ctx.source.clone().unwrap_or_default(),
-                ctx.readonly,
-            )
+            (fs, ctx.source.clone().unwrap_or_default(), ctx.readonly)
         };
         let mut mflags = attr_to_ms(attr_flags);
-        if readonly {
+        if readonly || fs.fixed_readonly() == Some(true) {
             mflags |= abi::MS_RDONLY;
         }
         let root = fs.root_inode();
@@ -541,7 +547,7 @@ pub fn open_tree_attr(dirfd: i32, path: u64, flags: u32, uattr: u64, size: usize
         {
             let recursive = flags & AT_RECURSIVE != 0;
             match &opened.clone {
-                Some(mount) => mount.apply(change, recursive),
+                Some(mount) => mount.apply(change, recursive)?,
                 None => vfs::mount_setattr_path(
                     &opened.resolved,
                     change.set,
@@ -628,8 +634,19 @@ struct AttrChange {
 
 impl MountFile {
     /// Apply `change` to the detached tree: its root, or every mount in it.
-    fn apply(&self, change: AttrChange, recursive: bool) {
+    fn apply(&self, change: AttrChange, recursive: bool) -> Result<(), VfsError> {
         if let Some(tree) = self.tree.lock().as_mut() {
+            if (change.set | change.clear) & abi::MS_RDONLY != 0
+                && tree.iter().enumerate().any(|(i, m)| {
+                    (i == 0 || recursive)
+                        && m.fs.fixed_readonly().is_some_and(|readonly| {
+                            (((m.flags & !change.clear) | change.set) & abi::MS_RDONLY != 0)
+                                != readonly
+                        })
+                })
+            {
+                return Err(VfsError::NotSupported);
+            }
             for (index, m) in tree.iter_mut().enumerate() {
                 if index == 0 || recursive {
                     m.flags = (m.flags & !change.clear) | change.set;
@@ -637,6 +654,7 @@ impl MountFile {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -704,7 +722,7 @@ pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, uattr: u64, size: usize)
                 .filter(|_| flags & abi::AT_EMPTY_PATH != 0)
         }) && mount.tree.lock().is_some()
         {
-            mount.apply(change, recursive);
+            mount.apply(change, recursive)?;
             return Ok(0);
         }
         vfs::mount_setattr_path(

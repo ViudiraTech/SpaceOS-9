@@ -625,6 +625,13 @@ config MODULE_HELLO_RUST
 	help
 	  Build hello-rust.ko, the Rust sample used by the boot self-test.
 
+config MODULE_SPFS
+	bool "SPFS native filesystem"
+	default n
+	help
+	  Build the optional SPFS read/write filesystem module. This does not
+	  switch the default filesystem or change existing ext4 installations.
+
 endmenu
 
 endmenu

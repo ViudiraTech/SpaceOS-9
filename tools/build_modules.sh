@@ -95,6 +95,20 @@ for source in modules/*/src/lib.rs; do
     directory=$(dirname "$(dirname "$source")")
     name=$(basename "$directory")
     enabled "$name" || continue
+    if [ -f "$directory/Cargo.toml" ]; then
+        stage="$OUT/.cargo-$name"
+        mkdir -p "$stage"
+        stage=$(cd "$stage" && pwd)
+        SPK_VERMAGIC="$VERMAGIC" CARGO_TARGET_DIR="$stage" \
+            CARGO_ENCODED_RUSTFLAGS= RUSTFLAGS="-C relocation-model=static -C code-model=$RUST_CODE_MODEL -C force-unwind-tables=no -C link-dead-code=no" \
+            "${CARGO:-cargo}" rustc --manifest-path "$directory/Cargo.toml" --release \
+                --target "$RUST_TARGET" -Z build-std=core,alloc,compiler_builtins
+        archive="$stage/$RUST_TARGET/release/lib$(printf '%s' "$name" | tr '-' '_')_module.a"
+        "${LD_LLD:-ld.lld}" -r --gc-sections -T "$directory/module.ld" --undefined=__spk_module \
+            -o "$OUT/$name.ko" --whole-archive "$archive" --no-whole-archive
+        printf 'module: %s -> %s\n' "$source" "$OUT/$name.ko"
+        continue
+    fi
     SPK_VERMAGIC="$VERMAGIC" "$RUSTC" \
         --edition 2024 \
         --crate-type lib \

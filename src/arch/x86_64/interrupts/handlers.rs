@@ -210,21 +210,21 @@ extern "C" fn do_page_fault(frame: &mut TrapFrame, code: u64) {
     arch::set_in_kernel(1);
     // File-backed pages may sleep on filesystem locks.
     arch::enable_interrupts();
-    let handled = crate::sched::current()
+    let result = crate::sched::current()
         .and_then(|task| task.address_space())
-        .is_some_and(|space| {
+        .map_or(Ok(false), |space| {
             crate::user::uaccess::resolve_user_fault(
                 &space,
                 address,
                 access.contains(PageFaultErrorCode::CAUSED_BY_WRITE),
                 access.contains(PageFaultErrorCode::INSTRUCTION_FETCH),
             )
-            .unwrap_or(false)
         });
-    if !handled {
+    if result != Ok(true) {
+        let (number, si_code) = crate::user::uaccess::page_fault_signal(result, address);
         let fault = signal::Fault {
-            number: signal::SIGSEGV,
-            si_code: signal::segv_code(address),
+            number,
+            si_code,
             address,
             trap: [address, 14, code],
         };

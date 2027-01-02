@@ -1,0 +1,18 @@
+[package]
+name = "spfs-tools"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+autobins = false
+
+[[bin]]
+name = "mkfs-spfs"
+path = "src/mkfs.rs"
+
+[[bin]]
+name = "fsck-spfs"
+path = "src/fsck.rs"
+
+[[bin]]
+name = "spfs-convert"
+path = "src/convert.rs"

@@ -46,6 +46,8 @@ pub enum VfsError {
     NoMemory,
     NoDevice,
     NoSuchDeviceOrAddress,
+    /// A mapped file page no longer exists (SIGBUS on user access).
+    MappedPastEnd,
     TimerExpired,
     TimedOut,
     ExecFormat,
@@ -120,6 +122,7 @@ impl VfsError {
             Self::NoMemory => -abi::ENOMEM,
             Self::NoDevice => -abi::ENODEV,
             Self::NoSuchDeviceOrAddress => -6,
+            Self::MappedPastEnd => -abi::EFAULT,
             Self::TimerExpired => -62, // ETIME
             Self::TimedOut => -110,
             Self::ExecFormat => -8,
@@ -301,6 +304,24 @@ pub trait Inode: Send + Sync + core::any::Any {
         0
     }
 
+    /// Optional regular-file shared mapping. This may sleep and is called
+    /// before acquiring the address-space lock. Returns the maximum protection.
+    fn prepare_shared_mmap(&self) -> Option<Result<u32, VfsError>> {
+        None
+    }
+
+    /// Optional file-backed fault, including installation under the VM lock.
+    /// The filesystem may sleep before taking that lock (e.g. for disk I/O).
+    fn fault_shared_mmap(
+        &self,
+        _space: &Arc<crate::sync::Mutex<crate::user::UserAddressSpace>>,
+        _address: u64,
+        _file: &Arc<dyn Inode>,
+        _offset: u64,
+    ) -> Option<Result<bool, VfsError>> {
+        None
+    }
+
     fn mmap(
         &self,
         _space: &mut crate::user::UserAddressSpace,
@@ -477,6 +498,14 @@ pub trait Inode: Send + Sync + core::any::Any {
         Ok(())
     }
 
+    fn sync_mapping(&self, _start: u64, _end: u64) -> Result<(), VfsError> {
+        self.sync()
+    }
+
+    fn sync_filesystem(&self) -> Option<Result<(), VfsError>> {
+        None
+    }
+
     fn seek(&self, _offset: i64, _whence: u32) -> Result<u64, VfsError> {
         Err(VfsError::IllegalSeek)
     }
@@ -532,6 +561,10 @@ pub trait FileSystem: Send + Sync {
     }
     fn cache_mode(&self) -> CacheMode {
         CacheMode::Stable
+    }
+    /// Set for filesystems whose media access mode cannot change once opened.
+    fn fixed_readonly(&self) -> Option<bool> {
+        None
     }
     /// Filesystem-specific superblock options shown after `rw`/`ro` in
     /// `/proc/<pid>/mountinfo` (Linux `->show_options`), each with a

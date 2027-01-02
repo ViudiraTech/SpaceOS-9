@@ -2083,17 +2083,37 @@ impl UserAddressSpace {
         Ok(())
     }
 
-    pub fn sync_targets(&self, start: u64, end: u64) -> Vec<Arc<dyn Inode>> {
-        let mut files = Vec::new();
-        for (_, vma) in self.vmas.range(..end) {
-            if vma.end > start
-                && let Backing::Shared { file, .. } = &vma.backing
-                && !files.iter().any(|other| Arc::ptr_eq(other, file))
-            {
-                files.push(file.clone());
-            }
+    pub fn sync_targets(&self, start: u64, end: u64) -> Vec<(Arc<dyn Inode>, u64, u64)> {
+        self.overlapping(start, end)
+            .filter(|(_, vma)| vma.end > start)
+            .filter_map(|(base, vma)| match &vma.backing {
+                Backing::Shared { file, offset, .. } => Some((
+                    file.clone(),
+                    offset.saturating_add(start.saturating_sub(base)),
+                    offset.saturating_add(vma.end.min(end) - base),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Remove resident shared pages at and after the aligned truncated EOF.
+    /// `matches` identifies the filesystem inode, not a particular VFS handle.
+    pub(crate) fn invalidate_shared(&mut self, from: u64, matches: impl Fn(&dyn Inode) -> bool) {
+        let ranges: Vec<_> = self
+            .vmas
+            .iter()
+            .filter_map(|(&start, vma)| match &vma.backing {
+                Backing::Shared { file, offset, .. } if matches(&**file) => {
+                    let first = start.saturating_add(from.saturating_sub(*offset));
+                    (first < vma.end).then_some((first, vma.end))
+                }
+                _ => None,
+            })
+            .collect();
+        for (start, end) in ranges {
+            self.zap(start, end);
         }
-        files
     }
 
     pub fn resident_pages(&self) -> usize {

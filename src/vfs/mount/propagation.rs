@@ -73,6 +73,22 @@ pub(super) fn set_attributes(
     if !ns.mounts.iter().any(|m| m.mount_point == path) {
         return Err(VfsError::InvalidArgument);
     }
+    if (set | clear) & abi::MS_RDONLY != 0 {
+        let mut top = false;
+        for m in &ns.mounts {
+            if m.mount_point == path {
+                if core::mem::replace(&mut top, true) {
+                    continue;
+                }
+            } else if !recursive || !m.mount_point.starts_with(prefix) {
+                continue;
+            }
+            let readonly = ((m.flags & !clear) | set) & abi::MS_RDONLY != 0;
+            if m.fs.fixed_readonly().is_some_and(|fixed| fixed != readonly) {
+                return Err(VfsError::NotSupported);
+            }
+        }
+    }
     let mut former = Vec::new();
     let mut top = false;
     for entry in &mut ns.mounts {

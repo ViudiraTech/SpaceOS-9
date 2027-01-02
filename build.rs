@@ -98,6 +98,7 @@ fn main() {
     for (variable, file) in [
         ("SPK_HELLO_KO", "hello.ko"),
         ("SPK_HELLO_RUST_KO", "hello-rust.ko"),
+        ("SPK_SPFS_KO", "spfs.ko"),
         ("SPK_E1000_KO", "e1000.ko"),
         ("SPK_E1000E_KO", "e1000e.ko"),
         ("SPK_SB16_KO", "sb16.ko"),

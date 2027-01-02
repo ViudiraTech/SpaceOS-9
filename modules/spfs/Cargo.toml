@@ -1,0 +1,13 @@
+[package]
+name = "spfs-module"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+opt-level = 2

@@ -95,6 +95,20 @@ pub fn mmap(hint: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         } else {
             None
         };
+        let shared_prot = if shared {
+            file.as_ref()
+                .and_then(|f| {
+                    f.inode.prepare_shared_mmap().map(|result| {
+                        result.map(|prot| if f.can_write() { prot } else { prot & !2 })
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        if shared_prot.is_some_and(|max| prot & !max != 0) {
+            return Err(VfsError::PermissionDenied);
+        }
         let space = uaccess::current_space()?;
         let limit = super::linux::memlock_limit();
         let mut space = space.lock();
@@ -126,7 +140,19 @@ pub fn mmap(hint: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         if let Some(memfd) = anonymous_shared {
             crate::vfs::Inode::mmap(memfd.as_ref(), &mut space, address, length, 0, prot)?;
         } else if let Some(file) = file {
-            if shared && (&*file.inode as &dyn core::any::Any).is::<crate::ipc::memfd::MemFd>() {
+            if let Some(max_prot) = shared_prot {
+                space.map_lazy(
+                    address,
+                    length,
+                    prot,
+                    max_prot,
+                    Some(file.inode.clone()),
+                    offset,
+                    true,
+                )?;
+            } else if shared
+                && (&*file.inode as &dyn core::any::Any).is::<crate::ipc::memfd::MemFd>()
+            {
                 let max_prot = if file.can_write() { 7 } else { 5 };
                 space.map_lazy(
                     address,
@@ -337,8 +363,8 @@ pub fn msync(address: u64, length: u64, flags: u32) -> i64 {
         }
         (mapped, guard.sync_targets(address, end))
     };
-    for inode in targets {
-        if let Err(e) = inode.sync() {
+    for (inode, from, to) in targets {
+        if let Err(e) = inode.sync_mapping(from, to) {
             return e.to_errno();
         }
     }

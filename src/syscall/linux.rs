@@ -1189,6 +1189,9 @@ pub fn fdatasync(fd: i32) -> i64 {
 pub fn syncfs(fd: i32) -> i64 {
     status((|| {
         let entry = super::get_open_file(fd)?;
+        if let Some(result) = entry.file.inode.sync_filesystem() {
+            return result;
+        }
         vfs::find_mount(&entry.file.abs_path)?.0.fs.sync()
     })())
 }

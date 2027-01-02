@@ -1028,6 +1028,10 @@ fn system(name: &str) -> Result<String, VfsError> {
                 };
                 let _ = writeln!(out, "{prefix}\t{fs}");
             }
+            #[cfg(feature = "modules")]
+            for fs in crate::module::fs::names() {
+                let _ = writeln!(out, "\t{fs}");
+            }
             out
         }
         "swaps" => block::zram::proc_swaps(),

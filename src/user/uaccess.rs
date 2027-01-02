@@ -139,6 +139,14 @@ pub fn resolve_user_fault(
     }
 }
 
+pub(crate) fn page_fault_signal(result: Result<bool, VfsError>, address: u64) -> (u32, i32) {
+    use crate::signal::{SIGBUS, SIGSEGV, segv_code};
+    match result {
+        Err(VfsError::MappedPastEnd) => (SIGBUS, 2), // BUS_ADRERR
+        _ => (SIGSEGV, segv_code(address)),
+    }
+}
+
 fn kill_pending() -> bool {
     sched::current().is_some_and(|task| {
         let local = task.thread_signals().lock().pending_mask();
@@ -197,6 +205,10 @@ fn try_resolve_fault(
             offset,
             prot,
         } => {
+            if let Some(result) = file.fault_shared_mmap(space, page, &file, offset) {
+                *major = result?;
+                return Ok(true);
+            }
             if let Some(inode) = ext4_inode(&file) {
                 let cached = inode.shared_page(offset, prot & PROT_WRITE != 0)?;
                 *major = cached.fault_miss;

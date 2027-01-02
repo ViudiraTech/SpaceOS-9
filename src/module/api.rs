@@ -83,6 +83,10 @@ pub static EXPORTS: &[Export] = &[
         crate::net::module_api::spk_eth_type_trans
     ),
     export!("spk_firmware_read", crate::module::hw::spk_firmware_read),
+    export!("spk_fs_alloc", crate::module::fs::allocate),
+    export!("spk_fs_free", crate::module::fs::deallocate),
+    export!("spk_fs_panic", crate::module::fs::driver_panic),
+    export!("spk_fs_register", crate::module::fs::register),
     export!("spk_free_irq", crate::module::hw::spk_free_irq),
     export!("spk_get_cpu", spk_get_cpu),
     export!("spk_getpid", spk_getpid),
@@ -346,6 +350,10 @@ pub fn set_current_name(name: &str) {
     guard.fill(0);
     let length = name.len().min(guard.len() - 1);
     guard[..length].copy_from_slice(&name.as_bytes()[..length]);
+}
+
+pub(super) fn has_current_name() -> bool {
+    CURRENT_NAME.lock()[0] != 0
 }
 
 pub fn clear_current_name() {

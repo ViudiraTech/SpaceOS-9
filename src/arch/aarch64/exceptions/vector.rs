@@ -81,17 +81,17 @@ extern "C" fn spacekernel_aarch64_el0_exception(frame: *mut TrapFrame) {
         } else {
             let write = ec == 0x24 && ((esr >> 6) & 1) != 0;
             let exec = ec == 0x20;
-            let handled = crate::sched::current()
+            let result = crate::sched::current()
                 .and_then(|task| task.address_space())
-                .is_some_and(|space| {
+                .map_or(Ok(false), |space| {
                     crate::user::uaccess::resolve_user_fault(&space, far, write, exec)
-                        .unwrap_or(false)
                 });
-            if handled {
+            if result == Ok(true) {
                 return_to_user(frame);
                 return;
             }
-            (crate::signal::SIGSEGV, crate::signal::segv_code(far), far)
+            let (signal, code) = crate::user::uaccess::page_fault_signal(result, far);
+            (signal, code, far)
         }
     } else {
         match ec {

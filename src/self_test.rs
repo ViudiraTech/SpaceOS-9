@@ -12,6 +12,9 @@ use alloc::{boxed::Box, vec::Vec};
 
 use crate::verbose::log as verbose_log;
 
+#[path = "../modules/spfs/src/self_test.rs"]
+mod spfs;
+
 pub fn run_early() {
     if crate::boot::selftest_filter().is_some() {
         return;
@@ -80,6 +83,23 @@ pub fn spawn_late() {
                     "drm" => {
                         let status = crate::drm::self_test::run();
                         crate::kinfo!("SELFTEST_OK suite=drm drm={}", status);
+                        crate::kinfo!("BOOT_OK");
+                    }
+                    "spfs-core" => {
+                        spfs::run();
+                        crate::kinfo!("SELFTEST_OK suite=spfs-core");
+                        crate::kinfo!("BOOT_OK");
+                    }
+                    #[cfg(all(feature = "modules", feature = "module-unload"))]
+                    "spfs-module" => {
+                        spfs::module_mount();
+                        crate::kinfo!("SELFTEST_OK suite=spfs-module");
+                        crate::kinfo!("BOOT_OK");
+                    }
+                    "spfs-disk-write" => spfs::journal_disk_write(),
+                    "spfs-disk-recover" => {
+                        spfs::journal_disk_recover();
+                        crate::kinfo!("SELFTEST_OK suite=spfs-disk-recover");
                         crate::kinfo!("BOOT_OK");
                     }
                     other if other.starts_with("crash-") => {

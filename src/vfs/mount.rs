@@ -99,6 +99,9 @@ impl FileSystem for BindFs {
     fn fs_type(&self) -> &'static str {
         self.source_fs.fs_type()
     }
+    fn fixed_readonly(&self) -> Option<bool> {
+        self.source_fs.fixed_readonly()
+    }
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.source.clone()
     }
@@ -144,7 +147,7 @@ fn superblock(fs: &Arc<dyn FileSystem>, device: &str, flags: u64) -> Arc<Superbl
         fs = next;
     }
     let block_dev = match fs.fs_type() {
-        "ext4" | "ext3" | "ext2" | "vfat" | "fat32" | "msdos" => {
+        "ext4" | "ext3" | "ext2" | "vfat" | "fat32" | "msdos" | "spfs" => {
             block::find_device(device.strip_prefix("/dev/").unwrap_or(device))
                 .map(|(index, _)| abi::makedev(8, index as u64))
         }
@@ -264,6 +267,12 @@ fn mount_fs_rooted(
     propagation: Propagation,
 ) -> Result<(), VfsError> {
     let mp = normalize_path("/", mount_point);
+    let flags = flags
+        | if fs.fixed_readonly() == Some(true) {
+            abi::MS_RDONLY
+        } else {
+            0
+        };
     let sb = superblock(&fs, device, flags);
     let root_dir = if fs.cache_mode() == CacheMode::Stable {
         let inode = fs.root_inode();
@@ -306,7 +315,7 @@ pub fn mount_by_type_flags(
     if mp != "/" {
         let _ = mkdir_abs(&mp, 0o755);
     }
-    let fs = create_fs(source, fstype, data)?;
+    let fs = create_fs_flags(source, fstype, data, flags & abi::MS_RDONLY != 0)?;
     mount_fs_flags(source, &mp, fs, flags)
 }
 
@@ -341,6 +350,28 @@ pub const FS_TYPES: &[&str] = &[
 /// Instantiate (or, for single-superblock types, look up) the superblock of
 /// `fstype` from a source and a comma-separated option string.
 pub fn create_fs(source: &str, fstype: &str, data: &str) -> Result<Arc<dyn FileSystem>, VfsError> {
+    create_fs_flags(source, fstype, data, false)
+}
+
+pub fn fs_type_available(name: &str) -> bool {
+    FS_TYPES.contains(&name) || {
+        #[cfg(feature = "modules")]
+        {
+            crate::module::fs::registered(name)
+        }
+        #[cfg(not(feature = "modules"))]
+        {
+            false
+        }
+    }
+}
+
+pub fn create_fs_flags(
+    source: &str,
+    fstype: &str,
+    data: &str,
+    _readonly: bool,
+) -> Result<Arc<dyn FileSystem>, VfsError> {
     // Linux `FS_USERNS_MOUNT`: other types, which read a device or change
     // something global, take privileges over the whole system.
     let harmless = matches!(
@@ -399,6 +430,9 @@ pub fn create_fs(source: &str, fstype: &str, data: &str) -> Result<Arc<dyn FileS
             let (dev_id, dev) = block::find_device(dev_name).ok_or(VfsError::NotFound)?;
             fat32::Fat32Fs::mount(dev_id, dev)?
         }
+        #[cfg(feature = "modules")]
+        _ => crate::module::fs::mount(fstype, source, data, _readonly)?,
+        #[cfg(not(feature = "modules"))]
         _ => return Err(VfsError::NoDevice),
     };
     Ok(fs)
@@ -429,6 +463,14 @@ pub fn remount(target: &str, flags: u64) -> Result<(), VfsError> {
             .iter_mut()
             .find(|mount| mount.mount_point == target)
             .ok_or(VfsError::InvalidArgument)?;
+        let readonly = flags & abi::MS_RDONLY != 0;
+        if mount
+            .fs
+            .fixed_readonly()
+            .is_some_and(|fixed| fixed != readonly)
+        {
+            return Err(VfsError::NotSupported);
+        }
         let mask = abi::MS_RDONLY | abi::MS_NOSUID | abi::MS_NODEV | abi::MS_NOEXEC;
         let mount = Arc::make_mut(mount);
         mount.flags = (mount.flags & !mask) | (flags & mask);
@@ -450,6 +492,14 @@ pub fn remount_bind(target: &str, flags: u64) -> Result<(), VfsError> {
             .iter_mut()
             .find(|mount| mount.mount_point == target)
             .ok_or(VfsError::InvalidArgument)?;
+        let readonly = flags & abi::MS_RDONLY != 0;
+        if mount
+            .fs
+            .fixed_readonly()
+            .is_some_and(|fixed| fixed != readonly)
+        {
+            return Err(VfsError::NotSupported);
+        }
         Arc::make_mut(mount).flags = flags & !abi::MS_BIND;
         Ok(())
     })
@@ -776,9 +826,22 @@ pub fn umount_with_flags(target: &str, detach: bool) -> Result<(), VfsError> {
         drop(removed);
         return Ok(());
     }
+    #[cfg(feature = "modules")]
+    if !detach {
+        let (entry, rest) = find_mount(&mp)?;
+        if rest.is_empty() && entry.fs.fixed_readonly().is_some() {
+            // A failed checkpoint is visible to umount(2); the mount stays
+            // attached so the caller can inspect it or explicitly detach it.
+            entry.fs.sync()?;
+        }
+    }
     let removed = propagation::publish(&mp, None, detach)?;
     for entry in &removed {
-        let _ = entry.fs.sync();
+        // For fixed-mode volumes the normal unmount already synced above;
+        // lazy unmount must not wait for remaining handles to flush.
+        if entry.fs.fixed_readonly().is_none() {
+            let _ = entry.fs.sync();
+        }
     }
     Ok(())
 }

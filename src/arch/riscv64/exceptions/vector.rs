@@ -125,17 +125,17 @@ extern "C" fn spacekernel_riscv64_user_exception(frame: *mut TrapFrame) {
     let (sig, code, addr) = match cause {
         // Instruction (12), Load (13), or Store/AMO (15) page fault.
         12 | 13 | 15 => {
-            let handled = crate::sched::current()
+            let result = crate::sched::current()
                 .and_then(|task| task.address_space())
-                .is_some_and(|space| {
+                .map_or(Ok(false), |space| {
                     crate::user::uaccess::resolve_user_fault(&space, tval, cause == 15, cause == 12)
-                        .unwrap_or(false)
                 });
-            if handled {
+            if result == Ok(true) {
                 return_to_user(frame);
                 return;
             }
-            (crate::signal::SIGSEGV, crate::signal::segv_code(tval), tval)
+            let (signal, code) = crate::user::uaccess::page_fault_signal(result, tval);
+            (signal, code, tval)
         }
         0 | 4 | 6 => (crate::signal::SIGBUS, 1, tval), // Address misaligned
         1 | 5 | 7 => (crate::signal::SIGSEGV, 2, tval), // Access fault

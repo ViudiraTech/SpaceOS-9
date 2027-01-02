@@ -122,6 +122,7 @@ MODULE_LIST := $(strip \
   $(if $(filter y,$(CONFIG_MODULE_IGC)),igc) \
   $(if $(filter y,$(CONFIG_MODULE_HELLO)),hello) \
   $(if $(filter y,$(CONFIG_MODULE_HELLO_RUST)),hello-rust) \
+  $(if $(filter y,$(CONFIG_MODULE_SPFS)),spfs) \
   $(if $(and $(filter y,$(CONFIG_MODULE_SB16)),$(filter x86_64,$(ARCH))),sb16) \
   $(if $(filter y,$(CONFIG_MODULE_HDA)),hda) \
   $(if $(filter y,$(CONFIG_MODULE_USB)),usb) \
@@ -208,6 +209,14 @@ modules: deps
 	  rm -rf "$(MODULE_OUT)"; \
 	  echo "modules disabled by Kconfig"; \
 	fi
+
+.PHONY: spfs-tools
+spfs-tools:
+	CARGO_TARGET_DIR="$(CURDIR)/build/spfs-tools/target" cargo build --release --manifest-path tools/spfs/Cargo.toml
+	mkdir -p build/spfs-tools/bin
+	cp build/spfs-tools/target/release/mkfs-spfs build/spfs-tools/bin/mkfs.spfs
+	cp build/spfs-tools/target/release/fsck-spfs build/spfs-tools/bin/fsck.spfs
+	cp build/spfs-tools/target/release/spfs-convert build/spfs-tools/bin/spfs-convert
 
 kernel: deps modules
 	@mkdir -p build
@@ -495,6 +504,7 @@ help:
 	  'make test        Host model checks + x86_64/aarch64/riscv64 boot matrix' \
 	  'make test ARCH=  Single-architecture boot smoke test' \
 	  'make check       Format and check all target architectures' \
+	  'make spfs-tools  Build mkfs.spfs, fsck.spfs and the Linux ext4 converter' \
 	  'make packages    Build reproducible .spk packages' \
 	  'make repo        Build and sign the local repository' \
 	  'make image       Build the P5 package/image verification rootfs' \
